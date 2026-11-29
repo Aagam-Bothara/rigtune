@@ -205,6 +205,14 @@ def estimate(
         # ... and cannot use more than what is actually free right now.
         budget = min(budget, int(BUDGET_FRACTION * available))
 
+    # The engine reserves gpu_memory_utilization x total at start-up and refuses to start when less than that is free
+    # (vLLM's worker checks the requested memory against free memory). On a card of its own free is close to total;
+    # where it is not (a unified-memory GPU, whose free is the system's available memory, or a card another process
+    # holds memory on) a fraction can ask for more than there is.
+    reserve_fits = True
+    if cfg.gpu_memory_utilization is not None and hw.gpu is not None and mm.device == "gpu":
+        reserve_fits = cfg.gpu_memory_utilization * hw.gpu.vram_total_bytes <= available
+
     return MemoryEstimate(
         config_key=cfg.key(),
         weights=weights,
@@ -213,7 +221,7 @@ def estimate(
         safety_margin=margin,
         total=total,
         budget=budget,
-        feasible=total <= budget,
+        feasible=total <= budget and reserve_fits,
     )
 
 

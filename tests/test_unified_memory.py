@@ -105,3 +105,22 @@ def test_no_cpu_kv_tier_on_a_gpu_that_shares_the_system_s_memory():
                                                   vram_total_bytes=119 * GiB, vram_free_bytes=112 * GiB,
                                                   unified_memory=True)]})
     assert "shares the system's" in tier_refusal(gb10, be, None, cfg)
+
+
+@pytest.mark.parametrize("fraction, fits", [(0.95, False), (0.90, True), (0.80, True)])
+def test_a_memory_fraction_that_reserves_more_than_is_free_is_not_planned(prepared_vllm, fraction, fits):
+    # The engine reserves fraction x total at start-up and refuses to start with less free. On a GB10 total is the
+    # system's memory and free its available memory, always less: 0.95 of 119 GiB is 113 GiB, with 108 free.
+    from rigtune.backends.vllm import VllmBackend
+    from rigtune.memory import estimate
+    from rigtune.models import Config, GPUInfo
+    from tests.conftest import make_hw
+
+    hw = make_hw("a100")
+    hw.gpus = [GPUInfo(vendor="nvidia", name="NVIDIA GB10", compute_capability=(12, 1), vram_total_bytes=119 * GiB,
+                       vram_free_bytes=108 * GiB, unified_memory=True)]
+    cfg = Config(backend="vllm", quant="bf16", ctx=4096, batch=16, gpu_memory_utilization=fraction)
+    assert estimate(hw, prepared_vllm, cfg, VllmBackend().memory_model(hw)).feasible is fits
+    # A card of its own, almost all free, plans every fraction as before.
+    a100 = make_hw("a100")
+    assert estimate(a100, prepared_vllm, cfg, VllmBackend().memory_model(a100)).feasible
