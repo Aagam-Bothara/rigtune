@@ -55,8 +55,10 @@ def _probe_gpus_pynvml() -> List[GPUInfo]:
             try:
                 mem = pynvml.nvmlDeviceGetMemoryInfo(h)
                 total, free, unified = int(mem.total), int(mem.free), False
-            except Exception:  # NVMLError_NotSupported on a GPU with no memory of its own (GB10): the system's
-                total, free, unified = _system_memory()
+            except Exception as exc:
+                if not _not_supported(pynvml, exc):  # a lost or failing card is not one with no memory of its own
+                    raise
+                total, free, unified = _system_memory()  # GB10: the device has no memory query, its memory is the system's
             try:
                 major, minor = pynvml.nvmlDeviceGetCudaComputeCapability(h)
                 cc: Optional[Tuple[int, int]] = (int(major), int(minor))
@@ -96,6 +98,14 @@ def _system_memory() -> Tuple[int, int, bool]:
     device-level NVML memory query"), to CUDA's total_memory, the system's memory as CUDA sees it."""
     vm = psutil.virtual_memory()
     return int(vm.total), int(vm.available), True
+
+
+def _not_supported(pynvml, exc: BaseException) -> bool:
+    """Whether an NVML error is NVML_ERROR_NOT_SUPPORTED (3), as a unified-memory GPU answers the memory query."""
+    cls = getattr(pynvml, "NVMLError_NotSupported", None)
+    if isinstance(cls, type) and isinstance(exc, cls):
+        return True
+    return getattr(exc, "value", None) == getattr(pynvml, "NVML_ERROR_NOT_SUPPORTED", 3)
 
 
 def _smi_bytes(value: str) -> Optional[int]:

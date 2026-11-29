@@ -12,8 +12,15 @@ from rigtune import hardware
 GiB = 1 << 30
 
 
-class NotSupported(Exception):
-    pass
+class NVMLError(Exception):
+    def __init__(self, value):
+        super().__init__(value)
+        self.value = value
+
+
+class NotSupported(NVMLError):
+    def __init__(self, msg=""):
+        super().__init__(3)  # NVML_ERROR_NOT_SUPPORTED
 
 
 def _fake_nvml(memory_supported: bool):
@@ -124,3 +131,15 @@ def test_a_memory_fraction_that_reserves_more_than_is_free_is_not_planned(prepar
     # A card of its own, almost all free, plans every fraction as before.
     a100 = make_hw("a100")
     assert estimate(a100, prepared_vllm, cfg, VllmBackend().memory_model(a100)).feasible
+
+
+def test_a_failing_card_is_not_taken_for_one_with_no_memory_of_its_own(monkeypatch, system_memory):
+    nv = _fake_nvml(memory_supported=True)
+
+    def lost(h):
+        raise NVMLError(15)  # NVML_ERROR_GPU_IS_LOST
+
+    nv.nvmlDeviceGetMemoryInfo = lost
+    monkeypatch.setitem(sys.modules, "pynvml", nv)
+    with pytest.raises(NVMLError):
+        hardware._probe_gpus_pynvml()
