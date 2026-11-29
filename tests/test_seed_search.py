@@ -23,16 +23,19 @@ def _gpu(hw, name, gib, cc):
     return hw.model_copy(update={"gpus": [gpu]})
 
 
-@pytest.mark.parametrize("name, gib, cc, seqs", [
-    ("NVIDIA H100 PCIe", 79.18, (9, 0), 1024),  # session 2's card: the recipe ran 1,024 requests at once
-    ("NVIDIA H100 NVL", 93.6, (9, 0), 1024),
-    ("NVIDIA A100-SXM4-80GB", 80, (8, 0), 256),  # vLLM keeps the A100 on the small tier
-    ("NVIDIA A40", 44.4, (8, 6), 256),
-    ("NVIDIA B200", 179, (10, 0), 1024),
-    ("NVIDIA GB10", 119, (12, 1), 256),  # DGX Spark: the memory, not the compute
+@pytest.mark.parametrize("name, gib, cc, seqs, tokens", [
+    ("NVIDIA H100 PCIe", 79.18, (9, 0), 1024, 8192),  # session 2's card: the recipe ran 1,024 requests at once
+    ("NVIDIA H100 NVL", 93.6, (9, 0), 1024, 8192),
+    ("NVIDIA A100-SXM4-80GB", 80, (8, 0), 256, 2048),  # vLLM keeps the A100 on the small tier
+    ("NVIDIA A40", 44.4, (8, 6), 256, 2048),
+    ("NVIDIA B200", 179, (10, 0), 1024, 16384),
+    ("NVIDIA GB10", 119, (12, 1), 256, 2048),  # DGX Spark: the memory, not the compute
 ])
-def test_vllm_s_default_batch_is_its_own_per_gpu_rule(hw_a100, name, gib, cc, seqs):
-    assert vllm_default_max_num_seqs(_gpu(hw_a100, name, gib, cc)) == seqs
+def test_vllm_s_default_batch_is_its_own_per_gpu_rule(hw_a100, name, gib, cc, seqs, tokens):
+    from rigtune.backends.vllm import vllm_default_batched_tokens
+
+    hw = _gpu(hw_a100, name, gib, cc)
+    assert (vllm_default_max_num_seqs(hw), vllm_default_batched_tokens(hw)) == (seqs, tokens)
 
 
 def test_a_seed_leaves_to_the_engine_what_it_does_not_say_and_says_so(hw_a100, prepared_vllm):

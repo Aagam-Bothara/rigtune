@@ -72,12 +72,14 @@ VLLM_CONCURRENT_BATCHES = 2  # config/vllm.VllmConfig.max_concurrent_batches wit
 
 def vllm_default_batched_tokens(hw: HardwareDescriptor) -> int:
     """max_num_batched_tokens `vllm serve` picks when none is given (engine/arg_utils.EngineArgs.get_batch_defaults,
-    UsageContext.OPENAI_API_SERVER): 16384 from 160 GiB, 8192 from 70 GiB except on an A100, else 2048."""
-    total = hw.gpu.vram_total_bytes if hw.gpu else 0
-    name = (hw.gpu.name if hw.gpu else "").lower()
+    UsageContext.OPENAI_API_SERVER): 16384 from 160 GiB, 8192 from 70 GiB except on an A100 or a GB10 (compute
+    capability 12.1: "has the memory but not the compute of a large discrete GPU"), else 2048."""
+    gpu = hw.gpu
+    total = gpu.vram_total_bytes if gpu else 0
+    name = (gpu.name if gpu else "").lower()
     if total >= 160 * GiB:
         return 16384
-    if total >= 70 * GiB and "a100" not in name:
+    if total >= 70 * GiB and "a100" not in name and (gpu.compute_capability if gpu else None) != (12, 1):
         return 8192
     return 2048
 
