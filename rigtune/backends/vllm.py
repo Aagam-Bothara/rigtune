@@ -70,10 +70,30 @@ VLLM_BLOCK = 16  # config/cache.CacheConfig.DEFAULT_BLOCK_SIZE; FlashAttention a
 VLLM_CONCURRENT_BATCHES = 2  # config/vllm.VllmConfig.max_concurrent_batches with async scheduling (the default)
 
 
+@functools.lru_cache(maxsize=16)
+def _asked_batch_defaults(total_bytes: int, name: str, cc: Optional[Tuple[int, int]]) -> Optional[Dict[str, int]]:
+    from rigtune.backends import facts
+
+    return facts.batch_defaults(_vllm_python(), _vllm_package(), total_bytes, name, cc)
+
+
+def _vllm_batch_defaults(hw: HardwareDescriptor) -> Optional[Dict[str, int]]:
+    """What the installed vLLM's own rule picks on this GPU (facts.batch_defaults), or None: then rigtune's copy of
+    the rule below answers. Asked once per install and GPU, once per process after that."""
+    gpu = hw.gpu
+    if gpu is None or gpu.compute_capability is None:
+        return None
+    return _asked_batch_defaults(gpu.vram_total_bytes, gpu.name, tuple(gpu.compute_capability))
+
+
 def vllm_default_batched_tokens(hw: HardwareDescriptor) -> int:
     """max_num_batched_tokens `vllm serve` picks when none is given (engine/arg_utils.EngineArgs.get_batch_defaults,
-    UsageContext.OPENAI_API_SERVER): 16384 from 160 GiB, 8192 from 70 GiB except on an A100 or a GB10 (compute
+    UsageContext.OPENAI_API_SERVER), as the installed vLLM answers it; where it cannot be asked, rigtune's copy of the
+    rule on main (29 Nov 2026): 16384 from 160 GiB, 8192 from 70 GiB except on an A100 or a GB10 (compute
     capability 12.1: "has the memory but not the compute of a large discrete GPU"), else 2048."""
+    asked = _vllm_batch_defaults(hw)
+    if asked:
+        return asked["max_num_batched_tokens"]
     gpu = hw.gpu
     total = gpu.vram_total_bytes if gpu else 0
     name = (gpu.name if gpu else "").lower()
@@ -87,7 +107,11 @@ def vllm_default_batched_tokens(hw: HardwareDescriptor) -> int:
 def vllm_default_max_num_seqs(hw: HardwareDescriptor) -> int:
     """max_num_seqs `vllm serve` picks when none is given (engine/arg_utils.EngineArgs.get_batch_defaults on main,
     24 Nov 2026): 1,024 from 160 GiB, and from 70 GiB except on an A100 or a GB10 (compute capability 12.1); else
-    256. An H100 serving a recipe that names no batch runs 1,024 requests at once."""
+    256. An H100 serving a recipe that names no batch runs 1,024 requests at once. As the installed vLLM answers it
+    where it can be asked (vllm_default_batched_tokens)."""
+    asked = _vllm_batch_defaults(hw)
+    if asked:
+        return asked["max_num_seqs"]
     gpu = hw.gpu
     total = gpu.vram_total_bytes if gpu else 0
     name = (gpu.name if gpu else "").lower()

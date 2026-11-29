@@ -265,6 +265,12 @@ def forget(engine: str, python: Optional[str], package: Optional[Path]) -> None:
             cache_file(engine, python, package).unlink()
         except OSError:
             pass
+        if engine == "vllm":  # and its default batch per GPU (batch_defaults)
+            for kept in (paths.home() / "engines").glob(f"vllm-defaults-{cache_key(engine, python, package)}-*.json"):
+                try:
+                    kept.unlink()
+                except OSError:
+                    pass
 
 
 def same_release(probed: Optional[str], installed: Optional[str]) -> bool:
@@ -310,6 +316,61 @@ def cached_facts(engine: str, python: Optional[str], package: Optional[Path],
                        python, engine, facts.version, installed)
         return None
     return facts
+
+
+DEFAULTS_SCRIPT = PROBES / "vllm_defaults.py"
+
+
+def batch_defaults(python: Optional[str], package: Optional[Path], total_bytes: int, name: str,
+                   cc: Optional[Tuple[int, int]], run: Callable[..., Any] = subprocess.run) -> Optional[Dict[str, int]]:
+    """{"max_num_seqs", "max_num_batched_tokens"} that the vLLM `python` runs picks on this GPU when `vllm serve` is not
+    told (probes/vllm_defaults.py runs vLLM's own rule with this GPU's memory, name and compute capability), asked once
+    per install and GPU and kept in <home>/engines/. None when probing is off, the engine or the GPU's compute
+    capability is unknown, or vLLM did not answer (its rule moved or asks what the probe cannot say): the caller then
+    uses rigtune's copy of the rule."""
+    if not enabled() or not python or package is None or not cc:
+        return None
+    gpu = f"{total_bytes}|{name}|{cc[0]}.{cc[1]}|" + hashlib.sha1(DEFAULTS_SCRIPT.read_bytes()).hexdigest()
+    path = paths.home() / "engines" / (f"vllm-defaults-{cache_key('vllm', python, package)}-"
+                                       f"{hashlib.sha1(gpu.encode('utf-8')).hexdigest()[:10]}.json")
+    if path.exists():
+        try:
+            return _batch_value(json.loads(path.read_text(encoding="utf-8")).get("value"))
+        except Exception as exc:
+            logger.debug("ignoring unreadable batch defaults %s: %s", path, exc)
+    logger.info("asking vLLM's own Python which batch it runs on %s (once per install and GPU)", name)
+    stdout, why = run_script(python, DEFAULTS_SCRIPT, [str(total_bytes), name, str(cc[0]), str(cc[1])], run=run)
+    answers, errors = marked(stdout)
+    answer = answers.get("batch_defaults")
+    value = _batch_value(answer)
+    error = None if value else _scrub(errors.get("batch_defaults", why))
+    probed = answer.get("version") if isinstance(answer, dict) else None
+    installed = installed_version("vllm", package)
+    if value and not same_release(probed, installed):  # another install's rule (a `vllm` wrapper into another env)
+        value, error = None, f"the Python asked runs vLLM {probed}, but the package launched is {installed}"
+    if value is None:
+        logger.info("vLLM did not say its default batch for %s (%s); rigtune uses its copy of the rule", name, error)
+    if not why.startswith(TIMED_OUT):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f".{path.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+            tmp.write_text(json.dumps({"gpu": f"{name} cc {cc[0]}.{cc[1]}, {total_bytes} bytes", "value": value,
+                                       "error": error}), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError as exc:
+            logger.debug("could not keep batch defaults at %s: %s", path, exc)
+    return value
+
+
+def _batch_value(value: Any) -> Optional[Dict[str, int]]:
+    """The probe's answer when it is two positive whole numbers, else None."""
+    if not isinstance(value, dict):
+        return None
+    try:
+        out = {k: int(value[k]) for k in ("max_num_seqs", "max_num_batched_tokens")}
+    except (KeyError, TypeError, ValueError):
+        return None
+    return out if all(v > 0 for v in out.values()) else None
 
 
 def _keep(path: Path, facts: EngineFacts) -> None:
