@@ -112,3 +112,21 @@ def test_joules_per_token_stays_the_sampled_integral(monkeypatch):
     for level in m.by_concurrency.values():
         assert level.joules_per_token == 600.0 / 400 and level.counter_energy_j == 630.0
     assert m.joules_per_token == 1200.0 / 800 and m.counter_energy_j == 1260.0
+
+
+def test_a_gpu_that_does_not_report_its_memory_still_reports_power(monkeypatch):
+    # GB10 / DGX Spark: NVML's memory query is not supported on a unified-memory part. One failed reading used to
+    # end the sample, and the power, utilisation and clock readings went with it.
+    import time
+
+    nv = fake_nvml(counter_mj=None)
+
+    def no_memory(h):
+        raise NotSupported("NVML_ERROR_NOT_SUPPORTED")
+
+    nv.nvmlDeviceGetMemoryInfo = no_memory
+    with _telemetry(monkeypatch, nv) as tel:
+        time.sleep(0.05)
+    s = tel.summary
+    assert s.peak_mem_mb is None
+    assert (s.power_w, s.gpu_util_pct, s.sm_clock_mhz) == (250.0, 90.0, 1800.0)

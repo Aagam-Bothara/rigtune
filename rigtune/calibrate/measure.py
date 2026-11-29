@@ -302,15 +302,20 @@ class Telemetry:
         except Exception:
             return False
 
-        def read() -> _Sample:
-            mem = util = power = clock = None
+        def reading(ask: Callable[[], float]) -> Optional[float]:
+            # Each on its own: a GPU with no memory of its own (GB10) does not report memory, and lost its power,
+            # utilisation and clock readings with it when one failure ended them all.
             try:
-                mem = sum(pynvml.nvmlDeviceGetMemoryInfo(h).used for h in handles) / 2**20
-                util = statistics.fmean(pynvml.nvmlDeviceGetUtilizationRates(h).gpu for h in handles)
-                power = sum(pynvml.nvmlDeviceGetPowerUsage(h) for h in handles) / 1000.0
-                clock = statistics.fmean(pynvml.nvmlDeviceGetClockInfo(h, pynvml.NVML_CLOCK_SM) for h in handles)
+                return ask()
             except Exception:
-                pass
+                return None
+
+        def read() -> _Sample:
+            mem = reading(lambda: sum(pynvml.nvmlDeviceGetMemoryInfo(h).used for h in handles) / 2**20)
+            util = reading(lambda: statistics.fmean(pynvml.nvmlDeviceGetUtilizationRates(h).gpu for h in handles))
+            power = reading(lambda: sum(pynvml.nvmlDeviceGetPowerUsage(h) for h in handles) / 1000.0)
+            clock = reading(lambda: statistics.fmean(pynvml.nvmlDeviceGetClockInfo(h, pynvml.NVML_CLOCK_SM)
+                                                     for h in handles))
             return _Sample(t=self._clock(), mem_mb=mem, util=util, power_w=power, clock_mhz=clock)
 
         self._source = "pynvml"
