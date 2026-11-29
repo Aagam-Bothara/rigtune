@@ -826,8 +826,9 @@ def probe(
     if hw.gpus:
         for g in hw.gpus:
             console.print(f"[bold]GPU {g.index}[/]: {g.name} (cc {g.cc[0]}.{g.cc[1]}) "
-                          f"{g.vram_free_bytes / GiB:.1f}/{g.vram_total_bytes / GiB:.1f} GiB free, "
-                          f"driver {g.driver_version or '?'}, CUDA {g.cuda_version or '?'}")
+                          f"{g.vram_free_bytes / GiB:.1f}/{g.vram_total_bytes / GiB:.1f} GiB free"
+                          + (" (unified memory: the system's, shared with the CPU)" if g.unified_memory else "")
+                          + f", driver {g.driver_version or '?'}, CUDA {g.cuda_version or '?'}")
     else:
         console.print("[bold]GPU[/]: none")
     c = hw.cpu

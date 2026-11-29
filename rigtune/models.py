@@ -31,6 +31,9 @@ class GPUInfo(BaseModel):
     driver_version: Optional[str] = None
     cuda_version: Optional[str] = None
     uuid: Optional[str] = None
+    # The GPU has no memory of its own: it shares the system's (GB10 / DGX Spark, Jetson). The driver does not report
+    # device memory there, so vram_* are the system's total and available memory, which is what CUDA reports too.
+    unified_memory: bool = False
 
     @property
     def cc(self) -> Tuple[int, int]:

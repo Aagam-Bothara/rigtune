@@ -52,7 +52,11 @@ def _probe_gpus_pynvml() -> List[GPUInfo]:
             name = pynvml.nvmlDeviceGetName(h)
             if isinstance(name, bytes):
                 name = name.decode()
-            mem = pynvml.nvmlDeviceGetMemoryInfo(h)
+            try:
+                mem = pynvml.nvmlDeviceGetMemoryInfo(h)
+                total, free, unified = int(mem.total), int(mem.free), False
+            except Exception:  # NVMLError_NotSupported on a GPU with no memory of its own (GB10): the system's
+                total, free, unified = _system_memory()
             try:
                 major, minor = pynvml.nvmlDeviceGetCudaComputeCapability(h)
                 cc: Optional[Tuple[int, int]] = (int(major), int(minor))
@@ -70,11 +74,12 @@ def _probe_gpus_pynvml() -> List[GPUInfo]:
                     name=str(name),
                     index=i,
                     compute_capability=cc,
-                    vram_total_bytes=int(mem.total),
-                    vram_free_bytes=int(mem.free),
+                    vram_total_bytes=total,
+                    vram_free_bytes=free,
                     driver_version=str(driver),
                     cuda_version=cuda_version,
                     uuid=uuid,
+                    unified_memory=unified,
                 )
             )
     finally:
@@ -83,6 +88,22 @@ def _probe_gpus_pynvml() -> List[GPUInfo]:
         except Exception:
             pass
     return gpus
+
+
+def _system_memory() -> Tuple[int, int, bool]:
+    """(total, available, True): a unified-memory GPU's memory, which is the system's. vLLM falls back the same way
+    (platforms/cuda.py get_device_total_memory: "Integrated parts (e.g. GB10 / DGX Spark) do not implement the
+    device-level NVML memory query"), to CUDA's total_memory, the system's memory as CUDA sees it."""
+    vm = psutil.virtual_memory()
+    return int(vm.total), int(vm.available), True
+
+
+def _smi_bytes(value: str) -> Optional[int]:
+    """nvidia-smi's MiB, or None for "[N/A]" / "[Not Supported]" (a unified-memory GPU)."""
+    try:
+        return int(float(value)) * 1024 * 1024
+    except ValueError:
+        return None
 
 
 def nvlink_between(indices: List[int]) -> Optional[bool]:
@@ -178,15 +199,20 @@ def _probe_gpus_nvidia_smi() -> List[GPUInfo]:
             cct: Optional[Tuple[int, int]] = (ccm[0], ccm[1])
         except Exception:
             cct = None
+        total_b, free_b = _smi_bytes(total), _smi_bytes(free)
+        unified = total_b is None
+        if unified:
+            total_b, free_b, _ = _system_memory()
         gpus.append(
             GPUInfo(
                 vendor="nvidia",
                 name=name,
                 index=int(idx),
                 compute_capability=cct,
-                vram_total_bytes=int(float(total)) * 1024 * 1024,
-                vram_free_bytes=int(float(free)) * 1024 * 1024,
+                vram_total_bytes=total_b,
+                vram_free_bytes=free_b if free_b is not None else total_b,
                 driver_version=driver,
+                unified_memory=unified,
             )
         )
     return gpus
