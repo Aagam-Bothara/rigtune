@@ -452,6 +452,10 @@ def tier_refusal(hw: HardwareDescriptor, be: BaseBackend, pm: PreparedModel, c: 
     if reason:
         return reason
     host_gib, disk_gib = c.tier_gib
+    if host_gib and hw.gpu is not None and hw.gpu.unified_memory:
+        # The GPU's KV cache is already in system memory: a host tier would take from the same pool it relieves.
+        return (f"{hw.gpu.name} has no memory of its own (it shares the system's), so a CPU tier would take from "
+                "the memory the GPU's KV cache is already in")
     need = be.tier_host_need(c, host_gib * GiB)
     room, binding = _host_room(hw, be)
     if need > room:

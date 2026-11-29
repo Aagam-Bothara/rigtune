@@ -78,3 +78,30 @@ def test_the_probe_says_the_memory_is_shared(monkeypatch, system_memory):
     monkeypatch.setattr("rigtune.hardware.probe", lambda *a, **k: hw)
     result = CliRunner().invoke(app, ["probe"])
     assert "unified memory" in result.output, result.output
+
+
+def test_no_cpu_kv_tier_on_a_gpu_that_shares_the_system_s_memory():
+    # The engine's KV cache is in system memory already: a host tier sized from free RAM would count it twice
+    # (review, 28 Nov: a 119 GiB GB10 at memory 0.90 still admitted an ~85 GiB tier with ~5 GiB left).
+    from rigtune.backends.base import BaseBackend
+    from rigtune.models import Config, GPUInfo
+    from rigtune.pipeline import tier_refusal
+    from tests.conftest import make_hw
+
+    class Engine(BaseBackend):  # an engine that would take the tier: only rigtune's own refusal is left
+        name = "vllm"
+
+        def tier_refusal(self, c, pm):
+            return None
+
+        def tier_host_need(self, c, host_bytes):
+            return host_bytes
+
+    hw = make_hw("a100").model_copy(update={"cpu": make_hw("a100").cpu.model_copy(update={"ram_free_bytes": 200 * GiB})})
+    cfg = Config(backend="vllm", quant="bf16", batch=64, gpu_memory_utilization=0.9, kv_tier="host:40")
+    be = Engine.__new__(Engine)
+    assert tier_refusal(hw, be, None, cfg) is None  # a card of its own: the tier fits in host RAM
+    gb10 = hw.model_copy(update={"gpus": [GPUInfo(vendor="nvidia", name="NVIDIA GB10", compute_capability=(12, 1),
+                                                  vram_total_bytes=119 * GiB, vram_free_bytes=112 * GiB,
+                                                  unified_memory=True)]})
+    assert "shares the system's" in tier_refusal(gb10, be, None, cfg)
