@@ -55,15 +55,49 @@ def _trial(stage, tok_s, **cfg) -> TrialResult:
 
 def test_a_change_s_gain_is_shown_only_when_a_trial_measured_the_pick_without_it(seeded):
     pick = {"quant": "fp8", "batch": 256, "spec_decode": "ngram:4"}
-    table = [_trial("seed", 300), _trial("confirm", 660, **pick), _trial("confirm", 300),
-             _trial("combine", 600, **{**pick, "quant": "bf16"}),  # the pick with the command's weights
-             _trial("combine", 500, **{**pick, "batch": 16}), _trial("combine", 640, **{**pick, "batch": 16})]
+    table = [_trial("seed", 300), _trial("spec", 700, **pick), _trial("confirm", 660, **pick), _trial("confirm", 300),
+             _trial("confirm", 600, **{**pick, "quant": "bf16"}),  # the pick with the command's weights, re-measured
+             _trial("combine", 500, **{**pick, "batch": 16}), _trial("combine", 560, **{**pick, "batch": 16})]
     p = seeded.model_copy(update={"calibration_table": table, "config": table[1].config})
     lines = explain(p)
+    # Confirm round against confirm round: 660 / 600.
     assert any(n.startswith("  weights: bf16 -> fp8  (without this change: 600 tok/s, +10% with it)") for n in lines)
-    assert "  requests at once (--max-num-seqs): 16 -> 256  (without this change: 640 tok/s, +3% with it)" in lines
+    # The pick without the batch change ran in the search only: against the pick's own search run, 700 / 560.
+    assert "  requests at once (--max-num-seqs): 16 -> 256  (without this change: 560 tok/s, +25% with it)" in lines
     # No trial ran the pick without the drafter: the change is named, with no number made up for it.
-    assert "  speculative decoding (--speculative-config): the engine's own -> ngram:4" in lines
+    spec = next(n for n in lines if n.startswith("  speculative decoding"))
+    assert spec.startswith("  speculative decoding (--speculative-config): the engine's own -> ngram:4  [")
+    assert "tok/s" not in spec and "--speculative off keeps yours" in spec
+    # Under another goal tok/s is not what was chosen on: no gain is printed, and the goal is said.
+    lines = explain(p.model_copy(update={"objective": "balanced"}))
+    assert not any("without this change" in n for n in lines)
+    assert any(n.startswith("chosen for the goal (balanced), which is not tok/s alone") for n in lines)
+    # A replica set's trials share the key and not the speed: no gain from them, and the arrangement is said.
+    lines = explain(p.model_copy(update={"replicas": 2}))
+    assert not any("without this change" in n for n in lines) and "served as 2 replicas" in " ".join(lines)
+
+
+def test_what_a_change_means_for_the_command_s_clients_is_said_beside_it(seeded):
+    def lines(seed, pick):
+        table = [_trial("seed", 300, **seed), _trial("confirm", 600, **pick)]
+        return explain(seeded.model_copy(update={"calibration_table": table, "config": table[1].config}))
+
+    shorter = lines({"ctx": 131072}, {"ctx": 4096})
+    assert any("context (--max-model-len): 131072 -> 4096  [requests longer than 4,096 tokens are refused, where "
+               "your command took up to 131,072]" in n for n in shorter)
+    assert not any("[" in n for n in lines({"ctx": 4096}, {"ctx": 8192}))  # a longer context refuses nothing
+    assert any("--kv-quant off" in n for n in lines({}, {"kv_dtype": "fp8"}))
+    back = lines({"kv_dtype": "fp8"}, {"kv_dtype": "auto"})  # away from the command's fp8: no advice that would not undo it
+    assert any("can change answers" in n for n in back) and not any("--kv-quant off" in n for n in back)
+
+
+def test_a_seed_that_never_launched_still_has_its_notes_for_an_explanation(seeded):
+    p = seeded.model_copy(update={"calibration_table": [r for r in seeded.calibration_table if r.stage != "seed"
+                                                        and r.config.batch != 16]})
+    lines = explain(p)
+    assert seed_trial(p) is None and lines and lines[0].startswith("seed vllm/")
+    assert "passed to vllm unchanged, not tuned: --tool-call-parser" in lines
+    assert not any(n.startswith("changed from your command") for n in lines)
 
 
 def test_a_command_that_was_the_fastest_measured_is_said_to_be_unchanged(hw_a100, spec, no_network):

@@ -30,9 +30,6 @@ FIELDS = (
     ("power_limit_w", "GPU power cap, W", {}),
     ("sm_clock_mhz", "GPU clock cap, MHz", {}),
 )
-# A change to one of these can change the model's answers, not only its speed.
-ANSWERS = {"quant": "--quant", "kv_dtype": "--kv-quant off"}
-
 
 def seed_trial(profile: Profile) -> Optional[TrialResult]:
     """The trial of the command the calibration was seeded with, as it ran; None for a profile without one. The
@@ -80,38 +77,69 @@ def _without(pick: Config, seed: Config, field: str) -> Config:
     return pick.model_copy(update={field: getattr(seed, field)})
 
 
-def _best(profile: Profile, key: str) -> Optional[float]:
-    runs = [r.metrics.tok_s for r in profile.calibration_table if r.ok and r.config.key() == key]
-    return max(runs) if runs else None
+def _pair(profile: Profile, a: str, b: str) -> Optional[Tuple[float, float]]:
+    """The tok/s of two configurations on the same footing: both from the confirm round when it re-measured both,
+    else both from the search's own runs; None when they never ran on the same footing. One engine's closed-loop
+    trials only (a replica set or a prefill/decode pair has the same key and another speed)."""
+    rows = [r for r in profile.calibration_table
+            if r.ok and r.replicas == 1 and r.disagg is None and not r.metrics.open_loop]
+    for confirm in (True, False):
+        runs = [[r.metrics.tok_s for r in rows if r.config.key() == k and (r.stage == "confirm") == confirm]
+                for k in (a, b)]
+        if all(runs):
+            return max(runs[0]), max(runs[1])
+    return None
+
+
+def _warning(field: str, was: Any, now: Any) -> str:
+    """What a change means for the command's clients, beyond speed; '' when nothing."""
+    if field == "quant":
+        return f"can change answers: certify it with --eval-set, or keep yours with --quant {was}"
+    if field == "kv_dtype":
+        return "can change answers: certify it with --eval-set" + (", or keep yours with --kv-quant off"
+                                                                    if was == "auto" else "")
+    if field == "ctx" and isinstance(was, int) and isinstance(now, int) and now < was:
+        return f"requests longer than {now:,} tokens are refused, where your command took up to {was:,}"
+    if field == "spec_decode" and now is not None:
+        return "drafted tokens are checked by the model, yet sampled answers can differ: --speculative off keeps yours"
+    return ""
 
 
 def explain(profile: Profile) -> List[str]:
     """The explanation's lines; empty for a profile that was not calibrated from a command."""
+    said = [n for n in profile.notes if n.startswith(("seed ", "the seed ")) and not n.startswith("seed measured as ")]
+    tail = [n[len("seed: "):] for n in profile.notes if n.startswith("seed: ")]
+    tail += [n for n in profile.notes if n.startswith("rule ")]
     seeded = seed_trial(profile)
-    if seeded is None:
-        return []
+    if seeded is None:  # no trial of it was recorded (it was blocked before it launched): the notes say why
+        return said + tail if any(n.startswith("seed measured as ") for n in profile.notes) else []
     seed, pick = seeded.config, profile.config
-    lines = [n for n in profile.notes if n.startswith("seed ") and not n.startswith("seed measured as ")]
-    lines += [n for n in profile.notes if n.startswith("the seed ")]  # it started only after a retry: as what
+    lines = list(said)
+    if profile.objective != "throughput":
+        lines.append(f"chosen for the goal ({profile.objective}), which is not tok/s alone: the pick can measure "
+                     "fewer tok/s than your command and be the better under it")
+    one_engine = profile.replicas == 1 and profile.disagg is None
+    if profile.replicas > 1:
+        lines.append(f"served as {profile.replicas} replicas of the configuration below, one per GPU")
+    if profile.disagg is not None:
+        lines.append("served as separate prefill and decode engines; the settings below are the decode engine's")
     if pick.backend != seed.backend:
         lines.append(f"the pick runs {pick.backend}, not the command's {seed.backend}: its settings are that engine's")
-    else:
-        changed = changes(seed, pick)
-        lines.append("changed from your command:" if changed else "changed from your command: nothing")
-        mine = _best(profile, pick.key())
-        for field, label, was, now in changed:
-            line = f"  {label}: {_value(was)} -> {_value(now)}"
-            other = _best(profile, _without(pick, seed, field).key()) if len(changed) > 1 else None
-            if other and mine:  # a trial of the pick with this one setting as the command has it
-                line += f"  (without this change: {other:.0f} tok/s, {mine / other - 1:+.0%} with it)"
-            if field in ANSWERS:
-                line += (f"  [can change answers: certify it with --eval-set, or keep yours with "
-                         f"{ANSWERS[field]}{' ' + str(was) if field == 'quant' else ''}]")
-            lines.append(line)
-        kept = [f"{_label(f, words, flags, pick.backend)} {_value(getattr(pick, f))}" for f, words, flags in FIELDS[:5]
-                if getattr(seed, f) == getattr(pick, f) and getattr(pick, f) is not None]
-        if kept and changed:
-            lines.append("kept as your command has it: " + ", ".join(kept))
-    lines += [n[len("seed: "):] for n in profile.notes if n.startswith("seed: ")]
-    lines += [n for n in profile.notes if n.startswith("rule ")]
-    return lines
+        return lines + tail
+    changed = changes(seed, pick)
+    lines.append("changed from your command:" if changed else "changed from your command: nothing")
+    for field, label, was, now in changed:
+        line = f"  {label}: {_value(was)} -> {_value(now)}"
+        # A number only where it means what it says: tok/s was the goal, one engine, and a trial ran the pick with
+        # this one setting as the command has it, on the same footing as the pick.
+        pair = (_pair(profile, pick.key(), _without(pick, seed, field).key())
+                if len(changed) > 1 and one_engine and profile.objective == "throughput" else None)
+        if pair and pair[1]:
+            line += f"  (without this change: {pair[1]:.0f} tok/s, {pair[0] / pair[1] - 1:+.0%} with it)"
+        warning = _warning(field, was, now)
+        lines.append(line + (f"  [{warning}]" if warning else ""))
+    kept = [f"{_label(f, words, flags, pick.backend)} {_value(getattr(pick, f))}" for f, words, flags in FIELDS[:5]
+            if getattr(seed, f) == getattr(pick, f) and getattr(pick, f) is not None]
+    if kept and changed:
+        lines.append("kept as your command has it: " + ", ".join(kept))
+    return lines + tail
