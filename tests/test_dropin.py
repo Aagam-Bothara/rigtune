@@ -269,12 +269,15 @@ def test_a_command_that_serves_https_runs_as_given_rather_than_be_answered_in_pl
         "ssl-keyfile", "ssl-certfile", "ssl-keyfile-password"}
 
 
-def test_a_command_with_an_admin_key_runs_as_given_rather_than_lose_it():
+@pytest.mark.parametrize("flag", ["--admin-api-key", "--watermark-key", "--watermark_key_b",
+                                  "--hicache-storage-backend-extra-config", "--unified-cache-external-linker-config"])
+def test_a_command_with_a_secret_of_the_engine_s_own_runs_as_given_rather_than_lose_it(flag):
     env = {}
-    command = ["sglang", "serve", "--model-path", QWEN, "--admin-api-key", "adm-secret"]
-    with pytest.raises(cli.RunAsGiven, match="--admin-api-key") as exc:
+    command = ["sglang", "serve", "--model-path", QWEN, "--api-key", "sk-secret", flag, "adm-secret"]
+    with pytest.raises(cli.RunAsGiven, match=flag.replace("_", "-")) as exc:
         drop_in_argv(command, env)
-    assert exc.value.command == command and "adm-secret" not in exc.value.why and env == {}
+    assert exc.value.command == command and "secret" not in exc.value.why.replace("a secret of", "")
+    assert env == {}  # the command's own key did not reach rigtune's environment either
 
 
 # ---------------------------------------------------------------- what a drop-in says before it starts (D5)

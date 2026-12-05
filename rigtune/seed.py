@@ -41,8 +41,13 @@ class Seed:
 
 
 # Never kept, never echoed (the flag's name is noted, not its value).
-# SGLang's --admin-api-key guards its admin routes: kept in the launch it would be saved with the profile.
-SECRET = ("api-key", "hf-token", "token", "ssl-keyfile-password", "admin-api-key")
+# The engines' own credentials (SGLang lists its in server_args.SERVER_ARGS_SECRET_FIELD_NAMES, and has the watermark
+# keys beside them): kept in the launch, one would be saved with the profile, which /rigtune/profile serves.
+SECRET = ("api-key", "hf-token", "token", "ssl-keyfile-password", "admin-api-key",
+          "hicache-storage-backend-extra-config", "unified-cache-external-linker-config", "watermark-key",
+          "watermark-key-b", "watermark-config")
+# The secrets a drop-in carries itself, to its own process: the key its clients send, the token its downloads use.
+CARRIED = ("api-key", "hf-token", "token")
 # Flags rigtune sets itself on every launch, or a stage of its own owns (the KV tier, the kernel stage): not kept.
 OWNED = {
     "vllm": ("host", "port", "served-model-name", "kv-transfer-config", "kv-offloading-size", "kv-offloading-backend",
@@ -476,7 +481,7 @@ def seed_config(seed: Seed, hw: Any, model: Any, precisions: List[str]) -> Tuple
 # it listens, the key its clients send, the Hub token its downloads use, the name clients ask for. They never enter
 # the seed (its cache key), so a new key, token or port is not a new calibration. The TLS flags (is_tls) are among
 # them: how the server is reached, not how the model runs.
-SERVER_FLAGS = ("host", "port", "api-key", "hf-token", "token", "served-model-name", "admin-api-key")
+SERVER_FLAGS = ("host", "port", "api-key", "hf-token", "token", "served-model-name")
 DEFAULT_PORT = {"vllm": 8000, "sglang": 30000}
 # Where each engine listens with no --host: vLLM on every interface (uvicorn's host None), SGLang on this machine.
 DEFAULT_HOST = {"vllm": "0.0.0.0", "sglang": "127.0.0.1"}
@@ -495,7 +500,7 @@ def server_flags(tokens: List[str]) -> Tuple[str, List[str], Dict[str, Any]]:
     found: Dict[str, Any] = {}
     drop = set()
     for name, value, start, end in spans:
-        if name in SERVER_FLAGS or is_tls(name):
+        if name in SERVER_FLAGS or name in SECRET or is_tls(name):
             found[name] = value
             drop.update(range(head + start, head + end))
     return engine, [t for j, t in enumerate(tokens) if j not in drop], found

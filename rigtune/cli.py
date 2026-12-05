@@ -2190,15 +2190,16 @@ def _drop_in_command(command: List[str]):
     """What a drop-in's server command says: its engine, the tokens that are the seed, its server flags, the seed as
     read, and its port. Raises ValueError with the reason rigtune cannot serve the command its own way, found before
     any download; the message never repeats a secret."""
-    from rigtune.seed import DEFAULT_PORT, is_tls, parse_command, server_flags
+    from rigtune.seed import CARRIED, DEFAULT_PORT, SECRET, is_tls, parse_command, server_flags
 
     engine, kept, found = server_flags(command)
     seed = parse_command(shlex.join(kept))
     tls = [f"--{name}" for name in found if is_tls(name)]
     if tls:  # rigtune's server would answer in plain HTTP on the port the command's clients reach over HTTPS
         raise ValueError(f"the command serves HTTPS ({', '.join(tls)}), which rigtune's own server does not yet")
-    if "admin-api-key" in found:  # dropped, the engine's admin routes would answer without it behind rigtune
-        raise ValueError("--admin-api-key: rigtune's own server does not take an admin key yet")
+    lost = [f"--{name}" for name in found if name in SECRET and name not in CARRIED and not is_tls(name)]
+    if lost:  # an admin key, a storage credential: left out, the engine would run without what the command gave it
+        raise ValueError(f"{', '.join(lost)}: a secret of the engine's own, which rigtune does not carry to it")
     if "served-model-name" in found:
         # rigtune launches the engine under the model's id; a client asking for another name would get a 404.
         raise ValueError(f"--served-model-name: rigtune serves the model under its id ({seed.model}) and cannot "

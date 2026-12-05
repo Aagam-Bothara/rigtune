@@ -270,3 +270,15 @@ def test_sglang_s_admin_key_is_a_secret_never_kept_in_the_launch_or_the_cache_ke
     assert seed.extra == {} and seed.fields == {"batch": 8}
     assert any("--admin-api-key is not kept (a secret)" in n for n in seed.notes)
     assert "adm-secret" not in canonical(command) and not any("adm-secret" in n for n in seed.notes)
+
+
+@pytest.mark.parametrize("flag", ["watermark-key", "watermark-key-b", "watermark-config",
+                                  "hicache-storage-backend-extra-config", "unified-cache-external-linker-config"])
+def test_sglang_s_other_credentials_are_never_kept_either(flag):
+    from rigtune.seed import canonical, server_flags
+
+    command = f"python -m sglang.launch_server --model-path m --{flag} cred-secret"
+    seed = parse_command(command)
+    assert seed.extra == {} and "cred-secret" not in canonical(command)
+    assert not any("cred-secret" in n for n in seed.notes) and any(f"--{flag} is not kept" in n for n in seed.notes)
+    assert "cred-secret" not in server_flags(command.split())[1]  # nor in the seed a drop-in hands to serve
