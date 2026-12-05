@@ -322,3 +322,26 @@ def test_sglang_s_hierarchical_cache_switch_takes_no_value_and_is_the_kv_tier_st
                          "--hicache-ratio 2.0 --max-running-requests 8")
     assert seed.fields == {"batch": 8} and seed.extra == {}  # it did not take --hicache-ratio as its value
     assert sum("is not kept: rigtune sets it itself" in n for n in seed.notes) == 2
+
+
+def test_a_flag_one_engine_has_is_not_taken_for_the_other_s_secret_or_its_short_form():
+    # vLLM's --watermark and --watermark-config are its own: pass-through, not SGLang's watermark keys.
+    seed = parse_command("vllm serve m --watermark 0.02 --watermark-config w.json")
+    assert seed.extra == {"watermark": "0.02", "watermark_config": "w.json"}
+
+
+def test_sglang_s_other_names_for_flags_rigtune_reads_are_read_as_them():
+    seed = parse_command("python -m sglang.launch_server --model-path m --speculative-algorithm STANDALONE "
+                         "--speculative-draft-model Qwen/Qwen3-0.6B --speculative-num-steps 4 --enable-hicache")
+    assert seed.fields["spec_decode"] == "draft:Qwen/Qwen3-0.6B:4" and seed.extra == {}
+    assert any("--enable-hierarchical-cache is not kept" in n for n in seed.notes)
+
+
+@pytest.mark.parametrize("command, why", [
+    ("vllm serve m -- --max-num-seqs 8", "not a --flag"),
+    ("vllm serve m --data-parallel-size-local 2", "does not model"),
+    ("vllm serve m --data-parallel-rank 1", "does not model"),
+])
+def test_a_bare_double_dash_and_vllm_s_other_data_parallel_flags_are_refused_for_what_they_are(command, why):
+    with pytest.raises(ValueError, match=why):
+        parse_command(command)

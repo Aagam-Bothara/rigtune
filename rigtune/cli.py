@@ -2205,7 +2205,7 @@ def _drop_in_command(command: List[str]):
     if tls:  # rigtune's server would answer in plain HTTP on the port the command's clients reach over HTTPS
         raise ValueError(f"the command sets up HTTPS ({', '.join(tls)}), which rigtune's own server does not serve "
                          "yet")
-    lost = [f"--{name}" for name in found if name in SECRET and name not in CARRIED and not is_tls(name)]
+    lost = [f"--{name}" for name in found if name in SECRET[engine] and name not in CARRIED and not is_tls(name)]
     if lost:  # an admin key, a storage credential: left out, the engine would run without what the command gave it
         raise ValueError(f"{', '.join(lost)}: a secret of the engine's own, which rigtune does not carry to it")
     if "served-model-name" in found:

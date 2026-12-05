@@ -43,9 +43,12 @@ class Seed:
 # Never kept, never echoed (the flag's name is noted, not its value).
 # The engines' own credentials (SGLang lists its in server_args.SERVER_ARGS_SECRET_FIELD_NAMES, and has the watermark
 # keys beside them): kept in the launch, one would be saved with the profile, which /rigtune/profile serves.
-SECRET = ("api-key", "hf-token", "token", "ssl-keyfile-password", "admin-api-key",
-          "hicache-storage-backend-extra-config", "unified-cache-external-linker-config", "watermark-key",
-          "watermark-key-b", "watermark-config")
+# Per engine: vLLM has a --watermark of its own, which is no secret and no short form of SGLang's.
+_SECRET = ("api-key", "hf-token", "token", "ssl-keyfile-password")
+SECRET = {"vllm": _SECRET,
+          "sglang": _SECRET + ("admin-api-key", "hicache-storage-backend-extra-config",
+                               "unified-cache-external-linker-config", "watermark-key", "watermark-key-b",
+                               "watermark-config")}
 # The secrets a drop-in carries itself, to its own process: the key its clients send, the token its downloads use.
 CARRIED = ("api-key", "hf-token", "token")
 # Flags rigtune sets itself on every launch, or a stage of its own owns (the KV tier, the kernel stage): not kept.
@@ -57,7 +60,8 @@ OWNED = {
 }
 # Flags that change the GPUs used or the memory the plan sizes, which rigtune's plan would not see: refused.
 REFUSED = {
-    "vllm": ("pipeline-parallel-size", "data-parallel-size", "kv-cache-memory-bytes", "cpu-offload-gb",
+    "vllm": ("pipeline-parallel-size", "data-parallel-size", "data-parallel-size-local", "data-parallel-rank",
+             "kv-cache-memory-bytes", "cpu-offload-gb",
              "num-gpu-blocks-override", "swap-space"),
     "sglang": ("pp-size", "pipeline-parallel-size", "dp-size", "data-parallel-size", "max-total-tokens",
                "cpu-offload-gb"),
@@ -74,6 +78,9 @@ BARE = {
 }
 # Single-dash short forms, as the engines spell them (vLLM's -tp, -pp and -q).
 SHORT = {"vllm": {"-tp": "tensor-parallel-size", "-pp": "pipeline-parallel-size", "-q": "quantization"}, "sglang": {}}
+# Other names an engine takes for a flag rigtune reads, read as that flag.
+ALIAS = {"vllm": {}, "sglang": {"speculative-draft-model": "speculative-draft-model-path",
+                                "enable-hicache": "enable-hierarchical-cache"}}
 # --dtype values rigtune launches, by its labels; "auto" leaves the checkpoint's own.
 DTYPES = {"bfloat16": "bf16", "bf16": "bf16", "float16": "fp16", "half": "fp16", "fp16": "fp16"}
 # --quantization values: fp8 is online quantization rigtune launches as such; these name a checkpoint's own
@@ -118,7 +125,7 @@ def _short_for(engine: str, name: str) -> Optional[str]:
     """The flag rigtune reads that `name` abbreviates, if it is not one itself. Both engines' parsers take any
     unambiguous prefix of a flag (--api-k for --api-key, --dp for --dp-size), which every table here would miss:
     a secret kept, a parallel size passed through, a bare flag taking the next flag as its value."""
-    known = {*SECRET, *SERVER_FLAGS, *COMMON, *TLS, *REFUSED[engine], *OWNED[engine], *BARE[engine], *READ[engine]}
+    known = {*SECRET[engine], *SERVER_FLAGS, *COMMON, *TLS, *REFUSED[engine], *OWNED[engine], *BARE[engine], *READ[engine]}
     if name in known:
         return None
     return next((k for k in sorted(known) if k.startswith(name)), None)
@@ -177,6 +184,9 @@ def _flags(engine: str, rest: List[str],
         name, eq, value = tok[2:].partition("=")
         base, dot, key = name.partition(".")
         base = base.replace("_", "-")  # both engines accept --max_model_len for --max-model-len
+        base = ALIAS[engine].get(base, base)
+        if not base:  # a bare `--`
+            raise ValueError(f"unexpected argument at position {i + 1} of the command's flags (not a --flag)")
         name = base + dot + key
         full = _short_for(engine, base)
         if full is not None:  # named, never echoed with its value: it may be a secret's
@@ -189,7 +199,7 @@ def _flags(engine: str, rest: List[str],
             i += 1
         elif i + 1 < len(rest) and (not rest[i + 1].startswith("-") or _number(rest[i + 1])):
             value, i = rest[i + 1], i + 2
-        elif base in SECRET:
+        elif base in SECRET[engine]:
             value, i = "", i + 1
         else:
             raise ValueError(f"--{base} needs a value (or is a switch rigtune does not know to take none)")
@@ -364,7 +374,7 @@ def _common(seed: Seed, name: str, value: Any) -> bool:
     """Flags both engines spell alike or that this module treats alike; True when handled."""
     if is_tls(name):  # the engine listens behind rigtune's server, on this machine: its TLS would only break that
         seed.notes.append(f"--{name} is not kept: rigtune's own server listens, in plain HTTP")
-    elif name in SECRET:
+    elif name in SECRET[seed.engine]:
         seed.notes.append(f"--{name} is not kept (a secret): set it where rigtune runs")
     elif name in OWNED[seed.engine]:
         seed.notes.append(f"--{name} is not kept: rigtune sets it itself (its address, KV tier or kernel stage)")
@@ -528,7 +538,7 @@ def server_flags(tokens: List[str]) -> Tuple[str, List[str], Dict[str, Any]]:
     found: Dict[str, Any] = {}
     drop = set()
     for name, value, start, end in spans:
-        if name in SERVER_FLAGS or name in SECRET or is_tls(name):
+        if name in SERVER_FLAGS or name in SECRET[engine] or is_tls(name):
             found[name] = value
             drop.update(range(head + start, head + end))
     return engine, [t for j, t in enumerate(tokens) if j not in drop], found
