@@ -1073,6 +1073,28 @@ def seed_for(hw: HardwareDescriptor, spec: ModelSpec, plan: "PlanResult", reg: D
     return cfg, head + notes + [f"seed: {n}" for n in seed.notes] + [f"seed measured as {cfg.key()}"]
 
 
+def with_seed_flags(hw: HardwareDescriptor, plan: PlanResult, reg: Dict[str, BaseBackend],
+                    seed: Config) -> Tuple[PlanResult, List[str]]:
+    """The plan with the seed command's pass-through flags on every configuration of the seed's engine. A flag rigtune
+    does not tune (a chat template, a tool-call parser) is the user's on every trial, so the pick has it whichever
+    trial wins; a pick from rigtune's own grid would otherwise be served without it. A setting a configuration states
+    itself is kept. The engine's configurations are planned again with the flags on, since a memory model may read
+    one (SGLang's state slots per request). rigtune does not translate the flags for another engine: its trials run
+    without them, which is noted, by name only."""
+    from rigtune.seed import passed_through
+
+    feasible = dict(plan.feasible)
+    if seed.backend in feasible:
+        carried = [c.model_copy(update={"extra": {**seed.extra, **c.extra}}) for c, _ in feasible[seed.backend]]
+        feasible[seed.backend] = memory_plan(hw, plan.prepared[seed.backend], carried,
+                                             reg[seed.backend].memory_model(hw))
+    names = [ENGINE_NAMES.get(n, n) for n, cfgs in feasible.items() if n != seed.backend and cfgs]
+    notes = [f"seed: the command's {ENGINE_NAMES.get(seed.backend, seed.backend)} flags rigtune does not tune "
+             f"({', '.join(passed_through(seed.extra))}) are not translated for {' or '.join(names)}: its trials are "
+             "measured, and served if picked, without them"] if names else []
+    return dataclasses.replace(plan, feasible=feasible), notes
+
+
 def seed_proposals_for(hw: HardwareDescriptor, plan: "PlanResult", reg: Dict[str, BaseBackend], seed: Optional[Config],
                        workload: Workload, opts: SearchOptions) -> Tuple[List[Tuple[str, Config, str]], List[str]]:
     """The intent rules' changes to measure against the seed (rigtune.intent): (rule, config, why) each, and notes on
@@ -1135,6 +1157,10 @@ def calibrate(
         # it so the server can compare live traffic against it.
         constraints = dataclasses.replace(constraints, arrival_rate=opts.arrival_rate)
         workload = dataclasses.replace(workload, arrival_rate_rps=opts.arrival_rate)
+    seed_cfg, seed_notes = seed_for(hw, spec, plan, reg, opts.seed, opts)
+    if seed_cfg is not None and seed_cfg.extra:
+        plan, carried = with_seed_flags(hw, plan, reg, seed_cfg)
+        seed_notes += carried
     feasible = plan.all_feasible
     if not feasible and not opts.seed:  # a seed is the user's own command: measured whatever the plan says
         raise RuntimeError("memory planner left no feasible configuration; try a smaller model or quant")
@@ -1215,7 +1241,6 @@ def calibrate(
     from rigtune.predict import Predictor
     from rigtune.spec_length import refine as refine_lengths
 
-    seed_cfg, seed_notes = seed_for(hw, spec, plan, reg, opts.seed, opts)
     proposals, proposal_notes = seed_proposals_for(hw, plan, reg, seed_cfg, workload, opts)
     seed_notes += proposal_notes
     search = StagedSearch(objective=objective, runner=runner, constraints=constraints, progress=progress, seed=seed_cfg,

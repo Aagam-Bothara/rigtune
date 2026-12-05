@@ -395,6 +395,11 @@ def _pass_through(seed: Seed, name: str, value: Any) -> None:
     seed.notes.append(f"--{name} is passed through unchanged, not tuned")
 
 
+def passed_through(extra: Dict[str, Any]) -> List[str]:
+    """The flags a seed's `extra` stands for, as the engine spells them (names only: a value may be a secret)."""
+    return ["--" + k.replace("_", "-") for k in extra]
+
+
 RECIPE = "recipe"  # --seed recipe: the shipped recipe for this model, engine and GPU (data/recipes.json)
 
 

@@ -330,3 +330,66 @@ def test_a_profile_s_notes_are_printed_as_text_not_markup(spec, monkeypatch):
     monkeypatch.setattr(cli, "console", Console(file=out, width=100_000))
     cli._print_profile(profile)
     assert "--x '[/x]' --y [cuda]" in out.getvalue()
+
+
+# ---------------------------------------------------------------- the command's pass-through flags (D3)
+
+
+@pytest.mark.usefixtures("no_network")
+def test_every_trial_on_the_seed_s_engine_and_so_the_pick_carries_its_pass_through_flags(hw_a100, spec):
+    from rigtune.pipeline import SearchOptions, calibrate, prepare_and_plan, select
+
+    candidates, reg = select(hw_a100, spec, force="vllm")
+    planned = prepare_and_plan(hw_a100, spec, candidates, reg)
+    # A small batch, so FakeRunner (faster with the batch) picks one of rigtune's own grid over the seed.
+    command = f"vllm serve {spec.hf_id} --max-num-seqs 16 --max-model-len 4096 --tool-call-parser hermes --enforce-eager"
+    p = calibrate(hw_a100, spec, "throughput", planned, reg, runner=FakeRunner(), options=SearchOptions(seed=command))
+    assert p.config.batch != 16  # not the seed itself
+    assert p.config.extra == {"tool_call_parser": "hermes", "enforce_eager": True}
+    assert p.launch_args[p.launch_args.index("--tool-call-parser") + 1] == "hermes" and "--enforce-eager" in p.launch_args
+    assert all(r.config.extra.get("tool_call_parser") == "hermes" for r in p.calibration_table)
+    assert not any("cannot take" in n for n in p.notes)
+    # The plan handed in is not changed: an unseeded calibration of it runs the grid as it was.
+    assert all(not c.extra for c in planned.all_feasible)
+
+
+@pytest.mark.usefixtures("no_network")
+def test_another_engine_s_trials_run_without_the_seed_engine_s_flags_and_the_profile_says_so(hw_a100, spec):
+    from rigtune.pipeline import SearchOptions, calibrate, prepare_and_plan, select, with_seed_flags
+
+    candidates, reg = select(hw_a100, spec)
+    planned = prepare_and_plan(hw_a100, spec, candidates, reg)
+    seed = Config(backend="vllm", quant="bf16", extra={"tool_call_parser": "hermes"})
+    carried, notes = with_seed_flags(hw_a100, planned, reg, seed)
+    assert len(carried.feasible["vllm"]) == len(planned.feasible["vllm"]) > 0
+    assert all(c.extra.get("tool_call_parser") == "hermes" for c, _ in carried.feasible["vllm"])
+    assert not any("tool_call_parser" in c.extra for c, _ in carried.feasible["sglang"])
+    assert len(notes) == 1 and "SGLang" in notes[0] and "--tool-call-parser" in notes[0] and "hermes" not in notes[0]
+    # The note reaches the profile of a calibration over several engines.
+    command = f"vllm serve {spec.hf_id} --max-num-seqs 16 --max-model-len 4096 --tool-call-parser hermes"
+    p = calibrate(hw_a100, spec, "throughput", planned, reg, runner=FakeRunner(), options=SearchOptions(seed=command))
+    assert notes[0] in p.notes
+    assert all(("tool_call_parser" in r.config.extra) == (r.config.backend == "vllm") for r in p.calibration_table)
+    # A setting a configuration states itself is kept.
+    planned.feasible["vllm"][0][0].extra["tool_call_parser"] = "own"
+    assert with_seed_flags(hw_a100, planned, reg, seed)[0].feasible["vllm"][0][0].extra["tool_call_parser"] == "own"
+
+
+@pytest.mark.usefixtures("no_network")
+def test_the_seed_engine_s_configurations_are_planned_again_with_the_flags_on(hw_a100, spec, monkeypatch):
+    import rigtune.pipeline as pl
+
+    candidates, reg = pl.select(hw_a100, spec, force="sglang")
+    planned = pl.prepare_and_plan(hw_a100, spec, candidates, reg)
+    seen = []
+
+    def replan(hw, model, configs, mm):  # a memory model that reads the flag: half the grid no longer fits
+        seen.extend(configs)
+        return [(c, None) for c in configs[: len(configs) // 2]]
+
+    monkeypatch.setattr(pl, "memory_plan", replan)
+    seed = Config(backend="sglang", quant="bf16", extra={"mamba_radix_cache_strategy": "extra_buffer"})
+    carried, notes = pl.with_seed_flags(hw_a100, planned, reg, seed)
+    assert len(seen) == len(planned.feasible["sglang"]) and notes == []
+    assert all(c.extra == {"mamba_radix_cache_strategy": "extra_buffer"} for c in seen)
+    assert len(carried.feasible["sglang"]) == len(seen) // 2
