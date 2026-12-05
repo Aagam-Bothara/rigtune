@@ -58,7 +58,7 @@ def test_environment_variables_after_rigtune_are_refused_with_where_they_go():
     assert "=1" not in str(exc.value)
 
 
-@pytest.mark.parametrize("port", ["", "0", "65536", "-1", "x"])
+@pytest.mark.parametrize("port", ["", "0", "65536", "-1", "x", "²"])
 def test_a_port_that_is_not_one_is_the_engine_s_to_refuse(port):
     with pytest.raises(cli.RunAsGiven, match="not a port number"):
         drop_in_argv(["vllm", "serve", QWEN, f"--port={port}"], {})
@@ -257,7 +257,7 @@ def test_a_command_that_serves_https_runs_as_given_rather_than_be_answered_in_pl
     env = {}
     command = ["vllm", "serve", QWEN, "--ssl-keyfile", "k.pem", "--ssl-certfile=c.pem", "--ssl-keyfile-password",
                "pw-secret", "--max-num-seqs", "8"]
-    with pytest.raises(cli.RunAsGiven, match="serves HTTPS") as exc:
+    with pytest.raises(cli.RunAsGiven, match="sets up HTTPS") as exc:
         drop_in_argv(command, env)
     assert exc.value.command == command and env == {}
     assert "--ssl-keyfile, --ssl-certfile, --ssl-keyfile-password" in exc.value.why

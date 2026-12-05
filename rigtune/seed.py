@@ -173,7 +173,7 @@ def _flags(engine: str, rest: List[str],
         if tok in SHORT[engine]:
             tok = "--" + SHORT[engine][tok]
         if not tok.startswith("--"):
-            raise ValueError(f"unexpected argument at position {i + 1} of the seed's flags (not a --flag)")
+            raise ValueError(f"unexpected argument at position {i + 1} of the command's flags (not a --flag)")
         name, eq, value = tok[2:].partition("=")
         base, dot, key = name.partition(".")
         base = base.replace("_", "-")  # both engines accept --max_model_len for --max-model-len
@@ -192,7 +192,7 @@ def _flags(engine: str, rest: List[str],
         elif base in SECRET:
             value, i = "", i + 1
         else:
-            raise ValueError(f"--{base} needs a value")
+            raise ValueError(f"--{base} needs a value (or is a switch rigtune does not know to take none)")
         if spans is not None:
             spans.append((name, value, start, i))
         if engine == "vllm" and dot:
@@ -553,10 +553,10 @@ def parse_command(command: str) -> Seed:
     try:
         tokens = shlex.split(command.replace("\\\n", " "))
     except ValueError as exc:
-        raise ValueError(f"the seed command does not parse as a shell command ({exc})") from None
+        raise ValueError(f"the command does not parse as a shell command ({exc})") from None
     notes: List[str] = []
     if not tokens:
-        raise ValueError("the seed command is empty")
+        raise ValueError("the command is empty")
     engine, model, rest = _engine_and_model(tokens, notes)
     seed = Seed(engine=engine, model=model or "", notes=notes)
     flags = _flags(engine, rest)
@@ -572,7 +572,7 @@ def parse_command(command: str) -> Seed:
         else:
             seed.fields["quant"] = dtype
     if not seed.model:
-        raise ValueError("the seed command names no model")
+        raise ValueError("the command names no model")
     if seed.extra:  # said once, not once per flag: a real command carries a dozen
         seed.notes.append(f"passed to {engine} unchanged, not tuned: {', '.join(passed_through(seed.extra))}")
     return seed

@@ -2203,7 +2203,8 @@ def _drop_in_command(command: List[str]):
     seed = parse_command(shlex.join(kept))
     tls = [f"--{name}" for name in found if is_tls(name)]
     if tls:  # rigtune's server would answer in plain HTTP on the port the command's clients reach over HTTPS
-        raise ValueError(f"the command serves HTTPS ({', '.join(tls)}), which rigtune's own server does not yet")
+        raise ValueError(f"the command sets up HTTPS ({', '.join(tls)}), which rigtune's own server does not serve "
+                         "yet")
     lost = [f"--{name}" for name in found if name in SECRET and name not in CARRIED and not is_tls(name)]
     if lost:  # an admin key, a storage credential: left out, the engine would run without what the command gave it
         raise ValueError(f"{', '.join(lost)}: a secret of the engine's own, which rigtune does not carry to it")
@@ -2214,7 +2215,7 @@ def _drop_in_command(command: List[str]):
     if seed.revision:  # `rigtune serve` takes a model's name only; found here, not after the hardware is probed
         raise ValueError("--revision: the prefix cannot pin a model's revision yet")
     port = str(found.get("port", DEFAULT_PORT[engine]))
-    if not (port.isdigit() and 1 <= int(port) <= 65535):
+    if not (port.isascii() and port.isdigit() and 1 <= int(port) <= 65535):
         raise ValueError("--port: not a port number (1-65535)")
     return engine, kept, found, seed, port
 
