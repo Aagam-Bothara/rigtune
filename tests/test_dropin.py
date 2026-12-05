@@ -275,3 +275,46 @@ def test_a_command_with_an_admin_key_runs_as_given_rather_than_lose_it():
     with pytest.raises(cli.RunAsGiven, match="--admin-api-key") as exc:
         drop_in_argv(command, env)
     assert exc.value.command == command and "adm-secret" not in exc.value.why and env == {}
+
+
+# ---------------------------------------------------------------- what a drop-in says before it starts (D5)
+
+
+def test_a_drop_in_says_what_it_read_and_what_the_first_run_costs_before_anything_starts():
+    said = []
+    drop_in_argv(["vllm", "serve", QWEN, "--max-num-seqs", "16", "--chat-template", "t.jinja", "--api-key", "sk-secret",
+                  "--enable-auto-tool-choice", "--compilation-config.mode", "3"], {}, said=said)
+    assert said[0] == f"rigtune: serving {QWEN} from your vLLM command"
+    assert "  passed to vllm unchanged, not tuned: --chat-template, --enable-auto-tool-choice" in said
+    assert any(n.startswith("  --compilation-config is not kept") for n in said)
+    assert any("measured for up to 20m" in n and "never one measured slower than yours" in n for n in said)
+    assert not any("sk-secret" in n or "t.jinja" in n for n in said)
+    assert len(said) <= 6  # a few lines, not a screen
+
+
+@pytest.mark.parametrize("before, budget", [(["--budget", "5m"], "5m"), (["--budget=1h", "--workload", "long"], "1h")])
+def test_the_start_names_the_budget_given(before, budget):
+    said = []
+    drop_in_argv([*before, "sglang", "serve", "--model-path", QWEN], {}, said=said)
+    assert said[0].endswith("your SGLang command") and any(f"for up to {budget}," in n for n in said)
+
+
+def test_as_is_says_nothing_is_measured():
+    said = []
+    drop_in_argv(["--as-is", "vllm", "serve", QWEN], {}, said=said)
+    assert said[-1] == "  --as-is: your command is served as it is; nothing is measured or changed"
+    assert not any("measured for up to" in n for n in said)
+
+
+def test_main_says_it_on_stderr_before_serving_and_nothing_for_rigtune_s_own_commands(monkeypatch, capsys):
+    seen = []
+    monkeypatch.setattr(type(cli.app), "__call__", lambda self, args=None, prog_name=None: seen.append(args))
+    monkeypatch.delenv("RIGTUNE_API_KEY", raising=False)
+    cli.main(["vllm", "serve", QWEN, "--enforce-eager"])
+    io = capsys.readouterr()
+    assert io.out == "" and f"rigtune: serving {QWEN} from your vLLM command" in io.err
+    assert "not tuned: --enforce-eager" in io.err and seen[0][:2] == ["serve", QWEN]
+    cli.main(["version"])
+    assert capsys.readouterr().err == ""
+    cli.main(["vllm", "serve", QWEN, "--help"])
+    assert capsys.readouterr().err == "" and seen[-1] == ["serve", "--help"]

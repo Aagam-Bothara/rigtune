@@ -2125,13 +2125,14 @@ class RunAsGiven(Exception):
         self.why, self.command, self.unused = why, command, unused
 
 
-def drop_in_argv(argv: Sequence[str], environ=os.environ) -> Optional[List[str]]:
+def drop_in_argv(argv: Sequence[str], environ=os.environ, said: Optional[List[str]] = None) -> Optional[List[str]]:
     """`rigtune [options] vllm serve MODEL [flags]` as the `rigtune serve` it stands for: the command is the seed
     (measured first, so the pick is never measured below it), its engine the backend, its --host and --port where
     rigtune listens, its --api-key the key rigtune requires (set in `environ`, never in argv or the cache key). None
     when argv is not a drop-in. Raises RunAsGiven for a command rigtune cannot serve its own way (one it cannot
     read, a setting it does not launch, a launch its plan cannot see), and ValueError, never echoing a value, for a
-    mistake in rigtune's own options or environment: only that stops a command that works without the prefix."""
+    mistake in rigtune's own options or environment: only that stops a command that works without the prefix.
+    `said`, when given, gets what to tell the user before anything starts (_drop_in_start_lines)."""
     from rigtune.seed import DEFAULT_HOST, ENV, Unmodelled
 
     start = _drop_in_start(argv)
@@ -2162,9 +2163,27 @@ def drop_in_argv(argv: Sequence[str], environ=os.environ) -> Optional[List[str]]
     _move_to_env(found.get("hf-token") or found.get("token"), "HF_TOKEN", "--hf-token", environ)
     named = {o.split("=", 1)[0] for o in opts}
     budget = [] if named & {"--budget", "--as-is", "--skip-calibration"} else ["--budget", DROP_IN_BUDGET]
+    if said is not None:
+        said += _drop_in_start_lines(engine, seed, opts, as_is=bool(named & {"--as-is", "--skip-calibration"}))
     # Its own settings first, so a rigtune option left without its value fails as such rather than take one of them.
     return [*verbose, "serve", seed.model, "--seed", shlex.join(kept), "--backend", engine, "--port", port,
             "--host", str(found.get("host") or DEFAULT_HOST[engine]), *budget, *opts]
+
+
+def _drop_in_start_lines(engine: str, seed, opts: List[str], as_is: bool) -> List[str]:
+    """What a drop-in says before anything starts: the command as read (what of it is not tuned, what is not kept),
+    and what this run will do. A few lines, names only."""
+    from rigtune.pipeline import ENGINE_NAMES
+
+    lines = [f"rigtune: serving {seed.model} from your {ENGINE_NAMES.get(engine, engine)} command"]
+    lines += [f"  {note}" for note in seed.notes]
+    if as_is:
+        return lines + ["  --as-is: your command is served as it is; nothing is measured or changed"]
+    given = next((o.split("=", 1)[1] if "=" in o else (opts[i + 1] if i + 1 < len(opts) else "")
+                  for i, o in enumerate(opts) if o.split("=", 1)[0] == "--budget"), DROP_IN_BUDGET)
+    return lines + [f"  first run of this command on this GPU: it and changes to it are measured for up to {given}, "
+                    "then the fastest is served, never one measured slower than yours; later runs start at once",
+                    "  --as-is serves your command unchanged; `rigtune explain` says again what was changed and why"]
 
 
 def _drop_in_command(command: List[str]):
@@ -2223,8 +2242,9 @@ def run_as_given(command: Sequence[str]) -> int:
 def main(argv: Optional[Sequence[str]] = None) -> None:
     """The `rigtune` command: its own commands, or a server command after it (the drop-in prefix)."""
     args = list(sys.argv[1:] if argv is None else argv)
+    said: List[str] = []
     try:
-        dropped = drop_in_argv(args)
+        dropped = drop_in_argv(args, said=said)
     except RunAsGiven as exc:
         unused = f" ({', '.join(exc.unused)} not used)" if exc.unused else ""
         err.print(f"rigtune: {exc.why}. Running your command as given: not tuned, and not behind rigtune's "
@@ -2233,6 +2253,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     except ValueError as exc:
         err.print(f"rigtune: {exc}", markup=False, highlight=False)
         raise SystemExit(2)
+    for line in said:
+        err.print(line, markup=False, highlight=False, soft_wrap=True)
     app(args=dropped if dropped is not None else args, prog_name="rigtune")
 
 
