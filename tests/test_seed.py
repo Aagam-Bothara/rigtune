@@ -239,3 +239,10 @@ def test_flags_the_plan_cannot_see_are_named_together_before_any_other_reading_e
     assert exc.value.why == ("--pipeline-parallel-size, --swap-space change the GPUs or the memory rigtune's plan "
                              "sizes, which it does not model")
     assert str(exc.value).endswith("remove them to seed with this command")
+
+
+@pytest.mark.parametrize("flag", ["--pp-size 2", "--pipeline-parallel-size 2", "--pipeline_parallel_size=2",
+                                  "--dp-size 2", "--data-parallel-size 2"])
+def test_each_spelling_of_sglang_s_parallel_sizes_is_one_the_plan_cannot_see(flag):
+    with pytest.raises(ValueError, match="does not model"):  # SGLang takes the long names as aliases
+        parse_command(f"python -m sglang.launch_server --model-path m {flag}")

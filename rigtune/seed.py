@@ -53,7 +53,8 @@ OWNED = {
 REFUSED = {
     "vllm": ("pipeline-parallel-size", "data-parallel-size", "kv-cache-memory-bytes", "cpu-offload-gb",
              "num-gpu-blocks-override", "swap-space"),
-    "sglang": ("pp-size", "dp-size", "data-parallel-size", "max-total-tokens", "cpu-offload-gb"),
+    "sglang": ("pp-size", "pipeline-parallel-size", "dp-size", "data-parallel-size", "max-total-tokens",
+               "cpu-offload-gb"),
 }
 # Flags that take no value (every other flag takes one).
 BARE = {
