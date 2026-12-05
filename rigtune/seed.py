@@ -76,6 +76,18 @@ CHECKPOINT_QUANT = ("awq", "awq_marlin", "gptq", "gptq_marlin", "compressed-tens
 ENV = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 
+class Unmodelled(ValueError):
+    """A command with flags that change the GPUs used or the memory the plan sizes (REFUSED): rigtune cannot plan its
+    launch, so it can neither tune the command nor launch it its own way. `why` is the reason alone, for a caller (the
+    drop-in prefix) that runs the command untouched instead of refusing it."""
+
+    def __init__(self, names: List[str]):
+        one = len(names) == 1
+        self.why = (f"{', '.join('--' + n for n in names)} {'changes' if one else 'change'} the GPUs or the memory "
+                    "rigtune's plan sizes, which it does not model")
+        super().__init__(f"{self.why}; remove {'it' if one else 'them'} to seed with this command")
+
+
 def _engine_and_model(tokens: List[str], notes: List[str]) -> Tuple[str, Optional[str], List[str]]:
     """The engine a command starts, its positional model if any, and the flags after them. Never echoes a token: a
     command may carry a secret."""
@@ -313,9 +325,6 @@ def _common(seed: Seed, name: str, value: Any) -> bool:
     """Flags both engines spell alike or that this module treats alike; True when handled."""
     if name in SECRET:
         seed.notes.append(f"--{name} is not kept (a secret): set it where rigtune runs")
-    elif name in REFUSED[seed.engine]:
-        raise ValueError(f"--{name} changes the GPUs or the memory rigtune's plan sizes, which it does not model; "
-                         "remove it to seed with this command")
     elif name in OWNED[seed.engine]:
         seed.notes.append(f"--{name} is not kept: rigtune sets it itself (its address, KV tier or kernel stage)")
     elif name == "revision":
@@ -507,6 +516,9 @@ def parse_command(command: str) -> Seed:
     engine, model, rest = _engine_and_model(tokens, notes)
     seed = Seed(engine=engine, model=model or "", notes=notes)
     flags = _flags(engine, rest)
+    refused = list(dict.fromkeys(n for n, _ in flags if n in REFUSED[engine]))
+    if refused:  # before any other reading: whatever else the command says, rigtune cannot plan its launch
+        raise Unmodelled(refused)
     (_read_vllm if engine == "vllm" else _read_sglang)(seed, flags)
     dtype = seed.fields.pop("dtype_given", None)
     if dtype is not None:

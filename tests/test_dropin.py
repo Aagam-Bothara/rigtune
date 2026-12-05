@@ -1,6 +1,9 @@
 """The drop-in prefix: `rigtune [options] vllm serve MODEL [flags]` is `rigtune serve` seeded with that command."""
 
+import os
 import shlex
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -169,3 +172,57 @@ def test_as_is_is_serve_s_skip_calibration():
     out = drop_in_argv(["--as-is", "vllm", "serve", QWEN, "--max-num-seqs", "8"], {})
     params = cmd.make_context("serve", out[1:]).params
     assert params["skip_calibration"] is True and params["seed"] == f"vllm serve {QWEN} --max-num-seqs 8"
+
+
+# ---------------------------------------------------------------- a command rigtune cannot plan (D3)
+
+UNPLANNED = ["vllm", "serve", QWEN, "--api-key", "sk-secret", "--port", "9000", "--quantization", "nope", "-pp", "2"]
+
+
+def test_a_command_whose_launch_rigtune_cannot_plan_is_to_run_as_given():
+    env = {}
+    with pytest.raises(cli.RunAsGiven) as exc:  # not the error --quantization alone would be
+        drop_in_argv(["--limit", "-1", "--budget", "5m", "-v", *UNPLANNED], env)
+    assert exc.value.command == UNPLANNED  # every token, its port and key included: nothing of it is rigtune's now
+    assert "--pipeline-parallel-size" in exc.value.why and "sk-secret" not in exc.value.why
+    assert exc.value.unused == ["--budget", "--limit"] and env == {}  # the options' names, not their values
+    # Read as a seed elsewhere (rigtune serve --seed), it is still refused, with what to do.
+    with pytest.raises(ValueError, match="remove it to seed with this command"):
+        parse_command(shlex.join(UNPLANNED))
+
+
+def test_main_says_why_runs_the_command_and_exits_with_its_status(monkeypatch, capsys):
+    ran = []
+    monkeypatch.setattr(cli, "run_as_given", lambda command: ran.append(list(command)) or 7)
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--budget", "5m", *UNPLANNED])
+    assert exc.value.code == 7 and ran == [UNPLANNED]
+    said = " ".join(capsys.readouterr().err.split())
+    assert "--pipeline-parallel-size changes the GPUs" in said and "Running your command as given" in said
+    assert "--budget not used" in said and "sk-secret" not in said
+
+
+def test_run_as_given_reports_a_command_that_is_not_there(tmp_path, capsys):
+    assert cli.run_as_given([str(tmp_path / "no-such-engine"), "serve", "--api-key", "sk-secret"]) == 127
+    said = "".join(capsys.readouterr().err.split())
+    assert "no-such-engine" in said and "sk-secret" not in said
+
+
+def test_the_command_really_runs_in_rigtune_s_place_with_its_own_arguments_and_exit_status(tmp_path):
+    engine = tmp_path / "sglang"
+    engine.mkdir()
+    (engine / "__init__.py").write_text("", encoding="utf-8")
+    (engine / "launch_server.py").write_text(
+        "import os, sys\nprint('ENGINE', sys.argv[1:])\nprint('PID', os.getpid())\nsys.exit(7)\n", encoding="utf-8")
+    repo = Path(__file__).resolve().parents[1]
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(tmp_path), str(repo)])}
+    flags = ["--model-path", QWEN, "--pp-size", "2", "--port", "30001", "--api-key", "sk-secret"]
+    proc = subprocess.Popen([sys.executable, "-m", "rigtune.cli", sys.executable, "-m", "sglang.launch_server", *flags],
+                            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    out, said = proc.communicate(timeout=300)
+    assert proc.returncode == 7, said
+    assert f"ENGINE {flags}" in out
+    if os.name == "posix":  # the engine is rigtune's own process, not a child: its signals and status are its own
+        assert f"PID {proc.pid}" in out
+    assert "--pp-size changes the GPUs" in said and "sk-secret" not in said
+    assert len(said.strip().splitlines()) == 1  # one line, however long, for a log

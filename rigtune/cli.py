@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import signal
+import subprocess
 import sys
 from pathlib import Path
 from typing import List, Optional, Sequence
@@ -2084,12 +2085,22 @@ def _drop_in_start(argv: Sequence[str]) -> Optional[int]:
     return None
 
 
+class RunAsGiven(Exception):
+    """A drop-in command rigtune can neither tune nor launch its own way: it is run untouched (the user asked for their
+    command to run). `why` names flags, never a value; `unused` are rigtune's own options given before the command."""
+
+    def __init__(self, why: str, command: List[str], unused: List[str]):
+        super().__init__(why)
+        self.why, self.command, self.unused = why, command, unused
+
+
 def drop_in_argv(argv: Sequence[str], environ=os.environ) -> Optional[List[str]]:
     """`rigtune [options] vllm serve MODEL [flags]` as the `rigtune serve` it stands for: the command is the seed
     (measured first, so the pick is never measured below it), its engine the backend, its --host and --port where
     rigtune listens, its --api-key the key rigtune requires (set in `environ`, never in argv or the cache key). None
-    when argv is not a drop-in. Raises ValueError with the reason, never echoing a value."""
-    from rigtune.seed import DEFAULT_HOST, DEFAULT_PORT, ENV, parse_command, server_flags
+    when argv is not a drop-in. Raises ValueError with the reason, never echoing a value, and RunAsGiven for a
+    command whose launch rigtune cannot plan (seed.REFUSED)."""
+    from rigtune.seed import DEFAULT_HOST, DEFAULT_PORT, ENV, Unmodelled, parse_command, server_flags
 
     start = _drop_in_start(argv)
     if start is None:
@@ -2108,7 +2119,10 @@ def drop_in_argv(argv: Sequence[str], environ=os.environ) -> Optional[List[str]]
         raise ValueError(f"{', '.join(given)} before the command: the command itself says that (its engine, model, "
                          "--host and --port)")
     engine, kept, found = server_flags(command)
-    seed = parse_command(shlex.join(kept))  # the reason a command cannot be launched, before any download
+    try:
+        seed = parse_command(shlex.join(kept))  # the reason a command cannot be launched, before any download
+    except Unmodelled as exc:
+        raise RunAsGiven(exc.why, command, sorted({o.split("=", 1)[0] for o in opts if o.startswith("--")})) from None
     if "served-model-name" in found:
         # rigtune launches the engine under the model's id; a client asking for another name would get a 404.
         raise ValueError(f"--served-model-name: rigtune serves the model under its id ({seed.model}) and cannot "
@@ -2137,11 +2151,33 @@ def _move_to_env(value, name: str, flag: str, environ, refuse: bool = False) -> 
     environ[name] = value
 
 
+def run_as_given(command: Sequence[str]) -> int:
+    """Run a server command untouched and return its exit status. Where the system can (POSIX), the command takes
+    rigtune's place in the same process, so its signals and exit status are the engine's own, as if rigtune had not
+    been typed; elsewhere it runs as a child. The command is never echoed: it may carry a secret."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    try:
+        if os.name == "posix":
+            os.execvp(command[0], list(command))
+        return subprocess.call(list(command))
+    except KeyboardInterrupt:
+        return 130
+    except OSError as exc:
+        err.print(f"rigtune: could not run {command[0]}: {exc.strerror or exc}", markup=False, highlight=False)
+        return 127 if isinstance(exc, FileNotFoundError) else 126
+
+
 def main(argv: Optional[Sequence[str]] = None) -> None:
     """The `rigtune` command: its own commands, or a server command after it (the drop-in prefix)."""
     args = list(sys.argv[1:] if argv is None else argv)
     try:
         dropped = drop_in_argv(args)
+    except RunAsGiven as exc:
+        unused = f" ({', '.join(exc.unused)} not used)" if exc.unused else ""
+        err.print(f"rigtune: {exc.why}. Running your command as given: not tuned, and not behind rigtune's "
+                  f"server{unused}.", markup=False, highlight=False, soft_wrap=True)  # one line in a log
+        raise SystemExit(run_as_given(exc.command))
     except ValueError as exc:
         err.print(f"rigtune: {exc}", markup=False, highlight=False)
         raise SystemExit(2)

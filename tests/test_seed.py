@@ -229,3 +229,13 @@ def test_the_flags_rigtune_does_not_tune_are_said_once_by_name():
                     "--enable-auto-tool-choice, --hf-overrides"]
     assert not any("hermes" in n or "t.jinja" in n for n in seed.notes)  # names only, never a value
     assert not any("not tuned" in n for n in parse_command("vllm serve m --max-num-seqs 8").notes)
+
+
+def test_flags_the_plan_cannot_see_are_named_together_before_any_other_reading_error():
+    from rigtune.seed import Unmodelled
+
+    with pytest.raises(Unmodelled) as exc:  # --quantization nope alone is another error; these come first
+        parse_command("vllm serve m --quantization nope -pp 2 --swap-space 4 --pipeline-parallel-size=2")
+    assert exc.value.why == ("--pipeline-parallel-size, --swap-space change the GPUs or the memory rigtune's plan "
+                             "sizes, which it does not model")
+    assert str(exc.value).endswith("remove them to seed with this command")
