@@ -392,7 +392,6 @@ def _read_sglang(seed: Seed, flags: List[Tuple[str, Any]]) -> None:
 
 def _pass_through(seed: Seed, name: str, value: Any) -> None:
     seed.extra[name.replace("-", "_")] = json.dumps(value) if isinstance(value, dict) else value
-    seed.notes.append(f"--{name} is passed through unchanged, not tuned")
 
 
 def passed_through(extra: Dict[str, Any]) -> List[str]:
@@ -518,4 +517,6 @@ def parse_command(command: str) -> Seed:
             seed.fields["quant"] = dtype
     if not seed.model:
         raise ValueError("the seed command names no model")
+    if seed.extra:  # said once, not once per flag: a real command carries a dozen
+        seed.notes.append(f"passed to {engine} unchanged, not tuned: {', '.join(passed_through(seed.extra))}")
     return seed

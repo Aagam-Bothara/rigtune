@@ -219,3 +219,13 @@ def test_mtp_with_a_second_model_is_an_assistant():
     seed = parse_command("vllm serve google/gemma-4-12B-it --speculative-config "
                          "'{\"method\":\"mtp\",\"model\":\"google/gemma-4-12B-it-assistant\",\"num_speculative_tokens\":1}'")
     assert seed.fields["spec_decode"] == "assist:google/gemma-4-12B-it-assistant:1"
+
+
+def test_the_flags_rigtune_does_not_tune_are_said_once_by_name():
+    seed = parse_command("vllm serve m --max-num-seqs 8 --chat-template t.jinja --tool-call-parser hermes "
+                         "--enable-auto-tool-choice --hf_overrides.rope_theta 1000")
+    said = [n for n in seed.notes if "not tuned" in n]
+    assert said == ["passed to vllm unchanged, not tuned: --chat-template, --tool-call-parser, "
+                    "--enable-auto-tool-choice, --hf-overrides"]
+    assert not any("hermes" in n or "t.jinja" in n for n in seed.notes)  # names only, never a value
+    assert not any("not tuned" in n for n in parse_command("vllm serve m --max-num-seqs 8").notes)
