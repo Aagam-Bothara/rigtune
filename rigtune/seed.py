@@ -70,7 +70,7 @@ BARE = {
              "enable-prompt-tokens-details", "async-scheduling", "no-async-scheduling", "enable-expert-parallel"),
     "sglang": ("disable-radix-cache", "trust-remote-code", "enable-torch-compile", "disable-cuda-graph",
                "disable-overlap-schedule", "enable-mixed-chunk", "enable-dp-attention", "enable-metrics",
-               "skip-server-warmup", "enable-cache-report", "enable-ssl-refresh"),
+               "skip-server-warmup", "enable-cache-report", "enable-ssl-refresh", "enable-hierarchical-cache"),
 }
 # Single-dash short forms, as the engines spell them (vLLM's -tp, -pp and -q).
 SHORT = {"vllm": {"-tp": "tensor-parallel-size", "-pp": "pipeline-parallel-size", "-q": "quantization"}, "sglang": {}}

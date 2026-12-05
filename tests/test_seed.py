@@ -315,3 +315,10 @@ def test_a_flag_that_is_whole_is_not_taken_for_another_cut_short():
 def test_a_command_whose_settings_are_in_a_file_is_refused_since_rigtune_would_not_see_them(command):
     with pytest.raises(ValueError, match="--config: the command's settings are in a file"):
         parse_command(command)
+
+
+def test_sglang_s_hierarchical_cache_switch_takes_no_value_and_is_the_kv_tier_stage_s():
+    seed = parse_command("python -m sglang.launch_server --model-path m --enable-hierarchical-cache "
+                         "--hicache-ratio 2.0 --max-running-requests 8")
+    assert seed.fields == {"batch": 8} and seed.extra == {}  # it did not take --hicache-ratio as its value
+    assert sum("is not kept: rigtune sets it itself" in n for n in seed.notes) == 2
