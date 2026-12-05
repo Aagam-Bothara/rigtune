@@ -2160,7 +2160,9 @@ def drop_in_argv(argv: Sequence[str], environ=os.environ, said: Optional[List[st
         raise RunAsGiven(f"cannot tune this command: {exc}", command, unused) from None
     _move_to_env(found.get("api-key"), "RIGTUNE_API_KEY", "--api-key", environ,
                  refuse=any(o.split("=", 1)[0] == "--api-key-env" for o in opts))
-    _move_to_env(found.get("hf-token") or found.get("token"), "HF_TOKEN", "--hf-token", environ)
+    token = found.get("hf-token") or found.get("token")
+    if token:  # the command's token is the one the engine alone would use, whatever HF_TOKEN says
+        environ["HF_TOKEN"] = token
     named = {o.split("=", 1)[0] for o in opts}
     budget = [] if named & {"--budget", "--as-is", "--skip-calibration"} else ["--budget", DROP_IN_BUDGET]
     if said is not None:

@@ -79,9 +79,8 @@ def test_the_command_s_hub_token_reaches_the_download_and_not_the_seed():
     out = drop_in_argv(["vllm", "serve", QWEN, "--hf-token", "hf_secret"], env)
     assert env == {"HF_TOKEN": "hf_secret"} and not any("hf_secret" in t for t in out)
     assert out == drop_in_argv(["vllm", "serve", QWEN], {})  # a new token is not a new calibration
-    with pytest.raises(ValueError) as exc:
-        drop_in_argv(["vllm", "serve", QWEN, "--hf-token", "hf_a"], {"HF_TOKEN": "hf_b"})
-    assert "hf_" not in str(exc.value)
+    env = {"HF_TOKEN": "hf_b"}  # the command's token wins over the environment's, as it does without rigtune
+    assert drop_in_argv(["vllm", "serve", QWEN, "--hf-token", "hf_a"], env) == out and env == {"HF_TOKEN": "hf_a"}
 
 
 @pytest.mark.parametrize("argv", [
