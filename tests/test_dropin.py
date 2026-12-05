@@ -59,8 +59,8 @@ def test_environment_variables_after_rigtune_are_refused_with_where_they_go():
 
 
 @pytest.mark.parametrize("port", ["", "0", "65536", "-1", "x"])
-def test_a_port_that_is_not_one_is_refused(port):
-    with pytest.raises(ValueError, match="not a port number"):
+def test_a_port_that_is_not_one_is_the_engine_s_to_refuse(port):
+    with pytest.raises(cli.RunAsGiven, match="not a port number"):
         drop_in_argv(["vllm", "serve", QWEN, f"--port={port}"], {})
 
 
@@ -68,9 +68,10 @@ def test_help_in_the_command_shows_serve_s_help():
     assert drop_in_argv(["vllm", "serve", QWEN, "--help"], {}) == ["serve", "--help"]
 
 
-def test_a_renamed_model_is_refused_up_front_rather_than_404_its_clients():
-    with pytest.raises(ValueError, match="served-model-name"):
+def test_a_renamed_model_runs_as_given_rather_than_404_its_clients():
+    with pytest.raises(cli.RunAsGiven, match="served-model-name") as exc:
         drop_in_argv(["vllm", "serve", QWEN, "--served-model-name", "qwen"], {})
+    assert exc.value.command == ["vllm", "serve", QWEN, "--served-model-name", "qwen"]
 
 
 def test_the_command_s_hub_token_reaches_the_download_and_not_the_seed():
@@ -120,13 +121,38 @@ def test_a_key_change_is_not_a_new_calibration():
     assert a[a.index("--seed") + 1] == b[b.index("--seed") + 1]
 
 
-def test_a_command_rigtune_cannot_read_fails_without_echoing_it():
+def test_a_command_rigtune_cannot_read_runs_as_given_without_being_echoed():
     env = {}
-    with pytest.raises(ValueError) as exc:
+    with pytest.raises(cli.RunAsGiven) as exc:
         drop_in_argv(["vllm", "serve", "--hf-token", "hf_abc", "--max-model-len"], env)
-    assert "hf_abc" not in str(exc.value) and env == {}
-    with pytest.raises(ValueError, match="names no model"):
+    assert "hf_abc" not in exc.value.why and env == {}  # nothing of it reached rigtune's environment either
+    with pytest.raises(cli.RunAsGiven, match="names no model"):
         drop_in_argv(["vllm", "serve", "--max-model-len", "8192"], {})
+
+
+@pytest.mark.parametrize("flags, why", [
+    (["--quantization", "nope"], "not one rigtune launches"),  # a setting rigtune does not launch
+    (["--enable-something-new"], "needs a value"),  # a bare flag rigtune does not know: the engine may well
+    (["--max-num-seqs", "8", "stray"], "not a --flag"),
+    (["--speculative-config", '{"method": "new", "num_speculative_tokens": 3}'], "not one rigtune launches"),
+    (["--revision", "abc123"], "cannot pin a model's revision"),
+    (["--api-key", "sk-secret", "--gpu-memory-utilization", "1.5"], "at most 1"),
+])
+def test_whatever_rigtune_cannot_serve_its_own_way_runs_as_given_with_the_reason(flags, why):
+    env = {}
+    command = ["vllm", "serve", QWEN, *flags]
+    with pytest.raises(cli.RunAsGiven, match=why) as exc:
+        drop_in_argv(["--as-is", *command], env)
+    assert exc.value.command == command and exc.value.unused == ["--as-is"] and env == {}
+    assert exc.value.why.startswith("cannot tune this command: ") and "sk-secret" not in exc.value.why
+
+
+def test_a_mistake_in_rigtune_s_own_options_still_stops_whatever_the_command():
+    # The command would run as given; the mistake is rigtune's to report, and it comes first.
+    with pytest.raises(ValueError, match="the command itself says that"):
+        drop_in_argv(["--port", "1", "vllm", "serve", QWEN, "-pp", "2", "--quantization", "nope"], {})
+    with pytest.raises(ValueError, match="set them before it"):
+        drop_in_argv(["A=1", "vllm", "serve", "--max-model-len"], {})
 
 
 def test_server_flags_keeps_every_other_token_in_order():

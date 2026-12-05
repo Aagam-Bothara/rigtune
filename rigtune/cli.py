@@ -2086,8 +2086,9 @@ def _drop_in_start(argv: Sequence[str]) -> Optional[int]:
 
 
 class RunAsGiven(Exception):
-    """A drop-in command rigtune can neither tune nor launch its own way: it is run untouched (the user asked for their
-    command to run). `why` names flags, never a value; `unused` are rigtune's own options given before the command."""
+    """A drop-in command rigtune cannot read, or can neither tune nor launch its own way: it is run untouched (the
+    user asked for their command to run, and it may well be one the engine takes). `why` never repeats a secret;
+    `unused` are rigtune's own options given before the command."""
 
     def __init__(self, why: str, command: List[str], unused: List[str]):
         super().__init__(why)
@@ -2098,9 +2099,10 @@ def drop_in_argv(argv: Sequence[str], environ=os.environ) -> Optional[List[str]]
     """`rigtune [options] vllm serve MODEL [flags]` as the `rigtune serve` it stands for: the command is the seed
     (measured first, so the pick is never measured below it), its engine the backend, its --host and --port where
     rigtune listens, its --api-key the key rigtune requires (set in `environ`, never in argv or the cache key). None
-    when argv is not a drop-in. Raises ValueError with the reason, never echoing a value, and RunAsGiven for a
-    command whose launch rigtune cannot plan (seed.REFUSED)."""
-    from rigtune.seed import DEFAULT_HOST, DEFAULT_PORT, ENV, Unmodelled, parse_command, server_flags
+    when argv is not a drop-in. Raises RunAsGiven for a command rigtune cannot serve its own way (one it cannot
+    read, a setting it does not launch, a launch its plan cannot see), and ValueError, never echoing a value, for a
+    mistake in rigtune's own options or environment: only that stops a command that works without the prefix."""
+    from rigtune.seed import DEFAULT_HOST, ENV, Unmodelled
 
     start = _drop_in_start(argv)
     if start is None:
@@ -2118,26 +2120,41 @@ def drop_in_argv(argv: Sequence[str], environ=os.environ) -> Optional[List[str]]
     if given:
         raise ValueError(f"{', '.join(given)} before the command: the command itself says that (its engine, model, "
                          "--host and --port)")
-    engine, kept, found = server_flags(command)
+    unused = sorted({o.split("=", 1)[0] for o in opts if o.startswith("--")})
     try:
-        seed = parse_command(shlex.join(kept))  # the reason a command cannot be launched, before any download
+        engine, kept, found, seed, port = _drop_in_command(command)
     except Unmodelled as exc:
-        raise RunAsGiven(exc.why, command, sorted({o.split("=", 1)[0] for o in opts if o.startswith("--")})) from None
-    if "served-model-name" in found:
-        # rigtune launches the engine under the model's id; a client asking for another name would get a 404.
-        raise ValueError(f"--served-model-name: rigtune serves the model under its id ({seed.model}) and cannot "
-                         "rename it yet; point clients at that name, or leave rigtune out")
+        raise RunAsGiven(exc.why, command, unused) from None
+    except ValueError as exc:
+        raise RunAsGiven(f"cannot tune this command: {exc}", command, unused) from None
     _move_to_env(found.get("api-key"), "RIGTUNE_API_KEY", "--api-key", environ,
                  refuse=any(o.split("=", 1)[0] == "--api-key-env" for o in opts))
     _move_to_env(found.get("hf-token") or found.get("token"), "HF_TOKEN", "--hf-token", environ)
-    port = str(found.get("port", DEFAULT_PORT[engine]))
-    if not (port.isdigit() and 1 <= int(port) <= 65535):
-        raise ValueError("--port: not a port number (1-65535)")
     named = {o.split("=", 1)[0] for o in opts}
     budget = [] if named & {"--budget", "--as-is", "--skip-calibration"} else ["--budget", DROP_IN_BUDGET]
     # Its own settings first, so a rigtune option left without its value fails as such rather than take one of them.
     return [*verbose, "serve", seed.model, "--seed", shlex.join(kept), "--backend", engine, "--port", port,
             "--host", str(found.get("host") or DEFAULT_HOST[engine]), *budget, *opts]
+
+
+def _drop_in_command(command: List[str]):
+    """What a drop-in's server command says: its engine, the tokens that are the seed, its server flags, the seed as
+    read, and its port. Raises ValueError with the reason rigtune cannot serve the command its own way, found before
+    any download; the message never repeats a secret."""
+    from rigtune.seed import DEFAULT_PORT, parse_command, server_flags
+
+    engine, kept, found = server_flags(command)
+    seed = parse_command(shlex.join(kept))
+    if "served-model-name" in found:
+        # rigtune launches the engine under the model's id; a client asking for another name would get a 404.
+        raise ValueError(f"--served-model-name: rigtune serves the model under its id ({seed.model}) and cannot "
+                         "rename it yet")
+    if seed.revision:  # `rigtune serve` takes a model's name only; found here, not after the hardware is probed
+        raise ValueError("--revision: the prefix cannot pin a model's revision yet")
+    port = str(found.get("port", DEFAULT_PORT[engine]))
+    if not (port.isdigit() and 1 <= int(port) <= 65535):
+        raise ValueError("--port: not a port number (1-65535)")
+    return engine, kept, found, seed, port
 
 
 def _move_to_env(value, name: str, flag: str, environ, refuse: bool = False) -> None:
