@@ -335,3 +335,26 @@ def test_a_drop_in_command_with_a_config_file_runs_as_given():
     with pytest.raises(cli.RunAsGiven, match="in a file") as exc:
         drop_in_argv(command, {})
     assert exc.value.command == command
+
+
+def test_a_command_that_must_run_as_given_is_not_run_keyless_where_rigtune_s_key_is_set(monkeypatch, capsys):
+    ran = []
+    monkeypatch.setattr(cli, "run_as_given", lambda command: ran.append(list(command)) or 0)
+    monkeypatch.setenv("RIGTUNE_API_KEY", "sk-secret")
+    with pytest.raises(SystemExit) as exc:  # rigtune would have required the key; the engine as given asks for none
+        cli.main(["vllm", "serve", QWEN, "-pp", "2"])
+    said = " ".join(capsys.readouterr().err.split())
+    assert exc.value.code == 2 and ran == [] and "RIGTUNE_API_KEY is set" in said and "sk-secret" not in said
+    # With a key of its own the command is as guarded as it says: it runs.
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["vllm", "serve", QWEN, "-pp", "2", "--api_key=sk-other"])
+    assert exc.value.code == 0 and len(ran) == 1
+    # The variable --api-key-env names is the one that counts.
+    monkeypatch.setenv("MY_KEY", "sk-secret")
+    monkeypatch.delenv("RIGTUNE_API_KEY")
+    with pytest.raises(cli.RunAsGiven) as given:
+        drop_in_argv(["--api-key-env", "MY_KEY", "vllm", "serve", QWEN, "-pp", "2"])
+    assert given.value.unguarded == "MY_KEY"
+    with pytest.raises(cli.RunAsGiven) as given:
+        drop_in_argv(["vllm", "serve", QWEN, "-pp", "2"])
+    assert given.value.unguarded is None

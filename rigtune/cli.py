@@ -2118,11 +2118,12 @@ def _drop_in_start(argv: Sequence[str]) -> Optional[int]:
 class RunAsGiven(Exception):
     """A drop-in command rigtune cannot read, or can neither tune nor launch its own way: it is run untouched (the
     user asked for their command to run, and it may well be one the engine takes). `why` never repeats a secret;
-    `unused` are rigtune's own options given before the command."""
+    `unused` are rigtune's own options given before the command; `unguarded` names the environment variable holding
+    the API key rigtune would have required, when the command itself asks for none: it is then not run."""
 
-    def __init__(self, why: str, command: List[str], unused: List[str]):
+    def __init__(self, why: str, command: List[str], unused: List[str], unguarded: Optional[str] = None):
         super().__init__(why)
-        self.why, self.command, self.unused = why, command, unused
+        self.why, self.command, self.unused, self.unguarded = why, command, unused, unguarded
 
 
 def drop_in_argv(argv: Sequence[str], environ=os.environ, said: Optional[List[str]] = None) -> Optional[List[str]]:
@@ -2154,10 +2155,14 @@ def drop_in_argv(argv: Sequence[str], environ=os.environ, said: Optional[List[st
     unused = sorted({o.split("=", 1)[0] for o in opts if o.startswith("--")})
     try:
         engine, kept, found, seed, port = _drop_in_command(command)
-    except Unmodelled as exc:
-        raise RunAsGiven(exc.why, command, unused) from None
     except ValueError as exc:
-        raise RunAsGiven(f"cannot tune this command: {exc}", command, unused) from None
+        why = exc.why if isinstance(exc, Unmodelled) else f"cannot tune this command: {exc}"
+        # rigtune would have required the key in its variable; the command as given asks for one only if it says so.
+        key_env = next((o.split("=", 1)[1] if "=" in o else (opts[i + 1] if i + 1 < len(opts) else "")
+                        for i, o in enumerate(opts) if o.split("=", 1)[0] == "--api-key-env"), "RIGTUNE_API_KEY")
+        keyed = any(t.split("=", 1)[0].replace("_", "-") == "--api-key" for t in command)
+        raise RunAsGiven(why, command, unused,
+                         unguarded=key_env if environ.get(key_env) and not keyed else None) from None
     _move_to_env(found.get("api-key"), "RIGTUNE_API_KEY", "--api-key", environ,
                  refuse=any(o.split("=", 1)[0] == "--api-key-env" for o in opts))
     token = found.get("hf-token") or found.get("token")
@@ -2249,6 +2254,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     try:
         dropped = drop_in_argv(args, said=said)
     except RunAsGiven as exc:
+        if exc.unguarded:  # never weaker than asked: a keyless engine where a key was set is not "as given"
+            err.print(f"rigtune: {exc.why}. The command would have to run as given, and it asks for no API key "
+                      f"though {exc.unguarded} is set: add --api-key to the command, or unset {exc.unguarded}.",
+                      markup=False, highlight=False, soft_wrap=True)
+            raise SystemExit(2)
         unused = f" ({', '.join(exc.unused)} not used)" if exc.unused else ""
         err.print(f"rigtune: {exc.why}. Running your command as given: not tuned, and not behind rigtune's "
                   f"server{unused}.", markup=False, highlight=False, soft_wrap=True)  # one line in a log
