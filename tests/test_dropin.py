@@ -267,3 +267,11 @@ def test_a_command_that_serves_https_runs_as_given_rather_than_be_answered_in_pl
     engine, kept, found = server_flags(command)
     assert kept == ["vllm", "serve", QWEN, "--max-num-seqs", "8"] and set(found) == {
         "ssl-keyfile", "ssl-certfile", "ssl-keyfile-password"}
+
+
+def test_a_command_with_an_admin_key_runs_as_given_rather_than_lose_it():
+    env = {}
+    command = ["sglang", "serve", "--model-path", QWEN, "--admin-api-key", "adm-secret"]
+    with pytest.raises(cli.RunAsGiven, match="--admin-api-key") as exc:
+        drop_in_argv(command, env)
+    assert exc.value.command == command and "adm-secret" not in exc.value.why and env == {}

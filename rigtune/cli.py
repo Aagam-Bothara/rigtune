@@ -2148,6 +2148,8 @@ def _drop_in_command(command: List[str]):
     tls = [f"--{name}" for name in found if is_tls(name)]
     if tls:  # rigtune's server would answer in plain HTTP on the port the command's clients reach over HTTPS
         raise ValueError(f"the command serves HTTPS ({', '.join(tls)}), which rigtune's own server does not yet")
+    if "admin-api-key" in found:  # dropped, the engine's admin routes would answer without it behind rigtune
+        raise ValueError("--admin-api-key: rigtune's own server does not take an admin key yet")
     if "served-model-name" in found:
         # rigtune launches the engine under the model's id; a client asking for another name would get a 404.
         raise ValueError(f"--served-model-name: rigtune serves the model under its id ({seed.model}) and cannot "

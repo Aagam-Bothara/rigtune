@@ -260,3 +260,13 @@ def test_a_seed_s_tls_flags_are_not_kept_since_the_engine_listens_behind_rigtune
     said = [n for n in seed.notes if "plain HTTP" in n]
     assert len(said) == len([t for t in command.split() if "ssl" in t])  # each named
     assert not any("pw-secret" in n or "k.pem" in n for n in seed.notes)
+
+
+def test_sglang_s_admin_key_is_a_secret_never_kept_in_the_launch_or_the_cache_key():
+    from rigtune.seed import canonical
+
+    command = "python -m sglang.launch_server --model-path m --admin-api-key adm-secret --max-running-requests 8"
+    seed = parse_command(command)
+    assert seed.extra == {} and seed.fields == {"batch": 8}
+    assert any("--admin-api-key is not kept (a secret)" in n for n in seed.notes)
+    assert "adm-secret" not in canonical(command) and not any("adm-secret" in n for n in seed.notes)
