@@ -100,8 +100,20 @@ def _print_profile(p: Profile) -> None:
     console.print(f"[bold]launch[/]:  {' '.join(p.launch_args)}")
     if p.launch_env:
         console.print(f"[bold]env[/]:     {' '.join(f'{k}={v}' for k, v in p.launch_env.items())}")
+    from rigtune.explain import explain as explain_lines
+
+    told = explain_lines(p)  # a seeded profile: what became of the command, said once, after the other notes
     for n in p.notes:  # notes quote commands and engine output: printed as text, never read as markup
-        console.print(f"note: {n}", style="dim", markup=False)
+        if not (told and n.startswith(("seed", "the seed ", "rule "))):
+            console.print(f"note: {n}", style="dim", markup=False)
+    _print_explanation(told)
+
+
+def _print_explanation(lines: List[str]) -> None:
+    if lines:
+        console.print("[bold]your command[/]:")
+    for line in lines:
+        console.print(f"  {line}", markup=False, highlight=False, soft_wrap=True)
 
 
 def _winner_key(p: Profile) -> str:
@@ -1607,6 +1619,24 @@ def profiles(
                   p.config.key(), str(len(p.calibration_table)),
                   dt.datetime.fromtimestamp(p.created_at).strftime("%Y-%m-%d %H:%M"))
     console.print(t)
+
+
+@app.command()
+def explain(
+    which: str = typer.Argument(..., help="A profile JSON, or part of a cached profile's model id"),
+) -> None:
+    """Say again what a calibration did with the command it started from (`rigtune vllm serve ...`, or --seed): the
+    pick against the command, each setting changed, what was kept and what was never tuned. Launches nothing."""
+    from rigtune.explain import explain as explain_lines
+
+    p = _find_profile(which)
+    lines = explain_lines(p)
+    if not lines:
+        err.print("[yellow]that profile was not calibrated from a command (rigtune vllm serve ..., or --seed)[/]")
+        raise typer.Exit(2)
+    console.print(f"[bold]pick[/]:    {p.config.key()}", markup=True, highlight=False)
+    console.print(f"[bold]launch[/]:  {' '.join(p.launch_args)}", highlight=False)
+    _print_explanation(lines)
 
 
 @app.command()
