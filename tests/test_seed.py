@@ -308,3 +308,10 @@ def test_a_flag_that_is_whole_is_not_taken_for_another_cut_short():
     seed = parse_command("python -m sglang.launch_server --model m --tp 2 --tokenizer-path t --enable-metrics")
     assert seed.fields == {"tp": 2} and seed.extra == {"tokenizer_path": "t", "enable_metrics": True}
     assert parse_command("vllm serve m --seed 7 --block-size 32").extra == {"seed": "7", "block_size": "32"}
+
+
+@pytest.mark.parametrize("command", ["vllm serve m --config serve.yaml",
+                                     "python -m sglang.launch_server --config=serve.yaml --model-path m"])
+def test_a_command_whose_settings_are_in_a_file_is_refused_since_rigtune_would_not_see_them(command):
+    with pytest.raises(ValueError, match="--config: the command's settings are in a file"):
+        parse_command(command)

@@ -368,6 +368,8 @@ def _common(seed: Seed, name: str, value: Any) -> bool:
         seed.notes.append(f"--{name} is not kept (a secret): set it where rigtune runs")
     elif name in OWNED[seed.engine]:
         seed.notes.append(f"--{name} is not kept: rigtune sets it itself (its address, KV tier or kernel stage)")
+    elif name == "config":  # both engines read flags from a file: a port, a key, a layout rigtune would not see
+        raise ValueError("--config: the command's settings are in a file, which rigtune does not read")
     elif name == "revision":
         seed.revision = str(value)
     elif name == "quantization":

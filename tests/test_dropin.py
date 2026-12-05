@@ -328,3 +328,10 @@ def test_a_drop_in_command_with_a_flag_cut_short_runs_as_given_and_its_secret_go
     with pytest.raises(cli.RunAsGiven, match="write it in full") as exc:
         drop_in_argv(command, env)
     assert exc.value.command == command and "sk-secret" not in exc.value.why and env == {}
+
+
+def test_a_drop_in_command_with_a_config_file_runs_as_given():
+    command = ["vllm", "serve", "--config", "serve.yaml"]  # the file may name the model, the port, a key
+    with pytest.raises(cli.RunAsGiven, match="in a file") as exc:
+        drop_in_argv(command, {})
+    assert exc.value.command == command
