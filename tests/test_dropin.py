@@ -252,3 +252,18 @@ def test_the_command_really_runs_in_rigtune_s_place_with_its_own_arguments_and_e
         assert f"PID {proc.pid}" in out
     assert "--pp-size changes the GPUs" in said and "sk-secret" not in said
     assert len(said.strip().splitlines()) == 1  # one line, however long, for a log
+
+
+def test_a_command_that_serves_https_runs_as_given_rather_than_be_answered_in_plain_http():
+    env = {}
+    command = ["vllm", "serve", QWEN, "--ssl-keyfile", "k.pem", "--ssl-certfile=c.pem", "--ssl-keyfile-password",
+               "pw-secret", "--max-num-seqs", "8"]
+    with pytest.raises(cli.RunAsGiven, match="serves HTTPS") as exc:
+        drop_in_argv(command, env)
+    assert exc.value.command == command and env == {}
+    assert "--ssl-keyfile, --ssl-certfile, --ssl-keyfile-password" in exc.value.why
+    assert "pw-secret" not in exc.value.why and "k.pem" not in exc.value.why
+    # They are the server's flags, like its port: not part of what a calibration is cached under.
+    engine, kept, found = server_flags(command)
+    assert kept == ["vllm", "serve", QWEN, "--max-num-seqs", "8"] and set(found) == {
+        "ssl-keyfile", "ssl-certfile", "ssl-keyfile-password"}

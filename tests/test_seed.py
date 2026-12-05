@@ -246,3 +246,17 @@ def test_flags_the_plan_cannot_see_are_named_together_before_any_other_reading_e
 def test_each_spelling_of_sglang_s_parallel_sizes_is_one_the_plan_cannot_see(flag):
     with pytest.raises(ValueError, match="does not model"):  # SGLang takes the long names as aliases
         parse_command(f"python -m sglang.launch_server --model-path m {flag}")
+
+
+@pytest.mark.parametrize("command", [
+    "vllm serve m --ssl-keyfile k.pem --ssl-certfile c.pem --ssl-keyfile-password pw-secret --enable-ssl-refresh "
+    "--ssl-ciphers TLSv1",
+    "python -m sglang.launch_server --model-path m --ssl_keyfile=k.pem --ssl-certfile c.pem "
+    "--ssl-keyfile-password pw-secret --enable-ssl-refresh",
+])
+def test_a_seed_s_tls_flags_are_not_kept_since_the_engine_listens_behind_rigtune(command):
+    seed = parse_command(command)
+    assert seed.extra == {} and seed.fields == {}  # nothing of them reaches the launch, the key or the profile
+    said = [n for n in seed.notes if "plain HTTP" in n]
+    assert len(said) == len([t for t in command.split() if "ssl" in t])  # each named
+    assert not any("pw-secret" in n or "k.pem" in n for n in seed.notes)

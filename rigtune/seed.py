@@ -41,7 +41,7 @@ class Seed:
 
 
 # Never kept, never echoed (the flag's name is noted, not its value).
-SECRET = ("api-key", "hf-token", "token")
+SECRET = ("api-key", "hf-token", "token", "ssl-keyfile-password")
 # Flags rigtune sets itself on every launch, or a stage of its own owns (the KV tier, the kernel stage): not kept.
 OWNED = {
     "vllm": ("host", "port", "served-model-name", "kv-transfer-config", "kv-offloading-size", "kv-offloading-backend",
@@ -60,11 +60,11 @@ REFUSED = {
 BARE = {
     "vllm": ("enable-prefix-caching", "no-enable-prefix-caching", "trust-remote-code", "enforce-eager",
              "enable-chunked-prefill", "no-enable-chunked-prefill", "disable-log-requests", "disable-log-stats",
-             "enable-auto-tool-choice", "language-model-only", "disable-custom-all-reduce",
+             "enable-auto-tool-choice", "language-model-only", "disable-custom-all-reduce", "enable-ssl-refresh",
              "enable-prompt-tokens-details", "async-scheduling", "no-async-scheduling", "enable-expert-parallel"),
     "sglang": ("disable-radix-cache", "trust-remote-code", "enable-torch-compile", "disable-cuda-graph",
                "disable-overlap-schedule", "enable-mixed-chunk", "enable-dp-attention", "enable-metrics",
-               "skip-server-warmup", "enable-cache-report"),
+               "skip-server-warmup", "enable-cache-report", "enable-ssl-refresh"),
 }
 # Single-dash short forms, as the engines spell them (vLLM's -tp, -pp and -q).
 SHORT = {"vllm": {"-tp": "tensor-parallel-size", "-pp": "pipeline-parallel-size", "-q": "quantization"}, "sglang": {}}
@@ -75,6 +75,12 @@ DTYPES = {"bfloat16": "bf16", "bf16": "bf16", "float16": "fp16", "half": "fp16",
 CHECKPOINT_QUANT = ("awq", "awq_marlin", "gptq", "gptq_marlin", "compressed-tensors", "modelopt", "modelopt_fp4",
                     "mxfp4", "w8a8_int8", "w8a8_fp8", "fbgemm_fp8")
 ENV = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def is_tls(name: str) -> bool:
+    """A flag that makes the engine's own server answer in HTTPS (both engines: --ssl-keyfile, --ssl-certfile,
+    --ssl-ca-certs, --ssl-keyfile-password, --enable-ssl-refresh, and whatever --ssl-* a release adds)."""
+    return name.startswith("ssl-") or name == "enable-ssl-refresh"
 
 
 class Unmodelled(ValueError):
@@ -324,7 +330,9 @@ def _ctx(seed: Seed, name: str, value: Any) -> None:
 
 def _common(seed: Seed, name: str, value: Any) -> bool:
     """Flags both engines spell alike or that this module treats alike; True when handled."""
-    if name in SECRET:
+    if is_tls(name):  # the engine listens behind rigtune's server, on this machine: its TLS would only break that
+        seed.notes.append(f"--{name} is not kept: rigtune's own server listens, in plain HTTP")
+    elif name in SECRET:
         seed.notes.append(f"--{name} is not kept (a secret): set it where rigtune runs")
     elif name in OWNED[seed.engine]:
         seed.notes.append(f"--{name} is not kept: rigtune sets it itself (its address, KV tier or kernel stage)")
@@ -465,7 +473,8 @@ def seed_config(seed: Seed, hw: Any, model: Any, precisions: List[str]) -> Tuple
 
 # The flags a drop-in (`rigtune vllm serve ...`) takes for rigtune's own process rather than the engine's launch: where
 # it listens, the key its clients send, the Hub token its downloads use, the name clients ask for. They never enter
-# the seed (its cache key), so a new key, token or port is not a new calibration.
+# the seed (its cache key), so a new key, token or port is not a new calibration. The TLS flags (is_tls) are among
+# them: how the server is reached, not how the model runs.
 SERVER_FLAGS = ("host", "port", "api-key", "hf-token", "token", "served-model-name")
 DEFAULT_PORT = {"vllm": 8000, "sglang": 30000}
 # Where each engine listens with no --host: vLLM on every interface (uvicorn's host None), SGLang on this machine.
@@ -485,7 +494,7 @@ def server_flags(tokens: List[str]) -> Tuple[str, List[str], Dict[str, Any]]:
     found: Dict[str, Any] = {}
     drop = set()
     for name, value, start, end in spans:
-        if name in SERVER_FLAGS:
+        if name in SERVER_FLAGS or is_tls(name):
             found[name] = value
             drop.update(range(head + start, head + end))
     return engine, [t for j, t in enumerate(tokens) if j not in drop], found
