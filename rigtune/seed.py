@@ -101,6 +101,29 @@ class Unmodelled(ValueError):
         super().__init__(f"{self.why}; remove {'it' if one else 'them'} to seed with this command")
 
 
+# The flags each reader below names (the engine-specific ones; the tables above hold the rest).
+READ = {
+    "vllm": ("model", "max-model-len", "max-num-seqs", "gpu-memory-utilization", "max-num-batched-tokens",
+             "tensor-parallel-size", "speculative-config"),
+    "sglang": ("model-path", "model", "context-length", "max-running-requests", "mem-fraction-static",
+               "chunked-prefill-size", "tp-size", "tp", "tensor-parallel-size", "speculative-algorithm",
+               "speculative-draft-model-path", "speculative-num-steps", "speculative-num-draft-tokens",
+               "speculative-eagle-topk", "speculative-dspark-block-size"),
+}
+COMMON = ("revision", "quantization", "dtype", "kv-cache-dtype", "config")
+TLS = ("ssl-keyfile", "ssl-certfile", "ssl-ca-certs", "ssl-cert-reqs", "ssl-keyfile-password", "enable-ssl-refresh")
+
+
+def _short_for(engine: str, name: str) -> Optional[str]:
+    """The flag rigtune reads that `name` abbreviates, if it is not one itself. Both engines' parsers take any
+    unambiguous prefix of a flag (--api-k for --api-key, --dp for --dp-size), which every table here would miss:
+    a secret kept, a parallel size passed through, a bare flag taking the next flag as its value."""
+    known = {*SECRET, *SERVER_FLAGS, *COMMON, *TLS, *REFUSED[engine], *OWNED[engine], *BARE[engine], *READ[engine]}
+    if name in known:
+        return None
+    return next((k for k in sorted(known) if k.startswith(name)), None)
+
+
 def _engine_and_model(tokens: List[str], notes: List[str]) -> Tuple[str, Optional[str], List[str]]:
     """The engine a command starts, its positional model if any, and the flags after them. Never echoes a token: a
     command may carry a secret."""
@@ -155,6 +178,9 @@ def _flags(engine: str, rest: List[str],
         base, dot, key = name.partition(".")
         base = base.replace("_", "-")  # both engines accept --max_model_len for --max-model-len
         name = base + dot + key
+        full = _short_for(engine, base)
+        if full is not None:  # named, never echoed with its value: it may be a secret's
+            raise ValueError(f"--{base} is short for a flag rigtune reads (--{full}): write it in full")
         if base in BARE[engine]:
             if eq:
                 raise ValueError(f"--{base} takes no value (give it or leave it out)")

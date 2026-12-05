@@ -321,3 +321,11 @@ def test_main_says_it_on_stderr_before_serving_and_nothing_for_rigtune_s_own_com
     assert capsys.readouterr().err == ""
     cli.main(["vllm", "serve", QWEN, "--help"])
     assert capsys.readouterr().err == "" and seen[-1] == ["serve", "--help"]
+
+
+def test_a_drop_in_command_with_a_flag_cut_short_runs_as_given_and_its_secret_goes_nowhere():
+    env = {}
+    command = ["vllm", "serve", QWEN, "--api-k", "sk-secret", "--max-num-seqs", "8"]
+    with pytest.raises(cli.RunAsGiven, match="write it in full") as exc:
+        drop_in_argv(command, env)
+    assert exc.value.command == command and "sk-secret" not in exc.value.why and env == {}

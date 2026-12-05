@@ -282,3 +282,29 @@ def test_sglang_s_other_credentials_are_never_kept_either(flag):
     assert seed.extra == {} and "cred-secret" not in canonical(command)
     assert not any("cred-secret" in n for n in seed.notes) and any(f"--{flag} is not kept" in n for n in seed.notes)
     assert "cred-secret" not in server_flags(command.split())[1]  # nor in the seed a drop-in hands to serve
+
+
+@pytest.mark.parametrize("command, full", [
+    ("vllm serve m --api-k sk-secret", "--api-key"),  # a secret that would have been kept
+    ("python -m sglang.launch_server --model-path m --admin-api adm-secret", "--admin-api-key"),
+    ("python -m sglang.launch_server --model-path m --dp 2", "--dp-size"),  # a layout the plan cannot see
+    ("vllm serve m --pipeline-parallel 2", "--pipeline-parallel-size"),
+    ("vllm serve m --served-model q", "--served-model-name"),
+    ("vllm serve m --trust-remote --max-num-seqs 8", "--trust-remote-code"),  # would take --max-num-seqs as its value
+    ("vllm serve m --max_model 8192", "--max-model-len"),
+    ("vllm serve m --por=9000", "--port"),
+])
+def test_a_flag_cut_short_is_refused_by_name_since_the_engine_would_take_it(command, full):
+    from rigtune.seed import server_flags
+
+    for read in (parse_command, lambda c: server_flags(c.split())):
+        with pytest.raises(ValueError, match="is short for a flag rigtune reads") as exc:
+            read(command)
+        assert f"({full})" in str(exc.value) and "secret" not in str(exc.value)
+
+
+def test_a_flag_that_is_whole_is_not_taken_for_another_cut_short():
+    # --tp is SGLang's own flag and the start of --tp-size; --model of --model-path; --token of nothing longer.
+    seed = parse_command("python -m sglang.launch_server --model m --tp 2 --tokenizer-path t --enable-metrics")
+    assert seed.fields == {"tp": 2} and seed.extra == {"tokenizer_path": "t", "enable_metrics": True}
+    assert parse_command("vllm serve m --seed 7 --block-size 32").extra == {"seed": "7", "block_size": "32"}
