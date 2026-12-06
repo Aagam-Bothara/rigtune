@@ -2175,9 +2175,9 @@ def drop_in_argv(argv: Sequence[str], environ=os.environ, said: Optional[List[st
         # rigtune would have required the key in its variable; the command as given asks for one only if it says so.
         key_env = next((o.split("=", 1)[1] if "=" in o else (opts[i + 1] if i + 1 < len(opts) else "")
                         for i, o in enumerate(opts) if o.split("=", 1)[0] == "--api-key-env"), "RIGTUNE_API_KEY")
-        keyed = any(t.split("=", 1)[0].replace("_", "-") == "--api-key" for t in command)
+        wanted = bool(environ.get(key_env)) or "--require-api-key" in opts
         raise RunAsGiven(why, command, unused,
-                         unguarded=key_env if environ.get(key_env) and not keyed else None) from None
+                         unguarded=key_env if wanted and not _gives_api_key(command) else None) from None
     _move_to_env(found.get("api-key"), "RIGTUNE_API_KEY", "--api-key", environ,
                  refuse=any(o.split("=", 1)[0] == "--api-key-env" for o in opts))
     token = found.get("hf-token") or found.get("token")
@@ -2185,11 +2185,25 @@ def drop_in_argv(argv: Sequence[str], environ=os.environ, said: Optional[List[st
         environ["HF_TOKEN"] = token
     named = {o.split("=", 1)[0] for o in opts}
     budget = [] if named & {"--budget", "--as-is", "--skip-calibration"} else ["--budget", DROP_IN_BUDGET]
-    if said is not None:
+    if said is not None and not {"--help", "-h"} & set(opts):  # help for rigtune's options: nothing starts
         said += _drop_in_start_lines(engine, seed, opts, as_is=bool(named & {"--as-is", "--skip-calibration"}))
     # Its own settings first, so a rigtune option left without its value fails as such rather than take one of them.
     return [*verbose, "serve", seed.model, "--seed", shlex.join(kept), "--backend", engine, "--port", port,
             "--host", str(found.get("host") or DEFAULT_HOST[engine]), *budget, *opts]
+
+
+def _gives_api_key(command: List[str]) -> bool:
+    """Whether a server command asks its clients for a key: --api-key (cut short or underscored, as the engines take
+    it) with a value that is not empty."""
+    for i, tok in enumerate(command):
+        name, eq, value = tok.partition("=")
+        name = name.replace("_", "-")
+        if len(name) >= len("--api-k") and "--api-key".startswith(name):
+            if not eq and i + 1 < len(command) and not command[i + 1].startswith("-"):
+                value = command[i + 1]
+            if value:
+                return True
+    return False
 
 
 def _drop_in_start_lines(engine: str, seed, opts: List[str], as_is: bool) -> List[str]:
@@ -2203,9 +2217,13 @@ def _drop_in_start_lines(engine: str, seed, opts: List[str], as_is: bool) -> Lis
         return lines + ["  --as-is: your command is served as it is; nothing is measured or changed"]
     given = next((o.split("=", 1)[1] if "=" in o else (opts[i + 1] if i + 1 < len(opts) else "")
                   for i, o in enumerate(opts) if o.split("=", 1)[0] == "--budget"), DROP_IN_BUDGET)
+    if not given or given.startswith("-"):  # --budget left without its value: serve's own error says so
+        return lines
     return lines + [f"  first run of this command on this GPU: it and changes to it are measured for up to {given}, "
-                    "then the fastest is served, never one measured slower than yours; later runs start at once",
-                    "  --as-is serves your command unchanged; `rigtune explain` says again what was changed and why"]
+                    "then the best measured for the goal is served, your command among those measured; later runs "
+                    "start at once",
+                    f"  --as-is serves your command unchanged; `rigtune explain {seed.model}` says again what was "
+                    "changed and why"]
 
 
 def _drop_in_command(command: List[str]):
@@ -2271,8 +2289,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         dropped = drop_in_argv(args, said=said)
     except RunAsGiven as exc:
         if exc.unguarded:  # never weaker than asked: a keyless engine where a key was set is not "as given"
-            err.print(f"rigtune: {exc.why}. The command would have to run as given, and it asks for no API key "
-                      f"though {exc.unguarded} is set: add --api-key to the command, or unset {exc.unguarded}.",
+            err.print(f"rigtune: {exc.why}. The command would have to run as given, and it asks for no API key, "
+                      f"though rigtune was to require the one in {exc.unguarded}: add --api-key to the command, or "
+                      f"leave {exc.unguarded} and --require-api-key out.",
                       markup=False, highlight=False, soft_wrap=True)
             raise SystemExit(2)
         unused = f" ({', '.join(exc.unused)} not used)" if exc.unused else ""

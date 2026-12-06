@@ -289,7 +289,10 @@ def test_a_drop_in_says_what_it_read_and_what_the_first_run_costs_before_anythin
     assert said[0] == f"rigtune: serving {QWEN} from your vLLM command"
     assert "  passed to vllm unchanged, not tuned: --chat-template, --enable-auto-tool-choice" in said
     assert any(n.startswith("  --compilation-config is not kept") for n in said)
-    assert any("measured for up to 20m" in n and "never one measured slower than yours" in n for n in said)
+    first = next(n for n in said if "measured for up to 20m" in n)
+    # Only what holds under every goal: under balanced or latency the pick can measure fewer tok/s than the command.
+    assert "the best measured for the goal is served, your command among those measured" in first
+    assert "slower" not in first and "fastest" not in first and f"`rigtune explain {QWEN}`" in said[-1]
     assert not any("sk-secret" in n or "t.jinja" in n for n in said)
     assert len(said) <= 6  # a few lines, not a screen
 
@@ -344,7 +347,7 @@ def test_a_command_that_must_run_as_given_is_not_run_keyless_where_rigtune_s_key
     with pytest.raises(SystemExit) as exc:  # rigtune would have required the key; the engine as given asks for none
         cli.main(["vllm", "serve", QWEN, "-pp", "2"])
     said = " ".join(capsys.readouterr().err.split())
-    assert exc.value.code == 2 and ran == [] and "RIGTUNE_API_KEY is set" in said and "sk-secret" not in said
+    assert exc.value.code == 2 and ran == [] and "the one in RIGTUNE_API_KEY" in said and "sk-secret" not in said
     # With a key of its own the command is as guarded as it says: it runs.
     with pytest.raises(SystemExit) as exc:
         cli.main(["vllm", "serve", QWEN, "-pp", "2", "--api_key=sk-other"])
@@ -358,3 +361,30 @@ def test_a_command_that_must_run_as_given_is_not_run_keyless_where_rigtune_s_key
     with pytest.raises(cli.RunAsGiven) as given:
         drop_in_argv(["vllm", "serve", QWEN, "-pp", "2"])
     assert given.value.unguarded is None
+
+
+@pytest.mark.parametrize("flags, keyed", [
+    (["--api-key", "sk-x"], True), (["--api_key=sk-x"], True), (["--api-k", "sk-x"], True),  # as the engine takes it
+    (["--api-key", ""], False), (["--api-key="], False), (["--api-key", "--port", "9"], False), ([], False),
+    (["--admin-api-key", "adm"], False),
+])
+def test_a_command_gives_a_key_only_with_a_value_however_the_flag_is_spelled(flags, keyed, monkeypatch):
+    monkeypatch.setenv("RIGTUNE_API_KEY", "sk-secret")
+    with pytest.raises(cli.RunAsGiven) as exc:
+        drop_in_argv(["sglang", "serve", "--model-path", QWEN, "--pp-size", "2", *flags])
+    assert (exc.value.unguarded is None) == keyed
+
+
+def test_required_but_unset_is_as_guarded_as_set(monkeypatch):
+    monkeypatch.delenv("RIGTUNE_API_KEY", raising=False)
+    with pytest.raises(cli.RunAsGiven) as exc:  # serve would have refused to start without the key
+        drop_in_argv(["--require-api-key", "vllm", "serve", QWEN, "-pp", "2"])
+    assert exc.value.unguarded == "RIGTUNE_API_KEY"
+
+
+def test_nothing_is_said_before_help_for_rigtune_s_options_or_about_a_budget_left_without_its_value():
+    said = []
+    drop_in_argv(["--help", "vllm", "serve", QWEN], {}, said=said)
+    assert said == []
+    drop_in_argv(["--budget", "vllm", "serve", QWEN], {}, said=said)
+    assert not any("for up to" in n for n in said)
