@@ -255,7 +255,9 @@ def test_provenance_under_verdict_records_weights_options_workload_and_added_row
     assert p["rows_files"] == [{"name": "rows.json", "sha256": hashlib.sha256(rows.read_bytes()).hexdigest(),
                                 "content": {"rows": [{"label": "autotune-vllm", "skipped": "no pick"}]}}]
     shipped = Path(compare.__code__.co_filename).resolve().parent.parent / "data" / "expert_rows.json"
-    assert p["expert_rows"]["sha256"] == hashlib.sha256(shipped.read_bytes()).hexdigest()
+    # Of the text, not the bytes on disk: a Windows checkout that converts line endings records the same hash.
+    text = shipped.read_text(encoding="utf-8")
+    assert p["expert_rows"]["sha256"] == hashlib.sha256(text.encode("utf-8")).hexdigest()
     assert p["expert_rows"]["content"]["rows"][0]["label"] == "vllm-expert-batched-tokens"
     assert p["inputs"] == {"measured_prompts": "r.inputs/dolly.jsonl"}
     assert str(tmp_path) not in json.dumps(p) and "someone" not in json.dumps(p)
