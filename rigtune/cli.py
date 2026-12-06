@@ -79,6 +79,13 @@ def _trial_key(r: TrialResult) -> str:
     return f"{r.config.key()} x{r.replicas}" if r.replicas > 1 else r.config.key()
 
 
+def _print_field(label: str, value: str) -> None:
+    """A labelled value that may quote the user's command (a config key, launch arguments): text, never markup."""
+    from rich.text import Text
+
+    console.print(Text.assemble((label, "bold"), ":" + " " * max(1, 9 - len(label)) + value))
+
+
 def _print_profile(p: Profile) -> None:
     console.print(f"[bold]objective[/]: {p.objective}   [bold]workload[/]: {p.workload}")
     if p.calibration_constraints.get("goal"):  # a custom goal: what it optimised, within which limits
@@ -86,7 +93,7 @@ def _print_profile(p: Profile) -> None:
     found = p.hardware.backends.get(p.backend)
     libs = ", ".join(f"{k} {v}" for k, v in sorted(found.libs.items())) if found is not None else ""
     console.print(f"[bold]backend[/]: {p.backend} {p.backend_version or ''}" + (f"  [dim]({libs})[/]" if libs else ""))
-    console.print(f"[bold]config[/]:  {p.config.key()}")
+    _print_field("config", p.config.key())
     if p.disagg is not None:
         console.print(f"[bold]phases[/]:  disaggregated over {p.disagg.connector}; "
                       f"prefill GPU {p.disagg.prefill_gpu}: {p.disagg.prefill.key()}")
@@ -97,9 +104,9 @@ def _print_profile(p: Profile) -> None:
         console.print(f"[bold]layout[/]:  tensor parallel across {p.config.tp} GPUs")
     if p.options:
         console.print(f"[bold]options[/]: {', '.join(f'{k}={v}' for k, v in sorted(p.options.items()))}")
-    console.print(f"[bold]launch[/]:  {' '.join(p.launch_args)}")
+    _print_field("launch", " ".join(p.launch_args))
     if p.launch_env:
-        console.print(f"[bold]env[/]:     {' '.join(f'{k}={v}' for k, v in p.launch_env.items())}")
+        _print_field("env", " ".join(f"{k}={v}" for k, v in p.launch_env.items()))
     from rigtune.explain import explain as explain_lines
 
     told = explain_lines(p)  # a seeded profile: what became of the command, said once, after the other notes
@@ -1629,13 +1636,21 @@ def explain(
     pick against the command, each setting changed, what was kept and what was never tuned. Launches nothing."""
     from rigtune.explain import explain as explain_lines
 
-    p = _find_profile(which)
-    lines = explain_lines(p)
+    from rigtune import cache as profile_cache
+
+    if Path(which).is_file():
+        found = [_find_profile(which)]
+    else:  # a model may have several cached profiles: the one calibrated from a command is the one meant
+        found = [pr for _, pr in profile_cache.list_profiles() if which.lower() in pr.model_id.lower()]
+        if not found:
+            err.print(f"[red]no cached profile matching {which}[/]", markup=True)
+            raise typer.Exit(2)
+    p, lines = next(((pr, told) for pr in found if (told := explain_lines(pr))), (found[0], []))
     if not lines:
         err.print("[yellow]that profile was not calibrated from a command (rigtune vllm serve ..., or --seed)[/]")
         raise typer.Exit(2)
-    console.print(f"[bold]pick[/]:    {p.config.key()}", markup=True, highlight=False)
-    console.print(f"[bold]launch[/]:  {' '.join(p.launch_args)}", highlight=False)
+    _print_field("pick", p.config.key())
+    _print_field("launch", " ".join(p.launch_args))
     _print_explanation(lines)
 
 

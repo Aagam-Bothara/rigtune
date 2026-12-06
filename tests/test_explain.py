@@ -151,3 +151,33 @@ def test_explain_of_a_profile_without_a_command_says_so(hw_a100, spec, no_networ
     path.write_text(p.model_dump_json(), encoding="utf-8")
     result = CliRunner().invoke(cli.app, ["explain", str(path)])
     assert result.exit_code == 2
+
+
+def test_a_pass_through_value_that_looks_like_markup_is_printed_as_text(seeded, tmp_path, monkeypatch):
+    # A chat template's "[/INST]" in the config key and the launch arguments raised rich's MarkupError.
+    cfg = seeded.config.model_copy(update={"extra": {"stop": "[/INST]"}})
+    p = seeded.model_copy(update={"config": cfg, "launch_args": ["vllm", "--stop", "[/INST]"],
+                                  "launch_env": {"X": "[/b]"}})
+    path = tmp_path / "profile.json"
+    path.write_text(p.model_dump_json(), encoding="utf-8")
+    out = io.StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=out, width=100_000))
+    result = CliRunner().invoke(cli.app, ["explain", str(path)])
+    assert result.exit_code == 0, result.exception
+    cli._print_profile(p)
+    assert out.getvalue().count("--stop [/INST]") == 2 and "X=[/b]" in out.getvalue()
+
+
+def test_explain_by_model_name_takes_the_profile_calibrated_from_a_command(seeded, hw_a100, spec, tmp_home,
+                                                                           monkeypatch):
+    from rigtune import cache
+
+    candidates, reg = select(hw_a100, spec, force="vllm")
+    plain = calibrate(hw_a100, spec, "throughput", prepare_and_plan(hw_a100, spec, candidates, reg), reg,
+                      runner=FakeRunner())
+    monkeypatch.setattr(cache, "list_profiles", lambda: [("a", plain), ("b", seeded)])
+    out = io.StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=out, width=100_000))
+    assert CliRunner().invoke(cli.app, ["explain", spec.hf_id.split("/")[1]]).exit_code == 0
+    assert "changed from your command:" in out.getvalue()
+    assert CliRunner().invoke(cli.app, ["explain", "no-such-model"]).exit_code == 2
