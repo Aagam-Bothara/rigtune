@@ -20,7 +20,7 @@ def test_a_vllm_command_becomes_a_seeded_serve_on_its_own_port():
     out = drop_in_argv(["vllm", "serve", QWEN, "--max-model-len", "8192", "--port", "9000"], env)
     assert out == ["serve", QWEN, "--seed", f"vllm serve {QWEN} --max-model-len 8192", "--backend", "vllm",
                    "--port", "9000", "--host", "0.0.0.0",  # vLLM listens on every interface with no --host
-                   "--budget", "20m"]
+                   "--budget", "20m", "--keep", "precision,kv,context"]
     assert env == {}
 
 
@@ -388,3 +388,50 @@ def test_nothing_is_said_before_help_for_rigtune_s_options_or_about_a_budget_lef
     assert said == []
     drop_in_argv(["--budget", "vllm", "serve", QWEN], {}, said=said)
     assert not any("for up to" in n for n in said)
+
+
+# ---------------------------------------------------------------- what a drop-in keeps (decision 1, 8 Dec)
+
+
+def test_a_drop_in_keeps_the_command_s_precision_kv_cache_and_context_unless_its_options_say_otherwise():
+    def keep(*before):
+        out = drop_in_argv([*before, "vllm", "serve", QWEN], {})
+        return out[out.index("--keep") + 1] if "--keep" in out else None
+
+    assert keep() == "precision,kv,context"
+    assert keep("--quant", "bf16,fp8") == "kv,context"
+    assert keep("--kv-quant=on") == "precision,context"
+    assert keep("--eval-set", "gsm8k") == "context"  # the gate certifies the served precision and cache
+    assert keep("-w", "long") == keep("--workload", "chat") == keep("--workload-file", "p.jsonl") == "precision,kv"
+    assert keep("--quant", "fp8", "--kv-quant", "on", "--workload", "long") is None
+    out = drop_in_argv(["--keep", "context", "vllm", "serve", QWEN], {})
+    assert out.count("--keep") == 1 and out[out.index("--keep") + 1] == "context"  # the user's own, as given
+    assert "--keep" not in drop_in_argv(["--as-is", "vllm", "serve", QWEN], {})  # nothing is measured
+
+
+def test_a_drop_in_says_what_it_keeps_and_what_lets_it_change():
+    said = []
+    drop_in_argv(["vllm", "serve", QWEN], {}, said=said)
+    assert ("  every change keeps your command's weight precision, KV-cache type and context length (or a longer "
+            "one), unless --eval-set, --kv-quant, --quant, --workload or --workload-file says otherwise") in said
+    said = []
+    drop_in_argv(["--quant", "fp8", "--workload", "long", "vllm", "serve", QWEN], {}, said=said)
+    assert "  every change keeps your command's KV-cache type, unless --eval-set or --kv-quant says otherwise" in said
+    said = []
+    drop_in_argv(["--as-is", "vllm", "serve", QWEN], {}, said=said)
+    assert not any("every change keeps" in n for n in said)
+
+
+def test_serve_reads_keep_and_refuses_it_without_a_seed_or_with_a_setting_it_does_not_know():
+    import typer
+    import typer.main
+
+    cmd = typer.main.get_command(cli.app).commands["serve"]
+    out = drop_in_argv(["vllm", "serve", QWEN], {})
+    assert cmd.make_context("serve", out[1:]).params["keep"] == "precision,kv,context"
+    assert cli._keep("context,precision", "vllm serve m") == ("precision", "context")  # in one order: one cache key
+    assert cli._keep(None, None) == cli._keep("none", "vllm serve m") == ()
+    with pytest.raises(typer.BadParameter, match="give the command with --seed"):
+        cli._keep("kv", None)
+    with pytest.raises(typer.BadParameter, match="batch: expected a list of precision, kv, context"):
+        cli._keep("kv,batch", "vllm serve m")

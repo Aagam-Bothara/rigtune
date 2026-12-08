@@ -82,6 +82,9 @@ class PlanResult:
         return sum(self.considered.values())
 
 
+KEEPS = ("precision", "kv", "context")  # --keep: what of the seed command the pick keeps
+
+
 @dataclass
 class SearchOptions:
     """Switches for the optional search dimensions. The defaults explore everything that is safe."""
@@ -131,6 +134,9 @@ class SearchOptions:
     # --seed: the command the user (or a model's recipe) would run, measured first so the pick is never measured
     # below it, and improved from by the later stages (rigtune.seed). None = the grid alone.
     seed: Optional[str] = None
+    # --keep: what of the seed every trial keeps (KEEPS): its weight precision, its KV-cache type, at least its
+    # context. The drop-in prefix keeps all three unless the user's own options say otherwise. Empty = none.
+    keep: Tuple[str, ...] = ()
 
     # --arrival-rate (efficiency only): requests per second the server will see. Trials are then scored by joules
     # per request at that rate, the card's idle draw and wind-down included (calibrate/rate.py). None = J/token.
@@ -210,6 +216,8 @@ class SearchOptions:
 
                 text += resources.files("rigtune").joinpath("data", "recipes.json").read_text(encoding="utf-8")
             out["seed"] = hashlib.sha256(text.encode()).hexdigest()[:16]
+        if self.keep:  # a pick held to the seed's settings is never served where a free one was asked for
+            out["keep"] = "+".join(k for k in KEEPS if k in self.keep)
         if self.kv_tier != "off":
             out["tier"] = self.kv_tier
         if self.arrival_rate is not None:  # picked for one rate; J/token profiles keep their names
@@ -1073,6 +1081,41 @@ def seed_for(hw: HardwareDescriptor, spec: ModelSpec, plan: "PlanResult", reg: D
     return cfg, head + notes + [f"seed: {n}" for n in seed.notes] + [f"seed measured as {cfg.key()}"]
 
 
+def seed_keeper(seed: Config, keep: Tuple[str, ...]) -> Callable[[Config], bool]:
+    """Whether a configuration keeps what --keep holds of the seed: its weight precision, its KV-cache type, a
+    context at least as long."""
+
+    def keeps(c: Config) -> bool:
+        return (("precision" not in keep or c.quant == seed.quant)
+                and ("kv" not in keep or c.kv_dtype == seed.kv_dtype)
+                and ("context" not in keep or c.ctx >= seed.ctx))
+
+    return keeps
+
+
+def keeping_seed(hw: HardwareDescriptor, plan: PlanResult, reg: Dict[str, BaseBackend], seed: Config,
+                 keep: Tuple[str, ...], workload: Workload) -> Tuple[PlanResult, List[str]]:
+    """The plan held to --keep: each engine's grid planned again from the seed's context when the context is kept
+    (the grid's three smallest sizes would otherwise all be shorter than a long command's), then only the
+    configurations that keep what is kept. The stages are held to it as well (calibrate)."""
+    keeps = seed_keeper(seed, keep)
+    feasible = {}
+    for name, kept in plan.feasible.items():
+        if "context" in keep and name in plan.prepared:
+            be, pm = reg[name], plan.prepared[name]
+            grid = be.candidate_configs(hw, pm, min_ctx=max(workload.min_ctx, seed.ctx))
+            kept = memory_plan(hw, pm, grid, be.memory_model(hw))
+        feasible[name] = [(c, e) for c, e in kept if keeps(c)]
+    held = []
+    if "precision" in keep:
+        held.append(f"weight precision ({seed.quant})")
+    if "kv" in keep:
+        held.append("KV-cache type (" + ("the engine's default" if seed.kv_dtype == "auto" else seed.kv_dtype) + ")")
+    if "context" in keep:
+        held.append(f"context of at least {seed.ctx:,} tokens")
+    return dataclasses.replace(plan, feasible=feasible), [f"seed: every trial keeps the command's {', '.join(held)}"]
+
+
 def with_seed_flags(hw: HardwareDescriptor, plan: PlanResult, reg: Dict[str, BaseBackend],
                     seed: Config) -> Tuple[PlanResult, List[str]]:
     """The plan with the seed command's pass-through flags on every configuration of the seed's engine. A flag rigtune
@@ -1158,6 +1201,25 @@ def calibrate(
         constraints = dataclasses.replace(constraints, arrival_rate=opts.arrival_rate)
         workload = dataclasses.replace(workload, arrival_rate_rps=opts.arrival_rate)
     seed_cfg, seed_notes = seed_for(hw, spec, plan, reg, opts.seed, opts)
+    keeps: Optional[Callable[[Config], bool]] = None
+    if seed_cfg is not None and opts.keep:
+        plan, held = keeping_seed(hw, plan, reg, seed_cfg, opts.keep, workload)
+        seed_notes += held
+        keeps = seed_keeper(seed_cfg, opts.keep)
+
+    def held_to(fn):  # a stage's variants, only those that keep what --keep holds of the seed
+        return fn if keeps is None or fn is None else (lambda c: [v for v in fn(c) if keeps(v)])
+
+    def held_after(fn):  # the same for a stage given the leader's trial, which answers (variants, note)
+        if keeps is None or fn is None:
+            return fn
+
+        def held(res):
+            found, note = fn(res)
+            return [v for v in found if keeps(v)], note
+
+        return held
+
     if seed_cfg is not None and seed_cfg.extra:
         plan, carried = with_seed_flags(hw, plan, reg, seed_cfg)
         seed_notes += carried
@@ -1167,13 +1229,14 @@ def calibrate(
     if not opts.prefix_cache:
         feasible = [c.model_copy(update={"prefix_cache": False}) for c in feasible]
     stages = []
-    if opts.kv_quant:
+    if opts.kv_quant and not (keeps is not None and "kv" in opts.keep):
         stages.append(("kv", kv_variants_fn(hw, reg, plan)))
     if opts.prefix_cache and workload.reuses_prefix:
         stages.append(("prefix", lambda c: reg[c.backend].prefix_variants(c)))
     spec_notes: List[str] = []  # an MTP setting tried at a smaller batch, or not tried (spec_stage_fn)
     if opts.speculative:
         stages.append(("spec", spec_stage_fn(hw, reg, plan, opts, workload, spec_notes)))
+    stages = [(name, held_to(fn)) for name, fn in stages]
     controller, points, power_notes = None, [], []
     if power_points is not None:  # injected (tests, or a caller that already probed the GPU)
         controller, points = power_controller, list(power_points)
@@ -1243,6 +1306,9 @@ def calibrate(
 
     proposals, proposal_notes = seed_proposals_for(hw, plan, reg, seed_cfg, workload, opts)
     seed_notes += proposal_notes
+    if keeps is not None:
+        proposals = [p for p in proposals if keeps(p[1])]
+    fits = combination_fits(hw, reg, plan)
     search = StagedSearch(objective=objective, runner=runner, constraints=constraints, progress=progress, seed=seed_cfg,
                           seed_proposals=proposals,
                           block_failed_pairs=opts.drafts == "verified" or bool(opts.draft),
@@ -1250,15 +1316,18 @@ def calibrate(
                           power_points=points, variant_stages=stages, combine=opts.combine,
                           budget_s=opts.budget_s, confirm_top=3 if opts.confirm else 0,
                           confirm_rounds=opts.confirm_rounds, final_attempts=opts.eval_attempts,
-                          feasible_fn=combination_fits(hw, reg, plan), quality=probe, gate=gate,
-                          explore_space=search_space(hw, plan, reg, workload, opts) if opts.explore else [],
+                          feasible_fn=fits if keeps is None else (lambda c: fits(c) and keeps(c)),
+                          quality=probe, gate=gate,
+                          explore_space=([c for c in search_space(hw, plan, reg, workload, opts)
+                                          if keeps is None or keeps(c)] if opts.explore else []),
                           spec_first=True, spec_beam=3 if opts.speculative_all else 2, rate_check=opts.rate_check,
                           decide_after_spec=opts.speculative_all,
                           retry_floor=retry_floor_fn(hw, reg, plan) if opts.speculative_all else None,
-                          prefill_variants=((lambda c: reg[c.backend].prefill_variants(c))
-                                            if phase_tuning and opts.phase_tuning else None),
-                          tier_variants=tier_fn, startup_failure=startup_failure_fn(hw, reg, plan),
-                          kernel_variants=kernel_variants_fn(hw, reg, plan, opts.kernel) if opts.kernel else None,
+                          prefill_variants=held_to((lambda c: reg[c.backend].prefill_variants(c))
+                                                   if phase_tuning and opts.phase_tuning else None),
+                          tier_variants=held_after(tier_fn), startup_failure=startup_failure_fn(hw, reg, plan),
+                          kernel_variants=(held_after(kernel_variants_fn(hw, reg, plan, opts.kernel)) if opts.kernel
+                                           else None),
                           spec_refine=((lambda trials, done: refine_lengths(trials, done, plan.prepared))
                                        if opts.speculative_all else None),
                           on_skip=ledger.trial if ledger is not None else None)

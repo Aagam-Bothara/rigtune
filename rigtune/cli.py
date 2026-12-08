@@ -504,7 +504,7 @@ def _opts(quant: str, kv_quant: str, speculative: str, prefix_cache: str, combin
           arrival_rate: Optional[float] = None, rate_check: str = "on",
           confirm_rounds: int = 1, min_requests: Optional[int] = None, eval_attempts: int = 3,
           drafts: str = "table", draft: Optional[str] = None, hub: str = "on",
-          kernel: Optional[str] = None):
+          kernel: Optional[str] = None, keep: Optional[str] = None):
     from rigtune.pipeline import SearchOptions
 
     if eval_set:
@@ -523,8 +523,24 @@ def _opts(quant: str, kv_quant: str, speculative: str, prefix_cache: str, combin
         kv_tier=kv_tier, seed=_seed(seed),
         arrival_rate=arrival_rate, rate_check=rate_check == "on",
         confirm_rounds=confirm_rounds, min_requests=min_requests, eval_attempts=eval_attempts,
-        drafts=drafts, draft=draft, hub=hub, kernel=kernel,
+        drafts=drafts, draft=draft, hub=hub, kernel=kernel, keep=_keep(keep, seed),
     )
+
+
+def _keep(value: Optional[str], seed: Optional[str]) -> tuple:
+    """--keep read into the settings the pick keeps from the seed, in KEEPS' order; refused without a seed."""
+    from rigtune.pipeline import KEEPS
+
+    if not value or value == "none":
+        return ()
+    asked = {v.strip() for v in value.split(",") if v.strip()}
+    unknown = sorted(asked - set(KEEPS))
+    if unknown:
+        raise typer.BadParameter(f"{', '.join(unknown)}: expected a list of {', '.join(KEEPS)}, or none",
+                                 param_hint="--keep")
+    if not seed:
+        raise typer.BadParameter("keeps a seed's settings: give the command with --seed", param_hint="--keep")
+    return tuple(k for k in KEEPS if k in asked)
 
 
 def _drafts(value: str) -> str:
@@ -570,6 +586,12 @@ SEED_OPT = typer.Option(
          "--max-model-len 32768 --speculative-config '{...}'\". It is measured first, so the pick is never "
          "measured below it, and the later stages improve from it. Settings it does not keep are noted. Has not run "
          "on hardware.")
+KEEP_OPT = typer.Option(
+    None, "--keep",
+    help="With --seed: what of the command every trial keeps, a list of precision (its weight precision), kv (its "
+         "KV-cache type) and context (at least its context length), or none (the default). The prefix form "
+         "(`rigtune vllm serve ...`) keeps all three unless --quant, --kv-quant, --eval-set or --workload says "
+         "otherwise.")
 REPORT_REUSE_OPT = typer.Option(
     False, "--report-reuse",
     help="Launch the engines with their per-request cached-token reports for a flat file or a preset too (a session "
@@ -1045,6 +1067,7 @@ def bench(
     report_reuse: bool = REPORT_REUSE_OPT,
     kv_tier: str = KV_TIER_OPT,
     seed: Optional[str] = SEED_OPT,
+    keep: Optional[str] = KEEP_OPT,
     eval_set: Optional[str] = EVAL_SET_OPT,
     max_accuracy_loss: float = MAX_LOSS_OPT,
     eval_items: int = EVAL_ITEMS_OPT,
@@ -1082,7 +1105,7 @@ def bench(
     opts = _opts(quant, kv_quant, speculative, prefix_cache, combine, budget, ttft_percentile, confirm, all_levels, explore, quality_probe,
                  eval_set=eval_set, max_accuracy_loss=max_accuracy_loss, eval_items=eval_items,
                  eval_attempts=eval_attempts,
-                 report_reuse=report_reuse, kv_tier=kv_tier, seed=seed, arrival_rate=arrival_rate, rate_check=rate_check,
+                 report_reuse=report_reuse, kv_tier=kv_tier, seed=seed, keep=keep, arrival_rate=arrival_rate, rate_check=rate_check,
                  confirm_rounds=confirm_rounds, min_requests=min_requests, drafts=drafts, draft=draft, hub=hub,
                  kernel=kernel)
     try:  # as resolve_profile does: refused before the weights download and the search runs
@@ -1164,6 +1187,7 @@ def recalibrate(
     report_reuse: bool = REPORT_REUSE_OPT,
     kv_tier: str = KV_TIER_OPT,
     seed: Optional[str] = SEED_OPT,
+    keep: Optional[str] = KEEP_OPT,
     eval_set: Optional[str] = EVAL_SET_OPT,
     max_accuracy_loss: float = MAX_LOSS_OPT,
     eval_items: int = EVAL_ITEMS_OPT,
@@ -1189,7 +1213,7 @@ def recalibrate(
                               options=_opts(quant, kv_quant, speculative, prefix_cache, combine, budget, ttft_percentile, confirm, all_levels, explore, quality_probe,
                  eval_set=eval_set, max_accuracy_loss=max_accuracy_loss, eval_items=eval_items,
                  eval_attempts=eval_attempts,
-                 report_reuse=report_reuse, kv_tier=kv_tier, seed=seed, arrival_rate=arrival_rate, rate_check=rate_check,
+                 report_reuse=report_reuse, kv_tier=kv_tier, seed=seed, keep=keep, arrival_rate=arrival_rate, rate_check=rate_check,
                  confirm_rounds=confirm_rounds, min_requests=min_requests, drafts=drafts, draft=draft, hub=hub,
                  kernel=kernel), layout=layout)
     view.stop()
@@ -1288,6 +1312,7 @@ def compare(
     report_reuse: bool = REPORT_REUSE_OPT,
     kv_tier: str = KV_TIER_OPT,
     seed: Optional[str] = SEED_OPT,
+    keep: Optional[str] = KEEP_OPT,
     eval_set: Optional[str] = EVAL_SET_OPT,
     max_accuracy_loss: float = MAX_LOSS_OPT,
     eval_items: int = EVAL_ITEMS_OPT,
@@ -1354,7 +1379,7 @@ def compare(
                               options=_opts(quant, kv_quant, speculative, prefix_cache, combine, budget, ttft_percentile, confirm, all_levels, explore, quality_probe,
                  eval_set=eval_set, max_accuracy_loss=max_accuracy_loss, eval_items=eval_items,
                  eval_attempts=eval_attempts,
-                 report_reuse=report_reuse, kv_tier=kv_tier, seed=seed, arrival_rate=arrival_rate, rate_check=rate_check,
+                 report_reuse=report_reuse, kv_tier=kv_tier, seed=seed, keep=keep, arrival_rate=arrival_rate, rate_check=rate_check,
                  confirm_rounds=confirm_rounds, min_requests=min_requests, drafts=drafts, draft=draft, hub=hub,
                  kernel=kernel), layout=layout)
     view.stop()
@@ -1751,6 +1776,7 @@ def serve(
     report_reuse: bool = REPORT_REUSE_OPT,
     kv_tier: str = KV_TIER_OPT,
     seed: Optional[str] = SEED_OPT,
+    keep: Optional[str] = KEEP_OPT,
     eval_set: Optional[str] = EVAL_SET_OPT,
     max_accuracy_loss: float = MAX_LOSS_OPT,
     eval_items: int = EVAL_ITEMS_OPT,
@@ -1832,7 +1858,7 @@ def serve(
                                              ttft_percentile, confirm, all_levels, explore, quality_probe,
                                              eval_set=eval_set, max_accuracy_loss=max_accuracy_loss,
                                              eval_items=eval_items, eval_attempts=eval_attempts,
-                                             report_reuse=report_reuse, kv_tier=kv_tier, seed=seed, arrival_rate=arrival_rate,
+                                             report_reuse=report_reuse, kv_tier=kv_tier, seed=seed, keep=keep, arrival_rate=arrival_rate,
                                              rate_check=rate_check, confirm_rounds=confirm_rounds,
                                              min_requests=min_requests, drafts=drafts, draft=draft, hub=hub,
                                              kernel=kernel), layout=layout)
@@ -2113,6 +2139,17 @@ def ledger_rebuild(
 _PYTHON = re.compile(r"^python(3(\.\d+)?)?(\.exe)?$")
 _DROP_IN_OWN = ("--seed", "--backend", "--port", "--host", "--profile")  # the command says these itself
 DROP_IN_BUDGET = "20m"  # a first run's calibration, unless --budget says otherwise; later runs start from the cache
+# What of the command a drop-in's pick keeps (--keep), and the options with which the user lets each change instead.
+DROP_IN_KEEP = {"precision": ("--quant", "--eval-set"), "kv": ("--kv-quant", "--eval-set"),
+                "context": ("--workload", "-w", "--workload-file")}
+
+
+def _drop_in_keep(named: set) -> List[str]:
+    """What a drop-in's pick keeps of the command: its weight precision, KV-cache type and context, each unless the
+    user's own options let it change (DROP_IN_KEEP), all as given in their own --keep."""
+    if "--keep" in named:
+        return []
+    return [k for k, lets in DROP_IN_KEEP.items() if not named & set(lets)]
 
 
 def _drop_in_start(argv: Sequence[str]) -> Optional[int]:
@@ -2184,12 +2221,15 @@ def drop_in_argv(argv: Sequence[str], environ=os.environ, said: Optional[List[st
     if token:  # the command's token is the one the engine alone would use, whatever HF_TOKEN says
         environ["HF_TOKEN"] = token
     named = {o.split("=", 1)[0] for o in opts}
+    as_is = bool(named & {"--as-is", "--skip-calibration"})
     budget = [] if named & {"--budget", "--as-is", "--skip-calibration"} else ["--budget", DROP_IN_BUDGET]
+    held = [] if as_is else _drop_in_keep(named)
     if said is not None and not {"--help", "-h"} & set(opts):  # help for rigtune's options: nothing starts
-        said += _drop_in_start_lines(engine, seed, opts, as_is=bool(named & {"--as-is", "--skip-calibration"}))
+        said += _drop_in_start_lines(engine, seed, opts, as_is=as_is, held=held)
     # Its own settings first, so a rigtune option left without its value fails as such rather than take one of them.
     return [*verbose, "serve", seed.model, "--seed", shlex.join(kept), "--backend", engine, "--port", port,
-            "--host", str(found.get("host") or DEFAULT_HOST[engine]), *budget, *opts]
+            "--host", str(found.get("host") or DEFAULT_HOST[engine]), *budget,
+            *(["--keep", ",".join(held)] if held else []), *opts]
 
 
 def _gives_api_key(command: List[str]) -> bool:
@@ -2206,7 +2246,10 @@ def _gives_api_key(command: List[str]) -> bool:
     return False
 
 
-def _drop_in_start_lines(engine: str, seed, opts: List[str], as_is: bool) -> List[str]:
+HELD = {"precision": "weight precision", "kv": "KV-cache type", "context": "context length (or a longer one)"}
+
+
+def _drop_in_start_lines(engine: str, seed, opts: List[str], as_is: bool, held: Sequence[str] = ()) -> List[str]:
     """What a drop-in says before anything starts: the command as read (what of it is not tuned, what is not kept),
     and what this run will do. A few lines, names only."""
     from rigtune.pipeline import ENGINE_NAMES
@@ -2219,11 +2262,23 @@ def _drop_in_start_lines(engine: str, seed, opts: List[str], as_is: bool) -> Lis
                   for i, o in enumerate(opts) if o.split("=", 1)[0] == "--budget"), DROP_IN_BUDGET)
     if not given or given.startswith("-"):  # --budget left without its value: serve's own error says so
         return lines
+    if held:
+        names = [HELD[k] for k in held]
+        lets = sorted({o for k in held for o in DROP_IN_KEEP[k] if o != "-w"})
+        lines.append(f"  every change keeps your command's {_and(names)}, unless {_or(lets)} says otherwise")
     return lines + [f"  first run of this command on this GPU: it and changes to it are measured for up to {given}, "
                     "then the best measured for the goal is served, your command among those measured; later runs "
                     "start at once",
                     f"  --as-is serves your command unchanged; `rigtune explain {seed.model}` says again what was "
                     "changed and why"]
+
+
+def _and(words: Sequence[str]) -> str:
+    return words[0] if len(words) == 1 else f"{', '.join(words[:-1])} and {words[-1]}"
+
+
+def _or(words: Sequence[str]) -> str:
+    return words[0] if len(words) == 1 else f"{', '.join(words[:-1])} or {words[-1]}"
 
 
 def _drop_in_command(command: List[str]):

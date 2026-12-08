@@ -393,3 +393,66 @@ def test_the_seed_engine_s_configurations_are_planned_again_with_the_flags_on(hw
     assert len(seen) == len(planned.feasible["sglang"]) and notes == []
     assert all(c.extra == {"mamba_radix_cache_strategy": "extra_buffer"} for c in seen)
     assert len(carried.feasible["sglang"]) == len(seen) // 2
+
+
+# ---------------------------------------------------------------- --keep: what of the seed every trial keeps (8 Dec)
+
+
+@pytest.mark.usefixtures("no_network")
+def test_keep_holds_every_trial_to_the_seed_s_precision_kv_cache_and_context(hw_a100, spec):
+    from rigtune.pipeline import SearchOptions, calibrate, prepare_and_plan, select
+
+    hw = _gpu(hw_a100, "NVIDIA H100 PCIe", 79.18, (9, 0))  # an fp8 KV cache to try, unlike the A100
+    candidates, reg = select(hw, spec, force="vllm")
+    planned = prepare_and_plan(hw, spec, candidates, reg)
+    command = f"vllm serve {spec.hf_id} --max-num-seqs 16 --max-model-len 32768"
+    # Without --keep the search changes all three: FakeRunner favours fp8 weights, and the grid and KV stage offer
+    # shorter contexts and an fp8 cache.
+    free = calibrate(hw, spec, "throughput", planned, reg, runner=FakeRunner(),
+                     options=SearchOptions(seed=command))
+    table = [r.config for r in free.calibration_table]
+    assert any(c.quant != "bf16" for c in table) and any(c.kv_dtype != "auto" for c in table)
+    assert any(c.ctx < 32768 for c in table) and free.config.quant == "fp8"
+    held = calibrate(hw, spec, "throughput", planned, reg, runner=FakeRunner(),
+                     options=SearchOptions(seed=command, keep=("precision", "kv", "context")))
+    table = [r.config for r in held.calibration_table]
+    assert all(c.quant == "bf16" and c.kv_dtype == "auto" and c.ctx >= 32768 for c in table)
+    # The grid was planned again from the seed's context: its three smallest sizes (2,048-8,192) would all have been
+    # dropped, leaving the seed alone. Planned from 32,768, the grid's own trials run beside it.
+    assert {c.ctx for c in table} >= {32768, 65536} and sum(r.stage != "seed" for r in held.calibration_table) > 3
+    assert any(n == "seed: every trial keeps the command's weight precision (bf16), KV-cache type (the engine's "
+                    "default), context of at least 32,768 tokens" for n in held.notes)
+
+
+@pytest.mark.usefixtures("no_network")
+def test_keep_holds_only_what_it_names(hw_a100, spec):
+    from rigtune.pipeline import SearchOptions, calibrate, prepare_and_plan, select
+
+    hw = _gpu(hw_a100, "NVIDIA H100 PCIe", 79.18, (9, 0))  # an fp8 KV cache to try, unlike the A100
+    candidates, reg = select(hw, spec, force="vllm")
+    planned = prepare_and_plan(hw, spec, candidates, reg)
+    command = f"vllm serve {spec.hf_id} --max-num-seqs 16 --max-model-len 32768"
+    p = calibrate(hw, spec, "throughput", planned, reg, runner=FakeRunner(),
+                  options=SearchOptions(seed=command, keep=("kv",)))
+    table = [r.config for r in p.calibration_table]
+    assert all(c.kv_dtype == "auto" for c in table)
+    assert any(c.quant == "fp8" for c in table) and any(c.ctx < 32768 for c in table)
+
+
+def test_keep_holds_the_seed_s_rule_proposals_and_every_stage_to_it():
+    from rigtune.pipeline import seed_keeper
+
+    seed = Config(backend="vllm", quant="bf16", ctx=8192, batch=16, kv_dtype="auto")
+    keeps = seed_keeper(seed, ("precision", "kv", "context"))
+    assert keeps(seed) and keeps(seed.model_copy(update={"ctx": 16384, "batch": 256}))
+    for change in ({"quant": "fp8"}, {"kv_dtype": "fp8"}, {"ctx": 4096}):
+        assert not keeps(seed.model_copy(update=change))
+    assert seed_keeper(seed, ())(seed.model_copy(update={"quant": "fp8", "ctx": 2048}))
+
+
+def test_a_kept_profile_is_cached_under_its_own_name():
+    from rigtune.pipeline import SearchOptions
+
+    seeded = SearchOptions(seed="vllm serve m --max-num-seqs 16")
+    kept = SearchOptions(seed="vllm serve m --max-num-seqs 16", keep=("precision", "kv", "context"))
+    assert "keep" not in seeded.key("throughput") and kept.key("throughput")["keep"] == "precision+kv+context"
