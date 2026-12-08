@@ -1095,17 +1095,41 @@ def seed_keeper(seed: Config, keep: Tuple[str, ...]) -> Callable[[Config], bool]
 
 def keeping_seed(hw: HardwareDescriptor, plan: PlanResult, reg: Dict[str, BaseBackend], seed: Config,
                  keep: Tuple[str, ...], workload: Workload) -> Tuple[PlanResult, List[str]]:
-    """The plan held to --keep: each engine's grid planned again from the seed's context when the context is kept
-    (the grid's three smallest sizes would otherwise all be shorter than a long command's), then only the
-    configurations that keep what is kept. The stages are held to it as well (calibrate)."""
+    """The plan held to --keep: each engine's grid given what is kept of the seed, then planned again. The grid's
+    configurations carry the engine's defaults (an unquantized KV cache, its precisions, the three smallest standard
+    contexts), so a seed with an fp8 cache or a long context would otherwise keep none of them and be measured alone:
+    instead each of the seed's engine takes the seed's KV-cache type and precision, and each of any engine a context
+    at least the seed's (from the seed's context up, or the seed's own where no standard size holds it, as with a
+    stretched RoPE); another engine's precisions and KV types are its own, so its grid is filtered. A precision the engine
+    did not prepare has no weight size to plan by, so that engine's grid is left out, which is said. The stages are
+    held to the seed as well (calibrate)."""
     keeps = seed_keeper(seed, keep)
-    feasible = {}
+    feasible: Dict[str, List[Tuple[Config, Any]]] = {}
+    notes: List[str] = []
     for name, kept in plan.feasible.items():
-        if "context" in keep and name in plan.prepared:
-            be, pm = reg[name], plan.prepared[name]
-            grid = be.candidate_configs(hw, pm, min_ctx=max(workload.min_ctx, seed.ctx))
-            kept = memory_plan(hw, pm, grid, be.memory_model(hw))
-        feasible[name] = [(c, e) for c, e in kept if keeps(c)]
+        be, pm = reg.get(name), plan.prepared.get(name)
+        if be is None or pm is None:
+            feasible[name] = [(c, e) for c, e in kept if keeps(c)]
+            continue
+        own = name == seed.backend  # another engine's precisions and KV types are its own: filtered, not translated
+        if own and "precision" in keep and seed.quant not in pm.weights_bytes:
+            feasible[name] = []
+            notes.append(f"seed: {ENGINE_NAMES.get(name, name)} has no {seed.quant} weights planned, so only the "
+                         "command and its changes are measured on it")
+            continue
+        grid = (be.candidate_configs(hw, pm, min_ctx=max(workload.min_ctx, seed.ctx))
+                or be.candidate_configs(hw, pm, min_ctx=workload.min_ctx)) if "context" in keep else [c for c, _ in kept]
+        update: Dict[str, Any] = {}
+        if own and "precision" in keep:
+            update["quant"] = seed.quant
+        if own and "kv" in keep:
+            update["kv_dtype"] = seed.kv_dtype
+        given: Dict[str, Config] = {}
+        for c in grid:
+            g = c.model_copy(update={**update, "ctx": max(c.ctx, seed.ctx)} if "context" in keep else update)
+            given.setdefault(g.key(), g)
+        feasible[name] = [(c, e) for c, e in memory_plan(hw, pm, list(given.values()), be.memory_model(hw))
+                          if keeps(c)]
     held = []
     if "precision" in keep:
         held.append(f"weight precision ({seed.quant})")
@@ -1113,7 +1137,8 @@ def keeping_seed(hw: HardwareDescriptor, plan: PlanResult, reg: Dict[str, BaseBa
         held.append("KV-cache type (" + ("the engine's default" if seed.kv_dtype == "auto" else seed.kv_dtype) + ")")
     if "context" in keep:
         held.append(f"context of at least {seed.ctx:,} tokens")
-    return dataclasses.replace(plan, feasible=feasible), [f"seed: every trial keeps the command's {', '.join(held)}"]
+    return (dataclasses.replace(plan, feasible=feasible),
+            [f"seed: every trial keeps the command's {', '.join(held)}"] + notes)
 
 
 def with_seed_flags(hw: HardwareDescriptor, plan: PlanResult, reg: Dict[str, BaseBackend],
@@ -1224,12 +1249,18 @@ def calibrate(
         plan, carried = with_seed_flags(hw, plan, reg, seed_cfg)
         seed_notes += carried
     feasible = plan.all_feasible
+    if keeps is not None and opts.eval_set and not feasible:
+        # The gate decides on the planned configurations' first stage, which then never runs: nothing could be
+        # certified, the seed included, and the calibration would fail after the seed had run.
+        raise RuntimeError("--eval-set grades the planned configurations beside the command, and none fits what "
+                           f"--keep {','.join(opts.keep)} holds of it; leave out --keep (or that part of it) or "
+                           "--eval-set")
     if not feasible and not opts.seed:  # a seed is the user's own command: measured whatever the plan says
         raise RuntimeError("memory planner left no feasible configuration; try a smaller model or quant")
     if not opts.prefix_cache:
         feasible = [c.model_copy(update={"prefix_cache": False}) for c in feasible]
     stages = []
-    if opts.kv_quant and not (keeps is not None and "kv" in opts.keep):
+    if opts.kv_quant:  # under --keep kv its variants are all held back (held_to below)
         stages.append(("kv", kv_variants_fn(hw, reg, plan)))
     if opts.prefix_cache and workload.reuses_prefix:
         stages.append(("prefix", lambda c: reg[c.backend].prefix_variants(c)))
@@ -1307,7 +1338,10 @@ def calibrate(
     proposals, proposal_notes = seed_proposals_for(hw, plan, reg, seed_cfg, workload, opts)
     seed_notes += proposal_notes
     if keeps is not None:
+        held_back = [p[0] for p in proposals if not keeps(p[1])]
         proposals = [p for p in proposals if keeps(p[1])]
+        seed_notes += [f"seed: rule {rule} not tried: it changes what --keep holds of the command"
+                       for rule in held_back]
     fits = combination_fits(hw, reg, plan)
     search = StagedSearch(objective=objective, runner=runner, constraints=constraints, progress=progress, seed=seed_cfg,
                           seed_proposals=proposals,

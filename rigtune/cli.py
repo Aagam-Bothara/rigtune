@@ -590,8 +590,8 @@ KEEP_OPT = typer.Option(
     None, "--keep",
     help="With --seed: what of the command every trial keeps, a list of precision (its weight precision), kv (its "
          "KV-cache type) and context (at least its context length), or none (the default). The prefix form "
-         "(`rigtune vllm serve ...`) keeps all three unless --quant, --kv-quant, --eval-set or --workload says "
-         "otherwise.")
+         "(`rigtune vllm serve ...`) keeps all three unless --quant, --kv-quant, --eval-set, --workload or "
+         "--workload-file says otherwise.")
 REPORT_REUSE_OPT = typer.Option(
     False, "--report-reuse",
     help="Launch the engines with their per-request cached-token reports for a flat file or a preset too (a session "
@@ -2151,6 +2151,12 @@ DROP_IN_GOAL = ("--objective", "--optimise", "--optimize", "--limit", "--ttft-ce
                 "--tok-s-floor")
 
 
+def _option_names(opts: Sequence[str]) -> set:
+    """The options given, by name: `--name=value` as --name, and a short option with its value attached (`-wlong`,
+    which serve takes as -w long) as its two characters."""
+    return {o.split("=", 1)[0] if o.startswith("--") else o[:2] for o in opts if o.startswith("-") and len(o) > 1}
+
+
 def _drop_in_keep(named: set) -> List[str]:
     """What a drop-in's pick keeps of the command: its weight precision, KV-cache type and context, each unless the
     user's own options let it change (DROP_IN_KEEP), all as given in their own --keep."""
@@ -2227,7 +2233,7 @@ def drop_in_argv(argv: Sequence[str], environ=os.environ, said: Optional[List[st
     token = found.get("hf-token") or found.get("token")
     if token:  # the command's token is the one the engine alone would use, whatever HF_TOKEN says
         environ["HF_TOKEN"] = token
-    named = {o.split("=", 1)[0] for o in opts}
+    named = _option_names(opts)
     as_is = bool(named & {"--as-is", "--skip-calibration"})
     budget = [] if named & {"--budget", "--as-is", "--skip-calibration"} else ["--budget", DROP_IN_BUDGET]
     held = [] if as_is else _drop_in_keep(named)

@@ -405,6 +405,7 @@ def test_a_drop_in_keeps_the_command_s_precision_kv_cache_and_context_unless_its
     assert keep("--kv-quant=on") == "precision,context"
     assert keep("--eval-set", "gsm8k") == "context"  # the gate certifies the served precision and cache
     assert keep("-w", "long") == keep("--workload", "chat") == keep("--workload-file", "p.jsonl") == "precision,kv"
+    assert keep("-wlong") == "precision,kv"  # serve takes a short option's value attached
     assert keep("--quant", "fp8", "--kv-quant", "on", "--workload", "long") is None
     out = drop_in_argv(["--keep", "context", "vllm", "serve", QWEN], {})
     assert out.count("--keep") == 1 and out[out.index("--keep") + 1] == "context"  # the user's own, as given

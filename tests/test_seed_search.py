@@ -9,6 +9,7 @@ import pytest
 from rigtune.backends import get_backend
 from rigtune.backends.vllm import vllm_default_max_num_seqs
 from rigtune.calibrate.search import StagedSearch
+from rigtune.calibrate.workload import get_workload
 from rigtune.memory import plan
 from rigtune.models import Config, PreparedModel
 from rigtune.seed import parse_command, seed_config
@@ -439,7 +440,7 @@ def test_keep_holds_only_what_it_names(hw_a100, spec):
     assert any(c.quant == "fp8" for c in table) and any(c.ctx < 32768 for c in table)
 
 
-def test_keep_holds_the_seed_s_rule_proposals_and_every_stage_to_it():
+def test_the_keeper_tells_a_configuration_that_keeps_the_seed_from_one_that_does_not():
     from rigtune.pipeline import seed_keeper
 
     seed = Config(backend="vllm", quant="bf16", ctx=8192, batch=16, kv_dtype="auto")
@@ -456,3 +457,81 @@ def test_a_kept_profile_is_cached_under_its_own_name():
     seeded = SearchOptions(seed="vllm serve m --max-num-seqs 16")
     kept = SearchOptions(seed="vllm serve m --max-num-seqs 16", keep=("precision", "kv", "context"))
     assert "keep" not in seeded.key("throughput") and kept.key("throughput")["keep"] == "precision+kv+context"
+
+
+@pytest.mark.usefixtures("no_network")
+def test_a_kept_fp8_cache_gives_the_grid_that_cache_rather_than_leave_the_seed_alone(hw_a100, spec):
+    from rigtune.pipeline import SearchOptions, calibrate, prepare_and_plan, select
+
+    hw = _gpu(hw_a100, "NVIDIA H100 PCIe", 79.18, (9, 0))
+    candidates, reg = select(hw, spec, force="vllm")
+    planned = prepare_and_plan(hw, spec, candidates, reg)
+    command = f"vllm serve {spec.hf_id} --max-num-seqs 16 --max-model-len 8192 --kv-cache-dtype fp8"
+    p = calibrate(hw, spec, "throughput", planned, reg, runner=FakeRunner(),
+                  options=SearchOptions(seed=command, keep=("precision", "kv", "context")))
+    table = p.calibration_table
+    assert all(r.config.kv_dtype == "fp8" and r.config.quant == "bf16" and r.config.ctx >= 8192 for r in table)
+    # The grid's own stages ran on the seed's cache: stage 1, the memory and batch sweeps, not the seed alone.
+    assert {"quant", "memory", "batch"} <= {r.stage for r in table}
+
+
+@pytest.mark.usefixtures("no_network")
+def test_a_context_no_standard_size_holds_is_planned_at_the_seed_s_own(hw_a100, spec, monkeypatch):
+    import rigtune.pipeline as pl
+
+    candidates, reg = pl.select(hw_a100, spec, force="vllm")
+    planned = pl.prepare_and_plan(hw_a100, spec, candidates, reg)
+    monkeypatch.setattr(pl, "memory_plan", lambda hw, pm, configs, mm: [(c, None) for c in configs])
+    longest = planned.prepared["vllm"].arch.max_position_embeddings * 2  # a stretched RoPE
+    seed = Config(backend="vllm", quant="bf16", ctx=longest, batch=16, gpu_memory_utilization=0.9)
+    kept, notes = pl.keeping_seed(hw_a100, planned, reg, seed, ("precision", "kv", "context"), get_workload("default"))
+    assert kept.feasible["vllm"] and {c.ctx for c, _ in kept.feasible["vllm"]} == {longest}
+    assert notes == ["seed: every trial keeps the command's weight precision (bf16), KV-cache type (the engine's "
+                     f"default), context of at least {longest:,} tokens"]
+
+
+@pytest.mark.usefixtures("no_network")
+def test_a_precision_the_engine_did_not_prepare_leaves_its_grid_out_and_says_so(hw_a100, spec):
+    import rigtune.pipeline as pl
+
+    candidates, reg = pl.select(hw_a100, spec, force="vllm")
+    planned = pl.prepare_and_plan(hw_a100, spec, candidates, reg)
+    seed = Config(backend="vllm", quant="fp16", ctx=4096, batch=16, gpu_memory_utilization=0.9)
+    kept, notes = pl.keeping_seed(hw_a100, planned, reg, seed, ("precision",), get_workload("default"))
+    assert kept.feasible["vllm"] == [] and "vLLM has no fp16 weights planned" in notes[-1]
+
+
+@pytest.mark.usefixtures("no_network")
+def test_an_accuracy_gate_with_nothing_kept_to_grade_is_refused_before_the_seed_runs(hw_a100, spec, monkeypatch):
+    import rigtune.pipeline as pl
+
+    candidates, reg = pl.select(hw_a100, spec, force="vllm")
+    planned = pl.prepare_and_plan(hw_a100, spec, candidates, reg)
+    monkeypatch.setattr(pl, "memory_plan", lambda hw, pm, configs, mm: [])  # nothing fits beside the command
+    runner = FakeRunner()
+    command = f"vllm serve {spec.hf_id} --max-num-seqs 16 --max-model-len 8192"
+    with pytest.raises(RuntimeError, match="--eval-set grades the planned configurations beside the command"):
+        pl.calibrate(hw_a100, spec, "throughput", planned, reg, runner=runner,
+                     options=pl.SearchOptions(seed=command, keep=("context",), eval_set="gsm8k", eval_items=20))
+    assert runner.calls == []
+
+
+@pytest.mark.usefixtures("no_network")
+def test_a_rule_that_changes_what_is_kept_is_not_tried_and_the_profile_says_so(hw_a100, spec, monkeypatch):
+    import rigtune.pipeline as pl
+
+    hw = _gpu(hw_a100, "NVIDIA H100 PCIe", 79.18, (9, 0))
+    candidates, reg = pl.select(hw, spec, force="vllm")
+    planned = pl.prepare_and_plan(hw, spec, candidates, reg)
+
+    def proposals(hw, plan, reg, seed, workload, opts):
+        return ([("cache-rule", seed.model_copy(update={"kv_dtype": "fp8"}), "an fp8 cache"),
+                 ("batch-rule", seed.model_copy(update={"batch": 64}), "more users")], [])
+
+    monkeypatch.setattr(pl, "seed_proposals_for", proposals)
+    command = f"vllm serve {spec.hf_id} --max-num-seqs 16 --max-model-len 8192"
+    p = pl.calibrate(hw, spec, "throughput", planned, reg, runner=FakeRunner(),
+                     options=pl.SearchOptions(seed=command, keep=("kv",), explore=True))
+    assert all(r.config.kv_dtype == "auto" for r in p.calibration_table)  # explore's draws included
+    assert "seed: rule cache-rule not tried: it changes what --keep holds of the command" in p.notes
+    assert not any("batch-rule not tried" in n for n in p.notes)
