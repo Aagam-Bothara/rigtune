@@ -2255,13 +2255,17 @@ def drop_in_argv(argv: Sequence[str], environ=os.environ, said: Optional[List[st
     held = [] if as_is else _drop_in_keep(named)
     fastest = not as_is and not named & set(DROP_IN_GOAL) and not any("ttft" in v for v in _limits(opts))
     promise = fastest and not named & set(DROP_IN_NO_PROMISE)
+    # Every speculation method, the checkpoint's own MTP head and the Hub's drafters included: the largest measured
+    # gains (Qwen3.5's MTP head, a DSpark drafter for Qwen3-8B) are among them, not in --speculative on's list.
+    every_spec = not as_is and "--speculative" not in named
     if said is not None and not {"--help", "-h"} & set(opts):  # help for rigtune's options: nothing starts
-        said += _drop_in_start_lines(engine, seed, opts, as_is=as_is, held=held, fastest=promise)
+        said += _drop_in_start_lines(engine, seed, opts, as_is=as_is, held=held, fastest=promise,
+                                     every_spec=every_spec)
     # Its own settings first, so a rigtune option left without its value fails as such rather than take one of them.
     return [*verbose, "serve", seed.model, "--seed", shlex.join(kept), "--backend", engine, "--port", port,
             "--host", str(found.get("host") or DEFAULT_HOST[engine]), *budget,
             *(["--objective", "throughput"] if fastest else []), *(["--keep", ",".join(held)] if held else []),
-            *opts]
+            *(["--speculative", "all"] if every_spec else []), *opts]
 
 
 def _gives_api_key(command: List[str]) -> bool:
@@ -2282,7 +2286,7 @@ HELD = {"precision": "weight precision", "kv": "KV-cache type", "context": "cont
 
 
 def _drop_in_start_lines(engine: str, seed, opts: List[str], as_is: bool, held: Sequence[str] = (),
-                         fastest: bool = False) -> List[str]:
+                         fastest: bool = False, every_spec: bool = False) -> List[str]:
     """What a drop-in says before anything starts: the command as read (what of it is not tuned, what is not kept),
     and what this run will do. A few lines, names only."""
     from rigtune.pipeline import ENGINE_NAMES
@@ -2302,7 +2306,9 @@ def _drop_in_start_lines(engine: str, seed, opts: List[str], as_is: bool, held: 
     served = ("the one with the most tok/s is served (--objective for another goal), never one measured slower "
               "than your command unless yours breaks the per-token latency limit" if fastest else
               "the best measured for the goal is served, your command among those measured")
-    return lines + [f"  first run of this command on this GPU: it and changes to it are measured for up to {given}, "
+    changes = ("changes to it (the model's own MTP head and the Hub's drafters among them)" if every_spec
+               else "changes to it")
+    return lines + [f"  first run of this command on this GPU: it and {changes} are measured for up to {given}, "
                     f"then {served}; later runs start at once",
                     f"  --as-is serves your command unchanged; `rigtune explain {seed.model}` says again what was "
                     "changed and why"]

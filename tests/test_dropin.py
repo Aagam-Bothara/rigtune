@@ -20,7 +20,8 @@ def test_a_vllm_command_becomes_a_seeded_serve_on_its_own_port():
     out = drop_in_argv(["vllm", "serve", QWEN, "--max-model-len", "8192", "--port", "9000"], env)
     assert out == ["serve", QWEN, "--seed", f"vllm serve {QWEN} --max-model-len 8192", "--backend", "vllm",
                    "--port", "9000", "--host", "0.0.0.0",  # vLLM listens on every interface with no --host
-                   "--budget", "20m", "--objective", "throughput", "--keep", "precision,kv,context"]
+                   "--budget", "20m", "--objective", "throughput", "--keep", "precision,kv,context",
+                   "--speculative", "all"]
     assert env == {}
 
 
@@ -492,3 +493,30 @@ def test_serve_takes_the_drop_in_s_goal_with_a_limit_on_another_metric():
     out = drop_in_argv(["--limit", "tpot_ms<=80", "vllm", "serve", QWEN], {})
     params = cmd.make_context("serve", out[1:]).params
     assert params["objective"] == "throughput" and list(params["limit"]) == ["tpot_ms<=80"]
+
+
+
+# ---------------------------------------------------------------- every speculation method (8 Dec, the user's choice)
+
+
+def test_a_drop_in_tries_every_speculation_method_unless_told_which():
+    import typer.main
+
+    out = drop_in_argv(["vllm", "serve", QWEN], {})
+    assert out[out.index("--speculative") + 1] == "all"
+    cmd = typer.main.get_command(cli.app).commands["serve"]
+    assert cmd.make_context("serve", out[1:]).params["speculative"] == "all"
+    for given in (["--speculative", "on"], ["--speculative=off"]):
+        out = drop_in_argv([*given, "vllm", "serve", QWEN], {})
+        assert out.count("--speculative") + sum(o.startswith("--speculative=") for o in out) == 1
+        assert "all" not in out
+    assert "--speculative" not in drop_in_argv(["--as-is", "vllm", "serve", QWEN], {})
+
+
+def test_the_start_says_the_mtp_head_and_the_hub_s_drafters_are_tried():
+    said = []
+    drop_in_argv(["vllm", "serve", QWEN], {}, said=said)
+    assert any("changes to it (the model's own MTP head and the Hub's drafters among them)" in n for n in said)
+    said = []
+    drop_in_argv(["--speculative", "on", "vllm", "serve", QWEN], {}, said=said)
+    assert not any("MTP head" in n for n in said)
