@@ -298,6 +298,12 @@ _REWRITE = re.compile(r"; setting (cudagraph_mode=[A-Z_]+)")
 # The other wording, for piecewise compilation with nothing to split (config/compilation.py:1204 / 1226); the
 # source breaks the phrase across two string literals, the log does not.
 _REWRITE_TO = re.compile(r"Setting cudagraph_mode to ([A-Z_]+)")
+# Each worker's weight load, a drafter's included, and its engine core's whole init, once per launch (v0.29-0.33,
+# model_runner.py / gpu_model_runner.py and v1/engine/core.py; A40 session, 17 Nov 2026):
+#   "Model loading took %.2f GiB memory and %.6f seconds"
+#   "init engine (profile, create kv cache, warmup model) took %.2f s (compilation: %.2f s)"
+_WEIGHTS = re.compile(r"Model loading took -?\d+(?:\.\d+)? GiB memory and (\d+(?:\.\d+)?) seconds")
+_ENGINE_INIT = re.compile(r"init engine \(profile, create kv cache, warmup model\) took (\d+(?:\.\d+)?) s")
 
 
 # SGLang's capture lines, v0.5.23 (model_runner_components/cuda_graph_setup.py and speculative/*_worker_v2.py), one
@@ -332,6 +338,9 @@ STARTUP_LOGS = ("vllm", "sglang")  # the engines whose start-up lines parse_star
 # (1.67 GiB for DSpark at 256 requests on the A100). A pool line starts a new launch: the supervisor appends restarts
 # to one log.
 _SGLANG_POOL = re.compile(r"Memory pool end\. avail mem=(\d+\.\d+) GB")
+# Each model's weight load, the target's then a drafter's (model_runner.py, 0.5.23 and main):
+#   "Load weight end. elapsed=%.2f s, type=%s, avail mem=%.2f GB, mem usage=%.2f GB."
+_SGLANG_WEIGHTS = re.compile(r"Load weight end\. elapsed=(\d+(?:\.\d+)?) s")
 _SGLANG_READY = re.compile(r"\] max_total_num_tokens=\d+, chunked_prefill_size=.*?available_gpu_mem=(\d+\.\d+) GB")
 _SGLANG_IN_REHEARSAL = re.compile(r", in prewarm_sampling\b")
 _SGLANG_DRAFT_SKIPPED = re.compile(r"Disable \w+ draft cuda graph because only")
@@ -349,9 +358,16 @@ def _parse_sglang_startup(text: str) -> Dict[str, object]:
     rehearsal: Optional[float] = None
     captured = skipped = post_capture = False
     lines = 0
+    loads: Dict[Optional[int], float] = {}
+    pooled: set = set()  # ranks whose pool came after their last weight load
     for line in text.splitlines():
         rank = _sglang_rank(line)
-        if m := _SGLANG_CAPTURE.search(line):
+        if m := _SGLANG_WEIGHTS.search(line):
+            if rank in pooled:  # a load after this rank's pool: a restart the supervisor appended, read on its own
+                loads.clear()
+                pooled.clear()
+            loads[rank] = loads.get(rank, 0.0) + float(m.group(1))
+        elif m := _SGLANG_CAPTURE.search(line):
             seconds, gib = ranks.get(rank, [0.0, 0.0])
             ranks[rank] = [seconds + float(m.group(1)), gib + float(m.group(2))]
             lines += 1
@@ -359,6 +375,7 @@ def _parse_sglang_startup(text: str) -> Dict[str, object]:
                 capture_free[rank] = float(f.group(1))
         elif m := _SGLANG_POOL.search(line):
             pool_free[rank] = float(m.group(1))
+            pooled.add(rank)
             capture_free.pop(rank, None)  # a capture before this pool (none in 0.5.23) is not after it
             captured = skipped = post_capture = False
             rehearsal = None
@@ -376,11 +393,15 @@ def _parse_sglang_startup(text: str) -> Dict[str, object]:
             skipped = True
         elif _SGLANG_POST_CAPTURE.search(line):
             post_capture = True
+    weights: Dict[str, object] = {"weights_s": round(max(loads.values()), 2)} if loads else {}
     if not ranks:
-        return {"parsed": []}
+        return {**weights, "parsed": ["weights"] if loads else []}
     seconds, gib = max(ranks.values())
     out: Dict[str, object] = {"capture_s": round(seconds, 2), "cudagraph_gib": round(gib, 2), "capture_lines": lines,
                               "parsed": ["capture"]}
+    if loads:
+        out.update(weights)
+        out["parsed"].append("weights")
     after = [pool_free[r] - capture_free[r] for r in pool_free if r in capture_free]
     if after and captured and not skipped:
         out["after_pools_gib"] = round(max(after), 2)
@@ -427,6 +448,18 @@ def parse_startup(backend: str, text: str) -> Dict[str, object]:
         out["capture_s"], out["cudagraph_gib"] = max(workers.values())
         out["capture_lines"] = lines
         parsed.append("capture")
+    loads: Dict[str, float] = {}
+    for i, line in enumerate(text.splitlines()):
+        if m := _WEIGHTS.search(line):
+            tag = p.group(1) if (p := _PROCESS.match(line)) else f"line {i}"
+            loads[tag] = loads.get(tag, 0.0) + float(m.group(1))
+    if loads:
+        out["weights_s"] = round(max(loads.values()), 2)
+        parsed.append("weights")
+    inits = [float(x) for x in _ENGINE_INIT.findall(text)]
+    if inits:
+        out["engine_init_s"] = round(max(inits), 2)
+        parsed.append("engine_init")
     # One figure per compile range, the slowest: 0.33 prints the line once per tensor-parallel worker, all
     # compiling at once, and 0.29 once in all, so summing lines would double the time on one release only.
     ranges: Dict[str, float] = {}

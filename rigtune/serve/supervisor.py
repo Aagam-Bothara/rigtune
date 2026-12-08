@@ -18,6 +18,8 @@ logger = logging.getLogger(__name__)
 def startup_summary(backend: str, s: StartupCost) -> str:
     """One line on how a start went: seconds to ready and, for vLLM, whether its caches held."""
     parts = []
+    if s.weights_s is not None:
+        parts.append(f"weights {s.weights_s:.0f} s")
     if s.compile_cached is True:
         parts.append("compile cache hit")
     elif s.compile_cached is False:

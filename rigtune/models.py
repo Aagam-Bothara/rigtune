@@ -594,6 +594,12 @@ class StartupCost(BaseModel):
     # The first forward's profiling/warm-up run, summed over the compiled parts: where Triton compiles and autotunes
     # its kernels when its cache is cold (74 s on Qwen3.5-9B on an A100, 0.3 s warm)
     warmup_s: Optional[float] = None
+    # Loading the weights, a drafter's included: the slowest worker's (vLLM) or rank's (SGLang, its target and draft
+    # loads summed)
+    weights_s: Optional[float] = None
+    # vLLM only: its engine core's own init time (profiling, KV cache, torch.compile, warm-up, CUDA graphs), the
+    # slowest's. What `seconds` holds beyond this and the weights is process start, imports and the API server.
+    engine_init_s: Optional[float] = None
     # SGLang only: GiB it took after sizing its KV pools, up to its last CUDA graph (graphs, logits buffer,
     # workspaces), the largest rank's; and the GiB taken after that until the worker was up, DFlash's start-up
     # sampling rehearsal above all (the larger of its logged need and the measured drop)

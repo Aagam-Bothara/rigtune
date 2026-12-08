@@ -350,6 +350,68 @@ def test_capture_seconds_and_gib_reach_the_ledger(tmp_path, hw_a100, spec, monke
     (record,) = [r for r in lg.read(ledger.path) if r["type"] == "trial"]
     assert record["startup"] == {
         "seconds": 60.0, "capture_s": 23.0, "cudagraph_gib": 0.71, "capture_lines": 1, "compile_s": 31.42,
-        "compile_cached": False, "warmup_s": None, "after_pools_gib": None, "after_capture_gib": None,
+        "compile_cached": False, "warmup_s": None, "weights_s": None, "engine_init_s": None, "after_pools_gib": None,
+        "after_capture_gib": None,
         "rewrites": ["cudagraph_mode=PIECEWISE"], "parsed": ["capture", "compile", "rewrites"]}
     assert "startup" not in res.model_dump(mode="json")
+
+
+# ---------------------------------------------------------------- weights and engine init (F1, 8 Dec)
+
+# vLLM 0.33 on an A40, rigtune's own trial log (2026-11-16-a40/cal-gemma-4-12b-it, 1794928946_vllm_bf16_...):
+VLLM_WEIGHTS = ("(EngineCore pid=272973) INFO 11-17 15:23:28 [model_runner.py:428] Model loading took 22.83 GiB memory "
+                "and 9.651025 seconds")
+VLLM_INIT = ("(EngineCore pid=272973) INFO 11-17 15:24:38 [core.py:405] init engine (profile, create kv cache, warmup "
+             "model) took 70.14 s (compilation: 26.87 s)")
+# SGLang on an A40 and an L40S, a target and its DFlash drafter (main, 7 Dec 2026):
+SGLANG_TARGET = ("[2026-12-07 01:14:38 PID693] Load weight end. elapsed=3.37 s, type=Qwen3ForCausalLM, avail mem=28.64 "
+                 "GB, mem usage=15.28 GB.")
+SGLANG_DRAFT = ("[2026-12-07 01:14:40 PID693] Load weight end. elapsed=0.27 s, type=DFlashDraftModel, avail mem=26.69 "
+                "GB, mem usage=1.95 GB.")
+
+
+def test_vllm_weights_and_engine_init_are_read():
+    got = parse_startup("vllm", _log(VLLM_WEIGHTS, CAPTURE, VLLM_INIT))
+    assert (got["weights_s"], got["engine_init_s"]) == (9.65, 70.14)
+    assert got["parsed"] == ["capture", "weights", "engine_init"]
+
+
+def test_vllm_weights_are_the_slowest_worker_s():
+    tp = [VLLM_WEIGHTS.replace("EngineCore pid=272973", f"Worker_TP{r} pid=27{r}") for r in (0, 1)]
+    tp[1] = tp[1].replace("9.651025", "11.2")
+    assert parse_startup("vllm", _log(*tp))["weights_s"] == 11.2
+
+
+@pytest.mark.parametrize("line", [
+    "INFO Model loading took 22.83 GiB memory",  # no time
+    "INFO Model loading took 22.83 GB memory and 9.6 seconds",  # another unit
+    "INFO init engine took 70.14 s",  # not the engine's phrase
+])
+def test_weight_and_init_lines_match_only_whole(line):
+    got = parse_startup("vllm", _log(line))
+    assert "weights_s" not in got and "engine_init_s" not in got
+
+
+def test_sglang_weights_sum_the_target_and_its_drafter_per_rank():
+    got = parse_startup("sglang", "\n".join([SGLANG_TARGET, SGLANG_DRAFT, *DFLASH_088]))
+    assert got["weights_s"] == 3.64 and "weights" in got["parsed"] and "engine_init_s" not in got
+    # Weights alone (a start that failed before its pools) are still read.
+    assert parse_startup("sglang", SGLANG_TARGET) == {"weights_s": 3.37, "parsed": ["weights"]}
+    tp = [line.replace("PID693]", f"PID693 TP{r}]") for line in (SGLANG_TARGET, SGLANG_DRAFT) for r in (0, 1)]
+    tp[2] = tp[2].replace("elapsed=0.27", "elapsed=1.00")  # rank 0's drafter took longer
+    assert parse_startup("sglang", "\n".join(tp))["weights_s"] == 4.37
+
+
+def test_an_appended_restart_s_weights_are_its_own():
+    launch = [SGLANG_TARGET, SGLANG_DRAFT, *DFLASH_088]
+    assert parse_startup("sglang", "\n".join(launch + [SGLANG_TARGET]))["weights_s"] == 3.37
+
+
+def test_the_start_up_record_and_summary_carry_the_weights():
+    from rigtune.models import StartupCost
+    from rigtune.serve.supervisor import startup_summary
+
+    cost = StartupCost(seconds=96.0, **parse_startup("vllm", _log(VLLM_WEIGHTS, VLLM_INIT)))
+    assert (cost.weights_s, cost.engine_init_s) == (9.65, 70.14)
+    assert startup_summary("vllm", cost) == "vllm ready in 96 s: weights 10 s"
+    assert StartupCost().weights_s is None and StartupCost().engine_init_s is None  # unread is unknown, not 0
