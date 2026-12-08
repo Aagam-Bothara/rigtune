@@ -2,12 +2,21 @@
 
 [![tests](https://github.com/Aagam-Bothara/rigtune/actions/workflows/tests.yml/badge.svg)](https://github.com/Aagam-Bothara/rigtune/actions/workflows/tests.yml)
 
-I got tired of guessing serving flags. Every guide says something different, and what's fastest on one GPU is often slower on another. So I built a tool that just measures. rigtune tries engines, weight precisions, KV-cache types and speculative decoding on your card, with your prompts, goes looking on the Hugging Face Hub for draft models built for your model, and then serves whatever won behind an OpenAI-compatible API.
+I got tired of guessing serving flags. Every guide says something different, and what's fastest on one GPU is often slower on another. So I built a tool that just measures. Put `rigtune` in front of the command you already run:
 
 ```bash
 pip install rigtune "vllm==0.33.0"
-rigtune serve Qwen/Qwen3.5-9B --speculative all     # calibrates once, then serves on :8000
+rigtune vllm serve Qwen/Qwen3.5-9B --max-model-len 32768     # your command, your flags, your port
 ```
+
+The first run measures your command and changes to it on your card for up to 20 minutes (batching, memory, prefill budget, and speculative decoding, the model's own MTP head and the drafters the Hugging Face Hub has for it included), then serves the one with the most tok/s on the same port. Later runs start straight away from the cache.
+- **Never measured slower than yours.** Your command is measured next to every change, and a change only wins when it's faster by more than the noise. The one exception: if your command breaks the per-token latency limit, a slower pick that meets it can win.
+- **It keeps what you chose.** Your weight precision, KV-cache type and context length stay, unless you pass `--quant`, `--kv-quant`, `--eval-set` or `--workload`.
+- **Nothing breaks.** A command it can't tune runs exactly as you typed it. `--as-is` serves yours untouched, and `rigtune explain MODEL` says what changed and why.
+
+On its first run, `rigtune vllm serve Qwen/Qwen3.5-9B --max-model-len 32768` on an A100 served **893 tok/s against 626 for the same command without rigtune (+43%)** on held-out prompts with 8 users. It kept bf16 and the KV cache and turned on the model's own MTP head. The first start took 21 minutes, calibration included, and the second took 105 s against 245 s for the bare command. The 20 minutes only fit 5 of the 18 trials it planned, so that's what a short budget finds, not the ceiling ([session](benchmarks/sessions/2026-12/dropin-qwen9b-a100/)).
+
+To let it also choose the engine and the weight precision, run it on its own: `rigtune serve Qwen/Qwen3.5-9B --speculative all`. That's how the results below were measured.
 
 In November 2026 I tested it against everything I could find: stock vLLM and SGLang, vLLM's own `auto_tune`, BentoML's llm-optimizer, and the settings each engine's docs recommend. On Qwen3.5-9B it ran at least 1.8× faster than all of them. On Gemma 4 12B it found a completely different trick and beat the best expert setting by 1.5–1.7×. On Qwen3.5-35B-A3B, a mixture-of-experts model, on an H200, it ran 2.26× faster than stock vLLM. The answers held up every time, graded on GSM8K.
 
@@ -22,7 +31,7 @@ In November 2026 I tested it against everything I could find: stock vLLM and SGL
 
 **What won.** On Qwen it was the model's own multi-token-prediction (MTP) head, which sits in the checkpoint and is off by default. On the H200 it added fp8 weights and an fp8 KV cache, which the Ampere runs left out. On Gemma it was suffix decoding, which reuses text from the prompt. Different model and card, different winner. That's the whole reason to measure instead of guess.
 
-**New, and not yet a head-to-head.** Most models have no MTP head, so rigtune now searches the Hugging Face Hub for drafters built for your model (EAGLE3 heads, DFlash and DSpark drafters), checks each one's config against what vLLM and SGLang will actually load, and picks how many tokens a drafter guesses from the engine's own acceptance counts. On Qwen3-8B on an A100 it found a DeepSeek DSpark drafter that no list of mine included and served **1,822 tok/s against 705 for stock vLLM (2.58×)** on Dolly prompts, at lower time-to-first-token. That's one calibration run with one measurement per trial and ungraded answers, not the comparison above ([session](benchmarks/sessions/2026-11/modal-roundc-qwen3-8b/)). The drafter search is on `main` and not yet in a PyPI release, so install from GitHub to try it (below). SGLang, calibrated the same way, picked the same DSpark drafter: 1,682 tok/s against 710 for stock SGLang (2.37×).
+**New, and not yet a head-to-head.** Most models have no MTP head, so rigtune now searches the Hugging Face Hub for drafters built for your model (EAGLE3 heads, DFlash and DSpark drafters), checks each one's config against what vLLM and SGLang will actually load, and picks how many tokens a drafter guesses from the engine's own acceptance counts. On Qwen3-8B on an A100 it found a DeepSeek DSpark drafter that no list of mine included and served **1,822 tok/s against 705 for stock vLLM (2.58×)** on Dolly prompts, at lower time-to-first-token. That's one calibration run with one measurement per trial and ungraded answers, not the comparison above ([session](benchmarks/sessions/2026-11/modal-roundc-qwen3-8b/)). SGLang, calibrated the same way, picked the same DSpark drafter: 1,682 tok/s against 710 for stock SGLang (2.37×).
 
 **Before you get excited, here's what this doesn't show:**
 - **On Qwen, most of the gain is MTP.** You could turn it on yourself if you read the model card, and none of the expert rows did. With it on, SGLang reached 937–948 tok/s in the A100 calibration, so a careful engineer would close much of the gap by hand.
@@ -38,15 +47,7 @@ Raw files are in [benchmarks/sessions/2026-11](benchmarks/sessions/2026-11/). Th
 
 ## Earlier results on Llama 3.1 8B
 
-Before the 2026 models came out I ran Llama 3.1 8B on vLLM 0.29 and compared rigtune with a fixed rule of thumb, the kind of thing an informed engineer sets without measuring:
-
-| Llama 3.1 8B, held-out prompts | rigtune | a fixed rule of thumb † | (stock defaults) |
-|---|---|---|---|
-| RTX 4090 | **1041 tok/s** | 667 (**+56%**) | SGLang 448 |
-| A100 | **1155 tok/s** | 674 (**+71%**) | vLLM 726 |
-| A40 | **506 tok/s** | 257 (**+97%**) | vLLM 262 |
-
-† The rule: fp8 weights and KV cache, a short context, batch 256. It was **slower than changing nothing** on both Ampere cards, because an fp8 KV cache costs throughput there. A rule that's right on one card can be wrong on the next ([full sessions](https://github.com/Aagam-Bothara/rigtune/blob/main/docs/benchmarks.md#llama-31-8b-on-four-gpus)).
+On vLLM 0.29, rigtune beat a fixed rule of thumb (fp8 weights and KV cache, a short context, batch 256) by 56–97% on an RTX 4090, an A100 and an A40, and the rule itself was **slower than changing nothing** on both Ampere cards, because an fp8 KV cache costs throughput there ([full sessions](https://github.com/Aagam-Bothara/rigtune/blob/main/docs/benchmarks.md#llama-31-8b-on-four-gpus)).
 
 A few other things I learned along the way:
 - **Your traffic matters as much as your card.** On one A40 with Qwen2.5-3B the winner changed with the prompts: suffix decoding on Dolly (+122% over stock), a draft model on news-article extraction (+66.5%), an fp8 KV cache on real chat (+10%).
@@ -64,14 +65,14 @@ Every result, with methods, ablations, quality checks and limits: [docs/benchmar
 ## Quickstart
 
 ```bash
-pip install rigtune            # 0.3.0; for the Hub drafter search: pip install "git+https://github.com/Aagam-Bothara/rigtune"
+pip install rigtune            # 0.4: the prefix form and the Hub drafter search
 pip install "vllm==0.33.0"     # ran on driver 595; 0.29.0 needs 580+; older drivers: "vllm==0.11.0" "transformers>=4.56,<5"
-rigtune serve Qwen/Qwen2.5-3B-Instruct --workload chat
+rigtune vllm serve Qwen/Qwen2.5-3B-Instruct        # or on its own: rigtune serve Qwen/Qwen2.5-3B-Instruct --workload chat
 curl localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   -d '{"model":"Qwen/Qwen2.5-3B-Instruct","messages":[{"role":"user","content":"hi"}]}'
 ```
 
-The first launch calibrates and caches the result for this machine, model, objective and workload. After that it serves straight away. To tune for your own traffic, pass a sample of it with `--workload-file prompts.jsonl`, one prompt per line. Add `--speculative all` to also try a checkpoint's own MTP head, draft models, and the EAGLE3, DFlash and DSpark drafters the Hub has for it.
+The first launch calibrates and caches the result for this machine, model, command, goal and workload. After that it serves straight away. The prefix form takes `rigtune serve`'s options before the command (`rigtune --budget 1h vllm serve ...`), and SGLang's `python -m sglang.launch_server ...` works the same way. To tune for your own traffic, pass a sample of it with `--workload-file prompts.jsonl`, one prompt per line. Add `--speculative all` to also try a checkpoint's own MTP head, draft models, and the EAGLE3, DFlash and DSpark drafters the Hub has for it.
 
 To skip the calibration on another machine with the same GPU, carry the result over: `rigtune bundle export <model> --out pick.tar.gz` packs the profile with every compiled kernel, and `rigtune bundle import pick.tar.gz` checks it against the new machine first. On fresh Modal A100s that started the pick in 135 s instead of 297 s cold ([session](benchmarks/sessions/2026-11/modal-bundle-e2e/)).
 
