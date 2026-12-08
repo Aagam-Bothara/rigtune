@@ -475,6 +475,11 @@ def _capability(r: TrialResult) -> Tuple[int, int, float]:
     return (c.ctx, c.batch, mem)
 
 
+def variant_key(r: TrialResult) -> str:
+    """What makes two trials the same configuration at different power (the key `prefer` takes)."""
+    return _variant_key(r)
+
+
 def _variant_key(r: TrialResult) -> str:
     """What makes two trials 'the same configuration at different power': everything but power."""
     d = getattr(r, "disagg", None)
@@ -502,9 +507,10 @@ def _joules(x: Ranked) -> float:
     return j if (j is not None and math.isfinite(j)) else math.inf
 
 
-def _break_ties(ranked: List[Ranked], cons: Constraints) -> List[Ranked]:
-    """Within the leading cluster of feasible, near-equal scores: fewer optional strategies first, then
-    the larger config, then less energy.
+def _break_ties(ranked: List[Ranked], cons: Constraints, prefer: Optional[str] = None) -> List[Ranked]:
+    """Within the leading cluster of feasible, near-equal scores: the `prefer`red configuration first (a variant
+    key, power aside: the seed command, which a change replaces only when it measurably helps), then fewer
+    optional strategies, then the larger config, then less energy.
 
     Two things join the leader's cluster: anything within `noise_tolerance` of its score, and any
     power-capped or clock-locked variant of the same configuration within `power_max_loss`.
@@ -527,7 +533,8 @@ def _break_ties(ranked: List[Ranked], cons: Constraints) -> List[Ranked]:
     cluster = [x for x in ranked if joins(x)]
     if len(cluster) < 2:
         return ranked
-    cluster.sort(key=lambda x: (_strategies(x.result), tuple(-v for v in _capability(x.result)), _joules(x)))
+    cluster.sort(key=lambda x: (prefer is not None and _variant_key(x.result) != prefer, _strategies(x.result),
+                                tuple(-v for v in _capability(x.result)), _joules(x)))
     rest = [x for x in ranked if x not in cluster]
     return cluster + rest
 
@@ -642,14 +649,15 @@ def shared_request_size(ok: Sequence[TrialResult]) -> Optional[Tuple[float, int,
     return statistics.median(sizes), lowest, len(sizes)
 
 
-def rank(results: Sequence[TrialResult], objective: str, cons: Optional[Constraints] = None) -> List[Ranked]:
-    """Best first. Feasible candidates always precede infeasible ones."""
+def rank(results: Sequence[TrialResult], objective: str, cons: Optional[Constraints] = None,
+         prefer: Optional[str] = None) -> List[Ranked]:
+    """Best first. Feasible candidates always precede infeasible ones. `prefer` (a variant_key) wins ties."""
     cons = cons or Constraints()
     ok = _ok_results(results)
     if not ok:
         return []
     if objective == "efficiency" and cons.arrival_rate is not None:
-        return _break_ties(_rank_at_rate(ok, cons), cons)
+        return _break_ties(_rank_at_rate(ok, cons), cons, prefer)
     goal = resolve_goal(objective, cons)
     bounds = goal.bounds(ok)  # a floor relative to the best is relative to these trials
     ranked: List[Ranked] = []
@@ -668,7 +676,7 @@ def rank(results: Sequence[TrialResult], objective: str, cons: Optional[Constrai
         per_level.sort(key=_sort_key)
         ranked.append(per_level[0])
     ranked.sort(key=_sort_key)
-    return _break_ties(ranked, cons)
+    return _break_ties(ranked, cons, prefer)
 
 
 def capacity_level(result: Optional[TrialResult], objective: str, cons: Optional[Constraints]) -> Optional[int]:
@@ -712,10 +720,10 @@ def strict_refusal(winner: Optional[TrialResult], results: Sequence[TrialResult]
 
 
 def pick(
-    results: Sequence[TrialResult], objective: str, cons: Optional[Constraints] = None
+    results: Sequence[TrialResult], objective: str, cons: Optional[Constraints] = None, prefer: Optional[str] = None
 ) -> Tuple[Optional[TrialResult], List[str]]:
-    """Return (winner, notes). Winner is None only if no trial succeeded."""
-    ranked = rank(results, objective, cons)
+    """Return (winner, notes). Winner is None only if no trial succeeded. `prefer` (a variant_key) wins ties."""
+    ranked = rank(results, objective, cons, prefer)
     if not ranked:
         return None, ["no successful trials"]
     top = ranked[0]

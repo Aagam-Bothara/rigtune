@@ -535,3 +535,40 @@ def test_a_rule_that_changes_what_is_kept_is_not_tried_and_the_profile_says_so(h
     assert all(r.config.kv_dtype == "auto" for r in p.calibration_table)  # explore's draws included
     assert "seed: rule cache-rule not tried: it changes what --keep holds of the command" in p.notes
     assert not any("batch-rule not tried" in n for n in p.notes)
+
+
+# ---------------------------------------------------------------- the pick is never measured below the seed (8 Dec)
+
+
+def _measured(cfg, tok_s):
+    from rigtune.models import TrialMetrics, TrialResult
+
+    return TrialResult(config=cfg, stage="confirm", metrics=TrialMetrics(
+        tok_s=tok_s, ttft_ms=100, tpot_ms=1000 / tok_s, requests=48, failed=0, output_tokens=48 * 128))
+
+
+@pytest.mark.parametrize("seed_cfg, other_cfg", [
+    # The tie-break's own order would serve the other: fewer strategies, then a longer context.
+    (Config(backend="vllm", quant="bf16", ctx=8192, batch=64, spec_decode="ngram:4"),
+     Config(backend="vllm", quant="bf16", ctx=8192, batch=128)),
+    (Config(backend="vllm", quant="bf16", ctx=8192, batch=64),
+     Config(backend="vllm", quant="bf16", ctx=32768, batch=64)),
+])
+def test_within_the_noise_the_seed_wins_the_tie_and_only_then(seed_cfg, other_cfg):
+    from rigtune.calibrate.objectives import pick, variant_key
+
+    seed, other = _measured(seed_cfg, 1000.0), _measured(other_cfg, 985.0)  # 1.5% slower: within 2% noise
+    assert pick([seed, other], "throughput")[0] is other  # what the tie-break alone does
+    assert pick([seed, other], "throughput", prefer=variant_key(seed))[0] is seed
+    faster = _measured(other_cfg, 1030.0)  # measurably faster: the change is served
+    assert pick([seed, faster], "throughput", prefer=variant_key(seed))[0] is faster
+
+
+def test_the_search_prefers_its_seed_only_under_goals_that_maximise_tok_s(hw_a100, prepared_vllm):
+    seed = Config(backend="vllm", quant="bf16", ctx=4096, batch=512, gpu_memory_utilization=0.9)
+    for objective, prefers in (("throughput", True), ("balanced", True), ("latency", False), ("efficiency", False)):
+        search = StagedSearch(objective=objective, runner=_Ranked({512: 1000}), seed=seed)
+        search._seed_trial = _measured(seed, 1000.0)
+        assert (search._prefer() is not None) == prefers, objective
+    assert StagedSearch(objective="throughput", runner=_Ranked({}), seed=seed)._prefer() is None  # not yet run
+

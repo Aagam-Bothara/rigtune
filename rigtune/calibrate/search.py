@@ -36,7 +36,7 @@ from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Set,
 from rigtune import kvtier
 from rigtune.backends.base import BaseBackend, free_port
 from rigtune.calibrate.measure import MIN_OPEN_LOOP_RATE, run_trial, spec_counters
-from rigtune.calibrate.objectives import Constraints, pick, rank, resolve_goal, strict_refusal
+from rigtune.calibrate.objectives import Constraints, pick, rank, resolve_goal, strict_refusal, variant_key
 from rigtune.calibrate.rate import compose
 from rigtune.calibrate.workload import Workload
 from rigtune.memlog import (
@@ -1503,6 +1503,18 @@ class StagedSearch:
                            f"seed's {seed.metrics.tok_s:.0f} ({gain:+.0%}; first runs)")
         return out
 
+    # The goals that maximise tok/s, under which a seed is kept unless a change measures more tok/s beyond the noise:
+    # the tie-break's own order (fewer strategies, a longer context) could otherwise serve a pick up to the noise
+    # tolerance slower than the user's command it replaces.
+    SEED_WINS_TIES = ("throughput", "balanced")
+
+    def _prefer(self) -> Optional[str]:
+        """The seed's variant key for the final choice under a goal that maximises tok/s, else None."""
+        seed = self._seed_result()
+        if self.objective not in self.SEED_WINS_TIES or seed is None or not seed.ok:
+            return None
+        return variant_key(seed)
+
     def _seed_result(self) -> Optional[TrialResult]:
         """The seed's trial: what running it returned, after any start-up retry, or the grid's own trial of the same
         settings when the precision stage had already measured them (not measured twice)."""
@@ -2033,7 +2045,7 @@ class StagedSearch:
             self.notes.append("the seed was not re-measured (the budget ran out); its first measurement was compared")
         if not reps:
             return None
-        winner, _ = pick(reps, self.objective, self.constraints)
+        winner, _ = pick(reps, self.objective, self.constraints, self._prefer())
         measured = sum(1 for c in shortlist if runs[c.key()])
         note = "re-measured the best " + (f"{measured} configurations" if measured > 1 else "configuration")
         if measured < len(shortlist):
@@ -2295,7 +2307,7 @@ class StagedSearch:
             else:
                 pool = []
                 self.notes.append("accuracy gate: stage 1 never finished, so no configuration could be certified")
-        winner, notes = pick(pool, self.objective, self.constraints)
+        winner, notes = pick(pool, self.objective, self.constraints, self._prefer())
         # Judged among the measured pool, as without the gate: the gate narrows the choice to one configuration, and
         # a throughput floor relative to the best measured would always pass against that one alone.
         judged = list(compared) + ([winner] if winner is not None and all(r is not winner for r in compared)
