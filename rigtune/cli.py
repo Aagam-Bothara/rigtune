@@ -2144,11 +2144,27 @@ DROP_IN_KEEP = {"precision": ("--quant", "--eval-set"), "kv": ("--kv-quant", "--
                 "context": ("--workload", "-w", "--workload-file")}
 
 
-# The options that state a goal: with none of them, a drop-in serves the most tok/s (--objective throughput), so the
-# pick is never one measured slower than the command; balanced, rigtune's own default, can pick fewer tok/s than the
-# command for a lower time to first token. A TPOT ceiling bounds every goal, so it is not among them.
-DROP_IN_GOAL = ("--objective", "--optimise", "--optimize", "--limit", "--ttft-ceiling", "--ttft-percentile",
-                "--tok-s-floor")
+# The options that state a goal: with none of them, a drop-in serves the most tok/s (--objective throughput);
+# balanced, rigtune's own default, can pick fewer tok/s than the command for a lower time to first token. A TTFT
+# ceiling or its percentile asks for balanced. A TPOT ceiling bounds every goal, a tok/s floor bounds only the goals
+# that do not maximise tok/s, so neither states one. A --limit states one only on a TTFT metric (balanced's); on
+# any other it bounds the throughput goal (DROP_IN_LIMITS).
+DROP_IN_GOAL = ("--objective", "--optimise", "--optimize", "--ttft-ceiling", "--ttft-percentile")
+# Options under which the pick can be slower than the command although the goal is the most tok/s: a stated limit
+# the command may break, the accuracy gate (it can refuse the command's own precision), a power cap that ties, an
+# arrangement served as forced (--phases, --layout). Under them the start line promises nothing.
+DROP_IN_NO_PROMISE = ("--limit", "--eval-set", "--power", "--phases", "--layout")
+
+
+def _limits(opts: Sequence[str]) -> List[str]:
+    """The values of every --limit given, as `--limit V` or `--limit=V`."""
+    out = []
+    for i, o in enumerate(opts):
+        if o.startswith("--limit="):
+            out.append(o.split("=", 1)[1])
+        elif o == "--limit" and i + 1 < len(opts):
+            out.append(opts[i + 1])
+    return out
 
 
 def _option_names(opts: Sequence[str]) -> set:
@@ -2237,9 +2253,10 @@ def drop_in_argv(argv: Sequence[str], environ=os.environ, said: Optional[List[st
     as_is = bool(named & {"--as-is", "--skip-calibration"})
     budget = [] if named & {"--budget", "--as-is", "--skip-calibration"} else ["--budget", DROP_IN_BUDGET]
     held = [] if as_is else _drop_in_keep(named)
-    fastest = not as_is and not named & set(DROP_IN_GOAL)
+    fastest = not as_is and not named & set(DROP_IN_GOAL) and not any("ttft" in v for v in _limits(opts))
+    promise = fastest and not named & set(DROP_IN_NO_PROMISE)
     if said is not None and not {"--help", "-h"} & set(opts):  # help for rigtune's options: nothing starts
-        said += _drop_in_start_lines(engine, seed, opts, as_is=as_is, held=held, fastest=fastest)
+        said += _drop_in_start_lines(engine, seed, opts, as_is=as_is, held=held, fastest=promise)
     # Its own settings first, so a rigtune option left without its value fails as such rather than take one of them.
     return [*verbose, "serve", seed.model, "--seed", shlex.join(kept), "--backend", engine, "--port", port,
             "--host", str(found.get("host") or DEFAULT_HOST[engine]), *budget,
@@ -2283,7 +2300,7 @@ def _drop_in_start_lines(engine: str, seed, opts: List[str], as_is: bool, held: 
         lets = sorted({o for k in held for o in DROP_IN_KEEP[k] if o != "-w"})
         lines.append(f"  every change keeps your command's {_and(names)}, unless {_or(lets)} says otherwise")
     served = ("the one with the most tok/s is served (--objective for another goal), never one measured slower "
-              "than your command unless yours breaks the workload's per-token latency limit" if fastest else
+              "than your command unless yours breaks the per-token latency limit" if fastest else
               "the best measured for the goal is served, your command among those measured")
     return lines + [f"  first run of this command on this GPU: it and changes to it are measured for up to {given}, "
                     f"then {served}; later runs start at once",

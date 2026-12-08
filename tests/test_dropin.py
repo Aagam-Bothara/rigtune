@@ -293,7 +293,7 @@ def test_a_drop_in_says_what_it_read_and_what_the_first_run_costs_before_anythin
     # The drop-in's own goal is the most tok/s, so the pick is never one measured slower than the command, except
     # where the command breaks the per-token limit that bounds every goal.
     assert ("then the one with the most tok/s is served (--objective for another goal), never one measured slower "
-            "than your command unless yours breaks the workload's per-token latency limit;") in first
+            "than your command unless yours breaks the per-token latency limit;") in first
     assert f"`rigtune explain {QWEN}`" in said[-1]
     assert not any("sk-secret" in n or "t.jinja" in n for n in said)
     assert len(said) <= 6  # a few lines, not a screen
@@ -444,7 +444,8 @@ def test_serve_reads_keep_and_refuses_it_without_a_seed_or_with_a_setting_it_doe
 
 
 @pytest.mark.parametrize("before", [[], ["--budget", "5m"], ["--workload", "long"], ["--tpot-ceiling", "80"],
-                                    ["--keep", "context"]])
+                                    ["--keep", "context"], ["--tok-s-floor", "500"],  # a floor bounds other goals
+                                    ["--limit", "tpot_ms<=80"], ["--limit=tok_s>=500"]])  # limits of the goal
 def test_a_drop_in_serves_the_most_tok_s_unless_a_goal_is_stated(before):
     import typer.main
 
@@ -456,7 +457,8 @@ def test_a_drop_in_serves_the_most_tok_s_unless_a_goal_is_stated(before):
 
 @pytest.mark.parametrize("before", [["--objective", "balanced"], ["--objective=latency"], ["--optimise", "tok_s"],
                                     ["--optimize", "ttft_p95_ms"], ["--limit", "ttft_p95_ms<=300"],
-                                    ["--ttft-ceiling", "300"], ["--ttft-percentile", "50"], ["--tok-s-floor", "500"]])
+                                    ["--limit=ttft_p50_ms<=200"], ["--ttft-ceiling", "300"],
+                                    ["--ttft-percentile", "50"]])
 def test_a_goal_the_user_states_is_theirs_and_the_start_says_so_without_a_promise(before):
     said = []
     out = drop_in_argv([*before, "vllm", "serve", QWEN], {}, said=said)
@@ -468,3 +470,25 @@ def test_a_goal_the_user_states_is_theirs_and_the_start_says_so_without_a_promis
 
 def test_as_is_states_no_goal():
     assert "--objective" not in drop_in_argv(["--as-is", "vllm", "serve", QWEN], {})
+
+
+
+@pytest.mark.parametrize("before", [["--limit", "tpot_ms<=80"], ["--eval-set", "gsm8k"], ["--power", "cap"],
+                                    ["--phases", "disaggregated"], ["--layout=replicas"]])
+def test_where_the_pick_can_be_slower_than_the_command_the_start_promises_nothing(before):
+    # A limit the command may break, the accuracy gate refusing its precision, a power cap that ties, an arrangement
+    # served as forced: the goal is still the most tok/s, but the line says only what holds.
+    said = []
+    drop_in_argv([*before, "vllm", "serve", QWEN], {}, said=said)
+    first = next(n for n in said if "measured for up to" in n)
+    assert "the best measured for the goal is served, your command among those measured" in first
+    assert "slower" not in first
+
+
+def test_serve_takes_the_drop_in_s_goal_with_a_limit_on_another_metric():
+    import typer.main
+
+    cmd = typer.main.get_command(cli.app).commands["serve"]
+    out = drop_in_argv(["--limit", "tpot_ms<=80", "vllm", "serve", QWEN], {})
+    params = cmd.make_context("serve", out[1:]).params
+    assert params["objective"] == "throughput" and list(params["limit"]) == ["tpot_ms<=80"]
