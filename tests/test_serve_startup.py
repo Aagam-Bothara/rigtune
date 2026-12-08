@@ -23,6 +23,9 @@ class FakeProcess:
     def tail_log(self, n=40):
         return self.log
 
+    def launch_log(self):
+        return self.log
+
     def alive(self):
         return True
 
@@ -71,7 +74,7 @@ def test_another_engine_reports_its_seconds_only():
 
 def test_an_unreadable_log_costs_the_report_not_the_server(caplog):
     class Broken(FakeProcess):
-        def tail_log(self, n=40):
+        def launch_log(self):
             raise OSError("gone")
 
     sup = Supervisor(FakeBackend("vllm", Broken("")), Config(backend="vllm", quant="bf16", ctx=8192, batch=64),
@@ -84,3 +87,27 @@ def test_an_unreadable_log_costs_the_report_not_the_server(caplog):
 def test_the_summary_says_only_what_the_log_showed():
     assert startup_summary("vllm", StartupCost()) == "vllm ready"
     assert startup_summary("vllm", StartupCost(seconds=61.4)) == "vllm ready in 61 s"
+
+
+def test_a_start_reads_only_its_own_lines_of_a_log_earlier_launches_appended_to(tmp_path):
+    """serve.log keeps every restart and every later serve of the model: a warm start must not report a cold one's
+    weights and compile time."""
+    import sys
+
+    from rigtune.backends.base import LaunchSpec, Process
+    from tests.test_startup_log import VLLM_INIT, VLLM_WEIGHTS
+
+    log = tmp_path / "serve.log"
+    cold = [VLLM_WEIGHTS.replace("9.651025", "41.2"), VLLM_INIT.replace("70.14", "160.1"), MISS_033]
+    log.write_text(_log(*cold), encoding="utf-8")
+    proc = Process(LaunchSpec(args=[sys.executable, "-c", "print('" + VLLM_WEIGHTS + "')"]),
+                   port=0, health_url="http://127.0.0.1:9/health", log_path=log)
+    proc.start()
+    proc._proc.wait(timeout=60)
+    proc.stop()
+    proc.started_at, proc.ready_at = 100.0, 112.0
+    sup = Supervisor(FakeBackend("vllm", proc), Config(backend="vllm", quant="bf16", ctx=8192, batch=64), model=None,
+                     port=8000)
+    record = sup._startup_record(proc)
+    assert record.weights_s == 9.65 and record.engine_init_s is None and record.compile_s is None
+    assert "41.2" in log.read_text(encoding="utf-8")  # the earlier launch's lines are still in the file

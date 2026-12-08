@@ -70,6 +70,7 @@ class Process:
         self._log_fh = None
         self.started_at: Optional[float] = None
         self.ready_at: Optional[float] = None
+        self.log_start = 0  # bytes in the log before this launch: a restart, or a later serve, appends to it
 
     @property
     def pid(self) -> Optional[int]:
@@ -91,6 +92,7 @@ class Process:
             env[name] = value
         if self.log_path:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            self.log_start = self.log_size()
             self._log_fh = open(self.log_path, "ab")
             stdout = self._log_fh
         else:
@@ -186,6 +188,10 @@ class Process:
                 return fh.read().decode("utf-8", errors="replace")
         except OSError:
             return ""
+
+    def launch_log(self) -> str:
+        """What this launch wrote to the log, not the launches appended before it."""
+        return self.log_since(self.log_start)
 
     def tail_log(self, n: int = 40) -> str:
         if not self.log_path or not self.log_path.exists():
