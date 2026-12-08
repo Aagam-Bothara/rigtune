@@ -683,8 +683,8 @@ RATE_CHECK_OPT = typer.Option("on", "--rate-check", callback=_on_off,
                               help="With --arrival-rate: launch the pick once more and send it up to 24 requests at "
                                    "Poisson arrival times at that rate (at most 5 minutes), and record the measured "
                                    "J/request beside the predicted one (on|off)")
-OBJECTIVE_HELP = ("A preset goal: balanced (default; most tok/s within the TTFT ceiling), throughput, latency or "
-                  "efficiency. Leave it out with --optimise")
+OBJECTIVE_HELP = ("A preset goal: balanced (default; most tok/s within the TTFT ceiling), throughput (the prefix "
+                  "form's default: `rigtune vllm serve ...`), latency or efficiency. Leave it out with --optimise")
 OPTIMISE_OPT = typer.Option(
     None, "--optimise", "--optimize",
     help="State the goal instead of naming a preset: the one metric to optimise (tok_s, ttft_p95_ms, ttft_p50_ms, "
@@ -2144,6 +2144,13 @@ DROP_IN_KEEP = {"precision": ("--quant", "--eval-set"), "kv": ("--kv-quant", "--
                 "context": ("--workload", "-w", "--workload-file")}
 
 
+# The options that state a goal: with none of them, a drop-in serves the most tok/s (--objective throughput), so the
+# pick is never one measured slower than the command; balanced, rigtune's own default, can pick fewer tok/s than the
+# command for a lower time to first token. A TPOT ceiling bounds every goal, so it is not among them.
+DROP_IN_GOAL = ("--objective", "--optimise", "--optimize", "--limit", "--ttft-ceiling", "--ttft-percentile",
+                "--tok-s-floor")
+
+
 def _drop_in_keep(named: set) -> List[str]:
     """What a drop-in's pick keeps of the command: its weight precision, KV-cache type and context, each unless the
     user's own options let it change (DROP_IN_KEEP), all as given in their own --keep."""
@@ -2224,12 +2231,14 @@ def drop_in_argv(argv: Sequence[str], environ=os.environ, said: Optional[List[st
     as_is = bool(named & {"--as-is", "--skip-calibration"})
     budget = [] if named & {"--budget", "--as-is", "--skip-calibration"} else ["--budget", DROP_IN_BUDGET]
     held = [] if as_is else _drop_in_keep(named)
+    fastest = not as_is and not named & set(DROP_IN_GOAL)
     if said is not None and not {"--help", "-h"} & set(opts):  # help for rigtune's options: nothing starts
-        said += _drop_in_start_lines(engine, seed, opts, as_is=as_is, held=held)
+        said += _drop_in_start_lines(engine, seed, opts, as_is=as_is, held=held, fastest=fastest)
     # Its own settings first, so a rigtune option left without its value fails as such rather than take one of them.
     return [*verbose, "serve", seed.model, "--seed", shlex.join(kept), "--backend", engine, "--port", port,
             "--host", str(found.get("host") or DEFAULT_HOST[engine]), *budget,
-            *(["--keep", ",".join(held)] if held else []), *opts]
+            *(["--objective", "throughput"] if fastest else []), *(["--keep", ",".join(held)] if held else []),
+            *opts]
 
 
 def _gives_api_key(command: List[str]) -> bool:
@@ -2249,7 +2258,8 @@ def _gives_api_key(command: List[str]) -> bool:
 HELD = {"precision": "weight precision", "kv": "KV-cache type", "context": "context length (or a longer one)"}
 
 
-def _drop_in_start_lines(engine: str, seed, opts: List[str], as_is: bool, held: Sequence[str] = ()) -> List[str]:
+def _drop_in_start_lines(engine: str, seed, opts: List[str], as_is: bool, held: Sequence[str] = (),
+                         fastest: bool = False) -> List[str]:
     """What a drop-in says before anything starts: the command as read (what of it is not tuned, what is not kept),
     and what this run will do. A few lines, names only."""
     from rigtune.pipeline import ENGINE_NAMES
@@ -2266,9 +2276,11 @@ def _drop_in_start_lines(engine: str, seed, opts: List[str], as_is: bool, held: 
         names = [HELD[k] for k in held]
         lets = sorted({o for k in held for o in DROP_IN_KEEP[k] if o != "-w"})
         lines.append(f"  every change keeps your command's {_and(names)}, unless {_or(lets)} says otherwise")
+    served = ("the one with the most tok/s is served (--objective for another goal), never one measured slower "
+              "than your command unless yours breaks the workload's per-token latency limit" if fastest else
+              "the best measured for the goal is served, your command among those measured")
     return lines + [f"  first run of this command on this GPU: it and changes to it are measured for up to {given}, "
-                    "then the best measured for the goal is served, your command among those measured; later runs "
-                    "start at once",
+                    f"then {served}; later runs start at once",
                     f"  --as-is serves your command unchanged; `rigtune explain {seed.model}` says again what was "
                     "changed and why"]
 

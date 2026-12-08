@@ -20,7 +20,7 @@ def test_a_vllm_command_becomes_a_seeded_serve_on_its_own_port():
     out = drop_in_argv(["vllm", "serve", QWEN, "--max-model-len", "8192", "--port", "9000"], env)
     assert out == ["serve", QWEN, "--seed", f"vllm serve {QWEN} --max-model-len 8192", "--backend", "vllm",
                    "--port", "9000", "--host", "0.0.0.0",  # vLLM listens on every interface with no --host
-                   "--budget", "20m", "--keep", "precision,kv,context"]
+                   "--budget", "20m", "--objective", "throughput", "--keep", "precision,kv,context"]
     assert env == {}
 
 
@@ -290,9 +290,11 @@ def test_a_drop_in_says_what_it_read_and_what_the_first_run_costs_before_anythin
     assert "  passed to vllm unchanged, not tuned: --chat-template, --enable-auto-tool-choice" in said
     assert any(n.startswith("  --compilation-config is not kept") for n in said)
     first = next(n for n in said if "measured for up to 20m" in n)
-    # Only what holds under every goal: under balanced or latency the pick can measure fewer tok/s than the command.
-    assert "the best measured for the goal is served, your command among those measured" in first
-    assert "slower" not in first and "fastest" not in first and f"`rigtune explain {QWEN}`" in said[-1]
+    # The drop-in's own goal is the most tok/s, so the pick is never one measured slower than the command, except
+    # where the command breaks the per-token limit that bounds every goal.
+    assert ("then the one with the most tok/s is served (--objective for another goal), never one measured slower "
+            "than your command unless yours breaks the workload's per-token latency limit;") in first
+    assert f"`rigtune explain {QWEN}`" in said[-1]
     assert not any("sk-secret" in n or "t.jinja" in n for n in said)
     assert len(said) <= 6  # a few lines, not a screen
 
@@ -435,3 +437,33 @@ def test_serve_reads_keep_and_refuses_it_without_a_seed_or_with_a_setting_it_doe
         cli._keep("kv", None)
     with pytest.raises(typer.BadParameter, match="batch: expected a list of precision, kv, context"):
         cli._keep("kv,batch", "vllm serve m")
+
+
+# ---------------------------------------------------------------- the drop-in's goal (decision 2, 8 Dec)
+
+
+@pytest.mark.parametrize("before", [[], ["--budget", "5m"], ["--workload", "long"], ["--tpot-ceiling", "80"],
+                                    ["--keep", "context"]])
+def test_a_drop_in_serves_the_most_tok_s_unless_a_goal_is_stated(before):
+    import typer.main
+
+    out = drop_in_argv([*before, "vllm", "serve", QWEN], {})
+    assert out.count("--objective") == 1 and out[out.index("--objective") + 1] == "throughput"
+    cmd = typer.main.get_command(cli.app).commands["serve"]
+    assert cmd.make_context("serve", out[1:]).params["objective"] == "throughput"
+
+
+@pytest.mark.parametrize("before", [["--objective", "balanced"], ["--objective=latency"], ["--optimise", "tok_s"],
+                                    ["--optimize", "ttft_p95_ms"], ["--limit", "ttft_p95_ms<=300"],
+                                    ["--ttft-ceiling", "300"], ["--ttft-percentile", "50"], ["--tok-s-floor", "500"]])
+def test_a_goal_the_user_states_is_theirs_and_the_start_says_so_without_a_promise(before):
+    said = []
+    out = drop_in_argv([*before, "vllm", "serve", QWEN], {}, said=said)
+    assert "throughput" not in out[:out.index("--budget") + 2] and out.count("--objective") <= 1
+    first = next(n for n in said if "measured for up to" in n)
+    assert "the best measured for the goal is served, your command among those measured" in first
+    assert "slower" not in first
+
+
+def test_as_is_states_no_goal():
+    assert "--objective" not in drop_in_argv(["--as-is", "vllm", "serve", QWEN], {})
