@@ -2037,12 +2037,15 @@ class StagedSearch:
             order = rank(runs[cfg.key()], self.objective, self.constraints)  # the successful runs, best first
             if order:
                 reps.append(order[len(order) // 2].result)
-            elif runs[cfg.key()]:
+            elif runs[cfg.key()] and (seed_run is None or cfg.key() != seed_run.config.key()):  # the seed: below
                 self.notes.append(f"{cfg.key()} failed when re-measured, so it was not chosen")
-        if seed_run is not None and seed_run.ok and not runs.get(seed_run.config.key()):
-            # Not re-measured (the budget ran out): its first measurement stands, so the pick is never made without it.
+        if seed_run is not None and seed_run.ok and all(r.config.key() != seed_run.config.key() for r in reps):
+            # Not re-measured (the budget ran out), or every re-run failed (a start that failed once is no reason to
+            # serve a pick slower than the user's command): its first measurement stands, so the pick is never made
+            # without it.
             reps.append(seed_run)
-            self.notes.append("the seed was not re-measured (the budget ran out); its first measurement was compared")
+            why = "failed when re-measured" if runs.get(seed_run.config.key()) else "was not re-measured (the budget ran out)"
+            self.notes.append(f"the seed {why}; its first measurement was compared")
         if not reps:
             return None
         winner, _ = pick(reps, self.objective, self.constraints, self._prefer())

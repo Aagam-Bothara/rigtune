@@ -572,3 +572,28 @@ def test_the_search_prefers_its_seed_only_under_goals_that_maximise_tok_s(hw_a10
         assert (search._prefer() is not None) == prefers, objective
     assert StagedSearch(objective="throughput", runner=_Ranked({}), seed=seed)._prefer() is None  # not yet run
 
+
+class _FailsSeedOnConfirm(_Ranked):
+    def __init__(self, speeds, seed_key):
+        super().__init__(speeds)
+        self.seed_key = seed_key
+
+    def run(self, cfg, stage):
+        from rigtune.models import TrialMetrics, TrialResult
+
+        if stage == "confirm" and cfg.key() == self.seed_key:
+            self.calls.append(cfg.key())
+            return TrialResult(config=cfg, stage=stage, metrics=TrialMetrics(), launched=False,
+                               error="engine did not become ready")
+        return super().run(cfg, stage)
+
+
+def test_a_seed_whose_re_measurement_failed_is_still_compared_on_its_first_run(hw_a100, prepared_vllm):
+    seed = Config(backend="vllm", quant="bf16", ctx=4096, batch=512, gpu_memory_utilization=0.9)
+    runner = _FailsSeedOnConfirm({16: 950, 64: 960, 256: 970, 512: 1100}, seed.key())
+    search = StagedSearch(objective="throughput", runner=runner, seed=seed, confirm_top=3)
+    winner, notes = search.run(_feasible(hw_a100, prepared_vllm))
+    assert any(r.stage == "confirm" and r.config.key() == seed.key() and not r.ok for r in search.results)
+    assert winner.config.key() == seed.key()  # 1,100 tok/s first time: not a slower pick for one failed start
+    assert "the seed failed when re-measured; its first measurement was compared" in search.notes
+    assert not any(n == f"{seed.key()} failed when re-measured, so it was not chosen" for n in search.notes)
