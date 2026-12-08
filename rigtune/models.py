@@ -579,11 +579,14 @@ class MemoryObservation(BaseModel):
 
 
 class StartupCost(BaseModel):
-    """What one engine launch cost before it served its first request. A value that was not observed is None,
-    never 0: an engine that never became ready has no start-up time, and a log line that was not found says
+    """What one engine launch cost before it served its first request, and to stop it. A value that was not observed
+    is None, never 0: an engine that never became ready has no start-up time, and a log line that was not found says
     nothing about what it would have reported."""
 
     seconds: Optional[float] = None  # launch to the first healthy answer; None when it never became ready
+    # Stopping the engine once the trial was over: its own graceful exit after SIGTERM (up to Process.stop's grace,
+    # then SIGKILL) and its children reaped. Time the next trial waits for, which no log line states.
+    stop_s: Optional[float] = None
     # Read from the engine's own log (memlog.parse_startup); each None unless its line was found.
     capture_s: Optional[float] = None  # CUDA-graph capture time, all passes; the slowest worker's when several report
     cudagraph_gib: Optional[float] = None  # memory the kept graphs took (the last pass), of that same worker

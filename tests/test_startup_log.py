@@ -348,6 +348,7 @@ def test_capture_seconds_and_gib_reach_the_ledger(tmp_path, hw_a100, spec, monke
     ledger = Ledger.for_calibration(hw_a100, spec, get_workload("default"), "throughput", {}, base=tmp_path)
     ledger.trial(res)
     (record,) = [r for r in lg.read(ledger.path) if r["type"] == "trial"]
+    assert record["startup"].pop("stop_s") >= 0  # the stop's own time: measured, whatever this machine takes
     assert record["startup"] == {
         "seconds": 60.0, "capture_s": 23.0, "cudagraph_gib": 0.71, "capture_lines": 1, "compile_s": 31.42,
         "compile_cached": False, "warmup_s": None, "weights_s": None, "engine_init_s": None, "after_pools_gib": None,

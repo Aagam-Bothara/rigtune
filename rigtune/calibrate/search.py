@@ -614,7 +614,7 @@ class SubprocessTrialRunner:
         self.workload = workload
         self.log_dir = log_dir
         self.startup_timeout = startup_timeout
-        self._stamps = None  # (started, ready) monotonic stamps of the last launch, for its start-up record
+        self._stamps = None  # (started, ready, log, stop seconds) of the last launch, for its start-up record
         self.request_timeout = request_timeout
         self.power = power  # rigtune.power.PowerController, or None when energy tuning is off
         self.power_settle_s = power_settle_s
@@ -688,10 +688,10 @@ class SubprocessTrialRunner:
         self._stamps = None
         result = self._run(cfg, stage, arrival_rate)
         if self._stamps is not None:  # an engine process was started for this trial, ready or not
-            started, ready, log = self._stamps
+            started, ready, log, stopped = self._stamps
             result.startup = StartupCost(
                 seconds=round(ready - started, 3) if started is not None and ready is not None else None,
-                **parse_startup(cfg.backend, log))
+                stop_s=stopped, **parse_startup(cfg.backend, log))
         model = self.models[cfg.backend]
         return redact_trial(result, getattr(model, "spec_paths", {}))
 
@@ -810,14 +810,16 @@ class SubprocessTrialRunner:
         finally:
             self._restore_power()
             if proc is not None:
+                t_stop = time.monotonic()
                 proc.stop()  # first, and whatever follows: nothing here may leave an engine holding the GPU
+                stopped = round(time.monotonic() - t_stop, 3)
                 log = ""
                 if cfg.backend in STARTUP_LOGS:  # the engines whose start-up lines are known
                     try:  # its file outlives the process; a log that cannot be read costs the record, not the trial
                         log = proc.tail_log(1_000_000)
                     except Exception as exc:
                         logger.warning("start-up log of %s not read: %s", cfg.key(), type(exc).__name__)
-                self._stamps = (getattr(proc, "started_at", None), getattr(proc, "ready_at", None), log)
+                self._stamps = (getattr(proc, "started_at", None), getattr(proc, "ready_at", None), log, stopped)
             if cfg.kv_tier is not None:
                 kvtier.clear(port)  # its files are the served prompts' KV cache: never kept (SECURITY.md)
 

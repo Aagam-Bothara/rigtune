@@ -38,9 +38,34 @@ def _run(backend, monkeypatch) -> TrialResult:
     return runner.run(CFG, "batch")
 
 
+def _no_stop(cost: StartupCost) -> StartupCost:
+    return cost.model_copy(update={"stop_s": None})
+
+
 def test_seconds_are_ready_minus_started(monkeypatch):
     res = _run(_StampedBackend(""), monkeypatch)
-    assert res.ok and res.startup == StartupCost(seconds=42.5)
+    assert res.ok and _no_stop(res.startup) == StartupCost(seconds=42.5) and res.startup.stop_s >= 0
+
+
+class _SlowToStop(_Stamped):
+    def __init__(self, clock):
+        self.clock = clock
+
+    def stop(self) -> None:
+        self.clock[0] += 6.25  # SGLang's own graceful exit, as the 21 Nov breakdown saw it
+
+
+def test_the_time_the_engine_took_to_stop_is_recorded(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(search_mod.time, "monotonic", lambda: clock[0])
+
+    class Backend(_LiveBackend):
+        def launch(self, cfg, model, port, log_path=None):
+            return _SlowToStop(clock)
+
+    res = _run(Backend(""), monkeypatch)
+    assert res.startup.stop_s == 6.25 and res.startup.seconds == 42.5
+    assert StartupCost().stop_s is None  # a trial that stopped nothing has no stop time, not 0
 
 
 def test_never_ready_is_none_not_zero(monkeypatch):
@@ -50,7 +75,7 @@ def test_never_ready_is_none_not_zero(monkeypatch):
 
 def test_a_process_without_stamps_is_none_not_zero(monkeypatch):
     res = _run(_LiveBackend(""), monkeypatch)  # another runner's process object: nothing to subtract
-    assert res.ok and res.startup == StartupCost(seconds=None)
+    assert res.ok and _no_stop(res.startup) == StartupCost(seconds=None)
 
 
 def test_skipped_trial_has_no_startup():
