@@ -1,0 +1,48 @@
+rigtune: serving Qwen/Qwen3.5-9B from your vLLM command
+  every change keeps your command's weight precision, KV-cache type and context length (or a longer one), unless --eval-set, --kv-quant, --quant, --workload or --workload-file says otherwise
+  first run of this command on this GPU: it and changes to it (the model's own MTP head and the Hub's drafters among them) are measured for up to 20m, then the one with the most tok/s is served (--objective for another goal), never one measured slower than your command unless yours breaks the per-token latency limit; later runs start at once
+  --as-is serves your command unchanged; `rigtune explain Qwen/Qwen3.5-9B` says again what was changed and why
+-> probe
+-> cache hit
+objective: throughput   workload: default
+backend: vllm 0.33.0  (flashinfer 0.7.2.post1, tokenizers 0.23.3, torch 2.14.0+cu130, transformers 5.20.2)
+config:   vllm/bf16/ctx32768/b92/gmu0.90/sd=mtp:3
+options: budget=1200s, keep=precision+kv+context, seed=59d624e40a366cbd, spec=all
+launch:   /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 0 --max-model-len 32768 --max-num-seqs 92 --gpu-memory-utilization 0.90 --dtype bfloat16
+--speculative-config {"method": "mtp", "num_speculative_tokens": 3}
+note: vllm: EAGLE3 head BLR2/Qwen3.5-9B-Eagle3-ShareGPT found by a Hub search; its config fits Qwen/Qwen3.5-9B on vllm (rigtune.heads); it has not been run by rigtune before
+note: vllm: drafts with EAGLE3 head BLR2/Qwen3.5-9B-Eagle3-ShareGPT; sglang's best head for this model is yuyijiong/Qwen3.5-9B-Eagle3, which vllm does not load, ranks lower, or refused before
+note: vllm: dflash drafter z-lab/Qwen3.5-9B-DFlash found by a Hub search, drafting 15 tokens a step (its block size); it has not been run by rigtune before
+note: vllm eagle3:BLR2/Qwen3.5-9B-Eagle3-ShareGPT:6: its draft length not tuned: no trial without speculation at the same settings and number of users to weigh a drafted token's cost against
+note: re-measured the best 2 configurations of 3 shortlisted (the budget ran out) and chose on the fresh runs: the pick measured 833 tok/s in the search and 864 re-measured
+note: calibration budget of 1200s reached after 8 trials; skipped 10: spec vllm/bf16/ctx32768/b31/gmu0.90/pb2048/sd=dflash:z-lab/Qwen3.5-9B-DFlash:15; batch vllm/bf16/ctx65536/b16/gmu0.95; spec 
+vllm/bf16/ctx32768/b31/gmu0.90/pb2048/sd=dflash:z-lab/Qwen3.5-9B-DFlash:15; prefill vllm/bf16/ctx32768/b92/gmu0.90/pb2048/sd=mtp:3; prefill vllm/bf16/ctx32768/b92/gmu0.90/pb8192/sd=mtp:3; and 5 more
+note: winner scored at concurrency 8: 863.7 tok/s, TTFT 135 ms (p95 213), 0.383 J/tok
+note: vllm dflash:z-lab/Qwen3.5-9B-DFlash:15 does not fit at batch 92; tried at batch 31, the largest that fits and covers the workload's 8 users
+note: vllm: suffix decoding not tried: arctic-inference is not installed in vLLM's Python; see docs/usage.md#suffix-decoding, then run `rigtune recalibrate`
+note: vllm: MTP is not paired with the fp8_e5m2 KV cache through FlashInfer on this card, by analogy with EAGLE3, which shares its proposer path and is excluded after vLLM's draft model failed so on 
+an A40; unproven for MTP
+note: vllm eagle3:BLR2/Qwen3.5-9B-Eagle3-ShareGPT:6 at batch 92 does not fit: its recurrent state alone is 33.0 GiB (644 states of 52.5 MiB); the search does not lower the batch for a speculation 
+setting
+note: calibration took 1152s over 8 trials
+note: workload: default: 16 prompts x 256 prefill x 128 decode, concurrency 1/4/8, TTFT ceiling 500 ms, TPOT ceiling 100 ms
+your command:
+  seed vllm/bf16/ctx32768/b256/gmu0.90: 604 tok/s; the pick vllm/bf16/ctx32768/b92/gmu0.90/sd=mtp:3: 864 tok/s (+43%)
+  changed from your command:
+    requests at once (--max-num-seqs): 256 -> 92
+    speculative decoding (--speculative-config): the engine's own -> mtp:3  [drafted tokens are checked by the model, yet sampled answers can differ: --speculative off keeps yours]
+  kept as your command has it: weights bf16, context (--max-model-len) 32768, GPU memory fraction (--gpu-memory-utilization) 0.90
+  no --max-num-seqs; vLLM's default on this GPU, 256
+  every trial keeps the command's weight precision (bf16), KV-cache type (the engine's default), context of at least 32,768 tokens
+  rule qwen35-own-mtp-head-unused: mtp:3 tried at 92 requests at once, the most the planner fits it at (the command has 256)
+  rule qwen35-own-mtp-head-unused (Qwen3.5 checkpoints ship a multi-token-prediction head trained with the model, which the seed leaves off; drafting 3 tokens with it was most of the largest gain rigtune has measured on one): vllm/bf16/ctx32768/b92/gmu0.90/sd=mtp:3 ran 833 tok/s against the seed's 611 (+36%; first runs)
+starting vllm ...
+[03:43:17] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 60708 --max-model-len 32768 --max-num-seqs 92 --gpu-memory-utilization
+                    0.90 --dtype bfloat16 --speculative-config {"method": "mtp", "num_speculative_tokens": 3}                                                                                           
+[03:44:58] INFO     vllm ready on http://127.0.0.1:60708 (pid 1960)                                                                                                                                     
+           INFO     vllm ready in 100 s: weights 13 s, compile cache hit, kernel warm-up 0.3 s, CUDA graphs 17 s                                                                                        
+rigtune listening on http://0.0.0.0:8000/v1  (backend vllm on http://127.0.0.1:60708)
+0.0.0.0 is reachable from other machines, and no API key is set: anyone who can reach port 8000 can use the model and read /rigtune/profile. Set RIGTUNE_API_KEY, put an authenticating proxy in front 
+of it, or pass --host 127.0.0.1.
+[03:45:10] WARNING  traffic no longer looks like the calibrated workload: prompts are 12.4x shorter than the profile was tuned for (median 20 tokens against 255); answers are 2.0x longer than the     
+                    profile was tuned for (median 256 tokens against 128); `rigtune recalibrate` would re-tune for it                                                                                   

@@ -1,0 +1,40 @@
+{
+  "command": "vllm serve Qwen/Qwen3.5-9B --max-model-len 32768",
+  "model": "Qwen/Qwen3.5-9B",
+  "gpu": "NVIDIA A100-SXM4-80GB, 81920 MiB, 620.70.06",
+  "steps": {
+    "cold": {
+      "ready_s": 1300.7,
+      "load": {
+        "users": 8,
+        "requests": 96,
+        "tokens": 24576,
+        "wall_s": 21.6,
+        "tok_s": 1135.5,
+        "latency_p50_s": 1.74
+      }
+    },
+    "warm": {
+      "ready_s": 105.1,
+      "load": {
+        "users": 8,
+        "requests": 96,
+        "tokens": 24576,
+        "wall_s": 21.9,
+        "tok_s": 1120.8,
+        "latency_p50_s": 1.79
+      }
+    },
+    "bare": {
+      "ready_s": 245.1,
+      "load": {
+        "users": 8,
+        "requests": 96,
+        "tokens": 24576,
+        "wall_s": 37.7,
+        "tok_s": 651.4,
+        "latency_p50_s": 3.14
+      }
+    }
+  }
+}

@@ -1,0 +1,618 @@
+W1209 03:40:56.605000 1764 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+W1209 03:40:56.605000 1764 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1209 03:40:56.608000 1764 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+(APIServer pid=1764) INFO 12-09 03:41:05 [startup.py:38] 
+(APIServer pid=1764) INFO 12-09 03:41:05 [startup.py:38]        █     █     █▄   ▄█
+(APIServer pid=1764) INFO 12-09 03:41:05 [startup.py:38]  ▄▄ ▄█ █     █     █ ▀▄▀ █  version 0.33.0
+(APIServer pid=1764) INFO 12-09 03:41:05 [startup.py:38]   █▄█▀ █     █     █     █  model   Qwen/Qwen3.5-9B
+(APIServer pid=1764) INFO 12-09 03:41:05 [startup.py:38]    ▀▀  ▀▀▀▀▀ ▀▀▀▀▀ ▀     ▀
+(APIServer pid=1764) INFO 12-09 03:41:05 [startup.py:38] 
+(APIServer pid=1764) INFO 12-09 03:41:05 [startup.py:96] non-default args: {'model_tag': 'Qwen/Qwen3.5-9B', 'host': '127.0.0.1', 'port': 37816, 'model': 'Qwen/Qwen3.5-9B', 'dtype': 'bfloat16', 'max_model_len': 32768, 'served_model_name': ['Qwen/Qwen3.5-9B'], 'gpu_memory_utilization': 0.9, 'max_num_seqs': 92, 'speculative_config': {'method': 'mtp', 'num_speculative_tokens': 3}}
+(APIServer pid=1764) INFO 12-09 03:41:06 [model.py:744] Resolved architecture: Qwen3_5ForConditionalGeneration
+(APIServer pid=1764) INFO 12-09 03:41:06 [model.py:2170] Using max model len 32768
+Fetching 12 files:   0%|          | 0/12 [00:00<?, ?it/s]Fetching 12 files: 100%|██████████| 12/12 [00:00<00:00, 1350.28it/s]
+(APIServer pid=1764) INFO 12-09 03:41:10 [model.py:744] Resolved architecture: Qwen3_5MTP
+(APIServer pid=1764) INFO 12-09 03:41:10 [model.py:2170] Using max model len 262144
+(APIServer pid=1764) INFO 12-09 03:41:10 [model.py:1021] Disabled mm_prefix attention mode because multimodal inputs are configuration-disabled. Attention backends without mm_prefix support may now be selected.
+(APIServer pid=1764) WARNING 12-09 03:41:10 [speculative.py:1491] Enabling num_speculative_tokens > 1 will run multiple times of forward on same MTP layer,which may result in lower acceptance rate
+(APIServer pid=1764) INFO 12-09 03:41:10 [speculative.py:1799] Overriding draft model max model len from 262144 to 32768
+(APIServer pid=1764) INFO 12-09 03:41:10 [config.py:766] Mamba cache mode is set to 'align' for Qwen3_5ForConditionalGeneration by default when prefix caching is enabled
+(APIServer pid=1764) INFO 12-09 03:41:10 [kernel.py:480] Final IR op priority after setting platform defaults: IrOpPriorityConfig(rms_norm=['native'], fused_add_rms_norm=['native'], gelu_and_mul_sparse=['triton', 'native'])
+(APIServer pid=1764) WARNING 12-09 03:41:10 [vllm.py:2360] max_num_scheduled_tokens is set to 2048 based on the speculative decoding settings. This may lead to suboptimal performance. Consider increasing max_num_batched_tokens to accommodate the additional draft token slots, or decrease num_speculative_tokens.
+W1209 03:41:27.904000 1793 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+W1209 03:41:27.905000 1793 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1209 03:41:27.905000 1793 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+(EngineCore pid=1793) INFO 12-09 03:41:34 [core.py:139] Initializing a V1 LLM engine (v0.33.0) with config: model='Qwen/Qwen3.5-9B', speculative_config=SpeculativeConfig(method='mtp', model='Qwen/Qwen3.5-9B', num_spec_tokens=3), tokenizer='Qwen/Qwen3.5-9B', skip_tokenizer_init=False, tokenizer_mode=auto, revision=main, tokenizer_revision=main, trust_remote_code=False, dtype=torch.bfloat16, max_seq_len=32768, download_dir=None, load_format=auto, tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1, decode_context_parallel_size=1, dcp_comm_backend=ag_rs, disable_custom_all_reduce=False, quantization=None, quantization_config=None, enforce_eager=False, aux_output_config=AuxOutputConfig(enable_return_routed_experts=False, max_bytes=None), kv_cache_dtype=auto, device_config=cuda, structured_outputs_config=StructuredOutputsConfig(backend='auto', disable_any_whitespace=False, disable_additional_properties=False, reasoning_parser='', reasoning_parser_plugin='', enable_in_reasoning=False), observability_config=ObservabilityConfig(show_hidden_metrics_for_version=None, otlp_traces_endpoint=None, collect_detailed_traces=None, per_request_spec_decode_metrics='none', kv_cache_metrics=False, kv_cache_metrics_sample=0.01, custom_histogram_buckets=None, cudagraph_metrics=False, enable_layerwise_nvtx_tracing=False, enable_mfu_metrics=False, enable_mm_processor_stats=False, enable_logging_iteration_details=False, jit_monitor_mode='warn', jit_monitor_verbose=False), seed=0, served_model_name=Qwen/Qwen3.5-9B, enable_prefix_caching=True, enable_chunked_prefill=True, pooler_config=None, compilation_config={'mode': <CompilationMode.VLLM_COMPILE: 3>, 'debug_dump_path': None, 'cache_dir': '', 'compile_cache_save_format': 'binary', 'backend': 'inductor', 'custom_ops': ['none'], 'ir_enable_torch_wrap': True, 'splitting_ops': ['vllm::unified_attention_with_output', 'vllm::unified_mla_attention_with_output', 'vllm::mamba_mixer2', 'vllm::mamba_mixer', 'vllm::short_conv', 'vllm::qwen4_exp_ple_short_conv', 'vllm::qwen4_exp_qsa_with_output', 'vllm::qwen4_exp_qsa_prepare_with_output', 'vllm::linear_attention', 'vllm::qwen_gdn_attention_core', 'vllm::qwen_gdn_attention_core_fused_norm_packed', 'vllm::gdn_attention_core_xpu', 'vllm::olmo_hybrid_gdn_full_forward', 'vllm::sparse_attn_indexer', 'vllm::rocm_aiter_sparse_attn_indexer', 'vllm::deepseek_v4_attention', 'vllm::hpc_rope_norm_forward', 'vllm::unified_kv_cache_update', 'vllm::unified_mla_kv_cache_update'], 'compile_mm_encoder': False, 'cudagraph_mm_encoder': False, 'encoder_cudagraph_token_budgets': [], 'encoder_cudagraph_max_vision_items_per_batch': 0, 'encoder_cudagraph_max_frames_per_batch': None, 'cudagraph_decoder_replay': True, 'decoder_replay_cudagraph_capture_sizes': [], 'decoder_replay_trim_threshold': 768, 'compile_sizes': [], 'compile_ranges_endpoints': [2048], 'inductor_compile_config': {'enable_auto_functionalized_v2': False, 'combo_kernels': True, 'benchmark_combo_kernel': True}, 'inductor_passes': {}, 'cudagraph_mode': <CUDAGraphMode.FULL_AND_PIECEWISE: (2, 1)>, 'cudagraph_num_of_warmups': 1, 'cudagraph_capture_sizes': [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256, 272, 288, 304, 320, 336, 352, 368, 384, 400, 416, 432, 448, 464, 480, 496, 512], 'cudagraph_copy_inputs': False, 'cudagraph_specialize_lora': True, 'use_inductor_graph_partition': False, 'pass_config': {'fuse_norm_quant': False, 'fuse_act_quant': False, 'fuse_attn_quant': False, 'fuse_allreduce_rms': False, 'enable_qk_norm_rope_fusion': False, 'fuse_rope_kvcache_cat_mla': False, 'fuse_act_padding': False, 'fuse_qk_norm_rope_kvcache': False}, 'max_cudagraph_capture_size': 512, 'dynamic_shapes_config': {'type': <DynamicShapesType.BACKED: 'backed'>, 'evaluate_guards': False, 'assume_32_bit_indexing': False}, 'local_cache_dir': None, 'fast_moe_cold_start': False, 'static_all_moe_layers': []}, kernel_config=KernelConfig(ir_op_priority=IrOpPriorityConfig(rms_norm=['native'], fused_add_rms_norm=['native'], gelu_and_mul_sparse=['triton', 'native']), enable_flashinfer_autotune=True, enable_rocm_segmented_attn_autotune=False, enable_cutedsl_warmup=True, enable_jit_warmup=True, monokernel=False, moe_backend='auto', sparse_indexer_topk_backend='auto', linear_backend='auto', linear_backend_per_quant=None)
+(EngineCore pid=1793) INFO 12-09 03:41:37 [parallel_state.py:1929] world_size=1 rank=0 local_rank=0 distributed_init_method=file:///tmp/vllm_dist_e6c9b54b1a3c425b90ecc66fafa9758d backend=nccl
+(EngineCore pid=1793) INFO 12-09 03:41:38 [parallel_state.py:2385] rank 0 in world size 1 is assigned as DP rank 0, PP rank 0, PCP rank 0, TP rank 0, ETP rank 0, EP rank N/A, EPLB rank N/A
+(EngineCore pid=1793) INFO 12-09 03:41:38 [gpu_worker.py:513] Using V2 Model Runner
+(EngineCore pid=1793) INFO 12-09 03:41:39 [model_runner.py:399] Loading model from scratch...
+Fetching 12 files:   0%|          | 0/12 [00:00<?, ?it/s]Fetching 12 files: 100%|██████████| 12/12 [00:00<00:00, 825.03it/s]
+(EngineCore pid=1793) INFO 12-09 03:41:41 [cuda.py:567] Using backend AttentionBackendEnum.FLASH_ATTN for vit attention
+(EngineCore pid=1793) INFO 12-09 03:41:41 [mm_encoder_attention.py:372] Using AttentionBackendEnum.FLASH_ATTN for MMEncoderAttention.
+(EngineCore pid=1793) INFO 12-09 03:41:41 [qwen_gdn_linear_attn.py:300] Using Triton/FLA GDN prefill kernel (requested=auto, head_k_dim=128).
+(EngineCore pid=1793) INFO 12-09 03:41:41 [qwen_gdn_linear_attn.py:729] GDN spec decode kernel: cuda
+(EngineCore pid=1793) INFO 12-09 03:41:42 [cuda.py:508] Using FLASH_ATTN attention backend out of potential backends: ['FLASH_ATTN', 'FLASHINFER', 'TRITON_ATTN', 'FLEX_ATTENTION'].
+(EngineCore pid=1793) INFO 12-09 03:41:42 [flash_attn.py:1122] Using FlashAttention version 2
+(EngineCore pid=1793) INFO 12-09 03:41:42 [base_loader.py:82] Initializing model took 3.054537 seconds
+(EngineCore pid=1793) INFO 12-09 03:41:43 [weight_utils.py:1144] Filesystem type for checkpoints: 9P. Checkpoint size: 17.98 GiB. Available RAM: 1014.39 GiB.
+(EngineCore pid=1793) INFO 12-09 03:41:43 [weight_utils.py:1167] Auto-prefetch is disabled because the filesystem (9P) is not a recognized network FS (NFS/Lustre). If you want to force prefetching, start vLLM with --safetensors-load-strategy=prefetch.
+Loading safetensors checkpoint shards:   0% Completed | 0/4 [00:00<?, ?it/s]
+Loading safetensors checkpoint shards:  25% Completed | 1/4 [00:01<00:03,  1.15s/it]
+[transformers] Qwen3VL video processing does not apply the per-frame pixel cap the reference implementation (qwen-vl-utils) applies, so some videos cost far more tokens than they would there. In v5.22 the capped behavior will become the default and `cap_pixels_per_frame` will be removed. Pass `cap_pixels_per_frame=True` to adopt the reference behavior now, or `False` to keep the current behavior and silence this warning.
+(APIServer pid=1764) INFO 12-09 03:41:45 [base.py:283] Multi-modal warmup completed in 22.817s
+Loading safetensors checkpoint shards:  50% Completed | 2/4 [00:02<00:02,  1.22s/it]
+Loading safetensors checkpoint shards:  75% Completed | 3/4 [00:03<00:01,  1.19s/it]
+(EngineCore pid=1793) WARNING 12-09 03:41:46 [utils.py:333] Attempted to load weight layers.0.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1793) WARNING 12-09 03:41:46 [utils.py:333] Attempted to load weight layers.1.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1793) WARNING 12-09 03:41:46 [utils.py:333] Attempted to load weight layers.10.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1793) WARNING 12-09 03:41:47 [utils.py:333] Attempted to load weight layers.12.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1793) WARNING 12-09 03:41:47 [utils.py:333] Attempted to load weight layers.13.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1793) WARNING 12-09 03:41:47 [utils.py:333] Attempted to load weight layers.14.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1793) WARNING 12-09 03:41:47 [utils.py:333] Attempted to load weight layers.16.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1793) WARNING 12-09 03:41:47 [utils.py:333] Attempted to load weight layers.17.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1793) WARNING 12-09 03:41:47 [utils.py:333] Attempted to load weight layers.18.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1793) WARNING 12-09 03:41:47 [utils.py:333] Attempted to load weight layers.2.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1793) WARNING 12-09 03:41:47 [utils.py:333] Attempted to load weight layers.20.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1793) WARNING 12-09 03:41:47 [utils.py:333] Attempted to load weight layers.21.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1793) WARNING 12-09 03:41:47 [utils.py:333] Attempted to load weight layers.22.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1793) WARNING 12-09 03:41:47 [utils.py:333] Attempted to load weight layers.24.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1793) WARNING 12-09 03:41:47 [utils.py:333] Attempted to load weight layers.25.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1793) WARNING 12-09 03:41:47 [utils.py:333] Attempted to load weight layers.26.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1793) WARNING 12-09 03:41:47 [utils.py:333] Attempted to load weight layers.28.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1793) WARNING 12-09 03:41:47 [utils.py:333] Attempted to load weight layers.29.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1793) WARNING 12-09 03:41:47 [utils.py:333] Attempted to load weight layers.30.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1793) WARNING 12-09 03:41:47 [utils.py:333] Attempted to load weight layers.4.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1793) WARNING 12-09 03:41:47 [utils.py:333] Attempted to load weight layers.5.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1793) WARNING 12-09 03:41:47 [utils.py:333] Attempted to load weight layers.6.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1793) WARNING 12-09 03:41:47 [utils.py:333] Attempted to load weight layers.8.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1793) WARNING 12-09 03:41:47 [utils.py:333] Attempted to load weight layers.9.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+Loading safetensors checkpoint shards: 100% Completed | 4/4 [00:04<00:00,  1.03s/it]
+Loading safetensors checkpoint shards: 100% Completed | 4/4 [00:04<00:00,  1.09s/it]
+
+(EngineCore pid=1793) INFO 12-09 03:41:47 [default_loader.py:506] Loading weights took 4.44 seconds
+(EngineCore pid=1793) INFO 12-09 03:41:48 [base_loader.py:82] Initializing model took 0.017969 seconds
+(EngineCore pid=1793) INFO 12-09 03:41:48 [weight_utils.py:1144] Filesystem type for checkpoints: 9P. Checkpoint size: 17.98 GiB. Available RAM: 1015.42 GiB.
+Loading safetensors checkpoint shards:   0% Completed | 0/4 [00:00<?, ?it/s]
+Loading safetensors checkpoint shards:  25% Completed | 1/4 [00:00<00:02,  1.10it/s]
+Loading safetensors checkpoint shards:  50% Completed | 2/4 [00:01<00:00,  2.01it/s]
+Loading safetensors checkpoint shards: 100% Completed | 4/4 [00:01<00:00,  4.60it/s]
+Loading safetensors checkpoint shards: 100% Completed | 4/4 [00:01<00:00,  3.28it/s]
+
+(EngineCore pid=1793) INFO 12-09 03:41:50 [default_loader.py:506] Loading weights took 1.23 seconds
+(EngineCore pid=1793) INFO 12-09 03:41:52 [model_runner.py:428] Model loading took 18.04 GiB memory and 12.944619 seconds
+(EngineCore pid=1793) INFO 12-09 03:41:52 [topk_topp_sampler.py:149] Using FlashInfer for top-p & top-k sampling.
+(EngineCore pid=1793) INFO 12-09 03:41:52 [interface.py:1108] Setting attention block size to 544 tokens to ensure that attention page size is >= mamba page size.
+(EngineCore pid=1793) INFO 12-09 03:41:52 [interface.py:1132] Padding mamba page size by 1.49% to ensure that mamba page size and attention page size are exactly equal.
+(EngineCore pid=1793) INFO 12-09 03:41:52 [utils.py:381] Using LBNHC KV cache layout.
+(EngineCore pid=1793) WARNING 12-09 03:41:52 [kv_cache_planning.py:537] Add 3 padding layers, may waste at most 12.50% KV cache memory
+(EngineCore pid=1793) INFO 12-09 03:42:00 [encoder_runner.py:131] Encoder cache will be initialized with a budget of 16384 tokens, and profiled with 1 image items of the maximum feature size.
+(EngineCore pid=1793) INFO 12-09 03:42:06 [caching.py:342] reconstructed serializable fn from standalone compile artifacts. num_artifacts=13 num_submods=33
+(EngineCore pid=1793) INFO 12-09 03:42:06 [decorators.py:326] [backbone] Directly load AOT compilation from path /root/rigtune-home/kernel-cache/vllm/torch_compile_cache/torch_aot_compile/9c945981b264c386101fbf06a4d7fb4e43ebf871d4aed5f064caa2ea4a405da1/rank_0_0/model
+(EngineCore pid=1793) INFO 12-09 03:42:06 [monitor.py:62] [backbone] torch.compile took 0.42 s in total
+(EngineCore pid=1793) INFO 12-09 03:42:06 [monitor.py:91] [backbone] Initial profiling/warmup run took 0.35 s
+(EngineCore pid=1793) INFO 12-09 03:42:06 [caching.py:342] reconstructed serializable fn from standalone compile artifacts. num_artifacts=2 num_submods=2
+(EngineCore pid=1793) INFO 12-09 03:42:06 [decorators.py:326] [eagle_head] Directly load AOT compilation from path /root/rigtune-home/kernel-cache/vllm/torch_compile_cache/torch_aot_compile/3b95795ca5949c50073f59f4d601e59c35c9e5c55afe81097a1b65a43cfdeb0f/rank_0_0/model
+(EngineCore pid=1793) INFO 12-09 03:42:06 [monitor.py:62] [eagle_head] torch.compile took 0.06 s in total
+(EngineCore pid=1793) INFO 12-09 03:42:06 [monitor.py:91] [eagle_head] Initial profiling/warmup run took 0.00 s
+(EngineCore pid=1793) WARNING 12-09 03:42:08 [kv_cache_planning.py:537] Add 3 padding layers, may waste at most 12.50% KV cache memory
+Capturing CUDA graphs (PIECEWISE):   0%|          | 0/51 [00:00<?, ?it/s]Capturing CUDA graphs (PIECEWISE):   2%|▏         | 1/51 [00:00<00:21,  2.38it/s]Capturing CUDA graphs (PIECEWISE):   4%|▍         | 2/51 [00:00<00:17,  2.73it/s]Capturing CUDA graphs (PIECEWISE):   6%|▌         | 3/51 [00:01<00:16,  2.91it/s]Capturing CUDA graphs (PIECEWISE):   8%|▊         | 4/51 [00:01<00:15,  3.05it/s]Capturing CUDA graphs (PIECEWISE):  10%|▉         | 5/51 [00:01<00:15,  2.99it/s]Capturing CUDA graphs (PIECEWISE):  12%|█▏        | 6/51 [00:02<00:15,  2.94it/s]Capturing CUDA graphs (PIECEWISE):  14%|█▎        | 7/51 [00:02<00:14,  3.00it/s]Capturing CUDA graphs (PIECEWISE):  16%|█▌        | 8/51 [00:02<00:13,  3.26it/s]Capturing CUDA graphs (PIECEWISE):  18%|█▊        | 9/51 [00:02<00:12,  3.41it/s]Capturing CUDA graphs (PIECEWISE):  22%|██▏       | 11/51 [00:03<00:07,  5.12it/s]Capturing CUDA graphs (PIECEWISE):  25%|██▌       | 13/51 [00:03<00:05,  6.64it/s]Capturing CUDA graphs (PIECEWISE):  29%|██▉       | 15/51 [00:03<00:04,  8.17it/s]Capturing CUDA graphs (PIECEWISE):  33%|███▎      | 17/51 [00:03<00:03,  9.27it/s]Capturing CUDA graphs (PIECEWISE):  37%|███▋      | 19/51 [00:03<00:03, 10.54it/s]Capturing CUDA graphs (PIECEWISE):  41%|████      | 21/51 [00:03<00:02, 11.16it/s]Capturing CUDA graphs (PIECEWISE):  45%|████▌     | 23/51 [00:03<00:02, 11.90it/s]Capturing CUDA graphs (PIECEWISE):  49%|████▉     | 25/51 [00:04<00:02, 12.49it/s]Capturing CUDA graphs (PIECEWISE):  53%|█████▎    | 27/51 [00:04<00:01, 12.56it/s]Capturing CUDA graphs (PIECEWISE):  57%|█████▋    | 29/51 [00:04<00:01, 12.73it/s]Capturing CUDA graphs (PIECEWISE):  61%|██████    | 31/51 [00:04<00:01, 13.01it/s]Capturing CUDA graphs (PIECEWISE):  65%|██████▍   | 33/51 [00:04<00:01, 12.59it/s]Capturing CUDA graphs (PIECEWISE):  69%|██████▊   | 35/51 [00:04<00:01, 10.94it/s]Capturing CUDA graphs (PIECEWISE):  73%|███████▎  | 37/51 [00:05<00:01, 11.38it/s]Capturing CUDA graphs (PIECEWISE):  76%|███████▋  | 39/51 [00:05<00:01, 10.89it/s]Capturing CUDA graphs (PIECEWISE):  80%|████████  | 41/51 [00:05<00:00, 11.09it/s]Capturing CUDA graphs (PIECEWISE):  84%|████████▍ | 43/51 [00:05<00:00, 11.57it/s]Capturing CUDA graphs (PIECEWISE):  88%|████████▊ | 45/51 [00:05<00:00, 12.04it/s]Capturing CUDA graphs (PIECEWISE):  92%|█████████▏| 47/51 [00:05<00:00, 12.02it/s]Capturing CUDA graphs (PIECEWISE):  96%|█████████▌| 49/51 [00:06<00:00, 11.82it/s]Capturing CUDA graphs (PIECEWISE): 100%|██████████| 51/51 [00:06<00:00, 11.92it/s]Capturing CUDA graphs (PIECEWISE): 100%|██████████| 51/51 [00:06<00:00,  8.05it/s]
+Capturing CUDA graphs (FULL):   0%|          | 0/2 [00:00<?, ?it/s]Capturing CUDA graphs (FULL): 100%|██████████| 2/2 [00:00<00:00, 13.73it/s]Capturing CUDA graphs (FULL): 100%|██████████| 2/2 [00:00<00:00, 13.71it/s]
+(EngineCore pid=1793) INFO 12-09 03:42:15 [speculator.py:110] Capturing model for speculator...
+Capturing prefill CUDA graphs (PIECEWISE):   0%|          | 0/51 [00:00<?, ?it/s]Capturing prefill CUDA graphs (PIECEWISE):  22%|██▏       | 11/51 [00:00<00:00, 97.04it/s]Capturing prefill CUDA graphs (PIECEWISE):  49%|████▉     | 25/51 [00:00<00:00, 120.92it/s]Capturing prefill CUDA graphs (PIECEWISE):  80%|████████  | 41/51 [00:00<00:00, 134.44it/s]Capturing prefill CUDA graphs (PIECEWISE): 100%|██████████| 51/51 [00:00<00:00, 129.56it/s]
+Capturing prefill CUDA graphs (FULL):   0%|          | 0/40 [00:00<?, ?it/s]Capturing prefill CUDA graphs (FULL):  35%|███▌      | 14/40 [00:00<00:00, 138.55it/s]Capturing prefill CUDA graphs (FULL):  78%|███████▊  | 31/40 [00:00<00:00, 152.06it/s]Capturing prefill CUDA graphs (FULL): 100%|██████████| 40/40 [00:00<00:00, 152.14it/s]
+Capturing decode CUDA graphs (FULL):   0%|          | 0/14 [00:00<?, ?it/s]Capturing decode CUDA graphs (FULL):  57%|█████▋    | 8/14 [00:00<00:00, 74.51it/s]Capturing decode CUDA graphs (FULL): 100%|██████████| 14/14 [00:00<00:00, 84.79it/s]
+(EngineCore pid=1793) INFO 12-09 03:42:16 [model_runner.py:1163] Graph capturing finished in 8 secs, took 0.62 GiB
+(EngineCore pid=1793) INFO 12-09 03:42:17 [gpu_worker.py:772] Available KV cache memory: 50.65 GiB
+(EngineCore pid=1793) INFO 12-09 03:42:17 [gpu_worker.py:787] CUDA graph memory profiling is enabled (default since v0.21.0). The current --gpu-memory-utilization=0.9000 is equivalent to --gpu-memory-utilization=0.8912 without CUDA graph memory profiling. To maintain the same effective KV cache size as before, increase --gpu-memory-utilization to 0.9088. To disable, set VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0.
+(EngineCore pid=1793) INFO 12-09 03:42:17 [kv_cache_utils.py:1147] GPU KV cache size: 1,168,869 tokens, Maximum concurrency for 32,768 tokens per request: 35.67x
+(EngineCore pid=1793) INFO 12-09 03:42:17 [kv_cache_utils.py:865] kv cache group sizes (544, 544, 544, 544)
+(EngineCore pid=1793) INFO 12-09 03:42:17 [kv_cache_utils.py:866] kv lcm block sizes 544
+(EngineCore pid=1793) INFO 12-09 03:42:17 [kernel_warmup.py:179] JIT kernel warmup starting.
+JIT kernel warmup (28 compile keys):   0%|          | 0/4 [00:00<?, ?kernel/s]JIT kernel warmup (28 compile keys): 100%|██████████| 4/4 [00:00<00:00, 51.12kernel/s, _DecoratedTritonJitKernel (4 keys)]
+(EngineCore pid=1793) INFO 12-09 03:42:17 [kernel_warmup.py:192] JIT kernel warmup finished in 0.18s.
+(EngineCore pid=1793) INFO 12-09 03:42:17 [qwen_triton_warmup.py:370] Warming up Qwen GDN Triton kernels for model_type=qwen3_5_text.
+(EngineCore pid=1793) INFO 12-09 03:42:17 [qwen_vl_triton_warmup.py:57] Warmed position embedding and vision rotary kernels on grids=[(1, 16, 16), (1, 16, 2), (1, 2, 16), (1, 2, 2)].
+(EngineCore pid=1793) INFO 12-09 03:42:17 [mamba_triton_warmup.py:42] Warmed Mamba batch_memcpy_kernel.
+Capturing CUDA graphs (PIECEWISE):   0%|          | 0/51 [00:00<?, ?it/s]Capturing CUDA graphs (PIECEWISE):   2%|▏         | 1/51 [00:00<00:17,  2.86it/s]Capturing CUDA graphs (PIECEWISE):   4%|▍         | 2/51 [00:00<00:18,  2.64it/s]Capturing CUDA graphs (PIECEWISE):   6%|▌         | 3/51 [00:01<00:18,  2.61it/s]Capturing CUDA graphs (PIECEWISE):   8%|▊         | 4/51 [00:01<00:16,  2.81it/s]Capturing CUDA graphs (PIECEWISE):  10%|▉         | 5/51 [00:01<00:19,  2.37it/s]Capturing CUDA graphs (PIECEWISE):  12%|█▏        | 6/51 [00:02<00:18,  2.44it/s]Capturing CUDA graphs (PIECEWISE):  14%|█▎        | 7/51 [00:02<00:16,  2.64it/s]Capturing CUDA graphs (PIECEWISE):  16%|█▌        | 8/51 [00:02<00:14,  2.90it/s]Capturing CUDA graphs (PIECEWISE):  18%|█▊        | 9/51 [00:03<00:14,  2.81it/s]Capturing CUDA graphs (PIECEWISE):  22%|██▏       | 11/51 [00:03<00:09,  4.43it/s]Capturing CUDA graphs (PIECEWISE):  24%|██▎       | 12/51 [00:03<00:07,  5.11it/s]Capturing CUDA graphs (PIECEWISE):  27%|██▋       | 14/51 [00:03<00:05,  6.75it/s]Capturing CUDA graphs (PIECEWISE):  31%|███▏      | 16/51 [00:03<00:04,  8.07it/s]Capturing CUDA graphs (PIECEWISE):  35%|███▌      | 18/51 [00:04<00:03,  9.36it/s]Capturing CUDA graphs (PIECEWISE):  39%|███▉      | 20/51 [00:04<00:03, 10.15it/s]Capturing CUDA graphs (PIECEWISE):  43%|████▎     | 22/51 [00:04<00:02, 10.39it/s]Capturing CUDA graphs (PIECEWISE):  47%|████▋     | 24/51 [00:04<00:02, 11.38it/s]Capturing CUDA graphs (PIECEWISE):  51%|█████     | 26/51 [00:04<00:02, 12.13it/s]Capturing CUDA graphs (PIECEWISE):  55%|█████▍    | 28/51 [00:04<00:01, 12.72it/s]Capturing CUDA graphs (PIECEWISE):  59%|█████▉    | 30/51 [00:05<00:01, 12.71it/s]Capturing CUDA graphs (PIECEWISE):  63%|██████▎   | 32/51 [00:05<00:01, 13.32it/s]Capturing CUDA graphs (PIECEWISE):  67%|██████▋   | 34/51 [00:05<00:01, 13.19it/s]Capturing CUDA graphs (PIECEWISE):  71%|███████   | 36/51 [00:05<00:01, 13.44it/s]Capturing CUDA graphs (PIECEWISE):  75%|███████▍  | 38/51 [00:05<00:01, 12.79it/s]Capturing CUDA graphs (PIECEWISE):  78%|███████▊  | 40/51 [00:05<00:00, 12.83it/s]Capturing CUDA graphs (PIECEWISE):  82%|████████▏ | 42/51 [00:05<00:00, 12.73it/s]Capturing CUDA graphs (PIECEWISE):  86%|████████▋ | 44/51 [00:06<00:00, 12.55it/s]Capturing CUDA graphs (PIECEWISE):  90%|█████████ | 46/51 [00:06<00:00, 12.29it/s]Capturing CUDA graphs (PIECEWISE):  94%|█████████▍| 48/51 [00:06<00:00, 12.63it/s]Capturing CUDA graphs (PIECEWISE):  98%|█████████▊| 50/51 [00:06<00:00, 12.35it/s]Capturing CUDA graphs (PIECEWISE): 100%|██████████| 51/51 [00:06<00:00,  7.66it/s]
+Capturing CUDA graphs (FULL):   0%|          | 0/40 [00:00<?, ?it/s]Capturing CUDA graphs (FULL):   5%|▌         | 2/40 [00:00<00:02, 16.27it/s]Capturing CUDA graphs (FULL):  10%|█         | 4/40 [00:00<00:02, 17.15it/s]Capturing CUDA graphs (FULL):  15%|█▌        | 6/40 [00:00<00:01, 17.14it/s]Capturing CUDA graphs (FULL):  20%|██        | 8/40 [00:00<00:01, 17.50it/s]Capturing CUDA graphs (FULL):  25%|██▌       | 10/40 [00:00<00:01, 17.83it/s]Capturing CUDA graphs (FULL):  32%|███▎      | 13/40 [00:00<00:01, 18.88it/s]Capturing CUDA graphs (FULL):  38%|███▊      | 15/40 [00:00<00:01, 18.26it/s]Capturing CUDA graphs (FULL):  45%|████▌     | 18/40 [00:00<00:01, 19.36it/s]Capturing CUDA graphs (FULL):  50%|█████     | 20/40 [00:01<00:01, 19.00it/s]Capturing CUDA graphs (FULL):  55%|█████▌    | 22/40 [00:01<00:00, 19.16it/s]Capturing CUDA graphs (FULL):  60%|██████    | 24/40 [00:01<00:00, 18.95it/s]Capturing CUDA graphs (FULL):  65%|██████▌   | 26/40 [00:01<00:00, 18.89it/s]Capturing CUDA graphs (FULL):  70%|███████   | 28/40 [00:01<00:00, 16.88it/s]Capturing CUDA graphs (FULL):  75%|███████▌  | 30/40 [00:01<00:00, 17.13it/s]Capturing CUDA graphs (FULL):  80%|████████  | 32/40 [00:01<00:00, 17.76it/s]Capturing CUDA graphs (FULL):  85%|████████▌ | 34/40 [00:01<00:00, 18.15it/s]Capturing CUDA graphs (FULL):  90%|█████████ | 36/40 [00:01<00:00, 18.28it/s]Capturing CUDA graphs (FULL):  98%|█████████▊| 39/40 [00:02<00:00, 18.90it/s]Capturing CUDA graphs (FULL): 100%|██████████| 40/40 [00:02<00:00, 18.35it/s]
+(EngineCore pid=1793) INFO 12-09 03:42:27 [speculator.py:110] Capturing model for speculator...
+Capturing prefill CUDA graphs (PIECEWISE):   0%|          | 0/51 [00:00<?, ?it/s]Capturing prefill CUDA graphs (PIECEWISE):  20%|█▉        | 10/51 [00:00<00:00, 94.89it/s]Capturing prefill CUDA graphs (PIECEWISE):  51%|█████     | 26/51 [00:00<00:00, 128.39it/s]Capturing prefill CUDA graphs (PIECEWISE):  82%|████████▏ | 42/51 [00:00<00:00, 139.98it/s]Capturing prefill CUDA graphs (PIECEWISE): 100%|██████████| 51/51 [00:00<00:00, 136.67it/s]
+Capturing prefill CUDA graphs (FULL):   0%|          | 0/40 [00:00<?, ?it/s]Capturing prefill CUDA graphs (FULL):  18%|█▊        | 7/40 [00:00<00:00, 57.08it/s]Capturing prefill CUDA graphs (FULL):  52%|█████▎    | 21/40 [00:00<00:00, 99.15it/s]Capturing prefill CUDA graphs (FULL):  90%|█████████ | 36/40 [00:00<00:00, 120.25it/s]Capturing prefill CUDA graphs (FULL): 100%|██████████| 40/40 [00:00<00:00, 114.30it/s]
+Capturing decode CUDA graphs (FULL):   0%|          | 0/14 [00:00<?, ?it/s]Capturing decode CUDA graphs (FULL):  64%|██████▍   | 9/14 [00:00<00:00, 89.91it/s]Capturing decode CUDA graphs (FULL): 100%|██████████| 14/14 [00:00<00:00, 96.16it/s]
+(EngineCore pid=1793) INFO 12-09 03:42:29 [model_runner.py:1163] Graph capturing finished in 11 secs, took 0.46 GiB
+(EngineCore pid=1793) INFO 12-09 03:42:29 [gpu_worker.py:1003] CUDA graph pool memory: 0.46 GiB (actual), 0.7 GiB (estimated), difference: 0.24 GiB (51.5%).
+(EngineCore pid=1793) INFO 12-09 03:42:29 [gpu_worker.py:1066] Free memory on device (78.75/79.28 GiB) on startup. Desired GPU memory utilization is (0.9, 71.35 GiB). Actual usage is 18.21 GiB for consumed memory (weights + non-torch), 2.49 GiB for peak activation, and 0.46 GiB for CUDAGraph memory. Replace gpu_memory_utilization config with `--kv-cache-memory=53734057063` (50.04 GiB) to fit into requested memory, or `--kv-cache-memory=61685579264` (57.45 GiB) to fully utilize gpu memory. Current kv cache memory in use is 50.65 GiB.
+(EngineCore pid=1793) INFO 12-09 03:42:30 [jit_monitor.py:84] Kernel JIT monitor activated; monitored JIT compilations during inference will use mode=warn.
+(EngineCore pid=1793) INFO 12-09 03:42:31 [core.py:405] init engine (profile, create kv cache, warmup model) took 38.71 s (compilation: 0.48 s)
+(EngineCore pid=1793) INFO 12-09 03:42:31 [kernel.py:480] Final IR op priority after setting platform defaults: IrOpPriorityConfig(rms_norm=['native'], fused_add_rms_norm=['native'], gelu_and_mul_sparse=['triton', 'native'])
+(EngineCore pid=1793) WARNING 12-09 03:42:31 [vllm.py:2360] max_num_scheduled_tokens is set to 2048 based on the speculative decoding settings. This may lead to suboptimal performance. Consider increasing max_num_batched_tokens to accommodate the additional draft token slots, or decrease num_speculative_tokens.
+(APIServer pid=1764) INFO 12-09 03:42:31 [entry.py:135] Supported tasks: ['generate']
+(APIServer pid=1764) INFO 12-09 03:42:31 [factories.py:105] Scale-out endpoints are disabled. Restart vllm serve with --enable-scale-out to enable them.
+(APIServer pid=1764) INFO 12-09 03:42:32 [hf.py:736] Detected the chat template content format to be 'openai'. You can set `--chat-template-content-format` to override this.
+(APIServer pid=1764) WARNING 12-09 03:42:32 [serving.py:291] The chat template requires system-first ordering, so inline system messages in /v1/messages requests (e.g. Claude Code's per-turn reminders) are merged into the leading system prompt. Each new one changes the prompt prefix, so the rest of the conversation misses the prefix cache. Pass a --chat-template that accepts non-leading system messages to avoid this.
+(APIServer pid=1764) INFO 12-09 03:42:32 [entry.py:139] Starting vLLM server on http://127.0.0.1:37816
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:188] Available routes are:
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /openapi.json, Methods: GET, HEAD
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /docs, Methods: GET, HEAD
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /docs/oauth2-redirect, Methods: GET, HEAD
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /redoc, Methods: GET, HEAD
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /load, Methods: GET
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /version, Methods: GET
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /kv_event_sources, Methods: GET
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /health, Methods: GET
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /metrics, Methods: GET
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /tokenize, Methods: POST
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /detokenize, Methods: POST
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /v1/models, Methods: GET
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /v1/systemone, Methods: POST
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /v1/decisions, Methods: POST
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /ping, Methods: GET
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /ping, Methods: POST
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /invocations, Methods: POST
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /v1/chat/completions, Methods: POST
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /v1/chat/completions/batch, Methods: POST
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /v1/responses, Methods: POST
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /v1/responses/{response_id}, Methods: GET
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /v1/responses/{response_id}/cancel, Methods: POST
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /v1/completions, Methods: POST
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /v1/messages, Methods: POST
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /v1/messages/count_tokens, Methods: POST
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /generative_scoring, Methods: POST
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /scale_elastic_ep, Methods: POST
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /is_scaling_elastic_ep, Methods: POST
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /v1/chat/completions/render, Methods: POST
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /v1/messages/render, Methods: POST
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /v1/completions/render, Methods: POST
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /v1/responses/render, Methods: POST
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /v1/chat/completions/derender, Methods: POST
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /v1/completions/derender, Methods: POST
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /inference/v1/generate, Methods: POST
+(APIServer pid=1764) INFO 12-09 03:42:32 [launcher.py:197] Route: /inference/v1/abort_requests, Methods: POST
+INFO:     Started server process [1764]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
+INFO:     127.0.0.1:46070 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:19768 - "GET /v1/models HTTP/1.1" 200 OK
+INFO:     127.0.0.1:27716 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:24781 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:18203 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:16485 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58108 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:55338 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50406 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:19768 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38330 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58108 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:19768 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:18203 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:27716 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38330 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:24781 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50406 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:55338 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:19768 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:27716 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:55338 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:18203 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:24781 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58108 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38330 - "POST /v1/completions HTTP/1.1" 200 OK
+(APIServer pid=1764) INFO 12-09 03:42:42 [loggers.py:335] Engine 000: Avg prompt throughput: 288.7 tokens/s, Avg generation throughput: 546.6 tokens/s, Running: 7 reqs, Waiting: 0 reqs, GPU KV cache usage: 3.4%, Prefix cache hit rate: 0.0%
+(APIServer pid=1764) INFO 12-09 03:42:42 [metrics.py:120] SpecDecoding metrics: Mean acceptance length: 2.90, Accepted throughput: 358.01 tokens/s, Drafted throughput: 564.58 tokens/s, Accepted: 4208 tokens, Drafted: 6636 tokens, Per-position acceptance rate: 0.829, 0.613, 0.461, Avg Draft acceptance rate: 63.4%
+INFO:     127.0.0.1:50406 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:63215 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:19768 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:18203 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:27716 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:55338 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:24781 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38330 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58108 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50406 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:24781 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:19768 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38330 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:27716 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:55338 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58108 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:18203 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50406 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:24781 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:55338 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:19768 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38330 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:18203 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:27716 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58108 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50406 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:35702 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:24781 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:55338 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38330 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:18203 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:19768 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58108 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:27716 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50406 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:24781 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:19768 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38330 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58108 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:55338 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:27716 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:18203 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50406 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:24781 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:19768 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:55338 - "POST /v1/completions HTTP/1.1" 200 OK
+(APIServer pid=1764) INFO 12-09 03:42:52 [loggers.py:335] Engine 000: Avg prompt throughput: 204.2 tokens/s, Avg generation throughput: 1190.4 tokens/s, Running: 7 reqs, Waiting: 0 reqs, GPU KV cache usage: 3.4%, Prefix cache hit rate: 0.0%
+(APIServer pid=1764) INFO 12-09 03:42:52 [metrics.py:120] SpecDecoding metrics: Mean acceptance length: 2.97, Accepted throughput: 790.50 tokens/s, Drafted throughput: 1204.64 tokens/s, Accepted: 7906 tokens, Drafted: 12048 tokens, Per-position acceptance rate: 0.840, 0.649, 0.480, Avg Draft acceptance rate: 65.6%
+INFO:     127.0.0.1:38330 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58108 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50406 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:24781 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:55603 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:27716 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:18203 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:19768 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:55338 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38330 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58108 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:27716 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:24781 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50406 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:19768 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:18203 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38330 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:55338 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58108 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50406 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:27716 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:18203 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:24781 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:19768 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38330 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:55338 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58108 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:44159 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:27716 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50406 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:18203 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:19768 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:24781 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:55338 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38330 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:50406 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:58108 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:18203 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:27716 - "POST /v1/completions HTTP/1.1" 200 OK
+(EngineCore pid=1793) INFO 12-09 03:43:01 [core.py:1525] [shutdown] EngineCore: trigger received signal=SIGTERM
+(EngineCore pid=1793) INFO 12-09 03:43:01 [core.py:1712] [shutdown] EngineCore: start mode=abort timeout=0s
+(EngineCore pid=1793) INFO 12-09 03:43:01 [core.py:1743] [shutdown] EngineCore: request processing complete; starting resource teardown
+(EngineCore pid=1793) INFO 12-09 03:43:01 [core.py:1573] [shutdown] EngineCore: exiting busy loop
+(APIServer pid=1764) INFO 12-09 03:43:01 [launcher.py:256] [shutdown] API server: shutdown triggered
+(APIServer pid=1764) INFO 12-09 03:43:01 [launcher.py:272] [shutdown] API server: stopping engine client mode=abort timeout=0s
+(APIServer pid=1764) INFO 12-09 03:43:01 [core_client.py:792] [shutdown] MPClient: start timeout=0s
+(APIServer pid=1764) INFO 12-09 03:43:01 [core_client.py:794] [shutdown] MPClient: stopping engine manager
+(APIServer pid=1764) INFO 12-09 03:43:01 [utils.py:628] [shutdown] Process manager: send sigterm to process EngineCore
+(APIServer pid=1764) WARNING 12-09 03:43:01 [utils.py:648] [shutdown] Process manager: force killing remaining processes count=1
+(APIServer pid=1764) WARNING 12-09 03:43:01 [utils.py:653] [shutdown] Process manager: force killing remaining process EngineCore pid 1793
+(APIServer pid=1764) INFO 12-09 03:43:01 [core_client.py:796] [shutdown] MPClient: engine manager stopped
+(APIServer pid=1764) INFO 12-09 03:43:01 [core_client.py:797] [shutdown] MPClient: cleaning up background resources
+(APIServer pid=1764) INFO 12-09 03:43:01 [core_client.py:799] [shutdown] MPClient: complete
+(APIServer pid=1764) INFO 12-09 03:43:01 [launcher.py:281] [shutdown] API server: engine client stopped
+(APIServer pid=1764) INFO 12-09 03:43:01 [launcher.py:284] [shutdown] API server: signalling HTTP server shutdown
+(APIServer pid=1764) INFO 12-09 03:43:01 [launcher.py:306] [shutdown] API server: shutting down FastAPI HTTP server
+INFO:     Shutting down
+INFO:     Waiting for application shutdown.
+INFO:     Application shutdown complete.
+/usr/lib/python3.12/multiprocessing/resource_tracker.py:254: UserWarning: resource_tracker: There appear to be 1 leaked semaphore objects to clean up at shutdown
+  warnings.warn('resource_tracker: There appear to be %d '
+W1209 03:43:22.411000 1960 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+W1209 03:43:22.412000 1960 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1209 03:43:22.412000 1960 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+(APIServer pid=1960) INFO 12-09 03:43:31 [startup.py:38] 
+(APIServer pid=1960) INFO 12-09 03:43:31 [startup.py:38]        █     █     █▄   ▄█
+(APIServer pid=1960) INFO 12-09 03:43:31 [startup.py:38]  ▄▄ ▄█ █     █     █ ▀▄▀ █  version 0.33.0
+(APIServer pid=1960) INFO 12-09 03:43:31 [startup.py:38]   █▄█▀ █     █     █     █  model   Qwen/Qwen3.5-9B
+(APIServer pid=1960) INFO 12-09 03:43:31 [startup.py:38]    ▀▀  ▀▀▀▀▀ ▀▀▀▀▀ ▀     ▀
+(APIServer pid=1960) INFO 12-09 03:43:31 [startup.py:38] 
+(APIServer pid=1960) INFO 12-09 03:43:31 [startup.py:96] non-default args: {'model_tag': 'Qwen/Qwen3.5-9B', 'host': '127.0.0.1', 'port': 60708, 'model': 'Qwen/Qwen3.5-9B', 'dtype': 'bfloat16', 'max_model_len': 32768, 'served_model_name': ['Qwen/Qwen3.5-9B'], 'gpu_memory_utilization': 0.9, 'max_num_seqs': 92, 'speculative_config': {'method': 'mtp', 'num_speculative_tokens': 3}}
+(APIServer pid=1960) INFO 12-09 03:43:32 [model.py:744] Resolved architecture: Qwen3_5ForConditionalGeneration
+(APIServer pid=1960) INFO 12-09 03:43:32 [model.py:2170] Using max model len 32768
+Fetching 12 files:   0%|          | 0/12 [00:00<?, ?it/s]Fetching 12 files: 100%|██████████| 12/12 [00:00<00:00, 951.45it/s]
+(APIServer pid=1960) INFO 12-09 03:43:36 [model.py:744] Resolved architecture: Qwen3_5MTP
+(APIServer pid=1960) INFO 12-09 03:43:36 [model.py:2170] Using max model len 262144
+(APIServer pid=1960) INFO 12-09 03:43:36 [model.py:1021] Disabled mm_prefix attention mode because multimodal inputs are configuration-disabled. Attention backends without mm_prefix support may now be selected.
+(APIServer pid=1960) WARNING 12-09 03:43:36 [speculative.py:1491] Enabling num_speculative_tokens > 1 will run multiple times of forward on same MTP layer,which may result in lower acceptance rate
+(APIServer pid=1960) INFO 12-09 03:43:36 [speculative.py:1799] Overriding draft model max model len from 262144 to 32768
+(APIServer pid=1960) INFO 12-09 03:43:36 [config.py:766] Mamba cache mode is set to 'align' for Qwen3_5ForConditionalGeneration by default when prefix caching is enabled
+(APIServer pid=1960) INFO 12-09 03:43:36 [kernel.py:480] Final IR op priority after setting platform defaults: IrOpPriorityConfig(rms_norm=['native'], fused_add_rms_norm=['native'], gelu_and_mul_sparse=['triton', 'native'])
+(APIServer pid=1960) WARNING 12-09 03:43:36 [vllm.py:2360] max_num_scheduled_tokens is set to 2048 based on the speculative decoding settings. This may lead to suboptimal performance. Consider increasing max_num_batched_tokens to accommodate the additional draft token slots, or decrease num_speculative_tokens.
+W1209 03:43:55.230000 1991 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+W1209 03:43:55.230000 1991 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1209 03:43:55.231000 1991 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+(EngineCore pid=1991) INFO 12-09 03:44:01 [core.py:139] Initializing a V1 LLM engine (v0.33.0) with config: model='Qwen/Qwen3.5-9B', speculative_config=SpeculativeConfig(method='mtp', model='Qwen/Qwen3.5-9B', num_spec_tokens=3), tokenizer='Qwen/Qwen3.5-9B', skip_tokenizer_init=False, tokenizer_mode=auto, revision=main, tokenizer_revision=main, trust_remote_code=False, dtype=torch.bfloat16, max_seq_len=32768, download_dir=None, load_format=auto, tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1, decode_context_parallel_size=1, dcp_comm_backend=ag_rs, disable_custom_all_reduce=False, quantization=None, quantization_config=None, enforce_eager=False, aux_output_config=AuxOutputConfig(enable_return_routed_experts=False, max_bytes=None), kv_cache_dtype=auto, device_config=cuda, structured_outputs_config=StructuredOutputsConfig(backend='auto', disable_any_whitespace=False, disable_additional_properties=False, reasoning_parser='', reasoning_parser_plugin='', enable_in_reasoning=False), observability_config=ObservabilityConfig(show_hidden_metrics_for_version=None, otlp_traces_endpoint=None, collect_detailed_traces=None, per_request_spec_decode_metrics='none', kv_cache_metrics=False, kv_cache_metrics_sample=0.01, custom_histogram_buckets=None, cudagraph_metrics=False, enable_layerwise_nvtx_tracing=False, enable_mfu_metrics=False, enable_mm_processor_stats=False, enable_logging_iteration_details=False, jit_monitor_mode='warn', jit_monitor_verbose=False), seed=0, served_model_name=Qwen/Qwen3.5-9B, enable_prefix_caching=True, enable_chunked_prefill=True, pooler_config=None, compilation_config={'mode': <CompilationMode.VLLM_COMPILE: 3>, 'debug_dump_path': None, 'cache_dir': '', 'compile_cache_save_format': 'binary', 'backend': 'inductor', 'custom_ops': ['none'], 'ir_enable_torch_wrap': True, 'splitting_ops': ['vllm::unified_attention_with_output', 'vllm::unified_mla_attention_with_output', 'vllm::mamba_mixer2', 'vllm::mamba_mixer', 'vllm::short_conv', 'vllm::qwen4_exp_ple_short_conv', 'vllm::qwen4_exp_qsa_with_output', 'vllm::qwen4_exp_qsa_prepare_with_output', 'vllm::linear_attention', 'vllm::qwen_gdn_attention_core', 'vllm::qwen_gdn_attention_core_fused_norm_packed', 'vllm::gdn_attention_core_xpu', 'vllm::olmo_hybrid_gdn_full_forward', 'vllm::sparse_attn_indexer', 'vllm::rocm_aiter_sparse_attn_indexer', 'vllm::deepseek_v4_attention', 'vllm::hpc_rope_norm_forward', 'vllm::unified_kv_cache_update', 'vllm::unified_mla_kv_cache_update'], 'compile_mm_encoder': False, 'cudagraph_mm_encoder': False, 'encoder_cudagraph_token_budgets': [], 'encoder_cudagraph_max_vision_items_per_batch': 0, 'encoder_cudagraph_max_frames_per_batch': None, 'cudagraph_decoder_replay': True, 'decoder_replay_cudagraph_capture_sizes': [], 'decoder_replay_trim_threshold': 768, 'compile_sizes': [], 'compile_ranges_endpoints': [2048], 'inductor_compile_config': {'enable_auto_functionalized_v2': False, 'combo_kernels': True, 'benchmark_combo_kernel': True}, 'inductor_passes': {}, 'cudagraph_mode': <CUDAGraphMode.FULL_AND_PIECEWISE: (2, 1)>, 'cudagraph_num_of_warmups': 1, 'cudagraph_capture_sizes': [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256, 272, 288, 304, 320, 336, 352, 368, 384, 400, 416, 432, 448, 464, 480, 496, 512], 'cudagraph_copy_inputs': False, 'cudagraph_specialize_lora': True, 'use_inductor_graph_partition': False, 'pass_config': {'fuse_norm_quant': False, 'fuse_act_quant': False, 'fuse_attn_quant': False, 'fuse_allreduce_rms': False, 'enable_qk_norm_rope_fusion': False, 'fuse_rope_kvcache_cat_mla': False, 'fuse_act_padding': False, 'fuse_qk_norm_rope_kvcache': False}, 'max_cudagraph_capture_size': 512, 'dynamic_shapes_config': {'type': <DynamicShapesType.BACKED: 'backed'>, 'evaluate_guards': False, 'assume_32_bit_indexing': False}, 'local_cache_dir': None, 'fast_moe_cold_start': False, 'static_all_moe_layers': []}, kernel_config=KernelConfig(ir_op_priority=IrOpPriorityConfig(rms_norm=['native'], fused_add_rms_norm=['native'], gelu_and_mul_sparse=['triton', 'native']), enable_flashinfer_autotune=True, enable_rocm_segmented_attn_autotune=False, enable_cutedsl_warmup=True, enable_jit_warmup=True, monokernel=False, moe_backend='auto', sparse_indexer_topk_backend='auto', linear_backend='auto', linear_backend_per_quant=None)
+(EngineCore pid=1991) INFO 12-09 03:44:05 [parallel_state.py:1929] world_size=1 rank=0 local_rank=0 distributed_init_method=file:///tmp/vllm_dist_6eacef7fcf4445928c844d429f2cbb58 backend=nccl
+(EngineCore pid=1991) INFO 12-09 03:44:05 [parallel_state.py:2385] rank 0 in world size 1 is assigned as DP rank 0, PP rank 0, PCP rank 0, TP rank 0, ETP rank 0, EP rank N/A, EPLB rank N/A
+(EngineCore pid=1991) INFO 12-09 03:44:05 [gpu_worker.py:513] Using V2 Model Runner
+(EngineCore pid=1991) INFO 12-09 03:44:07 [model_runner.py:399] Loading model from scratch...
+Fetching 12 files:   0%|          | 0/12 [00:00<?, ?it/s]Fetching 12 files: 100%|██████████| 12/12 [00:00<00:00, 1091.49it/s]
+(EngineCore pid=1991) INFO 12-09 03:44:08 [cuda.py:567] Using backend AttentionBackendEnum.FLASH_ATTN for vit attention
+(EngineCore pid=1991) INFO 12-09 03:44:08 [mm_encoder_attention.py:372] Using AttentionBackendEnum.FLASH_ATTN for MMEncoderAttention.
+(EngineCore pid=1991) INFO 12-09 03:44:08 [qwen_gdn_linear_attn.py:300] Using Triton/FLA GDN prefill kernel (requested=auto, head_k_dim=128).
+(EngineCore pid=1991) INFO 12-09 03:44:08 [qwen_gdn_linear_attn.py:729] GDN spec decode kernel: cuda
+(EngineCore pid=1991) INFO 12-09 03:44:10 [cuda.py:508] Using FLASH_ATTN attention backend out of potential backends: ['FLASH_ATTN', 'FLASHINFER', 'TRITON_ATTN', 'FLEX_ATTENTION'].
+(EngineCore pid=1991) INFO 12-09 03:44:10 [flash_attn.py:1122] Using FlashAttention version 2
+(EngineCore pid=1991) INFO 12-09 03:44:10 [base_loader.py:82] Initializing model took 3.396748 seconds
+(EngineCore pid=1991) INFO 12-09 03:44:10 [weight_utils.py:1144] Filesystem type for checkpoints: 9P. Checkpoint size: 17.98 GiB. Available RAM: 1014.71 GiB.
+(EngineCore pid=1991) INFO 12-09 03:44:10 [weight_utils.py:1167] Auto-prefetch is disabled because the filesystem (9P) is not a recognized network FS (NFS/Lustre). If you want to force prefetching, start vLLM with --safetensors-load-strategy=prefetch.
+Loading safetensors checkpoint shards:   0% Completed | 0/4 [00:00<?, ?it/s]
+Loading safetensors checkpoint shards:  25% Completed | 1/4 [00:01<00:03,  1.20s/it]
+[transformers] Qwen3VL video processing does not apply the per-frame pixel cap the reference implementation (qwen-vl-utils) applies, so some videos cost far more tokens than they would there. In v5.22 the capped behavior will become the default and `cap_pixels_per_frame` will be removed. Pass `cap_pixels_per_frame=True` to adopt the reference behavior now, or `False` to keep the current behavior and silence this warning.
+(APIServer pid=1960) INFO 12-09 03:44:13 [base.py:283] Multi-modal warmup completed in 23.511s
+Loading safetensors checkpoint shards:  50% Completed | 2/4 [00:02<00:02,  1.25s/it]
+Loading safetensors checkpoint shards:  75% Completed | 3/4 [00:03<00:01,  1.23s/it]
+(EngineCore pid=1991) WARNING 12-09 03:44:14 [utils.py:333] Attempted to load weight layers.0.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1991) WARNING 12-09 03:44:14 [utils.py:333] Attempted to load weight layers.1.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1991) WARNING 12-09 03:44:14 [utils.py:333] Attempted to load weight layers.10.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1991) WARNING 12-09 03:44:14 [utils.py:333] Attempted to load weight layers.12.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1991) WARNING 12-09 03:44:14 [utils.py:333] Attempted to load weight layers.13.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1991) WARNING 12-09 03:44:14 [utils.py:333] Attempted to load weight layers.14.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1991) WARNING 12-09 03:44:14 [utils.py:333] Attempted to load weight layers.16.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1991) WARNING 12-09 03:44:14 [utils.py:333] Attempted to load weight layers.17.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1991) WARNING 12-09 03:44:14 [utils.py:333] Attempted to load weight layers.18.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1991) WARNING 12-09 03:44:14 [utils.py:333] Attempted to load weight layers.2.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1991) WARNING 12-09 03:44:14 [utils.py:333] Attempted to load weight layers.20.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1991) WARNING 12-09 03:44:15 [utils.py:333] Attempted to load weight layers.21.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1991) WARNING 12-09 03:44:15 [utils.py:333] Attempted to load weight layers.22.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1991) WARNING 12-09 03:44:15 [utils.py:333] Attempted to load weight layers.24.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1991) WARNING 12-09 03:44:15 [utils.py:333] Attempted to load weight layers.25.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1991) WARNING 12-09 03:44:15 [utils.py:333] Attempted to load weight layers.26.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1991) WARNING 12-09 03:44:15 [utils.py:333] Attempted to load weight layers.28.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1991) WARNING 12-09 03:44:15 [utils.py:333] Attempted to load weight layers.29.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1991) WARNING 12-09 03:44:15 [utils.py:333] Attempted to load weight layers.30.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1991) WARNING 12-09 03:44:15 [utils.py:333] Attempted to load weight layers.4.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1991) WARNING 12-09 03:44:15 [utils.py:333] Attempted to load weight layers.5.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1991) WARNING 12-09 03:44:15 [utils.py:333] Attempted to load weight layers.6.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1991) WARNING 12-09 03:44:15 [utils.py:333] Attempted to load weight layers.8.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+(EngineCore pid=1991) WARNING 12-09 03:44:15 [utils.py:333] Attempted to load weight layers.9.linear_attn.norm.weight with dtype torch.float32 into parameter with dtype torch.bfloat16
+Loading safetensors checkpoint shards: 100% Completed | 4/4 [00:04<00:00,  1.05s/it]
+Loading safetensors checkpoint shards: 100% Completed | 4/4 [00:04<00:00,  1.12s/it]
+
+(EngineCore pid=1991) INFO 12-09 03:44:15 [default_loader.py:506] Loading weights took 4.54 seconds
+(EngineCore pid=1991) INFO 12-09 03:44:16 [base_loader.py:82] Initializing model took 0.011189 seconds
+(EngineCore pid=1991) INFO 12-09 03:44:16 [weight_utils.py:1144] Filesystem type for checkpoints: 9P. Checkpoint size: 17.98 GiB. Available RAM: 1015.74 GiB.
+Loading safetensors checkpoint shards:   0% Completed | 0/4 [00:00<?, ?it/s]
+Loading safetensors checkpoint shards:  25% Completed | 1/4 [00:00<00:02,  1.34it/s]
+Loading safetensors checkpoint shards:  50% Completed | 2/4 [00:00<00:00,  2.28it/s]
+Loading safetensors checkpoint shards: 100% Completed | 4/4 [00:01<00:00,  3.86it/s]
+
+(EngineCore pid=1991) INFO 12-09 03:44:17 [default_loader.py:506] Loading weights took 1.04 seconds
+(EngineCore pid=1991) INFO 12-09 03:44:19 [model_runner.py:428] Model loading took 18.04 GiB memory and 13.152282 seconds
+(EngineCore pid=1991) INFO 12-09 03:44:19 [topk_topp_sampler.py:149] Using FlashInfer for top-p & top-k sampling.
+(EngineCore pid=1991) INFO 12-09 03:44:19 [interface.py:1108] Setting attention block size to 544 tokens to ensure that attention page size is >= mamba page size.
+(EngineCore pid=1991) INFO 12-09 03:44:19 [interface.py:1132] Padding mamba page size by 1.49% to ensure that mamba page size and attention page size are exactly equal.
+(EngineCore pid=1991) INFO 12-09 03:44:19 [utils.py:381] Using LBNHC KV cache layout.
+(EngineCore pid=1991) WARNING 12-09 03:44:19 [kv_cache_planning.py:537] Add 3 padding layers, may waste at most 12.50% KV cache memory
+(EngineCore pid=1991) INFO 12-09 03:44:28 [encoder_runner.py:131] Encoder cache will be initialized with a budget of 16384 tokens, and profiled with 1 image items of the maximum feature size.
+(EngineCore pid=1991) INFO 12-09 03:44:33 [caching.py:342] reconstructed serializable fn from standalone compile artifacts. num_artifacts=13 num_submods=33
+(EngineCore pid=1991) INFO 12-09 03:44:33 [decorators.py:326] [backbone] Directly load AOT compilation from path /root/rigtune-home/kernel-cache/vllm/torch_compile_cache/torch_aot_compile/9c945981b264c386101fbf06a4d7fb4e43ebf871d4aed5f064caa2ea4a405da1/rank_0_0/model
+(EngineCore pid=1991) INFO 12-09 03:44:33 [monitor.py:62] [backbone] torch.compile took 0.41 s in total
+(EngineCore pid=1991) INFO 12-09 03:44:34 [monitor.py:91] [backbone] Initial profiling/warmup run took 0.34 s
+(EngineCore pid=1991) INFO 12-09 03:44:34 [caching.py:342] reconstructed serializable fn from standalone compile artifacts. num_artifacts=2 num_submods=2
+(EngineCore pid=1991) INFO 12-09 03:44:34 [decorators.py:326] [eagle_head] Directly load AOT compilation from path /root/rigtune-home/kernel-cache/vllm/torch_compile_cache/torch_aot_compile/3b95795ca5949c50073f59f4d601e59c35c9e5c55afe81097a1b65a43cfdeb0f/rank_0_0/model
+(EngineCore pid=1991) INFO 12-09 03:44:34 [monitor.py:62] [eagle_head] torch.compile took 0.07 s in total
+(EngineCore pid=1991) INFO 12-09 03:44:34 [monitor.py:91] [eagle_head] Initial profiling/warmup run took 0.00 s
+(EngineCore pid=1991) WARNING 12-09 03:44:35 [kv_cache_planning.py:537] Add 3 padding layers, may waste at most 12.50% KV cache memory
+Capturing CUDA graphs (PIECEWISE):   0%|          | 0/51 [00:00<?, ?it/s]Capturing CUDA graphs (PIECEWISE):   2%|▏         | 1/51 [00:00<00:19,  2.55it/s]Capturing CUDA graphs (PIECEWISE):   4%|▍         | 2/51 [00:00<00:19,  2.56it/s]Capturing CUDA graphs (PIECEWISE):   6%|▌         | 3/51 [00:01<00:17,  2.70it/s]Capturing CUDA graphs (PIECEWISE):   8%|▊         | 4/51 [00:01<00:15,  2.94it/s]Capturing CUDA graphs (PIECEWISE):  10%|▉         | 5/51 [00:01<00:15,  2.88it/s]Capturing CUDA graphs (PIECEWISE):  12%|█▏        | 6/51 [00:02<00:14,  3.09it/s]Capturing CUDA graphs (PIECEWISE):  14%|█▎        | 7/51 [00:02<00:13,  3.27it/s]Capturing CUDA graphs (PIECEWISE):  16%|█▌        | 8/51 [00:02<00:12,  3.50it/s]Capturing CUDA graphs (PIECEWISE):  18%|█▊        | 9/51 [00:02<00:11,  3.70it/s]Capturing CUDA graphs (PIECEWISE):  22%|██▏       | 11/51 [00:02<00:07,  5.42it/s]Capturing CUDA graphs (PIECEWISE):  25%|██▌       | 13/51 [00:03<00:05,  6.96it/s]Capturing CUDA graphs (PIECEWISE):  29%|██▉       | 15/51 [00:03<00:04,  8.55it/s]Capturing CUDA graphs (PIECEWISE):  33%|███▎      | 17/51 [00:03<00:03,  9.67it/s]Capturing CUDA graphs (PIECEWISE):  37%|███▋      | 19/51 [00:03<00:02, 10.76it/s]Capturing CUDA graphs (PIECEWISE):  41%|████      | 21/51 [00:03<00:02, 11.59it/s]Capturing CUDA graphs (PIECEWISE):  45%|████▌     | 23/51 [00:03<00:02, 12.14it/s]Capturing CUDA graphs (PIECEWISE):  49%|████▉     | 25/51 [00:04<00:02, 12.92it/s]Capturing CUDA graphs (PIECEWISE):  53%|█████▎    | 27/51 [00:04<00:01, 13.26it/s]Capturing CUDA graphs (PIECEWISE):  57%|█████▋    | 29/51 [00:04<00:01, 12.77it/s]Capturing CUDA graphs (PIECEWISE):  61%|██████    | 31/51 [00:04<00:01, 13.13it/s]Capturing CUDA graphs (PIECEWISE):  65%|██████▍   | 33/51 [00:04<00:01, 13.07it/s]Capturing CUDA graphs (PIECEWISE):  69%|██████▊   | 35/51 [00:04<00:01, 12.88it/s]Capturing CUDA graphs (PIECEWISE):  73%|███████▎  | 37/51 [00:04<00:01, 13.29it/s]Capturing CUDA graphs (PIECEWISE):  76%|███████▋  | 39/51 [00:05<00:00, 12.32it/s]Capturing CUDA graphs (PIECEWISE):  80%|████████  | 41/51 [00:05<00:00, 12.78it/s]Capturing CUDA graphs (PIECEWISE):  84%|████████▍ | 43/51 [00:05<00:00, 13.08it/s]Capturing CUDA graphs (PIECEWISE):  88%|████████▊ | 45/51 [00:05<00:00, 13.47it/s]Capturing CUDA graphs (PIECEWISE):  92%|█████████▏| 47/51 [00:05<00:00, 13.98it/s]Capturing CUDA graphs (PIECEWISE):  96%|█████████▌| 49/51 [00:05<00:00, 13.77it/s]Capturing CUDA graphs (PIECEWISE): 100%|██████████| 51/51 [00:05<00:00, 13.77it/s]Capturing CUDA graphs (PIECEWISE): 100%|██████████| 51/51 [00:05<00:00,  8.55it/s]
+Capturing CUDA graphs (FULL):   0%|          | 0/2 [00:00<?, ?it/s]Capturing CUDA graphs (FULL): 100%|██████████| 2/2 [00:00<00:00, 17.97it/s]Capturing CUDA graphs (FULL): 100%|██████████| 2/2 [00:00<00:00, 17.93it/s]
+(EngineCore pid=1991) INFO 12-09 03:44:42 [speculator.py:110] Capturing model for speculator...
+Capturing prefill CUDA graphs (PIECEWISE):   0%|          | 0/51 [00:00<?, ?it/s]Capturing prefill CUDA graphs (PIECEWISE):  27%|██▋       | 14/51 [00:00<00:00, 132.02it/s]Capturing prefill CUDA graphs (PIECEWISE):  61%|██████    | 31/51 [00:00<00:00, 152.23it/s]Capturing prefill CUDA graphs (PIECEWISE):  96%|█████████▌| 49/51 [00:00<00:00, 161.62it/s]Capturing prefill CUDA graphs (PIECEWISE): 100%|██████████| 51/51 [00:00<00:00, 158.29it/s]
+Capturing prefill CUDA graphs (FULL):   0%|          | 0/40 [00:00<?, ?it/s]Capturing prefill CUDA graphs (FULL):  40%|████      | 16/40 [00:00<00:00, 159.43it/s]Capturing prefill CUDA graphs (FULL):  80%|████████  | 32/40 [00:00<00:00, 121.56it/s]Capturing prefill CUDA graphs (FULL): 100%|██████████| 40/40 [00:00<00:00, 132.02it/s]
+Capturing decode CUDA graphs (FULL):   0%|          | 0/14 [00:00<?, ?it/s]Capturing decode CUDA graphs (FULL):  64%|██████▍   | 9/14 [00:00<00:00, 85.01it/s]Capturing decode CUDA graphs (FULL): 100%|██████████| 14/14 [00:00<00:00, 92.14it/s]
+(EngineCore pid=1991) INFO 12-09 03:44:43 [model_runner.py:1163] Graph capturing finished in 8 secs, took 0.62 GiB
+(EngineCore pid=1991) INFO 12-09 03:44:44 [gpu_worker.py:772] Available KV cache memory: 50.65 GiB
+(EngineCore pid=1991) INFO 12-09 03:44:44 [gpu_worker.py:787] CUDA graph memory profiling is enabled (default since v0.21.0). The current --gpu-memory-utilization=0.9000 is equivalent to --gpu-memory-utilization=0.8912 without CUDA graph memory profiling. To maintain the same effective KV cache size as before, increase --gpu-memory-utilization to 0.9088. To disable, set VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0.
+(EngineCore pid=1991) INFO 12-09 03:44:44 [kv_cache_utils.py:1147] GPU KV cache size: 1,168,869 tokens, Maximum concurrency for 32,768 tokens per request: 35.67x
+(EngineCore pid=1991) INFO 12-09 03:44:44 [kv_cache_utils.py:865] kv cache group sizes (544, 544, 544, 544)
+(EngineCore pid=1991) INFO 12-09 03:44:44 [kv_cache_utils.py:866] kv lcm block sizes 544
+(EngineCore pid=1991) INFO 12-09 03:44:44 [kernel_warmup.py:179] JIT kernel warmup starting.
+JIT kernel warmup (28 compile keys):   0%|          | 0/4 [00:00<?, ?kernel/s]JIT kernel warmup (28 compile keys): 100%|██████████| 4/4 [00:00<00:00, 47.79kernel/s, _DecoratedTritonJitKernel (4 keys)]
+(EngineCore pid=1991) INFO 12-09 03:44:44 [kernel_warmup.py:192] JIT kernel warmup finished in 0.18s.
+(EngineCore pid=1991) INFO 12-09 03:44:44 [qwen_triton_warmup.py:370] Warming up Qwen GDN Triton kernels for model_type=qwen3_5_text.
+(EngineCore pid=1991) INFO 12-09 03:44:44 [qwen_vl_triton_warmup.py:57] Warmed position embedding and vision rotary kernels on grids=[(1, 16, 16), (1, 16, 2), (1, 2, 16), (1, 2, 2)].
+(EngineCore pid=1991) INFO 12-09 03:44:44 [mamba_triton_warmup.py:42] Warmed Mamba batch_memcpy_kernel.
+Capturing CUDA graphs (PIECEWISE):   0%|          | 0/51 [00:00<?, ?it/s]Capturing CUDA graphs (PIECEWISE):   2%|▏         | 1/51 [00:00<00:16,  2.97it/s]Capturing CUDA graphs (PIECEWISE):   4%|▍         | 2/51 [00:00<00:15,  3.26it/s]Capturing CUDA graphs (PIECEWISE):   6%|▌         | 3/51 [00:00<00:14,  3.40it/s]Capturing CUDA graphs (PIECEWISE):   8%|▊         | 4/51 [00:01<00:15,  3.01it/s]Capturing CUDA graphs (PIECEWISE):  10%|▉         | 5/51 [00:01<00:15,  2.93it/s]Capturing CUDA graphs (PIECEWISE):  12%|█▏        | 6/51 [00:01<00:14,  3.06it/s]Capturing CUDA graphs (PIECEWISE):  14%|█▎        | 7/51 [00:02<00:13,  3.23it/s]Capturing CUDA graphs (PIECEWISE):  16%|█▌        | 8/51 [00:02<00:12,  3.53it/s]Capturing CUDA graphs (PIECEWISE):  18%|█▊        | 9/51 [00:02<00:11,  3.76it/s]Capturing CUDA graphs (PIECEWISE):  22%|██▏       | 11/51 [00:02<00:06,  5.88it/s]Capturing CUDA graphs (PIECEWISE):  25%|██▌       | 13/51 [00:02<00:04,  7.68it/s]Capturing CUDA graphs (PIECEWISE):  29%|██▉       | 15/51 [00:03<00:03,  9.09it/s]Capturing CUDA graphs (PIECEWISE):  33%|███▎      | 17/51 [00:03<00:03, 10.23it/s]Capturing CUDA graphs (PIECEWISE):  37%|███▋      | 19/51 [00:03<00:02, 11.46it/s]Capturing CUDA graphs (PIECEWISE):  41%|████      | 21/51 [00:03<00:02, 12.28it/s]Capturing CUDA graphs (PIECEWISE):  45%|████▌     | 23/51 [00:03<00:02, 13.29it/s]Capturing CUDA graphs (PIECEWISE):  49%|████▉     | 25/51 [00:03<00:01, 13.53it/s]Capturing CUDA graphs (PIECEWISE):  53%|█████▎    | 27/51 [00:03<00:01, 13.67it/s]Capturing CUDA graphs (PIECEWISE):  57%|█████▋    | 29/51 [00:04<00:01, 13.73it/s]Capturing CUDA graphs (PIECEWISE):  61%|██████    | 31/51 [00:04<00:01, 14.01it/s]Capturing CUDA graphs (PIECEWISE):  65%|██████▍   | 33/51 [00:04<00:01, 14.63it/s]Capturing CUDA graphs (PIECEWISE):  69%|██████▊   | 35/51 [00:04<00:01, 14.01it/s]Capturing CUDA graphs (PIECEWISE):  73%|███████▎  | 37/51 [00:04<00:00, 14.51it/s]Capturing CUDA graphs (PIECEWISE):  76%|███████▋  | 39/51 [00:04<00:00, 14.77it/s]Capturing CUDA graphs (PIECEWISE):  80%|████████  | 41/51 [00:04<00:00, 14.41it/s]Capturing CUDA graphs (PIECEWISE):  84%|████████▍ | 43/51 [00:05<00:00, 14.52it/s]Capturing CUDA graphs (PIECEWISE):  88%|████████▊ | 45/51 [00:05<00:00, 14.90it/s]Capturing CUDA graphs (PIECEWISE):  92%|█████████▏| 47/51 [00:05<00:00, 14.65it/s]Capturing CUDA graphs (PIECEWISE):  96%|█████████▌| 49/51 [00:05<00:00, 14.83it/s]Capturing CUDA graphs (PIECEWISE): 100%|██████████| 51/51 [00:05<00:00, 14.21it/s]Capturing CUDA graphs (PIECEWISE): 100%|██████████| 51/51 [00:05<00:00,  9.15it/s]
+Capturing CUDA graphs (FULL):   0%|          | 0/40 [00:00<?, ?it/s]Capturing CUDA graphs (FULL):   5%|▌         | 2/40 [00:00<00:02, 18.28it/s]Capturing CUDA graphs (FULL):  10%|█         | 4/40 [00:00<00:01, 18.99it/s]Capturing CUDA graphs (FULL):  18%|█▊        | 7/40 [00:00<00:01, 19.94it/s]Capturing CUDA graphs (FULL):  25%|██▌       | 10/40 [00:00<00:01, 20.51it/s]Capturing CUDA graphs (FULL):  32%|███▎      | 13/40 [00:00<00:01, 20.79it/s]Capturing CUDA graphs (FULL):  40%|████      | 16/40 [00:00<00:01, 21.69it/s]Capturing CUDA graphs (FULL):  48%|████▊     | 19/40 [00:00<00:00, 22.44it/s]Capturing CUDA graphs (FULL):  55%|█████▌    | 22/40 [00:01<00:00, 22.07it/s]Capturing CUDA graphs (FULL):  62%|██████▎   | 25/40 [00:01<00:00, 22.33it/s]Capturing CUDA graphs (FULL):  70%|███████   | 28/40 [00:01<00:00, 22.15it/s]Capturing CUDA graphs (FULL):  78%|███████▊  | 31/40 [00:01<00:00, 21.32it/s]Capturing CUDA graphs (FULL):  85%|████████▌ | 34/40 [00:01<00:00, 21.28it/s]Capturing CUDA graphs (FULL):  92%|█████████▎| 37/40 [00:01<00:00, 20.80it/s]Capturing CUDA graphs (FULL): 100%|██████████| 40/40 [00:01<00:00, 21.47it/s]Capturing CUDA graphs (FULL): 100%|██████████| 40/40 [00:01<00:00, 21.33it/s]
+(EngineCore pid=1991) INFO 12-09 03:44:53 [speculator.py:110] Capturing model for speculator...
+Capturing prefill CUDA graphs (PIECEWISE):   0%|          | 0/51 [00:00<?, ?it/s]Capturing prefill CUDA graphs (PIECEWISE):  20%|█▉        | 10/51 [00:00<00:00, 97.69it/s]Capturing prefill CUDA graphs (PIECEWISE):  51%|█████     | 26/51 [00:00<00:00, 132.46it/s]Capturing prefill CUDA graphs (PIECEWISE):  80%|████████  | 41/51 [00:00<00:00, 137.49it/s]Capturing prefill CUDA graphs (PIECEWISE): 100%|██████████| 51/51 [00:00<00:00, 139.76it/s]
+Capturing prefill CUDA graphs (FULL):   0%|          | 0/40 [00:00<?, ?it/s]Capturing prefill CUDA graphs (FULL):  22%|██▎       | 9/40 [00:00<00:00, 85.94it/s]Capturing prefill CUDA graphs (FULL):  60%|██████    | 24/40 [00:00<00:00, 120.03it/s]Capturing prefill CUDA graphs (FULL):  98%|█████████▊| 39/40 [00:00<00:00, 131.76it/s]Capturing prefill CUDA graphs (FULL): 100%|██████████| 40/40 [00:00<00:00, 124.44it/s]
+Capturing decode CUDA graphs (FULL):   0%|          | 0/14 [00:00<?, ?it/s]Capturing decode CUDA graphs (FULL):  71%|███████▏  | 10/14 [00:00<00:00, 93.19it/s]Capturing decode CUDA graphs (FULL): 100%|██████████| 14/14 [00:00<00:00, 104.42it/s]
+(EngineCore pid=1991) INFO 12-09 03:44:54 [model_runner.py:1163] Graph capturing finished in 9 secs, took 0.46 GiB
+(EngineCore pid=1991) INFO 12-09 03:44:54 [gpu_worker.py:1003] CUDA graph pool memory: 0.46 GiB (actual), 0.7 GiB (estimated), difference: 0.24 GiB (51.5%).
+(EngineCore pid=1991) INFO 12-09 03:44:54 [gpu_worker.py:1066] Free memory on device (78.75/79.28 GiB) on startup. Desired GPU memory utilization is (0.9, 71.35 GiB). Actual usage is 18.21 GiB for consumed memory (weights + non-torch), 2.49 GiB for peak activation, and 0.46 GiB for CUDAGraph memory. Replace gpu_memory_utilization config with `--kv-cache-memory=53734057063` (50.04 GiB) to fit into requested memory, or `--kv-cache-memory=61685579264` (57.45 GiB) to fully utilize gpu memory. Current kv cache memory in use is 50.65 GiB.
+(EngineCore pid=1991) INFO 12-09 03:44:55 [jit_monitor.py:84] Kernel JIT monitor activated; monitored JIT compilations during inference will use mode=warn.
+(EngineCore pid=1991) INFO 12-09 03:44:56 [core.py:405] init engine (profile, create kv cache, warmup model) took 36.21 s (compilation: 0.48 s)
+(EngineCore pid=1991) INFO 12-09 03:44:56 [kernel.py:480] Final IR op priority after setting platform defaults: IrOpPriorityConfig(rms_norm=['native'], fused_add_rms_norm=['native'], gelu_and_mul_sparse=['triton', 'native'])
+(EngineCore pid=1991) WARNING 12-09 03:44:56 [vllm.py:2360] max_num_scheduled_tokens is set to 2048 based on the speculative decoding settings. This may lead to suboptimal performance. Consider increasing max_num_batched_tokens to accommodate the additional draft token slots, or decrease num_speculative_tokens.
+(APIServer pid=1960) INFO 12-09 03:44:56 [entry.py:135] Supported tasks: ['generate']
+(APIServer pid=1960) INFO 12-09 03:44:56 [factories.py:105] Scale-out endpoints are disabled. Restart vllm serve with --enable-scale-out to enable them.
+(APIServer pid=1960) INFO 12-09 03:44:56 [hf.py:736] Detected the chat template content format to be 'openai'. You can set `--chat-template-content-format` to override this.
+(APIServer pid=1960) WARNING 12-09 03:44:57 [serving.py:291] The chat template requires system-first ordering, so inline system messages in /v1/messages requests (e.g. Claude Code's per-turn reminders) are merged into the leading system prompt. Each new one changes the prompt prefix, so the rest of the conversation misses the prefix cache. Pass a --chat-template that accepts non-leading system messages to avoid this.
+(APIServer pid=1960) INFO 12-09 03:44:57 [entry.py:139] Starting vLLM server on http://127.0.0.1:60708
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:188] Available routes are:
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /openapi.json, Methods: GET, HEAD
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /docs, Methods: GET, HEAD
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /docs/oauth2-redirect, Methods: GET, HEAD
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /redoc, Methods: GET, HEAD
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /load, Methods: GET
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /version, Methods: GET
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /kv_event_sources, Methods: GET
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /health, Methods: GET
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /metrics, Methods: GET
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /tokenize, Methods: POST
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /detokenize, Methods: POST
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /v1/models, Methods: GET
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /v1/systemone, Methods: POST
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /v1/decisions, Methods: POST
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /ping, Methods: GET
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /ping, Methods: POST
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /invocations, Methods: POST
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /v1/chat/completions, Methods: POST
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /v1/chat/completions/batch, Methods: POST
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /v1/responses, Methods: POST
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /v1/responses/{response_id}, Methods: GET
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /v1/responses/{response_id}/cancel, Methods: POST
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /v1/completions, Methods: POST
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /v1/messages, Methods: POST
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /v1/messages/count_tokens, Methods: POST
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /generative_scoring, Methods: POST
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /scale_elastic_ep, Methods: POST
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /is_scaling_elastic_ep, Methods: POST
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /v1/chat/completions/render, Methods: POST
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /v1/messages/render, Methods: POST
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /v1/completions/render, Methods: POST
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /v1/responses/render, Methods: POST
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /v1/chat/completions/derender, Methods: POST
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /v1/completions/derender, Methods: POST
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /inference/v1/generate, Methods: POST
+(APIServer pid=1960) INFO 12-09 03:44:57 [launcher.py:197] Route: /inference/v1/abort_requests, Methods: POST
+INFO:     Started server process [1960]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
+INFO:     127.0.0.1:45098 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:27872 - "GET /v1/models HTTP/1.1" 200 OK
+INFO:     127.0.0.1:27872 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:39697 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48018 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33790 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:26044 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54200 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46462 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:22039 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:63443 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:27872 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46462 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:26044 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33790 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:22039 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54200 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48018 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:39697 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46462 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:27872 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33790 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:39697 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:26044 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54200 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:22039 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48018 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46462 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:39697 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:27872 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33790 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:22039 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:26044 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54200 - "POST /v1/completions HTTP/1.1" 200 OK
+(APIServer pid=1960) INFO 12-09 03:45:07 [loggers.py:335] Engine 000: Avg prompt throughput: 326.2 tokens/s, Avg generation throughput: 745.1 tokens/s, Running: 8 reqs, Waiting: 0 reqs, GPU KV cache usage: 3.8%, Prefix cache hit rate: 0.0%
+(APIServer pid=1960) INFO 12-09 03:45:07 [metrics.py:120] SpecDecoding metrics: Mean acceptance length: 3.00, Accepted throughput: 496.96 tokens/s, Drafted throughput: 745.57 tokens/s, Accepted: 5729 tokens, Drafted: 8595 tokens, Per-position acceptance rate: 0.852, 0.653, 0.494, Avg Draft acceptance rate: 66.7%
+INFO:     127.0.0.1:48018 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:52419 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46462 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:22039 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:26044 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54200 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:27872 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33790 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:39697 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48018 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46462 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:27872 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:22039 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:26044 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:39697 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54200 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33790 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48018 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46462 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:26044 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:39697 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:27872 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54200 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:22039 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33790 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38285 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48018 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46462 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54200 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:39697 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:26044 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:22039 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33790 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:27872 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48018 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46462 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54200 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:22039 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:39697 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:26044 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48018 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46462 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:27872 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33790 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54200 - "POST /v1/completions HTTP/1.1" 200 OK
+(APIServer pid=1960) INFO 12-09 03:45:17 [loggers.py:335] Engine 000: Avg prompt throughput: 220.9 tokens/s, Avg generation throughput: 1145.0 tokens/s, Running: 8 reqs, Waiting: 0 reqs, GPU KV cache usage: 3.8%, Prefix cache hit rate: 0.0%
+(APIServer pid=1960) INFO 12-09 03:45:17 [metrics.py:120] SpecDecoding metrics: Mean acceptance length: 2.89, Accepted throughput: 748.75 tokens/s, Drafted throughput: 1191.22 tokens/s, Accepted: 7488 tokens, Drafted: 11913 tokens, Per-position acceptance rate: 0.825, 0.622, 0.438, Avg Draft acceptance rate: 62.9%
+INFO:     127.0.0.1:39697 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:22039 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:26044 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:16335 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:27872 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48018 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33790 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46462 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54200 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:22039 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:39697 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:26044 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33790 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:27872 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48018 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46462 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54200 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:22039 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:39697 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:26044 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:27872 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48018 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33790 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:54200 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:46462 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:39697 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48235 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:22039 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:26044 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:48018 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:33790 - "POST /v1/completions HTTP/1.1" 200 OK
+INFO:     127.0.0.1:27872 - "POST /v1/completions HTTP/1.1" 200 OK
+(EngineCore pid=1991) INFO 12-09 03:45:24 [core.py:1525] [shutdown] EngineCore: trigger received signal=SIGTERM
+(APIServer pid=1960) INFO 12-09 03:45:24 [launcher.py:256] [shutdown] API server: shutdown triggered
+(APIServer pid=1960) INFO 12-09 03:45:24 [launcher.py:272] [shutdown] API server: stopping engine client mode=abort timeout=0s
+(APIServer pid=1960) INFO 12-09 03:45:24 [core_client.py:792] [shutdown] MPClient: start timeout=0s
+(APIServer pid=1960) INFO 12-09 03:45:24 [core_client.py:794] [shutdown] MPClient: stopping engine manager
+(APIServer pid=1960) INFO 12-09 03:45:24 [utils.py:628] [shutdown] Process manager: send sigterm to process EngineCore
+(APIServer pid=1960) WARNING 12-09 03:45:24 [utils.py:648] [shutdown] Process manager: force killing remaining processes count=1
+(APIServer pid=1960) WARNING 12-09 03:45:24 [utils.py:653] [shutdown] Process manager: force killing remaining process EngineCore pid 1991
+(APIServer pid=1960) INFO 12-09 03:45:24 [core_client.py:796] [shutdown] MPClient: engine manager stopped
+(APIServer pid=1960) INFO 12-09 03:45:24 [core_client.py:797] [shutdown] MPClient: cleaning up background resources
+(APIServer pid=1960) INFO 12-09 03:45:24 [core_client.py:799] [shutdown] MPClient: complete
+(APIServer pid=1960) INFO 12-09 03:45:24 [launcher.py:281] [shutdown] API server: engine client stopped
+(APIServer pid=1960) INFO 12-09 03:45:24 [launcher.py:284] [shutdown] API server: signalling HTTP server shutdown
+(APIServer pid=1960) INFO 12-09 03:45:24 [launcher.py:306] [shutdown] API server: shutting down FastAPI HTTP server
+INFO:     Shutting down
+INFO:     Waiting for application shutdown.
+INFO:     Application shutdown complete.
+/usr/lib/python3.12/multiprocessing/resource_tracker.py:254: UserWarning: resource_tracker: There appear to be 1 leaked semaphore objects to clean up at shutdown
+  warnings.warn('resource_tracker: There appear to be %d '

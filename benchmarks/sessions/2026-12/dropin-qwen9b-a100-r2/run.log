@@ -1,0 +1,21 @@
+gpu: NVIDIA A100-SXM4-80GB, 81920 MiB, 620.70.06
+$ rigtune vllm serve Qwen/Qwen3.5-9B --max-model-len 32768
+cold load: {'users': 8, 'requests': 96, 'tokens': 24576, 'wall_s': 21.6, 'tok_s': 1135.5, 'latency_p50_s': 1.74}
+pick:     vllm/bf16/ctx32768/b92/gmu0.90/sd=mtp:3
+launch:   /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 0 --max-model-len 32768 --max-num-seqs 92 --gpu-memory-utilization 0.90 --dtype bfloat16
+--speculative-config {"method": "mtp", "num_speculative_tokens": 3}
+your command:
+  seed vllm/bf16/ctx32768/b256/gmu0.90: 604 tok/s; the pick vllm/bf16/ctx32768/b92/gmu0.90/sd=mtp:3: 864 tok/s (+43%)
+  changed from your command:
+    requests at once (--max-num-seqs): 256 -> 92
+    speculative decoding (--speculative-config): the engine's own -> mtp:3  [drafted tokens are checked by the model, yet sampled answers can differ: --speculative off keeps yours]
+  kept as your command has it: weights bf16, context (--max-model-len) 32768, GPU memory fraction (--gpu-memory-utilization) 0.90
+  no --max-num-seqs; vLLM's default on this GPU, 256
+  every trial keeps the command's weight precision (bf16), KV-cache type (the engine's default), context of at least 32,768 tokens
+  rule qwen35-own-mtp-head-unused: mtp:3 tried at 92 requests at once, the most the planner fits it at (the command has 256)
+  rule qwen35-own-mtp-head-unused (Qwen3.5 checkpoints ship a multi-token-prediction head trained with the model, which the seed leaves off; drafting 3 tokens with it was most of the largest gain rigtune has measured on one): vllm/bf16/ctx32768/b92/gmu0.90/sd=mtp:3 ran 833 tok/s against the seed's 611 (+36%; first runs)
+
+$ rigtune vllm serve Qwen/Qwen3.5-9B --max-model-len 32768
+warm load: {'users': 8, 'requests': 96, 'tokens': 24576, 'wall_s': 21.9, 'tok_s': 1120.8, 'latency_p50_s': 1.79}
+$ vllm serve Qwen/Qwen3.5-9B --max-model-len 32768
+bare load: {'users': 8, 'requests': 96, 'tokens': 24576, 'wall_s': 37.7, 'tok_s': 651.4, 'latency_p50_s': 3.14}
