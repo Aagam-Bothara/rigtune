@@ -1,0 +1,707 @@
+[12:11:12] WARNING  train.jsonl has 300 prompts: each of the 3 concurrency levels gets 100 of its own (it could use 512); with fewer than 128 a level cannot reach its concurrency                      
+-> probe
+-> select
+-> prepare + plan
+[12:11:14] INFO     HTTP Request: HEAD https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/config.json "HTTP/1.1 307 Temporary Redirect"                                                         
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+           WARNING  Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.                                           
+           INFO     HTTP Request: HEAD                                                                                                                                                                  
+                    https://huggingface.co/api/resolve-cache/models/Qwen/Qwen4-35B-A3B-FP8/96ea0a8503cae69ab63ba4710bce595e50d2998e/config.json?%2FQwen%2FQwen4-35B-A3B-FP8%2Fresolve%2Fmain%2Fconfig.js
+                    on=&etag=%227ee2e3fb7c53edae755b8602eacdd29c92c2c283%22 "HTTP/1.1 200 OK"                                                                                                           
+           INFO     HTTP Request: GET https://huggingface.co/api/models/Qwen/Qwen4-35B-A3B-FP8?blobs=true "HTTP/1.1 200 OK"                                                                             
+           INFO     HTTP Request: HEAD https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/config.json "HTTP/1.1 307 Temporary Redirect"                                                         
+           INFO     HTTP Request: HEAD                                                                                                                                                                  
+                    https://huggingface.co/api/resolve-cache/models/Qwen/Qwen4-35B-A3B-FP8/96ea0a8503cae69ab63ba4710bce595e50d2998e/config.json?%2FQwen%2FQwen4-35B-A3B-FP8%2Fresolve%2Fmain%2Fconfig.js
+                    on=&etag=%227ee2e3fb7c53edae755b8602eacdd29c92c2c283%22 "HTTP/1.1 200 OK"                                                                                                           
+           INFO     HTTP Request: HEAD https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model.safetensors "HTTP/1.1 404 Not Found"                                                            
+           INFO     HTTP Request: HEAD https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model.safetensors.index.json "HTTP/1.1 307 Temporary Redirect"                                        
+           INFO     HTTP Request: HEAD                                                                                                                                                                  
+                    https://huggingface.co/api/resolve-cache/models/Qwen/Qwen4-35B-A3B-FP8/96ea0a8503cae69ab63ba4710bce595e50d2998e/model.safetensors.index.json?%2FQwen%2FQwen4-35B-A3B-FP8%2Fresolve%2
+                    Fmain%2Fmodel.safetensors.index.json=&etag=%224e1fa250a8d8620c7883d28f880c31abb3eec2e6%22 "HTTP/1.1 200 OK"                                                                         
+[12:11:15] INFO     HTTP Request: HEAD https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model.safetensors.index.json "HTTP/1.1 307 Temporary Redirect"                                        
+           INFO     HTTP Request: HEAD                                                                                                                                                                  
+                    https://huggingface.co/api/resolve-cache/models/Qwen/Qwen4-35B-A3B-FP8/96ea0a8503cae69ab63ba4710bce595e50d2998e/model.safetensors.index.json?%2FQwen%2FQwen4-35B-A3B-FP8%2Fresolve%2
+                    Fmain%2Fmodel.safetensors.index.json=&etag=%224e1fa250a8d8620c7883d28f880c31abb3eec2e6%22 "HTTP/1.1 200 OK"                                                                         
+Parse safetensors files:   0%|          | 0/33 [00:00<?, ?it/s]           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00014-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00022-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00004-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00003-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00019-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00007-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00017-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00023-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00031-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00010-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00002-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00021-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00028-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00001-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00013-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00006-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00029-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00032-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00015-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00030-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00024-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/3f8bb1aa8ac0b6cc9791747c1b2fb429e34a5c941adc19d638841eae626e070e?X-Xet-Cas-Uid=public&response-content-disposition=i
+                    nline%3B+filename*%3DUTF-8%27%27model-00014-of-00033.safetensors%3B+filename%3D%22model-00014-of-00033.safetensors%22%3B&xip=UDYdWT3OYO8&user_id=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzNmOGJiMWFhOGFjMGI2Y2M5NzkxNzQ3YzFiMmZiNDI5ZTM0YTVjOTQxYWRjMT
+                    lkNjM4ODQxZWFlNjI2ZTA3MGVcXD9YLVhldC1DYXMtVWlkPXB1YmxpYyZyZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMTQtb2YtMDAwMzMuc2FmZXRlbn
+                    NvcnMlM0IrZmlsZW5hbWUlM0QlMjJtb2RlbC0wMDAxNC1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZ4aXA9VURZZFdUM09ZTzgmdXNlcl9pZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEYCIQD-FSPC6MKDh2-CLV%7EhOAGcRjKXG7ikbATrnr9er81ShAIhAM0BXMYoO41DMa6NvQd4uwx40AMEtQcsFKTfH-5NvX3d&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorith
+                    m=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                             
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/65b9f4e2d678eb1731adbc5f2eaa971f9ce57581cca6e2a94881e95c2cd40eee?response-content-disposition=inline%3B+filename*%3D
+                    UTF-8%27%27model-00022-of-00033.safetensors%3B+filename%3D%22model-00022-of-00033.safetensors%22%3B&X-Xet-Cas-Uid=public&xip=UDYdWT3OYO8&user_id=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzY1YjlmNGUyZDY3OGViMTczMWFkYmM1ZjJlYWE5NzFmOWNlNTc1ODFjY2E2ZT
+                    JhOTQ4ODFlOTVjMmNkNDBlZWVcXD9yZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMjItb2YtMDAwMzMuc2FmZXRlbnNvcnMlM0IrZmlsZW5hbWUlM0QlMj
+                    Jtb2RlbC0wMDAyMi1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZYLVhldC1DYXMtVWlkPXB1YmxpYyZ4aXA9VURZZFdUM09ZTzgmdXNlcl9pZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEUCICiFOqnbuoFoMSrS62ucxYuEv1%7EaUzKGW3qKNFG2hyuAAiEA0rZJz8sNv%7EwE6NDpfYx9r1D0yXZEue4mHOdfBm8nziE_&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algori
+                    thm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                           
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/f98e9626ed48c5ce7334a6bfa59dccdda3bdff1c39d00e256704c11c3e34a467?xip=UDYdWT3OYO8&response-content-disposition=inline
+                    %3B+filename*%3DUTF-8%27%27model-00019-of-00033.safetensors%3B+filename%3D%22model-00019-of-00033.safetensors%22%3B&user_id=public&X-Xet-Cas-Uid=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViL2Y5OGU5NjI2ZWQ0OGM1Y2U3MzM0YTZiZmE1OWRjY2RkYTNiZGZmMWMzOWQwMG
+                    UyNTY3MDRjMTFjM2UzNGE0NjdcXD94aXA9VURZZFdUM09ZTzgmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNyUyN21vZGVsLTAwMDE5LW9mLTAwMDMzLnNhZmV0ZW5zb3JzJT
+                    NCK2ZpbGVuYW1lJTNEJTIybW9kZWwtMDAwMTktb2YtMDAwMzMuc2FmZXRlbnNvcnMlMjIlM0ImdXNlcl9pZD1wdWJsaWMmWC1YZXQtQ2FzLVVpZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEYCIQCWkJWAxHnvLhWvHuVIwD8so5br39zXa3XhZ%7ESSLHTJiQIhAJYZVF2%7EpH8n46qOl11WxSmukEot1UnBmSbUg-Fcs7Ps&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algori
+                    thm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                           
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/f119ce243dfdcb51fde667fedc3cb00be391db500f40a588b273397a3dd3f67f?response-content-disposition=inline%3B+filename*%3D
+                    UTF-8%27%27model-00031-of-00033.safetensors%3B+filename%3D%22model-00031-of-00033.safetensors%22%3B&xip=UDYdWT3OYO8&user_id=public&X-Xet-Cas-Uid=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViL2YxMTljZTI0M2RmZGNiNTFmZGU2NjdmZWRjM2NiMDBiZTM5MWRiNTAwZjQwYT
+                    U4OGIyNzMzOTdhM2RkM2Y2N2ZcXD9yZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMzEtb2YtMDAwMzMuc2FmZXRlbnNvcnMlM0IrZmlsZW5hbWUlM0QlMj
+                    Jtb2RlbC0wMDAzMS1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZ4aXA9VURZZFdUM09ZTzgmdXNlcl9pZD1wdWJsaWMmWC1YZXQtQ2FzLVVpZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEUCIQDCtuesxVfBbnjgMiAGjE6G-Siw1BFJuWMgA6uuPJn7-QIgD2dm9Yi7JuogJJ1AYsw7PNnpruYNFvZP-0Ws8rJdeQo_&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorithm=
+                    SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                               
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/1ab21a7dfa40a7dafffa3debdc70298a29a83d9fe3b1d1bcf385cf9800feb6ad?xip=UDYdWT3OYO8&user_id=public&response-content-dis
+                    position=inline%3B+filename*%3DUTF-8%27%27model-00023-of-00033.safetensors%3B+filename%3D%22model-00023-of-00033.safetensors%22%3B&X-Xet-Cas-Uid=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzFhYjIxYTdkZmE0MGE3ZGFmZmZhM2RlYmRjNzAyOThhMjlhODNkOWZlM2IxZD
+                    FiY2YzODVjZjk4MDBmZWI2YWRcXD94aXA9VURZZFdUM09ZTzgmdXNlcl9pZD1wdWJsaWMmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNyUyN21vZGVsLTAwMDIzLW9mLTAwMD
+                    MzLnNhZmV0ZW5zb3JzJTNCK2ZpbGVuYW1lJTNEJTIybW9kZWwtMDAwMjMtb2YtMDAwMzMuc2FmZXRlbnNvcnMlMjIlM0ImWC1YZXQtQ2FzLVVpZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEYCIQCok1xKiXwk9FqcODW-SwGkbSXdBLeC2HM4ZiBqyo3rkwIhAMBhHy-ipBNjimkwFTVRWKzHQf-u43YyT9wsWJ%7EzMHDh&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorith
+                    m=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                             
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/21d1c423a3e0967a5c87b75b38c04538662a54313a6eb9bea30a5034443b29d5?user_id=public&X-Xet-Cas-Uid=public&response-conten
+                    t-disposition=inline%3B+filename*%3DUTF-8%27%27model-00010-of-00033.safetensors%3B+filename%3D%22model-00010-of-00033.safetensors%22%3B&xip=UDYdWT3OYO8&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzIxZDFjNDIzYTNlMDk2N2E1Yzg3Yjc1YjM4YzA0NTM4NjYyYTU0MzEzYTZlYj
+                    liZWEzMGE1MDM0NDQzYjI5ZDVcXD91c2VyX2lkPXB1YmxpYyZYLVhldC1DYXMtVWlkPXB1YmxpYyZyZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMTAtb2
+                    YtMDAwMzMuc2FmZXRlbnNvcnMlM0IrZmlsZW5hbWUlM0QlMjJtb2RlbC0wMDAxMC1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZ4aXA9VURZZFdUM09ZTzgiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEQCICatp%7ESxurjzkDF9CUrxdT4-r-N3N8ZQhzNrfBMAl-OhAiBTwyLFofpzlMK%7EPyjAPLV3kEYKE0xjbPRss6OL4P1kzQ__&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algori
+                    thm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                           
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/304014a49188ab52581bdb77864345efcb9f2c191114e6dc56f39bf19106732d?X-Xet-Cas-Uid=public&xip=UDYdWT3OYO8&user_id=public
+                    &response-content-disposition=inline%3B+filename*%3DUTF-8%27%27model-00013-of-00033.safetensors%3B+filename%3D%22model-00013-of-00033.safetensors%22%3B&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzMwNDAxNGE0OTE4OGFiNTI1ODFiZGI3Nzg2NDM0NWVmY2I5ZjJjMTkxMTE0ZT
+                    ZkYzU2ZjM5YmYxOTEwNjczMmRcXD9YLVhldC1DYXMtVWlkPXB1YmxpYyZ4aXA9VURZZFdUM09ZTzgmdXNlcl9pZD1wdWJsaWMmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNy
+                    UyN21vZGVsLTAwMDEzLW9mLTAwMDMzLnNhZmV0ZW5zb3JzJTNCK2ZpbGVuYW1lJTNEJTIybW9kZWwtMDAwMTMtb2YtMDAwMzMuc2FmZXRlbnNvcnMlMjIlM0IiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEUCIHQ9d0k3JSnh%7EQzsHxA0MP4KIQHASY3%7EK9myDwfjkw7cAiEAz%7EYaKkUpr7HCYi6MaNYVJpJPliXSJlLvdas4XbgwPBI_&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algo
+                    rithm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                         
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/8ae2d61be44de4d4be5f6d93caadbd378d29b0b6383794038eb6955f3a12e959?X-Xet-Cas-Uid=public&response-content-disposition=i
+                    nline%3B+filename*%3DUTF-8%27%27model-00003-of-00033.safetensors%3B+filename%3D%22model-00003-of-00033.safetensors%22%3B&xip=UDYdWT3OYO8&user_id=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzhhZTJkNjFiZTQ0ZGU0ZDRiZTVmNmQ5M2NhYWRiZDM3OGQyOWIwYjYzODM3OT
+                    QwMzhlYjY5NTVmM2ExMmU5NTlcXD9YLVhldC1DYXMtVWlkPXB1YmxpYyZyZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMDMtb2YtMDAwMzMuc2FmZXRlbn
+                    NvcnMlM0IrZmlsZW5hbWUlM0QlMjJtb2RlbC0wMDAwMy1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZ4aXA9VURZZFdUM09ZTzgmdXNlcl9pZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEYCIQCkrZ4MLlCJ0Tr3SfYe%7EFNBr5ekms%7E4QNuc2rW7zOrKwgIhAJSW-azuWmyPhvfkZifj20z4o8j9hW5fRrTO%7E-3LU4lu&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algo
+                    rithm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                         
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/fb111694f669f889dd78bb9a8247c17abd5ca409cb50584ca03a7dba45c04816?user_id=public&xip=UDYdWT3OYO8&response-content-dis
+                    position=inline%3B+filename*%3DUTF-8%27%27model-00028-of-00033.safetensors%3B+filename%3D%22model-00028-of-00033.safetensors%22%3B&X-Xet-Cas-Uid=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViL2ZiMTExNjk0ZjY2OWY4ODlkZDc4YmI5YTgyNDdjMTdhYmQ1Y2E0MDljYjUwNT
+                    g0Y2EwM2E3ZGJhNDVjMDQ4MTZcXD91c2VyX2lkPXB1YmxpYyZ4aXA9VURZZFdUM09ZTzgmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNyUyN21vZGVsLTAwMDI4LW9mLTAwMD
+                    MzLnNhZmV0ZW5zb3JzJTNCK2ZpbGVuYW1lJTNEJTIybW9kZWwtMDAwMjgtb2YtMDAwMzMuc2FmZXRlbnNvcnMlMjIlM0ImWC1YZXQtQ2FzLVVpZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEYCIQCZVDGQFv8X7i38B0kD68SE8TRekVm%7EpiScSbMiA516HAIhAMY20snU-8f9Es3EnUX7zAGWVonehPw0NrE1PjAcFUP2&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorith
+                    m=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                             
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/8b9f083830fc9462e83c38aba960a995d203b62728b927803f1847efce650dff?response-content-disposition=inline%3B+filename*%3D
+                    UTF-8%27%27model-00007-of-00033.safetensors%3B+filename%3D%22model-00007-of-00033.safetensors%22%3B&X-Xet-Cas-Uid=public&user_id=public&xip=UDYdWT3OYO8&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzhiOWYwODM4MzBmYzk0NjJlODNjMzhhYmE5NjBhOTk1ZDIwM2I2MjcyOGI5Mj
+                    c4MDNmMTg0N2VmY2U2NTBkZmZcXD9yZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMDctb2YtMDAwMzMuc2FmZXRlbnNvcnMlM0IrZmlsZW5hbWUlM0QlMj
+                    Jtb2RlbC0wMDAwNy1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZYLVhldC1DYXMtVWlkPXB1YmxpYyZ1c2VyX2lkPXB1YmxpYyZ4aXA9VURZZFdUM09ZTzgiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEUCIQDRIUWYyAY53%7EyWiarUZhuzUaLdXcekF0RC0Z0Sd4bFhQIgZzTAAanpbGpwucY-wNxETYDbUCXLTWNrXl6p7xfF6Lg_&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorith
+                    m=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                             
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/b18eea3e697b98b7da0b64d878ad07bf14dc8b1023f52818a9e6d71c15eecf00?X-Xet-Cas-Uid=public&response-content-disposition=i
+                    nline%3B+filename*%3DUTF-8%27%27model-00001-of-00033.safetensors%3B+filename%3D%22model-00001-of-00033.safetensors%22%3B&xip=UDYdWT3OYO8&user_id=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViL2IxOGVlYTNlNjk3Yjk4YjdkYTBiNjRkODc4YWQwN2JmMTRkYzhiMTAyM2Y1Mj
+                    gxOGE5ZTZkNzFjMTVlZWNmMDBcXD9YLVhldC1DYXMtVWlkPXB1YmxpYyZyZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMDEtb2YtMDAwMzMuc2FmZXRlbn
+                    NvcnMlM0IrZmlsZW5hbWUlM0QlMjJtb2RlbC0wMDAwMS1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZ4aXA9VURZZFdUM09ZTzgmdXNlcl9pZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEQCIHptCi6v4lBj17WW1lkIX0kkYuaMEW4Tt5NpCdGnPNqBAiAns4V5l8VvKGO2neGhDZsZJNAZtr6kgpYW9gZ9IakZoQ__&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorithm=
+                    SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                               
+Parse safetensors files:   3%|▎         | 1/33 [00:00<00:05,  5.73it/s]           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/8e130bd618914de24952167a0a36be27e81f520dcd844add90cd35f6a6259e91?user_id=public&X-Xet-Cas-Uid=public&xip=UDYdWT3OYO8
+                    &response-content-disposition=inline%3B+filename*%3DUTF-8%27%27model-00029-of-00033.safetensors%3B+filename%3D%22model-00029-of-00033.safetensors%22%3B&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzhlMTMwYmQ2MTg5MTRkZTI0OTUyMTY3YTBhMzZiZTI3ZTgxZjUyMGRjZDg0NG
+                    FkZDkwY2QzNWY2YTYyNTllOTFcXD91c2VyX2lkPXB1YmxpYyZYLVhldC1DYXMtVWlkPXB1YmxpYyZ4aXA9VURZZFdUM09ZTzgmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNy
+                    UyN21vZGVsLTAwMDI5LW9mLTAwMDMzLnNhZmV0ZW5zb3JzJTNCK2ZpbGVuYW1lJTNEJTIybW9kZWwtMDAwMjktb2YtMDAwMzMuc2FmZXRlbnNvcnMlMjIlM0IiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEYCIQDpZ%7EpWvnvlwVSMHylsKGPensyP0fQpus035wRxAVk%7EmwIhAMYbH6P1NhjRx3bpdAVjDhgxFsvPdl-Cet6EwfSLyBc1&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algori
+                    thm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                           
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/deb900608c6a5eeb12338603eed04897d77583ec82e58d7a40cfe0120f2302d8?response-content-disposition=inline%3B+filename*%3D
+                    UTF-8%27%27model-00002-of-00033.safetensors%3B+filename%3D%22model-00002-of-00033.safetensors%22%3B&X-Xet-Cas-Uid=public&user_id=public&xip=UDYdWT3OYO8&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViL2RlYjkwMDYwOGM2YTVlZWIxMjMzODYwM2VlZDA0ODk3ZDc3NTgzZWM4MmU1OG
+                    Q3YTQwY2ZlMDEyMGYyMzAyZDhcXD9yZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMDItb2YtMDAwMzMuc2FmZXRlbnNvcnMlM0IrZmlsZW5hbWUlM0QlMj
+                    Jtb2RlbC0wMDAwMi1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZYLVhldC1DYXMtVWlkPXB1YmxpYyZ1c2VyX2lkPXB1YmxpYyZ4aXA9VURZZFdUM09ZTzgiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEYCIQCvtakRkIOW-2NNvV%7Efy-KuNDx9nTyboyqvQyNo1jNGtwIhALfKjzqdMdG7HmXz0aYzBmw001WwLcNSXkRga368UgA%7E&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algori
+                    thm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                           
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/fc7423597cbeb7c16e2829c36005bef6e9e476988dffce75385ed945822dbd00?response-content-disposition=inline%3B+filename*%3D
+                    UTF-8%27%27model-00015-of-00033.safetensors%3B+filename%3D%22model-00015-of-00033.safetensors%22%3B&xip=UDYdWT3OYO8&X-Xet-Cas-Uid=public&user_id=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViL2ZjNzQyMzU5N2NiZWI3YzE2ZTI4MjljMzYwMDViZWY2ZTllNDc2OTg4ZGZmY2
+                    U3NTM4NWVkOTQ1ODIyZGJkMDBcXD9yZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMTUtb2YtMDAwMzMuc2FmZXRlbnNvcnMlM0IrZmlsZW5hbWUlM0QlMj
+                    Jtb2RlbC0wMDAxNS1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZ4aXA9VURZZFdUM09ZTzgmWC1YZXQtQ2FzLVVpZD1wdWJsaWMmdXNlcl9pZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEQCIDBZi9QYtG9t2UXZrY6QqUhlb5Ufzv98gEDoWUZJlBExAiBfesFsA%7E7ZNepgbrRj11uF-7PreTsuHvjZCGwovthlhg__&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorith
+                    m=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                             
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/527df36ea679ac74381fa0d1234c90dd920afcac33ed0b9463547408cb899f1b?user_id=public&X-Xet-Cas-Uid=public&xip=UDYdWT3OYO8
+                    &response-content-disposition=inline%3B+filename*%3DUTF-8%27%27model-00017-of-00033.safetensors%3B+filename%3D%22model-00017-of-00033.safetensors%22%3B&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzUyN2RmMzZlYTY3OWFjNzQzODFmYTBkMTIzNGM5MGRkOTIwYWZjYWMzM2VkMG
+                    I5NDYzNTQ3NDA4Y2I4OTlmMWJcXD91c2VyX2lkPXB1YmxpYyZYLVhldC1DYXMtVWlkPXB1YmxpYyZ4aXA9VURZZFdUM09ZTzgmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNy
+                    UyN21vZGVsLTAwMDE3LW9mLTAwMDMzLnNhZmV0ZW5zb3JzJTNCK2ZpbGVuYW1lJTNEJTIybW9kZWwtMDAwMTctb2YtMDAwMzMuc2FmZXRlbnNvcnMlMjIlM0IiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEUCIGNLRiqyE1AcQXYnOqhcKJ%7EX2c8vPGG9q15N9HgyDjJJAiEA24eCyWhxo7VE6GLMWn6LXXkGDusSSNnmNtY%7EVBMa2ng_&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algori
+                    thm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                           
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/f3690aa6e389afd656f32082f64755340762d359dd43d090d3d13988caab8011?xip=UDYdWT3OYO8&user_id=public&response-content-dis
+                    position=inline%3B+filename*%3DUTF-8%27%27model-00032-of-00033.safetensors%3B+filename%3D%22model-00032-of-00033.safetensors%22%3B&X-Xet-Cas-Uid=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViL2YzNjkwYWE2ZTM4OWFmZDY1NmYzMjA4MmY2NDc1NTM0MDc2MmQzNTlkZDQzZD
+                    A5MGQzZDEzOTg4Y2FhYjgwMTFcXD94aXA9VURZZFdUM09ZTzgmdXNlcl9pZD1wdWJsaWMmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNyUyN21vZGVsLTAwMDMyLW9mLTAwMD
+                    MzLnNhZmV0ZW5zb3JzJTNCK2ZpbGVuYW1lJTNEJTIybW9kZWwtMDAwMzItb2YtMDAwMzMuc2FmZXRlbnNvcnMlMjIlM0ImWC1YZXQtQ2FzLVVpZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEQCIAIOn35DkEsBBcmcb0%7EHjq%7En7HX13OUXlULCg3xOYmwlAiAkG5OvBKtDVfY9fPIMpOvkn4X44HEBl8qxTrCtsLfiuw__&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algori
+                    thm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                           
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/921cebd2e616d4177ebba6651e5c60b7aa9cca0f7b78a312f60d721de93db5ec?xip=UDYdWT3OYO8&X-Xet-Cas-Uid=public&response-conte
+                    nt-disposition=inline%3B+filename*%3DUTF-8%27%27model-00021-of-00033.safetensors%3B+filename%3D%22model-00021-of-00033.safetensors%22%3B&user_id=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzkyMWNlYmQyZTYxNmQ0MTc3ZWJiYTY2NTFlNWM2MGI3YWE5Y2NhMGY3Yjc4YT
+                    MxMmY2MGQ3MjFkZTkzZGI1ZWNcXD94aXA9VURZZFdUM09ZTzgmWC1YZXQtQ2FzLVVpZD1wdWJsaWMmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNyUyN21vZGVsLTAwMDIxLW
+                    9mLTAwMDMzLnNhZmV0ZW5zb3JzJTNCK2ZpbGVuYW1lJTNEJTIybW9kZWwtMDAwMjEtb2YtMDAwMzMuc2FmZXRlbnNvcnMlMjIlM0ImdXNlcl9pZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEQCIEJrxrofMd6%7EsV4zhZBbUymHTo31xmoIuSU8D%7ELaoZeOAiB3nz16Oom5LYrRDDk6Ny8i1KZ6dKqcvGEdnuOjbA9CEA__&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algori
+                    thm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                           
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/5fc6e57d10ac547fa8233abb1ece8fc16af61f0e55ddafc6132a7128d0a39570?xip=UDYdWT3OYO8&response-content-disposition=inline
+                    %3B+filename*%3DUTF-8%27%27model-00004-of-00033.safetensors%3B+filename%3D%22model-00004-of-00033.safetensors%22%3B&user_id=public&X-Xet-Cas-Uid=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzVmYzZlNTdkMTBhYzU0N2ZhODIzM2FiYjFlY2U4ZmMxNmFmNjFmMGU1NWRkYW
+                    ZjNjEzMmE3MTI4ZDBhMzk1NzBcXD94aXA9VURZZFdUM09ZTzgmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNyUyN21vZGVsLTAwMDA0LW9mLTAwMDMzLnNhZmV0ZW5zb3JzJT
+                    NCK2ZpbGVuYW1lJTNEJTIybW9kZWwtMDAwMDQtb2YtMDAwMzMuc2FmZXRlbnNvcnMlMjIlM0ImdXNlcl9pZD1wdWJsaWMmWC1YZXQtQ2FzLVVpZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEYCIQDo-uKxs6Ruhid946u8JyIreRxDVuR%7Esvmm-FcsqrMiiwIhAOQqZFBY6TEcfJ7sRZB7jGgzsaKEGICaAFTF8dzF-SEY&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorith
+                    m=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                             
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00014-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00022-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/b6364c5b14d41165b082e33ca1e66836f916250b868fea8f775b7c7817cfafa7?X-Xet-Cas-Uid=public&response-content-disposition=i
+                    nline%3B+filename*%3DUTF-8%27%27model-00030-of-00033.safetensors%3B+filename%3D%22model-00030-of-00033.safetensors%22%3B&xip=UDYdWT3OYO8&user_id=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViL2I2MzY0YzViMTRkNDExNjViMDgyZTMzY2ExZTY2ODM2ZjkxNjI1MGI4NjhmZW
+                    E4Zjc3NWI3Yzc4MTdjZmFmYTdcXD9YLVhldC1DYXMtVWlkPXB1YmxpYyZyZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMzAtb2YtMDAwMzMuc2FmZXRlbn
+                    NvcnMlM0IrZmlsZW5hbWUlM0QlMjJtb2RlbC0wMDAzMC1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZ4aXA9VURZZFdUM09ZTzgmdXNlcl9pZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEQCIC98LVVhjQMGlNidydFdba8pUioBJMo3PiEgZPfnUQRWAiADYsoTXHSXflZfI8MTn-iVlNpg41ckgWBQTRMocwGd7Q__&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorithm=
+                    SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                               
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00031-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00011-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00019-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00018-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00013-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00028-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00023-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00025-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00005-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/2b1431e2906feef73f552d6c32267ed2c4955f480ab8c047667b2d1884ce109f?user_id=public&response-content-disposition=inline%
+                    3B+filename*%3DUTF-8%27%27model-00024-of-00033.safetensors%3B+filename%3D%22model-00024-of-00033.safetensors%22%3B&xip=UDYdWT3OYO8&X-Xet-Cas-Uid=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzJiMTQzMWUyOTA2ZmVlZjczZjU1MmQ2YzMyMjY3ZWQyYzQ5NTVmNDgwYWI4Yz
+                    A0NzY2N2IyZDE4ODRjZTEwOWZcXD91c2VyX2lkPXB1YmxpYyZyZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMjQtb2YtMDAwMzMuc2FmZXRlbnNvcnMlM0
+                    IrZmlsZW5hbWUlM0QlMjJtb2RlbC0wMDAyNC1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZ4aXA9VURZZFdUM09ZTzgmWC1YZXQtQ2FzLVVpZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEUCIQCMyTekB1ParDMv0gc5crKDj%7EoYF99tbTwpiuxSnbo0NwIgQAt5rI23Zy1TB6z0FGsFhHnVAFGtJRgl4QCi-d8x8C0_&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorith
+                    m=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                             
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/defa2cb976d3026d511256b3bcfe99ccff7bf62979a8b00aecde0cec7904437e?user_id=public&X-Xet-Cas-Uid=public&response-conten
+                    t-disposition=inline%3B+filename*%3DUTF-8%27%27model-00006-of-00033.safetensors%3B+filename%3D%22model-00006-of-00033.safetensors%22%3B&xip=UDYdWT3OYO8&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViL2RlZmEyY2I5NzZkMzAyNmQ1MTEyNTZiM2JjZmU5OWNjZmY3YmY2Mjk3OWE4Yj
+                    AwYWVjZGUwY2VjNzkwNDQzN2VcXD91c2VyX2lkPXB1YmxpYyZYLVhldC1DYXMtVWlkPXB1YmxpYyZyZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMDYtb2
+                    YtMDAwMzMuc2FmZXRlbnNvcnMlM0IrZmlsZW5hbWUlM0QlMjJtb2RlbC0wMDAwNi1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZ4aXA9VURZZFdUM09ZTzgiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEQCIGRxpsM718rSrLiDCEdMAntHmKkbvOlJbHa5RG3ebhVBAiAzZBPDqvdqm%7E8cc3vOXzQIo-0e6fOX3BKxl4P5JloAHg__&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorith
+                    m=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                             
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/3f8bb1aa8ac0b6cc9791747c1b2fb429e34a5c941adc19d638841eae626e070e?X-Xet-Cas-Uid=public&xip=UDYdWT3OYO8&user_id=public
+                    &response-content-disposition=inline%3B+filename*%3DUTF-8%27%27model-00014-of-00033.safetensors%3B+filename%3D%22model-00014-of-00033.safetensors%22%3B&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzNmOGJiMWFhOGFjMGI2Y2M5NzkxNzQ3YzFiMmZiNDI5ZTM0YTVjOTQxYWRjMT
+                    lkNjM4ODQxZWFlNjI2ZTA3MGVcXD9YLVhldC1DYXMtVWlkPXB1YmxpYyZ4aXA9VURZZFdUM09ZTzgmdXNlcl9pZD1wdWJsaWMmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNy
+                    UyN21vZGVsLTAwMDE0LW9mLTAwMDMzLnNhZmV0ZW5zb3JzJTNCK2ZpbGVuYW1lJTNEJTIybW9kZWwtMDAwMTQtb2YtMDAwMzMuc2FmZXRlbnNvcnMlMjIlM0IiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEYCIQDBXLO1NP%7EmnsH10P3WR3M1z0JqrJk1zjB1nK0edrEiyQIhAPIkoiPAdes7Cj1IJuZMpEN3hywC1YrMkLkALQfQ0TTz&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorith
+                    m=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                             
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00029-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00016-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/65b9f4e2d678eb1731adbc5f2eaa971f9ce57581cca6e2a94881e95c2cd40eee?user_id=public&response-content-disposition=inline%
+                    3B+filename*%3DUTF-8%27%27model-00022-of-00033.safetensors%3B+filename%3D%22model-00022-of-00033.safetensors%22%3B&X-Xet-Cas-Uid=public&xip=UDYdWT3OYO8&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzY1YjlmNGUyZDY3OGViMTczMWFkYmM1ZjJlYWE5NzFmOWNlNTc1ODFjY2E2ZT
+                    JhOTQ4ODFlOTVjMmNkNDBlZWVcXD91c2VyX2lkPXB1YmxpYyZyZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMjItb2YtMDAwMzMuc2FmZXRlbnNvcnMlM0
+                    IrZmlsZW5hbWUlM0QlMjJtb2RlbC0wMDAyMi1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZYLVhldC1DYXMtVWlkPXB1YmxpYyZ4aXA9VURZZFdUM09ZTzgiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEUCIGyR4qxKASmqviTPn7gDQP0l4wIFvil5k-B1UW41oY%7EfAiEA4SH8u-oYs8t39wbRrWSOFSV4q8h-ZkBj9jNGe2GuusE_&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorith
+                    m=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                             
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00015-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/f119ce243dfdcb51fde667fedc3cb00be391db500f40a588b273397a3dd3f67f?X-Xet-Cas-Uid=public&response-content-disposition=i
+                    nline%3B+filename*%3DUTF-8%27%27model-00031-of-00033.safetensors%3B+filename%3D%22model-00031-of-00033.safetensors%22%3B&xip=UDYdWT3OYO8&user_id=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViL2YxMTljZTI0M2RmZGNiNTFmZGU2NjdmZWRjM2NiMDBiZTM5MWRiNTAwZjQwYT
+                    U4OGIyNzMzOTdhM2RkM2Y2N2ZcXD9YLVhldC1DYXMtVWlkPXB1YmxpYyZyZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMzEtb2YtMDAwMzMuc2FmZXRlbn
+                    NvcnMlM0IrZmlsZW5hbWUlM0QlMjJtb2RlbC0wMDAzMS1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZ4aXA9VURZZFdUM09ZTzgmdXNlcl9pZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEUCIQDpqXUMWaFs2gmHzPHFQ5ahbiETkStYsbxlExo70-1G5gIgeUPiD3jhlBVcGDLHlJEEO7JeaF9xDsBLUz78AqlgmKA_&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorithm=
+                    SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                               
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00021-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/f98e9626ed48c5ce7334a6bfa59dccdda3bdff1c39d00e256704c11c3e34a467?X-Xet-Cas-Uid=public&response-content-disposition=i
+                    nline%3B+filename*%3DUTF-8%27%27model-00019-of-00033.safetensors%3B+filename%3D%22model-00019-of-00033.safetensors%22%3B&user_id=public&xip=UDYdWT3OYO8&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViL2Y5OGU5NjI2ZWQ0OGM1Y2U3MzM0YTZiZmE1OWRjY2RkYTNiZGZmMWMzOWQwMG
+                    UyNTY3MDRjMTFjM2UzNGE0NjdcXD9YLVhldC1DYXMtVWlkPXB1YmxpYyZyZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMTktb2YtMDAwMzMuc2FmZXRlbn
+                    NvcnMlM0IrZmlsZW5hbWUlM0QlMjJtb2RlbC0wMDAxOS1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZ1c2VyX2lkPXB1YmxpYyZ4aXA9VURZZFdUM09ZTzgiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEYCIQDf6IK2EesRXlb2mjwPWY0G14Jy-YkeMRJcpcEd-N8S9AIhAKesbM7XC0dEOPj7VlexpMxS5zfSKqiZHwbl5i9aGly7&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorithm=
+                    SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                               
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00017-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/6bb6acded50d282e4491b521a2ce15c33b89d803b35e8f6be68bb9cdeade28e6?user_id=public&xip=UDYdWT3OYO8&X-Xet-Cas-Uid=public
+                    &response-content-disposition=inline%3B+filename*%3DUTF-8%27%27model-00011-of-00033.safetensors%3B+filename%3D%22model-00011-of-00033.safetensors%22%3B&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzZiYjZhY2RlZDUwZDI4MmU0NDkxYjUyMWEyY2UxNWMzM2I4OWQ4MDNiMzVlOG
+                    Y2YmU2OGJiOWNkZWFkZTI4ZTZcXD91c2VyX2lkPXB1YmxpYyZ4aXA9VURZZFdUM09ZTzgmWC1YZXQtQ2FzLVVpZD1wdWJsaWMmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNy
+                    UyN21vZGVsLTAwMDExLW9mLTAwMDMzLnNhZmV0ZW5zb3JzJTNCK2ZpbGVuYW1lJTNEJTIybW9kZWwtMDAwMTEtb2YtMDAwMzMuc2FmZXRlbnNvcnMlMjIlM0IiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEYCIQD6KYTI%7E4q4o0SlfnKHkiTzlJaYKAfSVQXmu9s7Okv6hwIhAJQqQGAv6h3XOzmN1CbjXSEPzQ899s44jaFY7yAh894R&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorith
+                    m=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                             
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/1ab21a7dfa40a7dafffa3debdc70298a29a83d9fe3b1d1bcf385cf9800feb6ad?X-Xet-Cas-Uid=public&xip=UDYdWT3OYO8&response-conte
+                    nt-disposition=inline%3B+filename*%3DUTF-8%27%27model-00023-of-00033.safetensors%3B+filename%3D%22model-00023-of-00033.safetensors%22%3B&user_id=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzFhYjIxYTdkZmE0MGE3ZGFmZmZhM2RlYmRjNzAyOThhMjlhODNkOWZlM2IxZD
+                    FiY2YzODVjZjk4MDBmZWI2YWRcXD9YLVhldC1DYXMtVWlkPXB1YmxpYyZ4aXA9VURZZFdUM09ZTzgmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNyUyN21vZGVsLTAwMDIzLW
+                    9mLTAwMDMzLnNhZmV0ZW5zb3JzJTNCK2ZpbGVuYW1lJTNEJTIybW9kZWwtMDAwMjMtb2YtMDAwMzMuc2FmZXRlbnNvcnMlMjIlM0ImdXNlcl9pZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEUCIQCoQyOSoL1mw0gKCoj8YMafe%7ErGD5%7E2Ys9ZwpDuVe%7EUXQIgV%7EuvuOIbH1EazZfsK9qUOnYjzrSN2-pfUBMi3FPBOCM_&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Al
+                    gorithm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                       
+Parse safetensors files:  24%|██▍       | 8/33 [00:00<00:00, 32.15it/s]           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/7e90598e5b6527adc2a5e5c4c5d3d5c8df7642097583cce62e538fe6a995116c?user_id=public&xip=UDYdWT3OYO8&response-content-dis
+                    position=inline%3B+filename*%3DUTF-8%27%27model-00025-of-00033.safetensors%3B+filename%3D%22model-00025-of-00033.safetensors%22%3B&X-Xet-Cas-Uid=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzdlOTA1OThlNWI2NTI3YWRjMmE1ZTVjNGM1ZDNkNWM4ZGY3NjQyMDk3NTgzY2
+                    NlNjJlNTM4ZmU2YTk5NTExNmNcXD91c2VyX2lkPXB1YmxpYyZ4aXA9VURZZFdUM09ZTzgmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNyUyN21vZGVsLTAwMDI1LW9mLTAwMD
+                    MzLnNhZmV0ZW5zb3JzJTNCK2ZpbGVuYW1lJTNEJTIybW9kZWwtMDAwMjUtb2YtMDAwMzMuc2FmZXRlbnNvcnMlMjIlM0ImWC1YZXQtQ2FzLVVpZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEYCIQCProdJjD5DoT8fLKRPl3WcrsxI3FpooUnHOQwKVqRj9gIhAPylg-Ws01eGhZMHw4Zb3k862E5zPB3jUa5nVsVxDT1e&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorithm=
+                    SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                               
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00012-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/52961a72e6a19bc0964b6067786872cb2537c00ec74eabe5b81a9ba5212ea9f8?X-Xet-Cas-Uid=public&response-content-disposition=i
+                    nline%3B+filename*%3DUTF-8%27%27model-00005-of-00033.safetensors%3B+filename%3D%22model-00005-of-00033.safetensors%22%3B&user_id=public&xip=UDYdWT3OYO8&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzUyOTYxYTcyZTZhMTliYzA5NjRiNjA2Nzc4Njg3MmNiMjUzN2MwMGVjNzRlYW
+                    JlNWI4MWE5YmE1MjEyZWE5ZjhcXD9YLVhldC1DYXMtVWlkPXB1YmxpYyZyZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMDUtb2YtMDAwMzMuc2FmZXRlbn
+                    NvcnMlM0IrZmlsZW5hbWUlM0QlMjJtb2RlbC0wMDAwNS1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZ1c2VyX2lkPXB1YmxpYyZ4aXA9VURZZFdUM09ZTzgiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEUCIGxlsAYfwJv16PmnaaoObdvLv%7EoCFsfytG8V05Eiq3jOAiEAlQZIB8XDvDYSNPykE8Bkmrwf%7Ep0g6VURC2MO2tRM%7Ey4_&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algo
+                    rithm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                         
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00009-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00030-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/8e130bd618914de24952167a0a36be27e81f520dcd844add90cd35f6a6259e91?X-Xet-Cas-Uid=public&response-content-disposition=i
+                    nline%3B+filename*%3DUTF-8%27%27model-00029-of-00033.safetensors%3B+filename%3D%22model-00029-of-00033.safetensors%22%3B&user_id=public&xip=UDYdWT3OYO8&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzhlMTMwYmQ2MTg5MTRkZTI0OTUyMTY3YTBhMzZiZTI3ZTgxZjUyMGRjZDg0NG
+                    FkZDkwY2QzNWY2YTYyNTllOTFcXD9YLVhldC1DYXMtVWlkPXB1YmxpYyZyZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMjktb2YtMDAwMzMuc2FmZXRlbn
+                    NvcnMlM0IrZmlsZW5hbWUlM0QlMjJtb2RlbC0wMDAyOS1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZ1c2VyX2lkPXB1YmxpYyZ4aXA9VURZZFdUM09ZTzgiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEQCIDY-m2CTvY8Tq7IVwo1cxaRQ6qwkmlYoFkICTbgu28-GAiAM7TtCsW8rTomAX1hmAGbg06HOYxGPDaF680eOS5G5WQ__&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorithm=
+                    SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                               
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/fc7423597cbeb7c16e2829c36005bef6e9e476988dffce75385ed945822dbd00?X-Xet-Cas-Uid=public&response-content-disposition=i
+                    nline%3B+filename*%3DUTF-8%27%27model-00015-of-00033.safetensors%3B+filename%3D%22model-00015-of-00033.safetensors%22%3B&xip=UDYdWT3OYO8&user_id=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViL2ZjNzQyMzU5N2NiZWI3YzE2ZTI4MjljMzYwMDViZWY2ZTllNDc2OTg4ZGZmY2
+                    U3NTM4NWVkOTQ1ODIyZGJkMDBcXD9YLVhldC1DYXMtVWlkPXB1YmxpYyZyZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMTUtb2YtMDAwMzMuc2FmZXRlbn
+                    NvcnMlM0IrZmlsZW5hbWUlM0QlMjJtb2RlbC0wMDAxNS1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZ4aXA9VURZZFdUM09ZTzgmdXNlcl9pZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEQCIDm3jR2LzUojTmhiapaxbUn7pEaymsWRNJbMYUOoTgNfAiBLAvSRezLBVm8axTF1-JEZ%7E1Ii3j7XKZ4lNLBoixvdLg__&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorith
+                    m=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                             
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/527df36ea679ac74381fa0d1234c90dd920afcac33ed0b9463547408cb899f1b?xip=UDYdWT3OYO8&X-Xet-Cas-Uid=public&response-conte
+                    nt-disposition=inline%3B+filename*%3DUTF-8%27%27model-00017-of-00033.safetensors%3B+filename%3D%22model-00017-of-00033.safetensors%22%3B&user_id=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzUyN2RmMzZlYTY3OWFjNzQzODFmYTBkMTIzNGM5MGRkOTIwYWZjYWMzM2VkMG
+                    I5NDYzNTQ3NDA4Y2I4OTlmMWJcXD94aXA9VURZZFdUM09ZTzgmWC1YZXQtQ2FzLVVpZD1wdWJsaWMmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNyUyN21vZGVsLTAwMDE3LW
+                    9mLTAwMDMzLnNhZmV0ZW5zb3JzJTNCK2ZpbGVuYW1lJTNEJTIybW9kZWwtMDAwMTctb2YtMDAwMzMuc2FmZXRlbnNvcnMlMjIlM0ImdXNlcl9pZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEYCIQDDo38yz9VR9LMjlU%7E8l2NF48Cbj9hRxZ-1nJ5Nb%7EVabwIhAJ-Ce6DLxnByof9tk2x%7EfEMoJZkdUaZkS4IIpRwf5oMS&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algo
+                    rithm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                         
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00024-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00026-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/304014a49188ab52581bdb77864345efcb9f2c191114e6dc56f39bf19106732d?user_id=public&X-Xet-Cas-Uid=public&response-conten
+                    t-disposition=inline%3B+filename*%3DUTF-8%27%27model-00013-of-00033.safetensors%3B+filename%3D%22model-00013-of-00033.safetensors%22%3B&xip=UDYdWT3OYO8&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzMwNDAxNGE0OTE4OGFiNTI1ODFiZGI3Nzg2NDM0NWVmY2I5ZjJjMTkxMTE0ZT
+                    ZkYzU2ZjM5YmYxOTEwNjczMmRcXD91c2VyX2lkPXB1YmxpYyZYLVhldC1DYXMtVWlkPXB1YmxpYyZyZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMTMtb2
+                    YtMDAwMzMuc2FmZXRlbnNvcnMlM0IrZmlsZW5hbWUlM0QlMjJtb2RlbC0wMDAxMy1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZ4aXA9VURZZFdUM09ZTzgiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEYCIQDmS9HEpnDW7fu0ST%7Ef%7Et1FaCCEtqsM-lBJLYNqkicYlwIhAO78SF%7EWxj7B4qx-2ZjEJ9L5usieA%7Enc156-7tTfdnGa&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Al
+                    gorithm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                       
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/b56f738fdb0ba28fbae33eecc473b1a24a9686c91b8c3201c55382c90143f058?user_id=public&xip=UDYdWT3OYO8&X-Xet-Cas-Uid=public
+                    &response-content-disposition=inline%3B+filename*%3DUTF-8%27%27model-00009-of-00033.safetensors%3B+filename%3D%22model-00009-of-00033.safetensors%22%3B&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViL2I1NmY3MzhmZGIwYmEyOGZiYWUzM2VlY2M0NzNiMWEyNGE5Njg2YzkxYjhjMz
+                    IwMWM1NTM4MmM5MDE0M2YwNThcXD91c2VyX2lkPXB1YmxpYyZ4aXA9VURZZFdUM09ZTzgmWC1YZXQtQ2FzLVVpZD1wdWJsaWMmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNy
+                    UyN21vZGVsLTAwMDA5LW9mLTAwMDMzLnNhZmV0ZW5zb3JzJTNCK2ZpbGVuYW1lJTNEJTIybW9kZWwtMDAwMDktb2YtMDAwMzMuc2FmZXRlbnNvcnMlMjIlM0IiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEYCIQDyHAafEVpVWceTT9cHbFMgG%7EdShCFwjxb4bpev5kiw9wIhAP7U7f4v80fOczOIp%7EXVyfUP1gOf2B6Rxqoslhvddyiy&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algori
+                    thm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                           
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/999dc4e14df5359114f99e43cb00ade8292cbf30006ca7e7c3513db4957a8252?response-content-disposition=inline%3B+filename*%3D
+                    UTF-8%27%27model-00018-of-00033.safetensors%3B+filename%3D%22model-00018-of-00033.safetensors%22%3B&xip=UDYdWT3OYO8&user_id=public&X-Xet-Cas-Uid=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzk5OWRjNGUxNGRmNTM1OTExNGY5OWU0M2NiMDBhZGU4MjkyY2JmMzAwMDZjYT
+                    dlN2MzNTEzZGI0OTU3YTgyNTJcXD9yZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMTgtb2YtMDAwMzMuc2FmZXRlbnNvcnMlM0IrZmlsZW5hbWUlM0QlMj
+                    Jtb2RlbC0wMDAxOC1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZ4aXA9VURZZFdUM09ZTzgmdXNlcl9pZD1wdWJsaWMmWC1YZXQtQ2FzLVVpZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEUCIQDuh6sHkFuV%7EZPRFwIPH7xeHsqWVlIZ1UFs4AVE5zYoxQIgbHgwx9QIacR3YvDb9-B1QVBsMiFd47IELkTtyTVxRtQ_&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorith
+                    m=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                             
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00011-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00025-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/921cebd2e616d4177ebba6651e5c60b7aa9cca0f7b78a312f60d721de93db5ec?xip=UDYdWT3OYO8&X-Xet-Cas-Uid=public&user_id=public
+                    &response-content-disposition=inline%3B+filename*%3DUTF-8%27%27model-00021-of-00033.safetensors%3B+filename%3D%22model-00021-of-00033.safetensors%22%3B&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzkyMWNlYmQyZTYxNmQ0MTc3ZWJiYTY2NTFlNWM2MGI3YWE5Y2NhMGY3Yjc4YT
+                    MxMmY2MGQ3MjFkZTkzZGI1ZWNcXD94aXA9VURZZFdUM09ZTzgmWC1YZXQtQ2FzLVVpZD1wdWJsaWMmdXNlcl9pZD1wdWJsaWMmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNy
+                    UyN21vZGVsLTAwMDIxLW9mLTAwMDMzLnNhZmV0ZW5zb3JzJTNCK2ZpbGVuYW1lJTNEJTIybW9kZWwtMDAwMjEtb2YtMDAwMzMuc2FmZXRlbnNvcnMlMjIlM0IiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEYCIQDfGUp9IJZS6CYHpDBY390BQOqldZnFbo4GPXlxgRTRkwIhANmvAMB-QH8PFnnjsjknMTGhrQ9bSCfz2pRU%7Ex%7E8DE3e&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algori
+                    thm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                           
+Parse safetensors files:  45%|████▌     | 15/33 [00:00<00:00, 44.77it/s]           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00027-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00020-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/1f4ef55aa9735172646beddeedde92416d5a23bf54e782b055579a04672ef34c?X-Xet-Cas-Uid=public&response-content-disposition=i
+                    nline%3B+filename*%3DUTF-8%27%27model-00012-of-00033.safetensors%3B+filename%3D%22model-00012-of-00033.safetensors%22%3B&xip=UDYdWT3OYO8&user_id=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzFmNGVmNTVhYTk3MzUxNzI2NDZiZWRkZWVkZGU5MjQxNmQ1YTIzYmY1NGU3OD
+                    JiMDU1NTc5YTA0NjcyZWYzNGNcXD9YLVhldC1DYXMtVWlkPXB1YmxpYyZyZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMTItb2YtMDAwMzMuc2FmZXRlbn
+                    NvcnMlM0IrZmlsZW5hbWUlM0QlMjJtb2RlbC0wMDAxMi1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZ4aXA9VURZZFdUM09ZTzgmdXNlcl9pZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEUCIQCocfkW1QA1Sk1VVEWaM0A3QZak7c%7EHzmMy5VaPb5qmfQIgQRsKuOn1hN7GVrJiqt7bCvGhGov3Da-7SC56QRMqB-U_&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorith
+                    m=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                             
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00008-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/09d0242c835b3d3fc608afddb38cbb4bf742c94c53e75c4d98673fe256d733fd?xip=UDYdWT3OYO8&X-Xet-Cas-Uid=public&response-conte
+                    nt-disposition=inline%3B+filename*%3DUTF-8%27%27model-00016-of-00033.safetensors%3B+filename%3D%22model-00016-of-00033.safetensors%22%3B&user_id=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzA5ZDAyNDJjODM1YjNkM2ZjNjA4YWZkZGIzOGNiYjRiZjc0MmM5NGM1M2U3NW
+                    M0ZDk4NjczZmUyNTZkNzMzZmRcXD94aXA9VURZZFdUM09ZTzgmWC1YZXQtQ2FzLVVpZD1wdWJsaWMmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNyUyN21vZGVsLTAwMDE2LW
+                    9mLTAwMDMzLnNhZmV0ZW5zb3JzJTNCK2ZpbGVuYW1lJTNEJTIybW9kZWwtMDAwMTYtb2YtMDAwMzMuc2FmZXRlbnNvcnMlMjIlM0ImdXNlcl9pZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEYCIQDzRWlrK5Fkw9NugJ7y9yYgyr3jUZxPVpZBE9Np4dzMUQIhAJ%7EmEXgqOMGIr7PQ3o3UrmNvL8V%7EFHpNQYR7Cyggmc%7EX&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algo
+                    rithm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                         
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/2b1431e2906feef73f552d6c32267ed2c4955f480ab8c047667b2d1884ce109f?X-Xet-Cas-Uid=public&xip=UDYdWT3OYO8&response-conte
+                    nt-disposition=inline%3B+filename*%3DUTF-8%27%27model-00024-of-00033.safetensors%3B+filename%3D%22model-00024-of-00033.safetensors%22%3B&user_id=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzJiMTQzMWUyOTA2ZmVlZjczZjU1MmQ2YzMyMjY3ZWQyYzQ5NTVmNDgwYWI4Yz
+                    A0NzY2N2IyZDE4ODRjZTEwOWZcXD9YLVhldC1DYXMtVWlkPXB1YmxpYyZ4aXA9VURZZFdUM09ZTzgmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNyUyN21vZGVsLTAwMDI0LW
+                    9mLTAwMDMzLnNhZmV0ZW5zb3JzJTNCK2ZpbGVuYW1lJTNEJTIybW9kZWwtMDAwMjQtb2YtMDAwMzMuc2FmZXRlbnNvcnMlMjIlM0ImdXNlcl9pZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEUCIQDa4Y5Yn4bhjMvj7xljQ367wt3Mo1bk7fBzlkaa10f2BwIgCj-G7LIL9yDG53WfcRkCzcBcdCDhkkPDIDbeNwqQWFs_&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorithm=
+                    SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                               
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00033-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/c038d941651839bbe63d919cc14aeadf3945486039ac93d7940814b0a672f831?user_id=public&response-content-disposition=inline%
+                    3B+filename*%3DUTF-8%27%27model-00026-of-00033.safetensors%3B+filename%3D%22model-00026-of-00033.safetensors%22%3B&xip=UDYdWT3OYO8&X-Xet-Cas-Uid=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViL2MwMzhkOTQxNjUxODM5YmJlNjNkOTE5Y2MxNGFlYWRmMzk0NTQ4NjAzOWFjOT
+                    NkNzk0MDgxNGIwYTY3MmY4MzFcXD91c2VyX2lkPXB1YmxpYyZyZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMjYtb2YtMDAwMzMuc2FmZXRlbnNvcnMlM0
+                    IrZmlsZW5hbWUlM0QlMjJtb2RlbC0wMDAyNi1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZ4aXA9VURZZFdUM09ZTzgmWC1YZXQtQ2FzLVVpZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEUCIDDluFCR8UTPjPAccX3XJ8YPlvQ1Tb87zha%7EA3u1AthDAiEA8PUFhSthRamvHxV3z0D2IAhIEveuFGfHqJeZMfMI2Z0_&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorith
+                    m=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                             
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00018-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/fb111694f669f889dd78bb9a8247c17abd5ca409cb50584ca03a7dba45c04816?user_id=public&xip=UDYdWT3OYO8&X-Xet-Cas-Uid=public
+                    &response-content-disposition=inline%3B+filename*%3DUTF-8%27%27model-00028-of-00033.safetensors%3B+filename%3D%22model-00028-of-00033.safetensors%22%3B&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViL2ZiMTExNjk0ZjY2OWY4ODlkZDc4YmI5YTgyNDdjMTdhYmQ1Y2E0MDljYjUwNT
+                    g0Y2EwM2E3ZGJhNDVjMDQ4MTZcXD91c2VyX2lkPXB1YmxpYyZ4aXA9VURZZFdUM09ZTzgmWC1YZXQtQ2FzLVVpZD1wdWJsaWMmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNy
+                    UyN21vZGVsLTAwMDI4LW9mLTAwMDMzLnNhZmV0ZW5zb3JzJTNCK2ZpbGVuYW1lJTNEJTIybW9kZWwtMDAwMjgtb2YtMDAwMzMuc2FmZXRlbnNvcnMlMjIlM0IiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEYCIQCw0FSnNKNARCFzitKArkmwS%7EpJQp%7ER9HFptAvcuj6LwwIhAOiU-GZ3iA2WKsF-7cyHFmsWjWrkyeONv8xqf96FkU8m&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algori
+                    thm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                           
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/b6364c5b14d41165b082e33ca1e66836f916250b868fea8f775b7c7817cfafa7?X-Xet-Cas-Uid=public&response-content-disposition=i
+                    nline%3B+filename*%3DUTF-8%27%27model-00030-of-00033.safetensors%3B+filename%3D%22model-00030-of-00033.safetensors%22%3B&xip=UDYdWT3OYO8&user_id=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViL2I2MzY0YzViMTRkNDExNjViMDgyZTMzY2ExZTY2ODM2ZjkxNjI1MGI4NjhmZW
+                    E4Zjc3NWI3Yzc4MTdjZmFmYTdcXD9YLVhldC1DYXMtVWlkPXB1YmxpYyZyZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMzAtb2YtMDAwMzMuc2FmZXRlbn
+                    NvcnMlM0IrZmlsZW5hbWUlM0QlMjJtb2RlbC0wMDAzMC1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZ4aXA9VURZZFdUM09ZTzgmdXNlcl9pZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEYCIQDa5HNMXjCcqze7NVQkD8%7EAKPRb5JSrXXnGLdWf2fwUWQIhAN0Qro-BiUKpphM0C288qhf-iQgFVDiFZdyJzIHXk%7EwT&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algori
+                    thm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                           
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/6bb6acded50d282e4491b521a2ce15c33b89d803b35e8f6be68bb9cdeade28e6?response-content-disposition=inline%3B+filename*%3D
+                    UTF-8%27%27model-00011-of-00033.safetensors%3B+filename%3D%22model-00011-of-00033.safetensors%22%3B&user_id=public&xip=UDYdWT3OYO8&X-Xet-Cas-Uid=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzZiYjZhY2RlZDUwZDI4MmU0NDkxYjUyMWEyY2UxNWMzM2I4OWQ4MDNiMzVlOG
+                    Y2YmU2OGJiOWNkZWFkZTI4ZTZcXD9yZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMTEtb2YtMDAwMzMuc2FmZXRlbnNvcnMlM0IrZmlsZW5hbWUlM0QlMj
+                    Jtb2RlbC0wMDAxMS1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZ1c2VyX2lkPXB1YmxpYyZ4aXA9VURZZFdUM09ZTzgmWC1YZXQtQ2FzLVVpZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEYCIQDK0iDNfF3Ue0iND3ZCRcQmT38K-KofftMIRbwNFxjeAQIhAN6IctpWMCELTA8WDfIK%7EME95EBupTsYAk6e5UkXKH7C&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorith
+                    m=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                             
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/88a9acb15295b9c90832ae517c562b16c1ff7e87a0083484a3f4664d0f82376f?X-Xet-Cas-Uid=public&response-content-disposition=i
+                    nline%3B+filename*%3DUTF-8%27%27model-00020-of-00033.safetensors%3B+filename%3D%22model-00020-of-00033.safetensors%22%3B&user_id=public&xip=UDYdWT3OYO8&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzg4YTlhY2IxNTI5NWI5YzkwODMyYWU1MTdjNTYyYjE2YzFmZjdlODdhMDA4Mz
+                    Q4NGEzZjQ2NjRkMGY4MjM3NmZcXD9YLVhldC1DYXMtVWlkPXB1YmxpYyZyZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMjAtb2YtMDAwMzMuc2FmZXRlbn
+                    NvcnMlM0IrZmlsZW5hbWUlM0QlMjJtb2RlbC0wMDAyMC1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZ1c2VyX2lkPXB1YmxpYyZ4aXA9VURZZFdUM09ZTzgiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEYCIQDIhxMwFMWokqBV%7EbxQkuh1VX9IKddKWDfAXg2uctKCFgIhANZa3aJah1twGFpeUM%7EdQYp4bWVxVBOKPGZSeFJYA00P&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algori
+                    thm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                           
+Parse safetensors files:  64%|██████▎   | 21/33 [00:00<00:00, 49.61it/s]           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/e8869f6a9bb3960a4c298a1d31bf75272bae85601e78944370daf5078316697a?X-Xet-Cas-Uid=public&response-content-disposition=i
+                    nline%3B+filename*%3DUTF-8%27%27model-00008-of-00033.safetensors%3B+filename%3D%22model-00008-of-00033.safetensors%22%3B&user_id=public&xip=UDYdWT3OYO8&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViL2U4ODY5ZjZhOWJiMzk2MGE0YzI5OGExZDMxYmY3NTI3MmJhZTg1NjAxZTc4OT
+                    Q0MzcwZGFmNTA3ODMxNjY5N2FcXD9YLVhldC1DYXMtVWlkPXB1YmxpYyZyZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMDgtb2YtMDAwMzMuc2FmZXRlbn
+                    NvcnMlM0IrZmlsZW5hbWUlM0QlMjJtb2RlbC0wMDAwOC1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZ1c2VyX2lkPXB1YmxpYyZ4aXA9VURZZFdUM09ZTzgiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEUCIAqDE30mqQ2M%7EP1jLjIQ7qguhB4WoplHFjKx-WNudaosAiEA-i5UbiL9ff15sp4tiCPaFO-b-KCS8AOjzns-oa8Aq0U_&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorith
+                    m=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                             
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/7e90598e5b6527adc2a5e5c4c5d3d5c8df7642097583cce62e538fe6a995116c?user_id=public&response-content-disposition=inline%
+                    3B+filename*%3DUTF-8%27%27model-00025-of-00033.safetensors%3B+filename%3D%22model-00025-of-00033.safetensors%22%3B&xip=UDYdWT3OYO8&X-Xet-Cas-Uid=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzdlOTA1OThlNWI2NTI3YWRjMmE1ZTVjNGM1ZDNkNWM4ZGY3NjQyMDk3NTgzY2
+                    NlNjJlNTM4ZmU2YTk5NTExNmNcXD91c2VyX2lkPXB1YmxpYyZyZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMjUtb2YtMDAwMzMuc2FmZXRlbnNvcnMlM0
+                    IrZmlsZW5hbWUlM0QlMjJtb2RlbC0wMDAyNS1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZ4aXA9VURZZFdUM09ZTzgmWC1YZXQtQ2FzLVVpZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEYCIQCDBKFRwAXKoztoxFjdoRtz2NxXcgIEIMkZggETHNdgBgIhANsKW3cV90EuZNDn6-NDFIsCM%7EBM1EeNNs%7EkNncXpP3f&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algori
+                    thm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                           
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/4fce31ca90daab4d33675e5174ca05c5d5e9347f04a3cdead6d64660463ccab0?xip=UDYdWT3OYO8&user_id=public&X-Xet-Cas-Uid=public
+                    &response-content-disposition=inline%3B+filename*%3DUTF-8%27%27model-00033-of-00033.safetensors%3B+filename%3D%22model-00033-of-00033.safetensors%22%3B&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzRmY2UzMWNhOTBkYWFiNGQzMzY3NWU1MTc0Y2EwNWM1ZDVlOTM0N2YwNGEzY2
+                    RlYWQ2ZDY0NjYwNDYzY2NhYjBcXD94aXA9VURZZFdUM09ZTzgmdXNlcl9pZD1wdWJsaWMmWC1YZXQtQ2FzLVVpZD1wdWJsaWMmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNy
+                    UyN21vZGVsLTAwMDMzLW9mLTAwMDMzLnNhZmV0ZW5zb3JzJTNCK2ZpbGVuYW1lJTNEJTIybW9kZWwtMDAwMzMtb2YtMDAwMzMuc2FmZXRlbnNvcnMlMjIlM0IiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEYCIQDmgkkL0I9fB24hc0cRaeTBrcdEiCq45Ogh-Frl%7E1ondgIhAOFLyqpHTnYR%7Ej6a%7E9KRYb%7EGtVwyLwcCWM8QLC%7EGZGo9&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-
+                    Algorithm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                     
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00016-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00012-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/5a219cec6d3303d9b6244390deeb5e779a2972840c77d5a77cb5016dc59f72b2?xip=UDYdWT3OYO8&response-content-disposition=inline
+                    %3B+filename*%3DUTF-8%27%27model-00027-of-00033.safetensors%3B+filename%3D%22model-00027-of-00033.safetensors%22%3B&user_id=public&X-Xet-Cas-Uid=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzVhMjE5Y2VjNmQzMzAzZDliNjI0NDM5MGRlZWI1ZTc3OWEyOTcyODQwYzc3ZD
+                    VhNzdjYjUwMTZkYzU5ZjcyYjJcXD94aXA9VURZZFdUM09ZTzgmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNyUyN21vZGVsLTAwMDI3LW9mLTAwMDMzLnNhZmV0ZW5zb3JzJT
+                    NCK2ZpbGVuYW1lJTNEJTIybW9kZWwtMDAwMjctb2YtMDAwMzMuc2FmZXRlbnNvcnMlMjIlM0ImdXNlcl9pZD1wdWJsaWMmWC1YZXQtQ2FzLVVpZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEUCIQCiigkgw1umND6G2zjMWNn5pljVYqHl19hIcnLcz4eGigIgeU71g-%7EYJ9j1W41FNXE1CFBwp8CL9VqOiTFVNP74oxQ_&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorith
+                    m=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                             
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00026-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/999dc4e14df5359114f99e43cb00ade8292cbf30006ca7e7c3513db4957a8252?response-content-disposition=inline%3B+filename*%3D
+                    UTF-8%27%27model-00018-of-00033.safetensors%3B+filename%3D%22model-00018-of-00033.safetensors%22%3B&xip=UDYdWT3OYO8&user_id=public&X-Xet-Cas-Uid=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzk5OWRjNGUxNGRmNTM1OTExNGY5OWU0M2NiMDBhZGU4MjkyY2JmMzAwMDZjYT
+                    dlN2MzNTEzZGI0OTU3YTgyNTJcXD9yZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMTgtb2YtMDAwMzMuc2FmZXRlbnNvcnMlM0IrZmlsZW5hbWUlM0QlMj
+                    Jtb2RlbC0wMDAxOC1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZ4aXA9VURZZFdUM09ZTzgmdXNlcl9pZD1wdWJsaWMmWC1YZXQtQ2FzLVVpZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEQCIASvJlHvdanqj1W0r3sHjwi1sAj0dDlez1RvGHhsLDJyAiBLGx%7E%7EzFEvHvaiS3i08T8XvPNii%7EYQIavj6k9AX1zPbA__&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algo
+                    rithm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                         
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00020-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/1f4ef55aa9735172646beddeedde92416d5a23bf54e782b055579a04672ef34c?user_id=public&xip=UDYdWT3OYO8&response-content-dis
+                    position=inline%3B+filename*%3DUTF-8%27%27model-00012-of-00033.safetensors%3B+filename%3D%22model-00012-of-00033.safetensors%22%3B&X-Xet-Cas-Uid=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzFmNGVmNTVhYTk3MzUxNzI2NDZiZWRkZWVkZGU5MjQxNmQ1YTIzYmY1NGU3OD
+                    JiMDU1NTc5YTA0NjcyZWYzNGNcXD91c2VyX2lkPXB1YmxpYyZ4aXA9VURZZFdUM09ZTzgmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNyUyN21vZGVsLTAwMDEyLW9mLTAwMD
+                    MzLnNhZmV0ZW5zb3JzJTNCK2ZpbGVuYW1lJTNEJTIybW9kZWwtMDAwMTItb2YtMDAwMzMuc2FmZXRlbnNvcnMlMjIlM0ImWC1YZXQtQ2FzLVVpZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEUCIHJe5cJyTILaOaz8SiMTr3THHpXb9r4x5GMj9AFJ5JV9AiEA9hAkVHmTPwtLs4d5bo%7EKaoVKvzYOdyPMh0oeCmg%7EY%7E4_&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algo
+                    rithm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                         
+Parse safetensors files:  82%|████████▏ | 27/33 [00:00<00:00, 42.03it/s]           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/model-00027-of-00033.safetensors "HTTP/1.1 302 Found"                                                  
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/88a9acb15295b9c90832ae517c562b16c1ff7e87a0083484a3f4664d0f82376f?xip=UDYdWT3OYO8&response-content-disposition=inline
+                    %3B+filename*%3DUTF-8%27%27model-00020-of-00033.safetensors%3B+filename%3D%22model-00020-of-00033.safetensors%22%3B&user_id=public&X-Xet-Cas-Uid=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzg4YTlhY2IxNTI5NWI5YzkwODMyYWU1MTdjNTYyYjE2YzFmZjdlODdhMDA4Mz
+                    Q4NGEzZjQ2NjRkMGY4MjM3NmZcXD94aXA9VURZZFdUM09ZTzgmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNyUyN21vZGVsLTAwMDIwLW9mLTAwMDMzLnNhZmV0ZW5zb3JzJT
+                    NCK2ZpbGVuYW1lJTNEJTIybW9kZWwtMDAwMjAtb2YtMDAwMzMuc2FmZXRlbnNvcnMlMjIlM0ImdXNlcl9pZD1wdWJsaWMmWC1YZXQtQ2FzLVVpZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEUCIQCIlrCw-i403UxIwcUJjQ0CzYYro83GOlDrllhMeSkSnwIgWpXzx-ZBWkTic5BEPjvgbTIi9gS%7Ex6g1SWfgmbF74rU_&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorith
+                    m=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                             
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/c038d941651839bbe63d919cc14aeadf3945486039ac93d7940814b0a672f831?X-Xet-Cas-Uid=public&xip=UDYdWT3OYO8&user_id=public
+                    &response-content-disposition=inline%3B+filename*%3DUTF-8%27%27model-00026-of-00033.safetensors%3B+filename%3D%22model-00026-of-00033.safetensors%22%3B&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViL2MwMzhkOTQxNjUxODM5YmJlNjNkOTE5Y2MxNGFlYWRmMzk0NTQ4NjAzOWFjOT
+                    NkNzk0MDgxNGIwYTY3MmY4MzFcXD9YLVhldC1DYXMtVWlkPXB1YmxpYyZ4aXA9VURZZFdUM09ZTzgmdXNlcl9pZD1wdWJsaWMmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNy
+                    UyN21vZGVsLTAwMDI2LW9mLTAwMDMzLnNhZmV0ZW5zb3JzJTNCK2ZpbGVuYW1lJTNEJTIybW9kZWwtMDAwMjYtb2YtMDAwMzMuc2FmZXRlbnNvcnMlMjIlM0IiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEYCIQC6Q8%7ESDmzP2yGGK0Wg0BnD%7EtIu0v%7ET0ptzPDTRgvIuYgIhAMbsxSFhiZaABm6SK3xWFD14vxB25nApZpaMNKTNMGDW&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algo
+                    rithm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                         
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/09d0242c835b3d3fc608afddb38cbb4bf742c94c53e75c4d98673fe256d733fd?X-Xet-Cas-Uid=public&xip=UDYdWT3OYO8&user_id=public
+                    &response-content-disposition=inline%3B+filename*%3DUTF-8%27%27model-00016-of-00033.safetensors%3B+filename%3D%22model-00016-of-00033.safetensors%22%3B&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzA5ZDAyNDJjODM1YjNkM2ZjNjA4YWZkZGIzOGNiYjRiZjc0MmM5NGM1M2U3NW
+                    M0ZDk4NjczZmUyNTZkNzMzZmRcXD9YLVhldC1DYXMtVWlkPXB1YmxpYyZ4aXA9VURZZFdUM09ZTzgmdXNlcl9pZD1wdWJsaWMmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNy
+                    UyN21vZGVsLTAwMDE2LW9mLTAwMDMzLnNhZmV0ZW5zb3JzJTNCK2ZpbGVuYW1lJTNEJTIybW9kZWwtMDAwMTYtb2YtMDAwMzMuc2FmZXRlbnNvcnMlMjIlM0IiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEYCIQCHw5JmKJ9u4BaVD%7Em2wnwNAkoz2VJGlPDYhCa4k9sWMQIhAP5f3XVm7OvASphDJ%7Ede1okzm2-ho546klg0scLkOMIi&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algori
+                    thm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                           
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/6b10d814cba5042dc07f455b/5a219cec6d3303d9b6244390deeb5e779a2972840c77d5a77cb5016dc59f72b2?response-content-disposition=inline%3B+filename*%3D
+                    UTF-8%27%27model-00027-of-00033.safetensors%3B+filename%3D%22model-00027-of-00033.safetensors%22%3B&xip=UDYdWT3OYO8&user_id=public&X-Xet-Cas-Uid=public&Expires=1796821875&Policy=ey
+                    JTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNmIxMGQ4MTRjYmE1MDQyZGMwN2Y0NTViLzVhMjE5Y2VjNmQzMzAzZDliNjI0NDM5MGRlZWI1ZTc3OWEyOTcyODQwYzc3ZD
+                    VhNzdjYjUwMTZkYzU5ZjcyYjJcXD9yZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwtMDAwMjctb2YtMDAwMzMuc2FmZXRlbnNvcnMlM0IrZmlsZW5hbWUlM0QlMj
+                    Jtb2RlbC0wMDAyNy1vZi0wMDAzMy5zYWZldGVuc29ycyUyMiUzQiZ4aXA9VURZZFdUM09ZTzgmdXNlcl9pZD1wdWJsaWMmWC1YZXQtQ2FzLVVpZD1wdWJsaWMiLCJDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MT
+                    c5NjgyMTg3NX19fV19&Signature=MEYCIQDjWxezFD9dT0OWsGLH-sHYlO9Up7-az-KxZsYEcuWhJwIhAIh2%7EuQ%7EPzipLs0neFZxr3Rkf-VikZdWT7zqdamKeMAS&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algori
+                    thm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                                                                           
+Parse safetensors files: 100%|██████████| 33/33 [00:00<00:00, 42.22it/s]
+[12:11:16] INFO     asking vllm's own Python what it offers (once per install, up to 120 s): /usr/bin/python3                                                                                           
+[12:11:25] INFO     asking vllm's own Python whether it has an MTP draft for Qwen/Qwen4-35B-A3B-FP8 (up to 180 s)                                                                                       
+[12:11:30] WARNING  vllm: Qwen4MoeForConditionalGeneration's MTP head is planned as Qwen3.5's is (each depth a full-attention layer, and on a model without linear or sliding-window layers no cache of 
+                    its own), and the copy of the embedding and output head it may build at load is not planned; neither was checked for this family                                                    
+           INFO     asking vLLM's own Python which batch it runs on NVIDIA H100 80GB HBM3 (once per install and GPU)                                                                                    
+[12:11:35] INFO     vllm: 14/27 configs feasible                                                                                                                                                        
+-> calibrate
+           WARNING  vllm 0.1.dev26393+gf247de72b has not been checked with rigtune (checked: 0.11.0, 0.29.0, 0.33.0); its flags, defaults and memory rules may differ from what rigtune plans for       
+  quant vllm/ckpt-fp8/ctx8192/b64/gmu0.95 ...
+[12:11:41] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 19599 --max-model-len 8192 --max-num-seqs 64            
+                    --gpu-memory-utilization 0.95 --trust-remote-code                                                                                                                                   
+[12:17:37] INFO     HTTP Request: GET https://huggingface.co/api/models/Qwen/Qwen4-35B-A3B-FP8 "HTTP/1.1 200 OK"                                                                                        
+[transformers] You are using a model of type `qwen4_moe` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+[12:17:38] INFO     HTTP Request: GET https://huggingface.co/api/models/Qwen/Qwen4-35B-A3B-FP8/tree/main/additional_chat_templates?recursive=false&expand=false "HTTP/1.1 404 Not Found"                
+           INFO     HTTP Request: GET https://huggingface.co/api/models/Qwen/Qwen4-35B-A3B-FP8/tree/main?recursive=true&expand=false "HTTP/1.1 200 OK"                                                  
+  quant vllm/ckpt-fp8/ctx8192/b64/gmu0.95  3035.9 tok/s at 64 users  TTFT 268 ms (p95 272)  0.149 J/tok
+[12:18:09] INFO     stage 1 kept: [('vllm', 'ckpt-fp8')]                                                                                                                                                
+   spec vllm/ckpt-fp8/ctx8192/b64/gmu0.95/sd=mtp:1 ...
+           INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 30213 --max-model-len 8192 --max-num-seqs 64            
+                    --gpu-memory-utilization 0.95 --speculative-config {"method": "mtp", "num_speculative_tokens": 1} --trust-remote-code                                                               
+   spec vllm/ckpt-fp8/ctx8192/b64/gmu0.95/sd=mtp:1  4124.9 tok/s at 64 users  TTFT 308 ms (p95 315)  0.109 J/tok
+   spec vllm/ckpt-fp8/ctx8192/b64/gmu0.95/sd=ngram:4 ...
+[12:20:04] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 37280 --max-model-len 8192 --max-num-seqs 64            
+                    --gpu-memory-utilization 0.95 --speculative-config {"method": "ngram", "num_speculative_tokens": 4, "prompt_lookup_max": 4, "prompt_lookup_min": 2} --trust-remote-code             
+   spec vllm/ckpt-fp8/ctx8192/b64/gmu0.95/sd=ngram:4  3068.0 tok/s at 64 users  TTFT 225 ms (p95 229)  0.173 J/tok
+     kv vllm/ckpt-fp8/ctx8192/b64/gmu0.95/kvfp8/sd=mtp:1 ...
+[12:21:55] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 56664 --max-model-len 8192 --max-num-seqs 64            
+                    --gpu-memory-utilization 0.95 --kv-cache-dtype fp8 --speculative-config {"method": "mtp", "num_speculative_tokens": 1} --trust-remote-code                                          
+     kv vllm/ckpt-fp8/ctx8192/b64/gmu0.95/kvfp8/sd=mtp:1  4230.0 tok/s at 64 users  TTFT 267 ms (p95 272)  0.111 J/tok
+ memory vllm/ckpt-fp8/ctx16384/b64/gmu0.95 ...
+[12:23:39] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 63944 --max-model-len 16384 --max-num-seqs 64           
+                    --gpu-memory-utilization 0.95 --trust-remote-code                                                                                                                                   
+ memory vllm/ckpt-fp8/ctx16384/b64/gmu0.95  3141.7 tok/s at 64 users  TTFT 258 ms (p95 261)  0.146 J/tok
+[12:25:14] INFO     stage 2 chose: {('vllm', 'ckpt-fp8'): 'vllm/ckpt-fp8/ctx16384/b64/gmu0.95'}                                                                                                         
+  batch vllm/ckpt-fp8/ctx16384/b16/gmu0.95 ...
+           INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 26657 --max-model-len 16384 --max-num-seqs 16           
+                    --gpu-memory-utilization 0.95 --trust-remote-code                                                                                                                                   
+  batch vllm/ckpt-fp8/ctx16384/b16/gmu0.95  1494.8 tok/s at 32 users  TTFT 3659 ms (p95 5221)  0.266 J/tok  breaks the limits at every level
+   spec vllm/ckpt-fp8/ctx8192/b64/gmu0.95/kvfp8/sd=ngram:4 ...
+[12:27:35] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 27956 --max-model-len 8192 --max-num-seqs 64            
+                    --gpu-memory-utilization 0.95 --kv-cache-dtype fp8 --speculative-config {"method": "ngram", "num_speculative_tokens": 4, "prompt_lookup_max": 4, "prompt_lookup_min": 2}            
+                    --trust-remote-code                                                                                                                                                                 
+   spec vllm/ckpt-fp8/ctx8192/b64/gmu0.95/kvfp8/sd=ngram:4  3126.9 tok/s at 64 users  TTFT 247 ms (p95 252)  0.167 J/tok
+prefill vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb2048/kvfp8/sd=mtp:1 ...
+[12:29:31] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 27858 --max-model-len 8192 --max-num-seqs 64            
+                    --gpu-memory-utilization 0.95 --max-num-batched-tokens 2048 --kv-cache-dtype fp8 --speculative-config {"method": "mtp", "num_speculative_tokens": 1} --trust-remote-code            
+prefill vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb2048/kvfp8/sd=mtp:1  4346.4 tok/s at 64 users  TTFT 268 ms (p95 440)  0.108 J/tok
+prefill vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb8192/kvfp8/sd=mtp:1 ...
+[12:31:05] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 19447 --max-model-len 8192 --max-num-seqs 64            
+                    --gpu-memory-utilization 0.95 --max-num-batched-tokens 8192 --kv-cache-dtype fp8 --speculative-config {"method": "mtp", "num_speculative_tokens": 1} --trust-remote-code            
+prefill vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb8192/kvfp8/sd=mtp:1  4314.3 tok/s at 64 users  TTFT 285 ms (p95 291)  0.109 J/tok
+prefill vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb16384/kvfp8/sd=mtp:1 ...
+[12:32:36] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 59934 --max-model-len 8192 --max-num-seqs 64            
+                    --gpu-memory-utilization 0.95 --max-num-batched-tokens 16384 --kv-cache-dtype fp8 --speculative-config {"method": "mtp", "num_speculative_tokens": 1} --trust-remote-code           
+prefill vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb16384/kvfp8/sd=mtp:1  4283.0 tok/s at 64 users  TTFT 220 ms (p95 223)  0.109 J/tok
+kernels vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb2048/kvfp8/sd=mtp:1/kern=cg=FULL ...
+[12:34:11] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 64541 --max-model-len 8192 --max-num-seqs 64            
+                    --gpu-memory-utilization 0.95 --max-num-batched-tokens 2048 --kv-cache-dtype fp8 --speculative-config {"method": "mtp", "num_speculative_tokens": 1} --trust-remote-code            
+                    --compilation-config {"cudagraph_mode":"FULL"}                                                                                                                                      
+kernels vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb2048/kvfp8/sd=mtp:1/kern=cg=FULL  3966.6 tok/s at 64 users  TTFT 316 ms (p95 507)  0.111 J/tok
+kernels vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb2048/kvfp8/sd=mtp:1/kern=attn=FLASHINFER ...
+[12:35:41] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 33558 --max-model-len 8192 --max-num-seqs 64            
+                    --gpu-memory-utilization 0.95 --max-num-batched-tokens 2048 --kv-cache-dtype fp8 --speculative-config {"method": "mtp", "num_speculative_tokens": 1} --trust-remote-code            
+                    --attention-backend FLASHINFER                                                                                                                                                      
+kernels vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb2048/kvfp8/sd=mtp:1/kern=attn=FLASHINFER  4221.8 tok/s at 64 users  TTFT 256 ms (p95 441)  0.110 J/tok
+kernels vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb2048/kvfp8/sd=mtp:1/kern=attn=FLASH_ATTN ...
+[12:37:17] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 53748 --max-model-len 8192 --max-num-seqs 64            
+                    --gpu-memory-utilization 0.95 --max-num-batched-tokens 2048 --kv-cache-dtype fp8 --speculative-config {"method": "mtp", "num_speculative_tokens": 1} --trust-remote-code            
+                    --attention-backend FLASH_ATTN                                                                                                                                                      
+kernels vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb2048/kvfp8/sd=mtp:1/kern=attn=FLASH_ATTN  4229.5 tok/s at 64 users  TTFT 281 ms (p95 466)  0.110 J/tok
+kernels vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb2048/kvfp8/sd=mtp:1/kern=attn=TRITON_ATTN ...
+[12:38:54] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 40032 --max-model-len 8192 --max-num-seqs 64            
+                    --gpu-memory-utilization 0.95 --max-num-batched-tokens 2048 --kv-cache-dtype fp8 --speculative-config {"method": "mtp", "num_speculative_tokens": 1} --trust-remote-code            
+                    --attention-backend TRITON_ATTN                                                                                                                                                     
+kernels vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb2048/kvfp8/sd=mtp:1/kern=attn=TRITON_ATTN  4222.4 tok/s at 64 users  TTFT 259 ms (p95 449)  0.110 J/tok
+combine vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb8192/kvfp8/sd=mtp:1/kern=attn=FLASH_ATTN ...
+[12:40:29] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 27573 --max-model-len 8192 --max-num-seqs 64            
+                    --gpu-memory-utilization 0.95 --max-num-batched-tokens 8192 --kv-cache-dtype fp8 --speculative-config {"method": "mtp", "num_speculative_tokens": 1} --trust-remote-code            
+                    --attention-backend FLASH_ATTN                                                                                                                                                      
+combine vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb8192/kvfp8/sd=mtp:1/kern=attn=FLASH_ATTN  4336.4 tok/s at 64 users  TTFT 425 ms (p95 430)  0.110 J/tok
+combine vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb8192/kvfp8/sd=mtp:1/kern=attn=TRITON_ATTN ...
+[12:42:04] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 35212 --max-model-len 8192 --max-num-seqs 64            
+                    --gpu-memory-utilization 0.95 --max-num-batched-tokens 8192 --kv-cache-dtype fp8 --speculative-config {"method": "mtp", "num_speculative_tokens": 1} --trust-remote-code            
+                    --attention-backend TRITON_ATTN                                                                                                                                                     
+combine vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb8192/kvfp8/sd=mtp:1/kern=attn=TRITON_ATTN  4319.1 tok/s at 64 users  TTFT 209 ms (p95 228)  0.108 J/tok
+prefill vllm/ckpt-fp8/ctx16384/b64/gmu0.95/pb2048 ...
+[12:43:38] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 27640 --max-model-len 16384 --max-num-seqs 64           
+                    --gpu-memory-utilization 0.95 --max-num-batched-tokens 2048 --trust-remote-code                                                                                                     
+prefill vllm/ckpt-fp8/ctx16384/b64/gmu0.95/pb2048  3034.4 tok/s at 64 users  TTFT 251 ms (p95 437)  0.148 J/tok
+prefill vllm/ckpt-fp8/ctx16384/b64/gmu0.95/pb8192 ...
+[12:45:20] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 58040 --max-model-len 16384 --max-num-seqs 64           
+                    --gpu-memory-utilization 0.95 --max-num-batched-tokens 8192 --trust-remote-code                                                                                                     
+prefill vllm/ckpt-fp8/ctx16384/b64/gmu0.95/pb8192  3019.7 tok/s at 64 users  TTFT 281 ms (p95 285)  0.148 J/tok
+prefill vllm/ckpt-fp8/ctx16384/b64/gmu0.95/pb16384 ...
+[12:46:53] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 52692 --max-model-len 16384 --max-num-seqs 64           
+                    --gpu-memory-utilization 0.95 --max-num-batched-tokens 16384 --trust-remote-code                                                                                                    
+prefill vllm/ckpt-fp8/ctx16384/b64/gmu0.95/pb16384  3027.2 tok/s at 64 users  TTFT 277 ms (p95 283)  0.149 J/tok
+     kv vllm/ckpt-fp8/ctx16384/b64/gmu0.95/kvfp8 ...
+[12:48:30] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 63606 --max-model-len 16384 --max-num-seqs 64           
+                    --gpu-memory-utilization 0.95 --kv-cache-dtype fp8 --trust-remote-code                                                                                                              
+     kv vllm/ckpt-fp8/ctx16384/b64/gmu0.95/kvfp8  3082.1 tok/s at 64 users  TTFT 288 ms (p95 292)  0.146 J/tok
+combine vllm/ckpt-fp8/ctx16384/b64/gmu0.95/pb2048/kvfp8 ...
+[12:50:15] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 25358 --max-model-len 16384 --max-num-seqs 64           
+                    --gpu-memory-utilization 0.95 --max-num-batched-tokens 2048 --kv-cache-dtype fp8 --trust-remote-code                                                                                
+combine vllm/ckpt-fp8/ctx16384/b64/gmu0.95/pb2048/kvfp8  2906.5 tok/s at 64 users  TTFT 313 ms (p95 547)  0.150 J/tok
+combine vllm/ckpt-fp8/ctx16384/b64/gmu0.95/pb8192/kvfp8 ...
+[12:51:58] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 27842 --max-model-len 16384 --max-num-seqs 64           
+                    --gpu-memory-utilization 0.95 --max-num-batched-tokens 8192 --kv-cache-dtype fp8 --trust-remote-code                                                                                
+combine vllm/ckpt-fp8/ctx16384/b64/gmu0.95/pb8192/kvfp8  3012.9 tok/s at 64 users  TTFT 285 ms (p95 292)  0.148 J/tok
+confirm vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb2048/kvfp8/sd=mtp:1 ...
+[12:53:36] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 60964 --max-model-len 8192 --max-num-seqs 64            
+                    --gpu-memory-utilization 0.95 --max-num-batched-tokens 2048 --kv-cache-dtype fp8 --speculative-config {"method": "mtp", "num_speculative_tokens": 1} --trust-remote-code            
+confirm vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb2048/kvfp8/sd=mtp:1  4194.1 tok/s at 64 users  TTFT 257 ms (p95 434)  0.110 J/tok
+confirm vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb8192/kvfp8/sd=mtp:1 ...
+[12:55:12] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 60197 --max-model-len 8192 --max-num-seqs 64            
+                    --gpu-memory-utilization 0.95 --max-num-batched-tokens 8192 --kv-cache-dtype fp8 --speculative-config {"method": "mtp", "num_speculative_tokens": 1} --trust-remote-code            
+confirm vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb8192/kvfp8/sd=mtp:1  4216.7 tok/s at 64 users  TTFT 365 ms (p95 370)  0.109 J/tok
+confirm vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb16384/kvfp8/sd=mtp:1 ...
+[12:56:43] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 45540 --max-model-len 8192 --max-num-seqs 64            
+                    --gpu-memory-utilization 0.95 --max-num-batched-tokens 16384 --kv-cache-dtype fp8 --speculative-config {"method": "mtp", "num_speculative_tokens": 1} --trust-remote-code           
+confirm vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb16384/kvfp8/sd=mtp:1  4305.9 tok/s at 64 users  TTFT 215 ms (p95 218)  0.109 J/tok
+[12:58:15] INFO     saved profile                                                                                                                                                                       
+                    /vol/runs/hc-kernels-qwen4-35b-a3b-h100-v2/rigtune-home/profiles/47d8b73bb0a0df12/Qwen__Qwen4-35B-A3B-FP8/balanced-file-train-d03d5896-budget-3600s-kernel-auto-spec-all-ttft-p95.js
+                    on                                                                                                                                                                                  
+                                                                          Calibration                                                                           
+┏━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━┳━━━━━┳━━━━━━┳━━━━━━━┳━━━━━━━━┓
+┃ stage   ┃ config                                                                        ┃  tok/s ┃ TTFT ms ┃ TPOT ms ┃ peak MB ┃   W ┃  MHz ┃ J/tok ┃ status ┃
+┡━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━╇━━━━━╇━━━━━━╇━━━━━━━╇━━━━━━━━┩
+│ quant   │ vllm/ckpt-fp8/ctx8192/b64/gmu0.95                                             │ 3216.2 │     316 │    16.1 │   78322 │ 455 │ 1980 │ 0.146 │ ok     │
+│ spec    │ vllm/ckpt-fp8/ctx8192/b64/gmu0.95/sd=mtp:1                                    │ 4124.9 │     308 │    11.9 │   78334 │ 458 │ 1980 │ 0.111 │ ok     │
+│ spec    │ vllm/ckpt-fp8/ctx8192/b64/gmu0.95/sd=ngram:4                                  │ 3068.0 │     225 │    17.4 │   78346 │ 534 │ 1980 │ 0.181 │ ok     │
+│ kv      │ vllm/ckpt-fp8/ctx8192/b64/gmu0.95/kvfp8/sd=mtp:1                              │ 4429.8 │     318 │    10.9 │   78334 │ 479 │ 1980 │ 0.110 │ ok     │
+│ memory  │ vllm/ckpt-fp8/ctx16384/b64/gmu0.95                                            │ 3236.8 │     308 │    16.0 │   78322 │ 460 │ 1980 │ 0.144 │ ok     │
+│ batch   │ vllm/ckpt-fp8/ctx16384/b16/gmu0.95                                            │ 1552.2 │    9874 │     9.6 │   77946 │ 402 │ 1980 │ 0.264 │ ok     │
+│ spec    │ vllm/ckpt-fp8/ctx8192/b64/gmu0.95/kvfp8/sd=ngram:4                            │ 3126.9 │     247 │    17.5 │   78346 │ 532 │ 1980 │ 0.175 │ ok     │
+│ prefill │ vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb2048/kvfp8/sd=mtp:1                       │ 4346.4 │     268 │    11.1 │   77690 │ 470 │ 1980 │ 0.109 │ ok     │
+│ prefill │ vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb8192/kvfp8/sd=mtp:1                       │ 4370.1 │     303 │    11.0 │   78334 │ 486 │ 1980 │ 0.111 │ ok     │
+│ prefill │ vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb16384/kvfp8/sd=mtp:1                      │ 4283.0 │     220 │    11.4 │   78672 │ 474 │ 1980 │ 0.110 │ ok     │
+│ kernels │ vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb2048/kvfp8/sd=mtp:1/kern=cg=FULL          │ 3966.6 │     316 │    12.3 │   77690 │ 427 │ 1980 │ 0.112 │ ok     │
+│ kernels │ vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb2048/kvfp8/sd=mtp:1/kern=attn=FLASHINFER  │ 4450.4 │     397 │    11.4 │   77692 │ 470 │ 1980 │ 0.108 │ ok     │
+│ kernels │ vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb2048/kvfp8/sd=mtp:1/kern=attn=FLASH_ATTN  │ 4340.5 │     402 │    12.1 │   77690 │ 466 │ 1980 │ 0.108 │ ok     │
+│ kernels │ vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb2048/kvfp8/sd=mtp:1/kern=attn=TRITON_ATTN │ 4278.3 │     422 │    11.4 │   77692 │ 467 │ 1980 │ 0.109 │ ok     │
+│ combine │ vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb8192/kvfp8/sd=mtp:1/kern=attn=FLASH_ATTN  │ 4372.5 │     330 │    11.6 │   78334 │ 479 │ 1980 │ 0.110 │ ok     │
+│ combine │ vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb8192/kvfp8/sd=mtp:1/kern=attn=TRITON_ATTN │ 4319.1 │     209 │    11.3 │   78334 │ 479 │ 1980 │ 0.110 │ ok     │
+│ prefill │ vllm/ckpt-fp8/ctx16384/b64/gmu0.95/pb2048                                     │ 3147.8 │     482 │    15.8 │   77672 │ 448 │ 1980 │ 0.144 │ ok     │
+│ prefill │ vllm/ckpt-fp8/ctx16384/b64/gmu0.95/pb8192                                     │ 3141.1 │     290 │    16.0 │   78322 │ 453 │ 1980 │ 0.146 │ ok     │
+│ prefill │ vllm/ckpt-fp8/ctx16384/b64/gmu0.95/pb16384                                    │ 3165.9 │     311 │    16.2 │   78350 │ 454 │ 1980 │ 0.146 │ ok     │
+│ kv      │ vllm/ckpt-fp8/ctx16384/b64/gmu0.95/kvfp8                                      │ 3187.5 │     321 │    16.4 │   78322 │ 454 │ 1980 │ 0.144 │ ok     │
+│ combine │ vllm/ckpt-fp8/ctx16384/b64/gmu0.95/pb2048/kvfp8                               │ 3191.5 │     374 │    16.2 │   77704 │ 442 │ 1980 │ 0.145 │ ok     │
+│ combine │ vllm/ckpt-fp8/ctx16384/b64/gmu0.95/pb8192/kvfp8                               │ 3143.8 │     289 │    16.0 │   78322 │ 453 │ 1979 │ 0.147 │ ok     │
+│ confirm │ vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb2048/kvfp8/sd=mtp:1                       │ 4385.7 │     380 │    11.3 │   77690 │ 468 │ 1980 │ 0.108 │ ok     │
+│ confirm │ vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb8192/kvfp8/sd=mtp:1                       │ 4286.3 │     310 │    12.0 │   78334 │ 475 │ 1980 │ 0.110 │ ok     │
+│ confirm │ vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb16384/kvfp8/sd=mtp:1                      │ 4444.5 │     308 │    11.3 │   78672 │ 482 │ 1980 │ 0.109 │ ok     │
+└─────────┴───────────────────────────────────────────────────────────────────────────────┴────────┴─────────┴─────────┴─────────┴─────┴──────┴───────┴────────┘
+objective: balanced   workload: file-train-d03d5896
+backend: vllm 0.1.dev26393+gf247de72b  (flashinfer 0.7.6, tokenizers 0.23.3, torch 2.14.0+cu132, transformers 5.24.1)
+config:   vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb16384/kvfp8/sd=mtp:1
+options: budget=3600s, kernel=auto, spec=all, ttft=p95
+launch:   /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 0 --max-model-len 8192 --max-num-seqs 64 --gpu-memory-utilization 0.95 
+--max-num-batched-tokens 16384 --kv-cache-dtype fp8 --speculative-config {"method": "mtp", "num_speculative_tokens": 1} --trust-remote-code
+note: vllm 0.1.dev26393+gf247de72b has not been checked with rigtune (checked: 0.11.0, 0.29.0, 0.33.0); its flags, defaults and memory rules may differ from what rigtune plans for
+note: vllm: Qwen/Qwen4-35B-A3B-FP8 is stored quantized (fp8, 8-bit weights), so it is served as stored (ckpt-fp8) and no other precision was tried
+note: vllm: Qwen4MoeForConditionalGeneration's MTP head is planned as Qwen3.5's is (each depth a full-attention layer, and on a model without linear or sliding-window layers no cache of its own), and 
+the copy of the embedding and output head it may build at load is not planned; neither was checked for this family
+note: client self-check: at 128 users this machine's load generator is part of what is measured (p95 time to first token 2853.4 ms over the engine's (allowed 5.0) at 128), so levels that busy may read
+slower than the engine is. What would fix it: spread 128 users over 2 load-generator processes (one per 64 users); rigtune does so only for multi-GPU layouts so far.
+note: kernel auto on vllm: trying cg=FULL, attn=FLASHINFER, attn=FLASH_ATTN, attn=TRITON_ATTN
+note: re-measured the best 3 configurations and chose on the fresh runs: the pick measured 4283 tok/s in the search and 4306 re-measured
+note: winner scored at concurrency 64: 4305.9 tok/s, TTFT 215 ms (p95 218), 0.109 J/tok
+note: vllm mtp:3 not tried: the planner does not fit it at batch 64 or at any batch down to the workload's 128 users
+note: vllm ngram:4 at batch 64 does not fit: its recurrent state alone is 19.8 GiB (320 states of 63.3 MiB); the search does not lower the batch for a speculation setting
+note: calibration took 2794s over 25 trials
+note: workload: file-train-d03d5896: 100 train.jsonl prompts of up to 1536 tokens, answers up to 512 tokens (natural stop), concurrency 32/64/128, TTFT ceiling 1000 ms, TPOT ceiling 150 ms
+Trade-offs under balanced: max tok_s; ttft_p95_ms<=1000; tpot_ms<=150
+
+| why | configuration | users | stage | tok/s | p95 TTFT ms | TPOT ms | request ms | J/tok | W | peak MiB | misses |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| the pick | vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb16384/kvfp8/sd=mtp:1 | 64 | prefill | 4283.0 | 223 | 11.4 | 4994 | 0.109 | 468 | 78672 | - |
+| best tok/s, limits ignored | vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb2048/kvfp8/sd=mtp:1/kern=attn=FLASHINFER | 128 | kernels | 4450.4 | 4233 | 11.4 | 4573 | 0.105 | 472 | 77690 | ttft_p95_ms<=1000 |
+| best p95 TTFT ms, limits ignored (within noise of the pick) | vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb16384/kvfp8/sd=mtp:1 | 64 | confirm | 4305.9 | 218 | 11.3 | 4957 | 0.109 | 472 | 78672 | - |
+| best TPOT ms, limits ignored | vllm/ckpt-fp8/ctx16384/b16/gmu0.95 | 64 | batch | 1552.2 | 14309 | 9.6 | 13975 | 0.261 | 406 | 77946 | ttft_p95_ms<=1000 |
+| best request ms, limits ignored | vllm/ckpt-fp8/ctx8192/b64/gmu0.95/kvfp8/sd=mtp:1 | 128 | kv | 4429.8 | 4818 | 10.9 | 4428 | 0.109 | 490 | 78334 | ttft_p95_ms<=1000 |
+| best J/tok, limits ignored | vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb2048/kvfp8/sd=mtp:1/kern=attn=FLASHINFER | 128 | kernels | 4450.4 | 4233 | 11.4 | 4573 | 0.105 | 472 | 77690 | ttft_p95_ms<=1000 |
+| best W, limits ignored | vllm/ckpt-fp8/ctx16384/b16/gmu0.95 | 32 | batch | 1494.8 | 5221 | 10.0 | 7458 | 0.266 | 399 | 77946 | ttft_p95_ms<=1000 |
+| best peak MiB, limits ignored | vllm/ckpt-fp8/ctx16384/b64/gmu0.95/pb2048 | 128 | prefill | 3147.8 | 6097 | 15.8 | 6385 | 0.140 | 444 | 77670 | ttft_p95_ms<=1000 |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms (within noise of the pick) | vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb2048/kvfp8/sd=mtp:1 | 64 | prefill | 4346.4 | 440 | 11.1 | 5146 | 0.108 | 472 | 77690 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms (within noise of the pick) | vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb8192/kvfp8/sd=mtp:1/kern=attn=FLASH_ATTN | 64 | combine | 4336.4 | 430 | 10.9 | 5043 | 0.110 | 476 | 78334 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms (within noise of the pick) | vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb8192/kvfp8/sd=mtp:1/kern=attn=TRITON_ATTN | 64 | combine | 4319.1 | 228 | 11.3 | 4934 | 0.108 | 472 | 78334 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms (within noise of the pick) | vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb8192/kvfp8/sd=mtp:1 | 64 | prefill | 4314.3 | 291 | 11.1 | 4922 | 0.109 | 475 | 78334 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms | vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb16384/kvfp8/sd=mtp:1 | 64 | prefill | 4283.0 | 223 | 11.4 | 4994 | 0.109 | 468 | 78672 | - |
+| without ttft_p95_ms<=1000: +3.9% more tok_s | vllm/ckpt-fp8/ctx8192/b64/gmu0.95/pb2048/kvfp8/sd=mtp:1/kern=attn=FLASHINFER | 128 | kernels | 4450.4 | 4233 | 11.4 | 4573 | 0.105 | 472 | 77690 | ttft_p95_ms<=1000 |
+
+- without tpot_ms<=150: no recorded configuration does better on tok_s
+- recorded points only: configurations the search never tried are absent, so each cost is a floor
+- search-stage rows are each configuration's run during the search (the best of noisy runs picked it out); confirm rows are fresh re-measurements
+- levels a trial stopped before (measured busiest first) are absent; --all-levels measures them
