@@ -403,3 +403,53 @@ def sglang_graph_extra_bytes(settings: Dict[str, str], vram_mib: float, batch: i
     default = sglang_default_decode_cap(vram_mib, batch, tp, version) or 0
     above = max(0, int(settings["cgmax"]) - default)
     return above * SGLANG_GRAPH_MIB_PER_BATCH * (2 if second_model else 1) * 1024 * 1024
+
+
+# ---------------------------------------------------------------------------- --kernel auto candidates
+
+VLLM_DEFAULT_CGMAX = 512  # default max_cudagraph_capture_size before Blackwell (config/vllm.py)
+
+
+def _round_graph_cap(tokens: int) -> int:
+    """Smallest power of two >= tokens, bounded to [512, 2048]."""
+    cap = VLLM_DEFAULT_CGMAX
+    while cap < tokens and cap < 2048:
+        cap *= 2
+    return min(cap, 2048)
+
+
+def auto_candidates(backend: str, kv_dtype: str, batch: int, spec_tokens: int = 0,
+                    busiest_users: int = 8, capability: Optional[Tuple[int, int]] = None) -> List[str]:
+    """High-signal kernel/compiler settings for `--kernel auto`, ordered by expected payoff.
+
+    Every returned string is canonical and still passes through probe confirmation, source refusal, default-equivalence,
+    and memory-fit checks before anything launches."""
+    out: List[str] = []
+    if backend == "vllm":
+        # 1. Prevent silent fallback to eager mode when concurrency x (k + 1) exceeds vLLM's 512-token graph cap.
+        need = max(1, busiest_users) * (max(0, spec_tokens) + 1)
+        if need > VLLM_DEFAULT_CGMAX:
+            out.append(canonical(f"cgmax={_round_graph_cap(need)}"))
+        # 2. Full CUDA graphs eliminate piecewise split overhead during decode.
+        out.append(canonical("cg=FULL"))
+        # 3. Attention backends compatible with this KV dtype / card (probe + refusal checks filter further).
+        for attn in ("FLASHINFER", "FLASH_ATTN"):
+            if kv_dtype in VLLM_ATTN_KV.get(attn, ()):
+                out.append(canonical(f"attn={attn}"))
+        if capability is None or capability >= (8, 9) or not kv_dtype.startswith("fp8"):
+            out.append(canonical("attn=TRITON_ATTN"))
+        # 4. Inductor graph partitioning around custom ops.
+        out.append(canonical("gp=1"))
+    elif backend == "sglang":
+        # 1. torch.compile accelerates decode on small/medium batches (<= 32).
+        if busiest_users <= 32:
+            tcmax = min(32, max(8, busiest_users))
+            out.append(canonical(f"tc=1,tcmax={tcmax}"))
+        # 2. Raise decode CUDA-graph cap when workload concurrency outgrows small-card defaults.
+        if busiest_users > 16 and batch >= busiest_users:
+            out.append(canonical(f"cgmax={min(batch, max(busiest_users, 64))}"))
+        # 3. Alternative attention backends (probe choices filter what this install supports).
+        if capability is not None and capability >= (9, 0):
+            out.append(canonical("attn=fa3"))
+        out.append(canonical("attn=flashinfer"))
+    return list(dict.fromkeys(out))

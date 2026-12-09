@@ -15,8 +15,10 @@ import re
 import subprocess
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Callable, Dict, List, Optional, Tuple, Union
+from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import AfterValidator, AliasChoices, BaseModel, Field, model_serializer
 
@@ -746,6 +748,93 @@ def _run_replica_row(profile: Profile, backends: Dict[str, BaseBackend], models:
     return row
 
 
+@dataclass(frozen=True)
+class EndpointRow:
+    """An already-running OpenAI-compatible server measured beside local engines (`compare --endpoint`)."""
+
+    label: str
+    base_url: str
+    model_name: Optional[str] = None
+    api_key: Optional[str] = None  # from env only; never serialized into results JSON
+    kind: str = "tuner"
+
+    @property
+    def safe_url(self) -> str:
+        """URL without userinfo or query parameters, safe to store in results and verdicts."""
+        parts = urlsplit(self.base_url)
+        host = parts.hostname or ""
+        if ":" in host:
+            host = f"[{host}]"
+        netloc = f"{host}:{parts.port}" if parts.port else host
+        return urlunsplit((parts.scheme, netloc, parts.path.rstrip("/"), "", ""))
+
+
+def parse_endpoint(raw: str, key_envs: Optional[Dict[str, str]] = None,
+                   environ: Optional[Dict[str, str]] = None) -> EndpointRow:
+    """Parse `LABEL=URL` or `LABEL=URL@MODEL` into an EndpointRow. Raises ValueError on bad syntax or reserved
+    labels. API keys are read from `environ` via `key_envs` (keyed by label or `*` default), never from argv."""
+    if "=" not in raw:
+        raise ValueError(f"--endpoint expects LABEL=URL (or LABEL=URL@MODEL), not {raw!r}")
+    label, rest = raw.split("=", 1)
+    label, rest = label.strip(), rest.strip()
+    if not label or not re.fullmatch(r"[A-Za-z0-9._-]+", label):
+        raise ValueError(f"invalid --endpoint label {label!r}")
+    if label in (SELF, paths.FORMER) or label.endswith(("-default", "-bare")):
+        raise ValueError(f"--endpoint label {label!r} is reserved for rigtune or stock rows")
+    # Split optional `@MODEL` suffix only after the scheme/netloc so `http://user@host` isn't misread.
+    url_part, model_name = rest, None
+    scheme_end = rest.find("://")
+    if scheme_end == -1:
+        raise ValueError(f"--endpoint URL for {label!r} must start with http:// or https://")
+    after_host = rest.find("/", scheme_end + 3)
+    tail_start = after_host if after_host != -1 else scheme_end + 3
+    at = rest.rfind("@")
+    if at > tail_start:
+        url_part, model_name = rest[:at], rest[at + 1:].strip() or None
+    parsed = urlsplit(url_part)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"--endpoint URL for {label!r} must be an http(s) URL with a host")
+    env = os.environ if environ is None else environ
+    var = (key_envs or {}).get(label) or (key_envs or {}).get("*")
+    api_key = env.get(var) if var else None
+    if var and not api_key:
+        raise ValueError(f"--endpoint-key-env {var} for {label!r} is unset or empty")
+    return EndpointRow(label=label, base_url=url_part.rstrip("/"), model_name=model_name, api_key=api_key)
+
+
+def _run_endpoint_row(ep: EndpointRow, spec: ModelSpec, workload: Workload, objective: str, cons: Constraints,
+                      progress: Optional[Callable[[str, Optional[ComparisonRow]], None]],
+                      answers: bool = False, on_level: Optional[Callable[..., Any]] = None,
+                      grader: Optional[object] = None) -> ComparisonRow:
+    """Measure an already-running OpenAI-compatible endpoint under the exact same workload, limits, and grader."""
+    from rigtune.backends.base import LlmtraceHooks
+    from rigtune.calibrate.measure import run_trial
+
+    backend_name = f"endpoint:{ep.label}"
+    cfg = Config(backend=backend_name, quant="external", ctx=0, batch=0)
+    row = ComparisonRow(label=ep.label, runtime=backend_name, config=cfg, config_key=ep.safe_url,
+                        kind=ep.kind, source=ep.safe_url)
+    if progress:
+        progress(ep.label, None)
+    headers = {"Authorization": f"Bearer {ep.api_key}"} if ep.api_key else {}
+    hooks = LlmtraceHooks(model_name=ep.model_name or spec.hf_id, tokenizer_id=spec.hf_id, headers=headers)
+    try:
+        m = run_trial(ep.base_url, hooks, workload, answers=answers, on_level=on_level)
+        row.metrics = m
+        row.ok = m.failed == 0 and m.requests > 0 and m.tok_s > 0
+        if not row.ok and not row.error:
+            row.error = (m.errors[0] if m.errors else "endpoint returned no tokens")
+        if row.ok and grader is not None:
+            grader.record(ep.base_url, hooks.model_name, cfg, key=cfg.key(), headers=headers)  # type: ignore[attr-defined]
+    except Exception as exc:
+        row.ok = False
+        row.error = f"{type(exc).__name__}: {exc}"
+    _score_row(row, objective, cons)
+    if progress:
+        progress(ep.label, row)
+    return row
+
+
 def compare(
     hw: HardwareDescriptor,
     spec: ModelSpec,
@@ -775,6 +864,7 @@ def compare(
     bare_stock: bool = False,
     rotate: bool = False,
     levels: Optional[List[int]] = None,
+    endpoints: Optional[List[EndpointRow]] = None,
 ) -> ComparisonResult:
     """Measure rigtune's winner and every reference config under the same workload. `extra` adds rows under
     their own labels (other searches' picks, say), measured like every other row and never filtered by `include`.
@@ -987,13 +1077,19 @@ def compare(
     for label, cfg in refs.items():
         if cfg.backend in models:
             measurers.append((label, lambda label=label, cfg=cfg: run_row(label, cfg)))
+    endpoint_map = {ep.label: ep for ep in (endpoints or [])}
+    for ep in endpoints or []:
+        result.notes.append(f"{ep.label} is an external OpenAI endpoint: {ep.safe_url}")
+        measurers.append((ep.label, lambda ep=ep: _run_endpoint_row(
+            ep, spec, workload, objective, cons, progress, answers=answers, on_level=sink, grader=grader)))
 
     runs: Dict[str, List[ComparisonRow]] = {label: [] for label, _ in measurers}
     records: Dict[str, List[RunRecord]] = {label: [] for label, _ in measurers}
     log = None
     if runs_path is not None:
         planned = [{"label": label, "kind": added[label].kind if label in added else
-                    ("rigtune" if label == "rigtune" else
+                    (endpoint_map[label].kind if label in endpoint_map else
+                     "rigtune" if label == "rigtune" else
                      "stock" if label.endswith(("-default", "-bare")) else "tuner")}
                    for label, _ in measurers]
         log = RunsLog(runs_path, result, profile, planned, max(1, repeats))
@@ -1017,12 +1113,13 @@ def compare(
                 log.run(label, record, runs[label][-1])
     checks: Dict[str, AnswerCheck] = {}
     if grader is not None:
-        from rigtune.bench.answers import check
+        from rigtune.bench.answers import check, reference_label
 
         keys = {label: runs[label][0].config.key() for label, _ in measurers}
         keys["rigtune"] = pick_key
+        fallback_ref = reference_label(profile.backend)
         checks = {label: check(label, runs[label][0].config.backend, keys[label], grader, keys,
-                               answer_tolerance) for label, _ in measurers}
+                               answer_tolerance, fallback_ref=fallback_ref) for label, _ in measurers}
     if log is not None:
         if checks:
             log.answers(checks)

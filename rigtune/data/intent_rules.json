@@ -23,6 +23,13 @@
    "try": {"spec_decode": "suffix:24"},
    "because": "suffix decoding drafts from the prompt and the model's earlier output with no second model; on Gemma 4 it was the largest gain measured, on answers that copy from their context",
    "evidence": "benchmarks/sessions/2026-11/a40-gemma-4-12b (A40, vLLM 0.33, Gemma 4 12B, 8 users): vllm/bf16/ctx8192/b16/gmu0.95/sd=suffix:24 at 996-1,143 tok/s against 175 stock (about 6x, much of it on stock answers that looped to the token limit); answers held on all 1,319 GSM8K items (answer-check/summary.json, bound -0.83 points) though the 300-item verdict there lost 4"
+  },
+  {
+   "id": "hub-block-drafter-unused",
+   "when": {"seed_spec": "none", "model_has_mtp_head": false, "max_users_at_most": 8},
+   "try": {"spec_decode": "best_block_drafter"},
+   "because": "when the model has no MTP head of its own and Hub search found a verified DSpark or DFlash block drafter, trying it first avoids spending a short budget on lower-yield sweeps",
+   "evidence": "benchmarks/sessions/2026-11/modal-roundc-qwen3-8b (A100, vLLM 0.33 and SGLang 0.5.23, Qwen3-8B, 8 users): Hub-found DSpark drafter reached 1,822 vs 705 tok/s (2.58x) on vLLM and 1,682 vs 710 tok/s (2.37x) on SGLang"
   }
  ]
 }

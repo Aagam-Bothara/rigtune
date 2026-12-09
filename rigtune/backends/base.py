@@ -45,6 +45,8 @@ class LlmtraceHooks:
     # The request field asking the engine to split each reply's cached tokens by tier (SGLang's
     # return_cached_tokens_details, BaseBackend.tier_details_field), set with tier_report.
     tier_details_field: Optional[str] = None
+    # Extra HTTP headers sent to the server (e.g. Authorization for external OpenAI endpoints); never logged/saved.
+    headers: Dict[str, str] = field(default_factory=dict)
 
 
 @dataclass

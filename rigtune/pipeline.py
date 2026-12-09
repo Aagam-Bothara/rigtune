@@ -164,9 +164,12 @@ class SearchOptions:
             from rigtune.pairing import is_local, read_files
             identity = read_files(self.draft).sha if is_local(self.draft) else self.draft
             out["draft"] = hashlib.sha256(str(identity).encode()).hexdigest()[:16]
-        if self.kernel:  # the setting in its one spelling, hashed: short, and safe in a file name on every system
-            from rigtune.kernels import canonical
-            out["kernel"] = hashlib.sha256(canonical(self.kernel).encode()).hexdigest()[:16]
+        if self.kernel:  # "auto" or one setting in its canonical spelling, hashed for safe file names
+            if self.kernel == "auto":
+                out["kernel"] = "auto"
+            else:
+                from rigtune.kernels import canonical
+                out["kernel"] = hashlib.sha256(canonical(self.kernel).encode()).hexdigest()[:16]
         if self.quants is not None:
             out["quant"] = "+".join(self.quants)
         if not self.kv_quant:
@@ -374,6 +377,32 @@ def spec_state_notes_for(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], pl
         return []
 
 
+_COPY_WORKLOADS = frozenset({"extract", "code-edit"})
+
+
+def prioritize_spec_variants(variants: List[Config], workload: Workload) -> List[Config]:
+    """Order `--speculative all` variants by expected throughput payoff so budgeted runs measure the highest-yield
+    methods first (checkpoint own drafter / MTP / Hub block drafters / EAGLE3 before n-gram lookup)."""
+    from rigtune import speculative as sp
+
+    copy_heavy = workload.name in _COPY_WORKLOADS
+
+    def rank_key(c: Config) -> Tuple[int, int]:
+        spec = c.spec_decode or ""
+        kind, repo, k = sp.parse(spec)
+        if copy_heavy:
+            order = {"suffix": 0, "dspark": 1, "dflash": 2, "mtp": 3, "eagle3": 4,
+                     "draft": 5, "assist": 5, "ngram_gpu": 6, "ngram": 7}
+            return order.get(kind, 9), -k
+        if kind == "dspark" and repo is None:  # checkpoint's own block drafter (e.g. Inkling 2)
+            return 0, -k
+        order = {"mtp": 1, "dspark": 2, "dflash": 3, "eagle3": 4,
+                 "draft": 5, "assist": 5, "suffix": 6, "ngram_gpu": 7, "ngram": 8}
+        return order.get(kind, 9), -k
+
+    return sorted(variants, key=rank_key)
+
+
 def spec_stage_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: "PlanResult", opts: SearchOptions,
                   workload: Workload, notes: List[str]):
     """The speculation stage's variants for a leader. The workload's busiest level is passed on, so a checkpoint's
@@ -386,7 +415,8 @@ def spec_stage_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: "Pl
         for n in be.spec_notes(c, pm, hw, opts.speculative_all, min_batch=busiest):
             if n not in notes:
                 notes.append(n)
-        return be.spec_variants(c, pm, hw, opts.speculative_all, min_batch=busiest)
+        variants = be.spec_variants(c, pm, hw, opts.speculative_all, min_batch=busiest)
+        return prioritize_spec_variants(variants, workload) if opts.speculative_all else variants
 
     return fn
 
@@ -499,16 +529,58 @@ def gpu_pool_bytes(leader: TrialResult, hw: HardwareDescriptor, pm: PreparedMode
     return max(0, reserved - pm.weights_for(c.quant) - mm.runtime_workspace), "planned"
 
 
-def kernel_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: "PlanResult", setting: str):
-    """--kernel: (leader trial) -> ([the leader's config with the named kernel setting], None), or ([], why not).
+MAX_AUTO_KERNELS = 4  # cap auto kernel search trials per engine so calibration stays bounded
 
-    Nothing is launched for a setting the engine probe did not confirm, one a rule read in the engine's source
-    says it refuses, one that is what the engine does anyway, or one whose config no longer fits in memory; the
-    note says which. Whether a setting that is tried gets adopted is the objective's call, on its full trial."""
-    from rigtune import kernels
+
+def kernel_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: "PlanResult", setting: str,
+                       workload: Optional[Workload] = None):
+    """--kernel: (leader trial) -> (leader configs with kernel setting(s), optional note).
+
+    When `setting == "auto"`, proposes up to MAX_AUTO_KERNELS high-signal compiler/attention/CUDA-graph settings
+    (kernels.auto_candidates), each vetted through probe confirmation, refusal rules, default equivalence, and memory
+    planning. Otherwise tries the single named kernel setting exactly as before."""
+    from rigtune import kernels, speculative
+
+    fits = combination_fits(hw, reg, plan)
+    busiest = max(workload.concurrencies, default=8) if workload is not None else 8
+    cap = hw.gpu.compute_capability if hw.gpu is not None else None
+
+    if setting == "auto":
+        def auto_fn(leader: TrialResult) -> Tuple[List[Config], Optional[str]]:
+            c = leader.config
+            be, pm = reg[c.backend], plan.prepared.get(c.backend)
+            if pm is None or c.backend not in ("vllm", "sglang"):
+                return [], f"kernel auto not tried on {c.backend}: kernel settings are rendered for vLLM and SGLang on a GPU only"
+            spec_tokens = speculative.parse(c.spec_decode)[2] if c.spec_decode else 0
+            proposed = kernels.auto_candidates(c.backend, c.kv_dtype, c.batch, spec_tokens=spec_tokens,
+                                               busiest_users=busiest, capability=cap)
+            admitted: List[Config] = []
+            skipped: List[str] = []
+            for item in proposed:
+                if len(admitted) >= MAX_AUTO_KERNELS:
+                    break
+                variant = c.model_copy(update={"kernels": item})
+                refusal = be.config_refusal(variant, pm) or be.kernels_refusal(variant, hw)
+                if refusal:
+                    skipped.append(f"{item} ({refusal})")
+                    continue
+                same = be.kernels_same_as_default(variant, hw)
+                if same:
+                    skipped.append(f"{item} ({same})")
+                    continue
+                if not fits(variant):
+                    skipped.append(f"{item} (does not fit in memory)")
+                    continue
+                admitted.append(variant)
+            if not admitted:
+                why = "; ".join(skipped[:3]) if skipped else "no candidates generated"
+                return [], f"kernel auto offered nothing on {c.backend}: {why}"
+            tried = ", ".join(v.kernels or "" for v in admitted)
+            return admitted, f"kernel auto on {c.backend}: trying {tried}"
+
+        return auto_fn
 
     canonical = kernels.canonical(setting)
-    fits = combination_fits(hw, reg, plan)
 
     def fn(leader: TrialResult) -> Tuple[List[Config], Optional[str]]:
         c = leader.config
@@ -1368,8 +1440,8 @@ def calibrate(
                           prefill_variants=held_to((lambda c: reg[c.backend].prefill_variants(c))
                                                    if phase_tuning and opts.phase_tuning else None),
                           tier_variants=held_after(tier_fn), startup_failure=startup_failure_fn(hw, reg, plan),
-                          kernel_variants=(held_after(kernel_variants_fn(hw, reg, plan, opts.kernel)) if opts.kernel
-                                           else None),
+                          kernel_variants=(held_after(kernel_variants_fn(hw, reg, plan, opts.kernel, workload))
+                                           if opts.kernel else None),
                           spec_refine=((lambda trials, done: refine_lengths(trials, done, plan.prepared))
                                        if opts.speculative_all else None),
                           on_skip=ledger.trial if ledger is not None else None)

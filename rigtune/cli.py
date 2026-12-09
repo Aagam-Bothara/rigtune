@@ -559,6 +559,11 @@ HUB_OPT = typer.Option("on", "--hub", callback=_on_off,
 def _kernel(value: Optional[str]) -> Optional[str]:
     if value is None:
         return None
+    low = value.strip().lower()
+    if low == "off":
+        return None
+    if low == "auto":
+        return "auto"
     from rigtune.kernels import canonical
 
     try:
@@ -569,8 +574,9 @@ def _kernel(value: Optional[str]) -> Optional[str]:
 
 KERNEL_OPT = typer.Option(
     None, "--kernel", callback=_kernel,
-    help="Try one engine kernel setting on each tuned engine's leader, e.g. cgmax=64 (SGLang's decode CUDA-graph "
-         "cap) or attn=TRITON_ATTN (vLLM). Kept only if it measurably wins. Has not run on hardware.")
+    help="Try engine kernel/compiler settings on each tuned engine's leader: 'auto' (probe-verified CUDA-graph, "
+         "attention, and compile candidates) or a specific setting like cgmax=64 or attn=TRITON_ATTN. Kept only "
+         "if it measurably wins.")
 
 
 KV_TIER_OPT = typer.Option(
@@ -1284,6 +1290,14 @@ def compare(
         0, "--check-items", min=0,
         help="With --check-answers: grade only the first N items (0, the default, grades them all: 1319 for "
              "gsm8k)"),
+    endpoint: Optional[List[str]] = typer.Option(
+        None, "--endpoint",
+        help="Also measure a running OpenAI-compatible server head-to-head: LABEL=URL (or LABEL=URL@MODEL), "
+             "e.g. luminal=http://127.0.0.1:9000. Repeatable."),
+    endpoint_key_env: Optional[List[str]] = typer.Option(
+        None, "--endpoint-key-env",
+        help="Environment variable holding a bearer API key for --endpoint: ENV_VAR (all endpoints) or "
+             "LABEL=ENV_VAR. Repeatable; keys are never written to results."),
     ttft_ceiling: Optional[float] = TTFT_OPT,
     ttft_percentile: int = TTFT_PCT_OPT,
     tok_s_floor: Optional[float] = typer.Option(None),
@@ -1322,7 +1336,7 @@ def compare(
 ) -> None:
     """Measure rigtune's pick vs stock defaults (and Ollama) on one workload; write a results JSON."""
     from rigtune.bench import compare as _compare, to_markdown
-    from rigtune.bench.compare import save
+    from rigtune.bench.compare import parse_endpoint, save
     from rigtune.bench.rows import RowsFileError, expert_rows, read_rows_file
     from rigtune.hardware import probe as _probe
     from rigtune.pipeline import prepare_and_plan, resolve_profile, select
@@ -1351,6 +1365,24 @@ def compare(
             extra.update(read_rows_file(path, taken=extra))
         except RowsFileError as exc:
             raise typer.BadParameter(str(exc), param_hint="--rows")
+    ep_keys: dict = {}
+    for item in endpoint_key_env or []:
+        if "=" in item:
+            k, v = item.split("=", 1)
+            ep_keys[k.strip()] = v.strip()
+        else:
+            ep_keys["*"] = item.strip()
+    endpoint_rows = []
+    seen_ep = set(extra)
+    for item in endpoint or []:
+        try:
+            ep = parse_endpoint(item, key_envs=ep_keys)
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc), param_hint="--endpoint") from None
+        if ep.label in seen_ep:
+            raise typer.BadParameter(f"duplicate row label {ep.label!r}", param_hint="--endpoint")
+        seen_ep.add(ep.label)
+        endpoint_rows.append(ep)
     grader = None
     if check_answers:  # read now, so a bad set fails in seconds rather than after the search
         from rigtune.bench.answers import RowGrader
@@ -1434,6 +1466,7 @@ def compare(
                    "ttft_ceiling_ms": cons.ttft_ceiling_ms, "ttft_percentile": ttft_percentile,
                    "tpot_ceiling_ms": cons.tpot_ceiling_ms, "expert": expert, "bare_stock": bare_stock,
                    "rows": [p.name for p in rows or []],
+                   "endpoints": [f"{ep.label}={ep.safe_url}" for ep in endpoint_rows],
                    "check_answers": name_only(check_answers) if check_answers else None,
                    "check_items": check_items if check_answers else None,
                    "max_accuracy_loss_points": max_accuracy_loss if check_answers else None,
@@ -1449,7 +1482,8 @@ def compare(
                       power=_power_controller(profile), repeats=repeats, extra=extra or None,
                       record_runs=verdict, runs_path=runs, answers=verdict, grader=grader,
                       answer_tolerance=max_accuracy_loss / 100, origin=origin, gpu_probe=probe,
-                      requests_dir=requests, bare_stock=bare_stock, rotate=verdict, levels=users)
+                      requests_dir=requests, bare_stock=bare_stock, rotate=verdict, levels=users,
+                      endpoints=endpoint_rows or None)
     path = save(result, out, path=target)
     console.print(to_markdown(result))
     console.print(f"[dim]saved {path}[/]")

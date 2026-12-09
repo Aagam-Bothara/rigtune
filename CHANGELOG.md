@@ -2,6 +2,52 @@
 
 ## Unreleased
 
+- **Drop-in prefix form (`rigtune [options] vllm serve ...` / `sglang serve` / `python -m sglang.launch_server`):**
+  put `rigtune` in front of an existing serving command to measure it and candidate changes for up to 20 minutes
+  (keeping weight precision, KV-cache type and at least the command's context length unless overridden, trying all
+  speculation methods by default, and keeping the command on ties under tok/s goals), then serve the winner on the
+  same port. Unmodelled commands fall back to running untouched (with an API-key guard when `RIGTUNE_API_KEY` or
+  `--require-api-key` is set), `--as-is` serves the command unchanged, `--seed` / `--seed recipe` and `--keep` expose
+  the same workflow on `rigtune serve`, intent rules (`rigtune/data/intent_rules.json`) propose high-value changes
+  against the seed first, and `rigtune explain MODEL` explains what changed and why.
+- **Hub drafter search and block drafters:** under `--speculative all`, rigtune searches the Hugging Face Hub for
+  EAGLE3 heads, DFlash and DSpark drafters (`rigtune/headsearch.py`), checks each candidate's `config.json` against
+  vLLM and SGLang's loader rules (`rigtune/heads.py`), chooses draft length from vLLM's acceptance curves
+  (`rigtune/spec_length.py`), and remembers per-release refusals in `refused.json`. Adds `--drafts`, `--draft` and
+  `--hub`, plus DFlash/DSpark support on both vLLM 0.33 and SGLang 0.5.23.
+- **Reasoning harness (`python -m rigtune.reasoning`, extra `rigtune[reason]`):** evaluates direct, self-consistency
+  and self-correction methods on Hendrycks MATH and Omni-MATH with `math-verify`, `--reasoning-effort`, preemption
+  tracking and paired accuracy/GPU-second reporting.
+- **Unified-memory GPUs, pre-quantized checkpoints and new architectures:** system-memory probing and GB10/Jetson
+  handling (dynamic vLLM batch defaults, disabling CPU KV tiers on unified memory), file-based weight sizing and
+  stored-precision handling (`ckpt-fp8`, `ckpt-nvfp4`, `ckpt-awq`, `.bin` sizing, offline snapshot inspection),
+  Inkling 2 architecture/KV planning, and the `long-concurrent` workload preset (8,192-token prompts at 8/32/64
+  users).
+- **Start-up and stop-time telemetry:** the trial ledger's start-up record also tracks weight loading (`weights_s`),
+  vLLM engine init (`engine_init_s`), engine stop time (`stop_s`), SGLang CUDA-graph capture and `torch.compile`
+  totals.
+- **High-concurrency kernel search, speculation prioritization, and external endpoint comparisons:**
+  - Under `--speculative all`, trials are prioritized by expected yield (copy-heavy workloads try `suffix` first; general
+    workloads try own `dspark`, `mtp` highest `k` first, Hub `dspark`/`dflash`, `eagle3`, `draft`/`assist`, `suffix`,
+    then `ngram`), and `intent_rules.json` adds `hub-block-drafter-unused`.
+  - `--kernel auto` generates a bounded, probe-filtered set of engine compiler/attention/CUDA-graph candidates tailored
+    to the GPU, KV cache dtype, concurrency, and speculation depth (e.g. raising `cgmax` when `users * (k + 1) > 512`,
+    `cg=FULL`, `opt=O3`, `attn=FLASHINFER`/`fa3`, SGLang `tc=1` at low/mid load).
+  - `spec_length` couples `probe_tokens` and refinement notes to the effective `cgmax` CUDA-graph cap and surfaces
+    multi-level batch-sensitivity notes when speculation helps at low concurrency but regresses at high concurrency.
+  - `rigtune compare --endpoint LABEL=URL[@MODEL]` (with optional `--endpoint-key-env`) measures external
+    OpenAI-compatible endpoints (such as Luminal or hosted APIs) interleaved under the exact same workload, limits,
+    answer grader (`--check-answers`, graded against the stock reference), and verdict scorer, without ever serializing
+    bearer tokens. Added `benchmarks/modal_high_conc_kernels.py` for GPU validation.
+- **Security and reliability hardening:** blocked `/v1/` path traversal and `media_refusal` dot-segment bypasses in
+  the proxy and load balancer; stripped credential environment variables and secret flag defaults from engine probes;
+  hardened `seed._flags` secret parsing and dotted-secret stripping; sanitized `ModelSpec.safe_id` and enforced cache
+  directory containment; validated `--profile` extra flags and prepared model IDs; stripped hardware/local-path maps
+  from `/rigtune/profile`; made `bundle import` stage and verify all files before committing; fixed `DisaggSupervisor`
+  routing after restarts, `ServingMiddleware` atomic semaphore acquisition, `httpx` connection pool limits,
+  `stage_confirm` budget-expiry handling, deduplicated `skipped_budget` rows, `spec_first` ordering in budgeted
+  pre-sweeps, `kernels.release` pre-release parsing, `llamacpp` subdirectory GGUF and `BF16` detection, `sglang`
+  negative memory-fraction clamping, and `reasoning.run.SequenceLimit` urgent-cancellation deadlock.
 - Every vLLM launch keeps Triton's kernels and autotune results in `~/.rigtune/kernel-cache/triton`
   (`TRITON_CACHE_DIR`), so a calibration no longer compiles and autotunes them again for each configuration. On
   Qwen3.5-9B on an A100, a new `max_num_seqs` started its engine in 57 s instead of 137 s, and with about 15% more KV

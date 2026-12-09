@@ -33,7 +33,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Set
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set
 
 from rigtune.accuracy_gate import (ANSWER_MAX_TOKENS, MAX_CONCURRENCY, MIN_CONCURRENCY, _counts, chat_answers,
                                    pass_wall_seconds)
@@ -69,13 +69,16 @@ class RowGrader:
     # wrong whatever they would have said; known only when `answer` reports how each answer ended (chat_answers).
     cut_off: Dict[str, int] = field(default_factory=dict)
 
-    def _pass(self, base_url: str, model: Optional[str], cfg: Config, key: str, n: int = 1) -> Optional[str]:
+    def _pass(self, base_url: str, model: Optional[str], cfg: Config, key: str, n: int = 1,
+              headers: Optional[Dict[str, str]] = None) -> Optional[str]:
         concurrency = min(MAX_CONCURRENCY, max(MIN_CONCURRENCY, cfg.batch or MIN_CONCURRENCY))
         details: List[Optional[dict]] = [None] * len(self.items)
         try:
-            more = {"details": details} if self.answers_file is not None or self.answer is chat_answers else {}
+            more: Dict[str, Any] = {"details": details} if self.answers_file is not None or self.answer is chat_answers else {}
             if self.extra_body:
                 more["extra_body"] = self.extra_body
+            if headers:
+                more["headers"] = headers
             responses = self.answer(base_url, model, self.items, concurrency, self.max_tokens,
                                     pass_wall_seconds(len(self.items)), **more)
         except Exception as exc:  # grading never takes the run down with it; an empty pass grades again later
@@ -103,15 +106,16 @@ class RowGrader:
         except OSError as exc:  # the record is for reading later; the grade stands without it
             logger.warning("answer check: could not keep %s's answers in %s: %s", key, self.answers_file, exc)
 
-    def record(self, base_url: str, model: Optional[str], cfg: Config, key: Optional[str] = None) -> None:
+    def record(self, base_url: str, model: Optional[str], cfg: Config, key: Optional[str] = None,
+               headers: Optional[Dict[str, str]] = None) -> None:
         key = key or cfg.key()
         if key not in self.grades:
-            got = self._pass(base_url, model, cfg, key)
+            got = self._pass(base_url, model, cfg, key, headers=headers)
             if got is None:
                 return
             self.grades[key] = got
         if key in self.twice and key not in self.again:  # on the same warm engine, straight after
-            got = self._pass(base_url, model, cfg, key, n=2)
+            got = self._pass(base_url, model, cfg, key, n=2, headers=headers)
             if got is not None:
                 self.again[key] = got
 
@@ -134,8 +138,11 @@ def reference_label(backend: str) -> str:
     return f"{backend.removesuffix('-bare')}-default"
 
 
-def check(label: str, backend: str, key: str, grader: RowGrader, keys: Dict[str, str], tolerance: float):
-    """The AnswerCheck of one row, from the grades and the other rows' config keys ({label: key})."""
+def check(label: str, backend: str, key: str, grader: RowGrader, keys: Dict[str, str], tolerance: float,
+          fallback_ref: Optional[str] = None):
+    """The AnswerCheck of one row, from the grades and the other rows' config keys ({label: key}).
+    When `backend` has no stock row of its own (e.g. an external `--endpoint` row), `fallback_ref` names the
+    comparison's reference stock row to grade it against."""
     from rigtune.bench.compare import AnswerCheck
 
     outcomes = grader.grades.get(key)
@@ -149,6 +156,8 @@ def check(label: str, backend: str, key: str, grader: RowGrader, keys: Dict[str,
     cut = (f"; {base.cut_off} of its {base.answered} answers stopped at the {grader.max_tokens}-token limit and are "
            "graded wrong" if base.cut_off else "")
     ref_label = reference_label(backend)
+    if ref_label not in keys and fallback_ref and fallback_ref in keys:
+        ref_label = fallback_ref
     ref_key = keys.get(ref_label, "")
     again = grader.again.get(ref_key)
     if again is not None:  # the reference's own noise: its two passes, item by item

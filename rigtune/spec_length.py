@@ -43,14 +43,38 @@ VLLM_GRAPH_TOKENS = 512
 MIN_GAIN = 1.02  # a length predicted to gain less over no speculation is not worth a launch
 
 
-def probe_tokens(kind: str, users: Optional[int], batched_tokens: int) -> int:
+def graph_cap_for(cfg: Config) -> int:
+    """vLLM's CUDA-graph token capture cap for `cfg`: `cgmax` from `cfg.kernels` when set, else VLLM_GRAPH_TOKENS."""
+    if cfg.kernels:
+        from rigtune import kernels
+
+        try:
+            parsed = kernels.parse(cfg.kernels)
+            if "cgmax" in parsed:
+                return int(parsed["cgmax"])
+        except ValueError:
+            pass
+    return VLLM_GRAPH_TOKENS
+
+
+def exceeds_graph_cap(users: int, spec: Optional[str], graph_tokens: int = VLLM_GRAPH_TOKENS) -> Optional[int]:
+    """Tokens per decode step (`users * (k + 1)`) when it exceeds `graph_tokens`, else None."""
+    if not spec or users <= 0:
+        return None
+    _, _, k = speculative.parse(spec)
+    need = users * (k + 1)
+    return need if need > graph_tokens else None
+
+
+def probe_tokens(kind: str, users: Optional[int], batched_tokens: int,
+                 graph_tokens: int = VLLM_GRAPH_TOKENS) -> int:
     """The tokens a chain drafter of `kind` first drafts for a workload of at most `users` running requests: the
-    probe, or less where at that load it would run outside vLLM's CUDA graphs (VLLM_GRAPH_TOKENS) or have its drafts
+    probe, or less where at that load it would run outside vLLM's CUDA graphs (`graph_tokens`) or have its drafts
     trimmed by the token budget (scheduler.py lines 845-848, 1018-1021; a trimmed draft spoils the curve), which a
     shorter draft would not; never below the length it drafted before."""
     probe = PROBE_TOKENS[kind]
     if users and users > 0:
-        probe = min(probe, VLLM_GRAPH_TOKENS // users - 1, batched_tokens // users - 1)
+        probe = min(probe, graph_tokens // users - 1, batched_tokens // users - 1)
     return max(probe, BEFORE[kind])
 
 
@@ -110,6 +134,23 @@ def _shared_level(plain: TrialResult, drafting: TrialResult) -> Optional[Tuple[i
     return int(level), a[level].tok_s, b[level].tok_s
 
 
+def batch_sensitivity_note(plain: TrialResult, drafting: TrialResult) -> Optional[str]:
+    """Note when speculation gained at a quieter level but lost at a busier one (compute-bound high concurrency)."""
+    a, b = plain.metrics.by_concurrency, drafting.metrics.by_concurrency
+    if not a or not b:
+        return None
+    shared = sorted((int(c) for c in set(a) & set(b)), key=int)
+    if len(shared) < 2:
+        return None
+    gains = [(c, b[str(c)].tok_s / a[str(c)].tok_s) for c in shared if a[str(c)].tok_s > 0 and b[str(c)].tok_s > 0]
+    if len(gains) < 2:
+        return None
+    low_c, low_g = gains[0]
+    hi_c, hi_g = gains[-1]
+    if low_g >= MIN_GAIN and hi_g < 0.98:
+        return (f"{drafting.config.backend} {drafting.config.spec_decode}: gained {low_g:.2f}x at {low_c} users "
+                f"but dropped to {hi_g:.2f}x at {hi_c} users (compute-bound at high concurrency)")
+    return None
 def _skipped(trial: TrialResult) -> bool:
     """Whether the search chose not to launch the trial (budget spent, or its method failed to start before)."""
     from rigtune.calibrate.search import failure_kind
@@ -175,9 +216,16 @@ def refine(trials: List[TrialResult], done: Dict[str, TrialResult], models: Dict
         if best == k:
             out.append((None, f"{label}: kept at {k} tokens: {why}, no shorter draft is predicted faster"))
         elif gain <= MIN_GAIN:
+            cap = graph_cap_for(cfg)
+            spill = exceeds_graph_cap(users, cfg.spec_decode, cap)
+            extra = (f"; {users} users x ({k} + 1) = {spill} tokens exceeds vLLM's CUDA-graph cap ({cap}) — "
+                     "try --kernel auto or cgmax to keep decode in CUDA graphs" if spill else "")
             out.append((None, f"{label}: no length tried: {why}, the best, {best} tokens, is predicted "
-                              f"{gain:.2f}x the speed without speculation"))
+                              f"{gain:.2f}x the speed without speculation{extra}"))
         elif candidate.key() not in done:
             out.append((candidate, f"{label} at {best} tokens, predicted {gain:.2f}x the speed without "
                                    f"speculation {why}"))
+        sens = batch_sensitivity_note(base, trial) if base is not None else None
+        if sens is not None:
+            out.append((None, sens))
     return out

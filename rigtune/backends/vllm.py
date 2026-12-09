@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from rigtune import kernels, paths, speculative
-from rigtune.spec_length import probe_tokens
+from rigtune.spec_length import graph_cap_for, probe_tokens
 from rigtune.backends.base import BaseBackend, LaunchSpec, LlmtraceHooks, ctx_grid, render_extra
 from rigtune.hfconfig import dtype_bytes, kv_element_bytes, load_arch
 from rigtune.introspect import OWN_DRAFTER_FILE
@@ -1069,7 +1069,7 @@ class VllmBackend(BaseBackend):
         """Tokens a chain drafter first drafts under --speculative all (rigtune.spec_length.probe_tokens), for the
         workload's busiest level of users, else the batch."""
         budget = cfg.prefill_budget or (vllm_default_batched_tokens(hw) if hw is not None else 2048)
-        return probe_tokens(kind, users or cfg.batch, budget)
+        return probe_tokens(kind, users or cfg.batch, budget, graph_tokens=graph_cap_for(cfg))
 
     def _pair_variants(self, cfg: Config, model: PreparedModel, hw: Optional[HardwareDescriptor], all_methods=False,
                        min_batch: Optional[int] = None):

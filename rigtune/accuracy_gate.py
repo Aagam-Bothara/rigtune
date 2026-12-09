@@ -117,10 +117,12 @@ def grading_template_kwargs(spec, inspect: Optional[Callable] = None) -> Tuple[O
 async def _answer_all(base_url: str, model: Optional[str], items: Sequence[EvalItem], concurrency: int,
                       max_tokens: int, wall_s: float, request_timeout: float,
                       details: Optional[List[Optional[dict]]] = None,
-                      extra_body: Optional[dict] = None) -> List[Optional[str]]:
+                      extra_body: Optional[dict] = None,
+                      headers: Optional[Dict[str, str]] = None) -> List[Optional[str]]:
     out: List[Optional[str]] = [None] * len(items)
     sem = asyncio.Semaphore(max(1, concurrency))
-    async with httpx.AsyncClient(base_url=base_url, timeout=request_timeout) as client:
+    kw = {"headers": headers} if headers else {}
+    async with httpx.AsyncClient(base_url=base_url, timeout=request_timeout, **kw) as client:
 
         async def one(i: int, item: EvalItem) -> None:
             body = {"model": model or "model", "messages": item.messages, "temperature": 0.0,
@@ -157,7 +159,8 @@ async def _answer_all(base_url: str, model: Optional[str], items: Sequence[EvalI
 def chat_answers(base_url: str, model: Optional[str], items: Sequence[EvalItem], concurrency: int,
                  max_tokens: int = ANSWER_MAX_TOKENS, wall_s: float = 600.0, request_timeout: float = 180.0,
                  details: Optional[List[Optional[dict]]] = None,
-                 extra_body: Optional[dict] = None) -> List[Optional[str]]:
+                 extra_body: Optional[dict] = None,
+                 headers: Optional[Dict[str, str]] = None) -> List[Optional[str]]:
     """Each item's greedy answer from a running engine's chat endpoint, `concurrency` at a time, stopping
     naturally; None for any request that failed or had not finished when `wall_s` ran out. Given `details`, a list
     as long as `items`, each answered item's entry becomes {finish_reason, completion_tokens, reasoning_chars}.
@@ -166,7 +169,7 @@ def chat_answers(base_url: str, model: Optional[str], items: Sequence[EvalItem],
     Through /v1/chat/completions, so each engine applies its model's chat template, as benchmarks/task_quality.py
     does with vLLM's llm.chat."""
     return asyncio.run(_answer_all(base_url, model, items, concurrency, max_tokens, wall_s, request_timeout,
-                                   details, extra_body))
+                                   details, extra_body, headers))
 
 
 def _counts(ref: str, cand: str) -> Tuple[int, int, int]:

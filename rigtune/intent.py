@@ -113,12 +113,22 @@ def propose(seed: Config, arch: ArchInfo, gpu_gib: float, prefill_tokens: int, m
             continue
         spec = r["try"].get("spec_decode")
         if spec:
-            offered = offered_specs(seed.model_copy(update={"spec_decode": None}))
+            offered = offered_specs(seed.model_copy(update={"spec_decode": None, "spec_head_quant": None}))
             if offered is None:
-                notes.append(f"rule {r['id']} held, but speculation is off (--speculative off): not tried")
+                if spec != "best_block_drafter":
+                    notes.append(f"rule {r['id']} held, but speculation is off (--speculative off): not tried")
                 continue
             as_offered = {(o.spec_decode if isinstance(o, Config) else o): o for o in offered}
-            if spec not in as_offered:
+            if spec == "best_block_drafter":
+                pick_spec = next(
+                    (s for pref in ("dspark", "dflash") for s in as_offered if _spec_kind(s) == pref),
+                    None,
+                )
+                if pick_spec is None:
+                    continue
+                spec = pick_spec
+                cfg = _changed(seed, {**r["try"], "spec_decode": spec})
+            elif spec not in as_offered:
                 same = sorted(s for s in as_offered if _spec_kind(s) == _spec_kind(spec))
                 notes.append(f"rule {r['id']} held, but this engine is not offered {spec} here"
                              + (f" (only {', '.join(same)})" if same else "") + ": not tried")

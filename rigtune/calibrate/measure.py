@@ -613,11 +613,12 @@ def _cached_by_source(chunk: Dict[str, Any]) -> Dict[str, int]:
 POOL_DEFAULT = 100
 
 
-def _client(users: int) -> httpx.AsyncClient:
+def _client(users: int, headers: Optional[Dict[str, str]] = None) -> httpx.AsyncClient:
     """An HTTP client with a connection for each of `users` requests in flight."""
+    kw: Dict[str, Any] = {"headers": headers} if headers else {}
     if users <= POOL_DEFAULT:
-        return httpx.AsyncClient()
-    return httpx.AsyncClient(limits=httpx.Limits(max_connections=users, max_keepalive_connections=users))
+        return httpx.AsyncClient(**kw)
+    return httpx.AsyncClient(limits=httpx.Limits(max_connections=users, max_keepalive_connections=users), **kw)
 
 
 async def _drive(
@@ -637,7 +638,7 @@ async def _drive(
     url = base_url.rstrip("/") + hooks.completions_path
     results: List[RequestOutcome] = []
 
-    async with _client(concurrency) as client:
+    async with _client(concurrency, headers=hooks.headers) as client:
 
         async def worker(prompt: str) -> None:
             body: Dict[str, Any] = {
@@ -707,7 +708,7 @@ async def _drive_open(base_url: str, hooks: LlmtraceHooks, workload: Workload, t
     t0 = loop.time()
 
     # Open loop: every arrival can be in flight at once.
-    async with _client(min(len(times), len(workload.prompts))) as client:
+    async with _client(min(len(times), len(workload.prompts)), headers=hooks.headers) as client:
 
         async def one(at: float, prompt: str) -> None:
             nonlocal in_flight, peak
@@ -957,7 +958,7 @@ async def _drive_sessions(base_url: str, hooks: LlmtraceHooks, workload: Workloa
                               _shared_system(workload))
     results: List[RequestOutcome] = []
 
-    async with _client(concurrency) as client:
+    async with _client(concurrency, headers=hooks.headers) as client:
 
         async def send(state: _LiveSession, messages: Messages) -> RequestOutcome:
             step = state.session.steps[state.step]
