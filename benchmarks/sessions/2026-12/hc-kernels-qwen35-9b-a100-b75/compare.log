@@ -1,0 +1,222 @@
+[09:44:35] WARNING  train.jsonl has 300 prompts: each of the 3 concurrency levels gets 100 of its own (it could use 512); with fewer than 128 a level cannot reach its concurrency                      
+           WARNING  heldout.jsonl has 300 prompts: each of the 3 concurrency levels gets 100 of its own (it could use 512); with fewer than 128 a level cannot reach its concurrency                    
+-> probe
+-> cache hit
+objective: balanced   workload: file-train-d03d5896
+backend: vllm 0.33.0  (flashinfer 0.7.2.post1, tokenizers 0.23.3, torch 2.14.0+cu130, transformers 5.20.2)
+config:   vllm/bf16/ctx16384/b204/gmu0.95/sd=mtp:1/kern=attn=TRITON_ATTN
+options: budget=4500s, kernel=auto, spec=all, ttft=p95
+launch:   /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 0 --max-model-len 16384 --max-num-seqs 204 --gpu-memory-utilization 0.95 --dtype 
+bfloat16 --speculative-config {"method": "mtp", "num_speculative_tokens": 1} --attention-backend TRITON_ATTN
+env:      VLLM_ATTENTION_BACKEND=TRITON_ATTN
+note: vllm: EAGLE3 head BLR2/Qwen3.5-9B-Eagle3-ShareGPT found by a Hub search; its config fits Qwen/Qwen3.5-9B on vllm (rigtune.heads); it has not been run by rigtune before
+note: vllm: drafts with EAGLE3 head BLR2/Qwen3.5-9B-Eagle3-ShareGPT; sglang's best head for this model is yuyijiong/Qwen3.5-9B-Eagle3, which vllm does not load, ranks lower, or refused before
+note: vllm: dflash drafter z-lab/Qwen3.5-9B-DFlash found by a Hub search, drafting 15 tokens a step (its block size); it has not been run by rigtune before
+note: client self-check: at 128 users this machine's load generator is part of what is measured (p95 time to first token 3769.9 ms over the engine's (allowed 5.0) at 128), so levels that busy may read
+slower than the engine is. What would fix it: spread 128 users over 2 load-generator processes (one per 64 users); rigtune does so only for multi-GPU layouts so far.
+note: vllm mtp:3 at 2 tokens, predicted 1.32x the speed without speculation from its acceptance curve (0.83, 0.64, 0.49) and a drafted token costing 0.44 of a step at 128 users (2455 tok/s without 
+speculation, 3138 with): measured 3300 tok/s
+note: vllm eagle3:BLR2/Qwen3.5-9B-Eagle3-ShareGPT:3 at 1 tokens, predicted 1.19x the speed without speculation from its acceptance curve (0.57, 0.31, 0.18) and a drafted token costing 0.32 of a step 
+at 128 users (2455 tok/s without speculation, 2567 with): measured 3046 tok/s
+note: vllm mtp:3: its draft length not tuned: no trial without speculation at the same settings and number of users to weigh a drafted token's cost against
+note: vllm eagle3:BLR2/Qwen3.5-9B-Eagle3-ShareGPT:3: no length tried: from its acceptance curve (0.56, 0.30, 0.16) and a drafted token costing 0.55 of a step at 128 users (3597 tok/s without 
+speculation, 2723 with), the best, 1 tokens, is predicted 1.00x the speed without speculation
+note: kernel auto on vllm: trying cg=FULL, attn=FLASHINFER, attn=FLASH_ATTN, attn=TRITON_ATTN
+note: re-measured the best configuration of 3 shortlisted (the budget ran out) and chose on the fresh runs: the pick measured 4055 tok/s in the search and 4070 re-measured
+note: calibration budget of 4500s reached after 32 trials; skipped 4: kv vllm/bf16/ctx16384/b256/gmu0.95/kvfp8_e5m2; combine vllm/bf16/ctx16384/b256/gmu0.95/pb2048/kern=attn=TRITON_ATTN; combine 
+vllm/bf16/ctx16384/b256/gmu0.95/kern=attn=TRITON_ATTN; confirm vllm/bf16/ctx16384/b204/gmu0.95/pb8192/sd=mtp:1/kern=attn=TRITON_ATTN
+note: winner scored at concurrency 128: 4069.7 tok/s, TTFT 517 ms (p95 814), 0.072 J/tok
+note: vllm dflash:z-lab/Qwen3.5-9B-DFlash:15 not tried: the planner does not fit it at batch 64 or at any batch down to the workload's 128 users
+note: vllm: suffix decoding not tried: arctic-inference is not installed in vLLM's Python; see docs/usage.md#suffix-decoding, then run `rigtune recalibrate`
+note: vllm: MTP is not paired with the fp8_e5m2 KV cache through FlashInfer on this card, by analogy with EAGLE3, which shares its proposer path and is excluded after vLLM's draft model failed so on 
+an A40; unproven for MTP
+note: vllm mtp:1 does not fit at batch 256; tried at batch 204, the largest that fits and covers the workload's 128 users
+note: vllm mtp:3 does not fit at batch 256; tried at batch 138, the largest that fits and covers the workload's 128 users
+note: vllm: dflash drafter z-lab/Qwen3.5-9B-DFlash tried with max_num_batched_tokens 4096: vLLM runs no more than that // 16 requests with it, and 2048 would hold batch 256 to 128
+note: vllm dflash:z-lab/Qwen3.5-9B-DFlash:15 not tried: the planner does not fit it at batch 256 or at any batch down to the workload's 128 users
+note: vllm ngram_gpu:4 at batch 204 does not fit: its recurrent state alone is 50.8 GiB (1020 states of 51.0 MiB); the search does not lower the batch for a speculation setting
+note: vllm eagle3:BLR2/Qwen3.5-9B-Eagle3-ShareGPT:3 at batch 204 does not fit: its recurrent state alone is 40.6 GiB (816 states of 51.0 MiB); the search does not lower the batch for a speculation 
+setting
+note: calibration took 4444s over 32 trials
+note: workload: file-train-d03d5896: 100 train.jsonl prompts of up to 1536 tokens, answers up to 512 tokens (natural stop), concurrency 32/64/128, TTFT ceiling 1000 ms, TPOT ceiling 150 ms
+[09:44:37] INFO     HTTP Request: HEAD https://huggingface.co/Qwen/Qwen3.5-9B/resolve/main/config.json "HTTP/1.1 307 Temporary Redirect"                                                                
+           INFO     HTTP Request: HEAD                                                                                                                                                                  
+                    https://huggingface.co/api/resolve-cache/models/Qwen/Qwen3.5-9B/c202236235762e1c871ad0ccb60c8ee5ba337b9a/config.json?%2FQwen%2FQwen3.5-9B%2Fresolve%2Fmain%2Fconfig.json=&etag=%2227
+                    3ce437e01baf96a07cd9eb3d5f48bac8d7c657%22 "HTTP/1.1 200 OK"                                                                                                                         
+           INFO     HTTP Request: GET https://huggingface.co/api/models/Qwen/Qwen3.5-9B?blobs=true "HTTP/1.1 200 OK"                                                                                    
+           INFO     vllm: 26/27 configs feasible                                                                                                                                                        
+each run is appended to /vol/runs/hc-kernels-qwen35-9b-a100-b75/compare/ec023688068d3f32__Qwen__Qwen3.5-9B__file-heldout-fc5b6407-c8-32-64__balanced.runs.jsonl as it is measured
+compare rigtune ...
+           INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 47129 --max-model-len 16384 --max-num-seqs 204                        
+                    --gpu-memory-utilization 0.95 --dtype bfloat16 --speculative-config {"method": "mtp", "num_speculative_tokens": 1} --attention-backend TRITON_ATTN                                  
+[09:46:06] INFO     HTTP Request: GET https://huggingface.co/api/models/Qwen/Qwen3.5-9B "HTTP/1.1 200 OK"                                                                                               
+           INFO     HTTP Request: GET https://huggingface.co/api/models/Qwen/Qwen3.5-9B/tree/main/additional_chat_templates?recursive=false&expand=false "HTTP/1.1 404 Not Found"                       
+           INFO     HTTP Request: GET https://huggingface.co/api/models/Qwen/Qwen3.5-9B/tree/main?recursive=true&expand=false "HTTP/1.1 200 OK"                                                         
+           INFO     HTTP Request: GET https://huggingface.co/api/models/Qwen/Qwen3.5-9B "HTTP/1.1 200 OK"                                                                                               
+compare rigtune: 3194.6 tok/s @c64, TTFT 429 ms, SLO met
+compare vllm-default ...
+[09:46:58] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 27182 --max-model-len 262144 --max-num-seqs 256                       
+                    --gpu-memory-utilization 0.90 --dtype bfloat16                                                                                                                                      
+compare vllm-default: 2417.0 tok/s @c64, TTFT 268 ms, SLO met
+compare vllm-bare ...
+[09:49:58] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --host 127.0.0.1 --port 40081                                                                                                     
+compare vllm-bare: 2406.9 tok/s @c64, TTFT 263 ms, SLO met
+compare vllm-expert-ngram ...
+[09:54:33] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 39418 --max-model-len 262144 --max-num-seqs 256                       
+                    --gpu-memory-utilization 0.90 --dtype bfloat16 --speculative-config {"method": "ngram", "num_speculative_tokens": 5, "prompt_lookup_max": 4}                                        
+compare vllm-expert-ngram: 1219.2 tok/s @c64, TTFT 280 ms, SLO met
+compare vllm-expert-kv-fp8 ...
+[09:57:50] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 49232 --max-model-len 262144 --max-num-seqs 256                       
+                    --gpu-memory-utilization 0.90 --dtype bfloat16 --kv-cache-dtype fp8_e5m2 --attention-backend FLASHINFER                                                                             
+compare vllm-expert-kv-fp8: 2386.7 tok/s @c64, TTFT 265 ms, SLO met
+compare vllm-default ...
+[10:01:21] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 17173 --max-model-len 262144 --max-num-seqs 256                       
+                    --gpu-memory-utilization 0.90 --dtype bfloat16                                                                                                                                      
+compare vllm-default: 2406.9 tok/s @c64, TTFT 261 ms, SLO met
+compare vllm-bare ...
+[10:04:07] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --host 127.0.0.1 --port 21153                                                                                                     
+compare vllm-bare: 2407.3 tok/s @c64, TTFT 254 ms, SLO met
+compare vllm-expert-ngram ...
+[10:06:44] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 47529 --max-model-len 262144 --max-num-seqs 256                       
+                    --gpu-memory-utilization 0.90 --dtype bfloat16 --speculative-config {"method": "ngram", "num_speculative_tokens": 5, "prompt_lookup_max": 4}                                        
+compare vllm-expert-ngram: 1200.6 tok/s @c64, TTFT 433 ms, SLO met
+compare vllm-expert-kv-fp8 ...
+[10:09:48] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 21346 --max-model-len 262144 --max-num-seqs 256                       
+                    --gpu-memory-utilization 0.90 --dtype bfloat16 --kv-cache-dtype fp8_e5m2 --attention-backend FLASHINFER                                                                             
+compare vllm-expert-kv-fp8: 2365.7 tok/s @c64, TTFT 286 ms, SLO met
+compare rigtune ...
+[10:12:32] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 41287 --max-model-len 16384 --max-num-seqs 204                        
+                    --gpu-memory-utilization 0.95 --dtype bfloat16 --speculative-config {"method": "mtp", "num_speculative_tokens": 1} --attention-backend TRITON_ATTN                                  
+compare rigtune: 3175.6 tok/s @c64, TTFT 309 ms, SLO met
+compare vllm-bare ...
+[10:14:53] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --host 127.0.0.1 --port 49457                                                                                                     
+compare vllm-bare: 2389.9 tok/s @c64, TTFT 264 ms, SLO met
+compare vllm-expert-ngram ...
+[10:17:27] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 28478 --max-model-len 262144 --max-num-seqs 256                       
+                    --gpu-memory-utilization 0.90 --dtype bfloat16 --speculative-config {"method": "ngram", "num_speculative_tokens": 5, "prompt_lookup_max": 4}                                        
+compare vllm-expert-ngram: 1205.2 tok/s @c64, TTFT 409 ms, SLO met
+compare vllm-expert-kv-fp8 ...
+[10:20:22] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 53944 --max-model-len 262144 --max-num-seqs 256                       
+                    --gpu-memory-utilization 0.90 --dtype bfloat16 --kv-cache-dtype fp8_e5m2 --attention-backend FLASHINFER                                                                             
+compare vllm-expert-kv-fp8: 2396.2 tok/s @c64, TTFT 279 ms, SLO met
+compare rigtune ...
+[10:22:59] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 62944 --max-model-len 16384 --max-num-seqs 204                        
+                    --gpu-memory-utilization 0.95 --dtype bfloat16 --speculative-config {"method": "mtp", "num_speculative_tokens": 1} --attention-backend TRITON_ATTN                                  
+compare rigtune: 3222.7 tok/s @c64, TTFT 303 ms, SLO met
+compare vllm-default ...
+[10:25:14] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 41486 --max-model-len 262144 --max-num-seqs 256                       
+                    --gpu-memory-utilization 0.90 --dtype bfloat16                                                                                                                                      
+compare vllm-default: 2433.4 tok/s @c64, TTFT 270 ms, SLO met
+**NVIDIA A100 80GB PCIe** · Qwen/Qwen3.5-9B · workload `file-heldout-fc5b6407-c8-32-64` · objective `balanced` (TTFT ≤ 1000 ms, TPOT ≤ 150 ms)
+
+| runtime / config | tok/s | TTFT p50 | TTFT p95 | TPOT | peak mem | W | J/tok | SLO | calib |
+|---|---|---|---|---|---|---|---|---|---|
+| **rigtune** → vllm/bf16/ctx16384/b204/gmu0.95/sd=mtp:1/kern=attn=TRITON_ATTN | 3195 @c64 (median of 3, spread 1.5%) | 429 | 594 | 14.1 | 75.4 GB | 297 | 0.092 | yes | 4444s / 32 |
+| vllm-default (vllm/bf16/ctx262144/b256/gmu0.90) | 2417 @c64 (median of 3, spread 1.1%) | 268 | 592 | 18.4 | 71.6 GB | 296 | 0.122 | yes | - |
+| vllm-bare (engine defaults) | 2407 @c64 (median of 3, spread 0.7%) | 263 | 636 | 18.4 | 73.2 GB | 295 | 0.123 | yes | - |
+| vllm-expert-ngram (vllm/bf16/ctx262144/b256/gmu0.90/speculative_config={"method": "ngram", "num_speculative_tokens": 5, "prompt_lookup_max": 4}) | 1205 @c64 (median of 3, spread 1.5%) | 409 | 852 | 
+44.3 | 71.8 GB | 298 | 0.247 | yes | - |
+| vllm-expert-kv-fp8 (vllm/bf16/ctx262144/b256/gmu0.90/kvfp8_e5m2) | 2387 @c64 (median of 3, spread 1.3%) | 265 | 637 | 18.4 | 71.9 GB | 296 | 0.123 | yes | - |
+
+_vllm-expert-ngram is an expert row: vllm-default plus `--speculative-config '{"method": "ngram", "num_speculative_tokens": 5, "prompt_lookup_max": 4}'`: "This document shows how to use [Speculative 
+Decoding](https://arxiv.org/pdf/2302.01318) with vLLM to reduce inter-token latency under medium-to-low QPS (queries per second), memory-bound workloads." 
+(docs/features/speculative_decoding/README.md, introduction, read at v0.29.0 and v0.33.0); "| N-gram | Low to medium gain | Medium gain | Lightweight and easy to enable. |" 
+(docs/features/speculative_decoding/README.md, Method Selection at a Glance, read at v0.29.0 and v0.33.0)_
+_vllm-expert-kv-fp8 is an expert row: vllm-default plus `--kv-cache-dtype fp8`: "Quantizing the KV (Key-Value) cache to FP8 format can significantly reduce its memory footprint. This optimization 
+enables you to store more tokens in memory, leading to improved throughput and support for longer context windows." (docs/features/quantization/quantized_kvcache.md, FP8 KV Cache Overview, read at 
+v0.29.0 and v0.33.0)_
+_vllm-expert-kv-fp8: this card does not have vllm's fp8 KV cache as rigtune runs it, so the row uses fp8_e5m2: `--kv-cache-dtype fp8_e5m2`: "`kv_cache_dtype="fp8_e5m2"`: Supported on CUDA 11.8+" 
+(docs/features/quantization/quantized_kvcache.md, Additional kv_cache_dtype Options, read at v0.29.0 and v0.33.0); on a card where rigtune does not run vLLM's fp8 (e4m3) cache, Ampere among them, the 
+row uses the page's other fp8 format, which rigtune runs there through FlashInfer (rigtune/backends/vllm.py AMPERE_FP8_KV)_
+_vllm-expert-kv-fp8 changes what the model computes (a quantized KV cache): this comparison measures its speed, not its answers_
+_vllm-expert-batched-tokens (expert) was not measured: not on an A100: vLLM's own source: "Setting large `max_num_batched_tokens` for A100 reduces throughput, see PR #17885 for more details." 
+(vllm/engine/arg_utils.py EngineArgs.get_batch_defaults, NOTE(Kuntai), v0.29.0 and v0.33.0), so the row would not be what the page recommends_
+_sglang-expert-ngram (expert) was not measured: sglang is not one of this comparison's engines_
+_sglang-expert-eagle3 (expert) was not measured: sglang is not one of this comparison's engines_
+_sglang-expert-kv-fp8-e4m3 (expert) was not measured: sglang is not one of this comparison's engines_
+_sglang-expert-torch-compile (expert) was not measured: sglang is not one of this comparison's engines_
+_rigtune's pick was calibrated on `file-train-d03d5896`; every row here was measured on `file-heldout-fc5b6407`, which calibration never saw_
+_measured at 8, 32, 64 users instead of the workload's own 32, 64, 128; the prompt file holds 0 prompts, fewer than twice the busiest level, so that level may not stay full_
+_every row was measured 3 times, interleaved; tok/s is the median run's, and the spread is (max - min) / median_
+saved /vol/runs/hc-kernels-qwen35-9b-a100-b75/compare/ec023688068d3f32__Qwen__Qwen3.5-9B__file-heldout-fc5b6407-c8-32-64__balanced.json
+## Verdict: Qwen/Qwen3.5-9B on NVIDIA A100 80GB PCIe
+
+measured on `file-heldout-fc5b6407-c8-32-64`, calibrated on `file-train-d03d5896`; objective `balanced` (TTFT <= 1000 ms, TPOT <= 150 ms).
+
+Ran on NVIDIA A100 80GB PCIe (driver 620.70.06, CUDA 13.5), Linux 4.19.0-gvisor, Python 3.12.3; engines: vllm 0.33.0 (flashinfer 0.7.2.post1, tokenizers 0.23.3, torch 2.14.0+cu130, transformers 
+5.20.2); rigtune 0.3.0 (not run from a checkout).
+Prompts: calibration_prompts `train.jsonl` sha256 d03d589625eea015d475c8526a27ffc900517fa443c5930b3093f4d6ca7b69eb; measured_prompts `heldout.jsonl` sha256 
+fc5b6407bbd865dbb38f5415f4de5a8a7f4130c6776fc7249007c3deb6ca3d17.
+Weights: `Qwen/Qwen3.5-9B` at revision main (none asked for), cached snapshot c202236235762e1c871ad0ccb60c8ee5ba337b9a.
+Workload `file-heldout-fc5b6407` from `file:heldout.jsonl`, seed 0, temperature 0; to get the prompts again: a copy of the file is beside the results.
+Prompt files copied to `ec023688068d3f32__Qwen__Qwen3.5-9B__file-heldout-fc5b6407-c8-32-64__balanced.inputs/train.jsonl`, 
+`ec023688068d3f32__Qwen__Qwen3.5-9B__file-heldout-fc5b6407-c8-32-64__balanced.inputs/heldout.jsonl`.
+Added rows from `expert_rows.json` sha256 30ebee03b0f19e484afbfa04a83e16bed467ff8d479a4d8a535050112b8ce896 (their content is in the verdict's JSON).
+Command: `rigtune compare Qwen/Qwen3.5-9B --backend vllm --workload high-concurrency --workload-file train.jsonl --eval-workload-file heldout.jsonl --speculative all --kernel auto --budget 75m 
+--levels 8,32,64 --repeats 3 --bare-stock --expert --verdict --out compare`.
+Options: objective balanced; workload file-train-d03d5896; measured_on file-heldout-fc5b6407-c8-32-64; levels [8, 32, 64]; repeats 3; backend vllm; ttft_ceiling_ms 1000.0; ttft_percentile 95; 
+tpot_ceiling_ms 150.0; expert True; bare_stock True; verdict_thresholds {'stock': 0.2, 'tuner': 0.1, 'expert': 0.1, 'loss_margin': 0.0}.
+Engine logs: Qwen__Qwen3.5-9B/compare-file-heldout-fc5b6407, under rigtune's logs folder (rigtune.cache.logs_dir()); each run's log names are in its run record.
+Scored `ec023688068d3f32__Qwen__Qwen3.5-9B__file-heldout-fc5b6407-c8-32-64__balanced.json`, sha256 bf6282f5dfbb835059eb04c6e8c5339fe4e7c37a4d692d11cada7bb32a761a06.
+
+Rule: only runs that met the limits count. A win needs rigtune's median and its worst paired round at least +20% above a stock row (+10% above a tuner row, +10% above an expert row) and every rigtune 
+run above every run of that row; a loss is a row ahead in its median and in every round, with every one of its runs above every rigtune run. Either needs 3 runs on each side and 3 paired rounds, or it
+is provisional. A win also needs rigtune's answers checked and unchanged; ahead on speed without that is "ahead on speed, answers unchecked", never a win. Rigtune behind otherwise is behind when its 
+median and most paired rounds trail by more than the row's own spread, else behind within noise; anything else is a tie. A row that could not start, never met the limits or was not run is not 
+applicable.
+
+rigtune `vllm/bf16/ctx16384/b204/gmu0.95/sd=mtp:1/kern=attn=TRITON_ATTN`: median 3194.6 tok/s at 64 users, runs 3175.6-3222.7 (3 of 3 met the limits)
+
+| Row | Kind | Needs | Median tok/s | Runs | Gain | Worst round | Ranges | Verdict |
+|---|---|---|---|---|---|---|---|---|
+| vllm-default (`vllm/bf16/ctx262144/b256/gmu0.90`) | stock | +20% | 2417.0 | 2406.9-2433.4 (3 of 3) | +32.2% | +31.9% | apart | **ahead on speed, answers unchecked**: +32.2%, worst paired round 
++31.9%, both at least +20%, ranges apart; rigtune's answers were not graded |
+| vllm-bare (`engine defaults`) | stock | +20% | 2406.9 | 2389.9-2407.3 (3 of 3) | +32.7% | +31.9% | apart | **ahead on speed, answers unchecked**: +32.7%, worst paired round +31.9%, both at least 
++20%, ranges apart; rigtune's answers were not graded |
+| vllm-expert-ngram (`vllm/bf16/ctx262144/b256/gmu0.90/speculative_config={"method": "ngram", "num_speculative_tokens": 5, "prompt_lookup_max": 4}`) | expert | +10% | 1205.2 | 1200.6-1219.2 (3 of 3) |
++165.1% | +162.0% | apart | **ahead on speed, answers unchecked**: +165.1%, worst paired round +162.0%, both at least +10%, ranges apart; rigtune's answers were not graded |
+| vllm-expert-kv-fp8 (`vllm/bf16/ctx262144/b256/gmu0.90/kvfp8_e5m2`) | expert | +10% | 2386.7 | 2365.7-2396.2 (3 of 3) | +33.9% | +33.9% | apart | **ahead on speed, answers unchecked**: +33.9%, worst 
+paired round +33.9%, both at least +10%, ranges apart; rigtune's answers were not graded |
+| vllm-expert-batched-tokens | expert | +10% | - | - (0 of 0) | - | - | - | **not applicable**: not run: not on an A100: vLLM's own source: "Setting large `max_num_batched_tokens` for A100 reduces 
+throughput, see PR #17885 for more details." (vllm/engine/arg_utils.py EngineArgs.get_batch_defaults, NOTE(Kuntai), v0.29.0 and v0.33.0), so the row would not be what the page recommends |
+| sglang-expert-ngram | expert | +10% | - | - (0 of 0) | - | - | - | **not applicable**: not run: sglang is not one of this comparison's engines |
+| sglang-expert-eagle3 | expert | +10% | - | - (0 of 0) | - | - | - | **not applicable**: not run: sglang is not one of this comparison's engines |
+| sglang-expert-kv-fp8-e4m3 | expert | +10% | - | - (0 of 0) | - | - | - | **not applicable**: not run: sglang is not one of this comparison's engines |
+| sglang-expert-torch-compile | expert | +10% | - | - (0 of 0) | - | - | - | **not applicable**: not run: sglang is not one of this comparison's engines |
+
+Answers at 64 users, rigtune's scored level, over every run that answered there (every row is sent the same prompts at a level). Changed from its engine's stock row means a mean length off by more 
+than 25%, a share cut at max tokens off by more than 10 points, or a share that loops above the stock row's by more than 5 points:
+
+| Row | Answers | Mean tokens | Ended on their own | Cut at max tokens | Repeated 4-grams | Looping | Against its stock row |
+|---|---|---|---|---|---|---|---|
+| rigtune | 300 | 366 | 161 | 139 | 7% | 16 of 300 | same |
+| vllm-default | 300 | 370 | 155 | 145 | 8% | 19 of 300 | same |
+| vllm-bare | 300 | 368 | 155 | 145 | 8% | 18 of 300 | same |
+| vllm-expert-ngram | 300 | 369 | 159 | 141 | 7% | 17 of 300 | same |
+| vllm-expert-kv-fp8 | 300 | 367 | 156 | 144 | 7% | 17 of 300 | same |
+
+**Overall: ahead on speed on the 4 rows that could be compared; 5 not applicable, with rigtune's answers unchecked against 4 rows: not a win**
+_answers were not graded (compare --check-answers), so no row is a win: rigtune ahead of a row is ahead on speed, answers unchecked_
+_vllm-expert-ngram is an expert row: vllm-default plus `--speculative-config '{"method": "ngram", "num_speculative_tokens": 5, "prompt_lookup_max": 4}'`: "This document shows how to use [Speculative 
+Decoding](https://arxiv.org/pdf/2302.01318) with vLLM to reduce inter-token latency under medium-to-low QPS (queries per second), memory-bound workloads." 
+(docs/features/speculative_decoding/README.md, introduction, read at v0.29.0 and v0.33.0); "| N-gram | Low to medium gain | Medium gain | Lightweight and easy to enable. |" 
+(docs/features/speculative_decoding/README.md, Method Selection at a Glance, read at v0.29.0 and v0.33.0)_
+_vllm-expert-kv-fp8 is an expert row: vllm-default plus `--kv-cache-dtype fp8`: "Quantizing the KV (Key-Value) cache to FP8 format can significantly reduce its memory footprint. This optimization 
+enables you to store more tokens in memory, leading to improved throughput and support for longer context windows." (docs/features/quantization/quantized_kvcache.md, FP8 KV Cache Overview, read at 
+v0.29.0 and v0.33.0)_
+_vllm-expert-kv-fp8: this card does not have vllm's fp8 KV cache as rigtune runs it, so the row uses fp8_e5m2: `--kv-cache-dtype fp8_e5m2`: "`kv_cache_dtype="fp8_e5m2"`: Supported on CUDA 11.8+" 
+(docs/features/quantization/quantized_kvcache.md, Additional kv_cache_dtype Options, read at v0.29.0 and v0.33.0); on a card where rigtune does not run vLLM's fp8 (e4m3) cache, Ampere among them, the 
+row uses the page's other fp8 format, which rigtune runs there through FlashInfer (rigtune/backends/vllm.py AMPERE_FP8_KV)_
+_vllm-expert-kv-fp8 changes what the model computes (a quantized KV cache): this comparison measures its speed, not its answers_
+_vllm-expert-batched-tokens (expert) was not measured: not on an A100: vLLM's own source: "Setting large `max_num_batched_tokens` for A100 reduces throughput, see PR #17885 for more details." 
+(vllm/engine/arg_utils.py EngineArgs.get_batch_defaults, NOTE(Kuntai), v0.29.0 and v0.33.0), so the row would not be what the page recommends_
+_sglang-expert-ngram (expert) was not measured: sglang is not one of this comparison's engines_
+_sglang-expert-eagle3 (expert) was not measured: sglang is not one of this comparison's engines_
+_sglang-expert-kv-fp8-e4m3 (expert) was not measured: sglang is not one of this comparison's engines_
+_sglang-expert-torch-compile (expert) was not measured: sglang is not one of this comparison's engines_
+_rigtune's pick was calibrated on `file-train-d03d5896`; every row here was measured on `file-heldout-fc5b6407`, which calibration never saw_
+_measured at 8, 32, 64 users instead of the workload's own 32, 64, 128; the prompt file holds 0 prompts, fewer than twice the busiest level, so that level may not stay full_
+_every row was measured 3 times, interleaved; tok/s is the median run's, and the spread is (max - min) / median_
+
+wrote /vol/runs/hc-kernels-qwen35-9b-a100-b75/compare/ec023688068d3f32__Qwen__Qwen3.5-9B__file-heldout-fc5b6407-c8-32-64__balanced.verdict.json and 
+/vol/runs/hc-kernels-qwen35-9b-a100-b75/compare/ec023688068d3f32__Qwen__Qwen3.5-9B__file-heldout-fc5b6407-c8-32-64__balanced.verdict.md

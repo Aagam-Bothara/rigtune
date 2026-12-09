@@ -1,0 +1,211 @@
+-> probe
+-> select
+-> prepare + plan
+[11:16:53] INFO     HTTP Request: HEAD https://huggingface.co/Qwen/Qwen3.5-9B/resolve/main/config.json "HTTP/1.1 307 Temporary Redirect"                                                                
+           INFO     HTTP Request: HEAD                                                                                                                                                                  
+                    https://huggingface.co/api/resolve-cache/models/Qwen/Qwen3.5-9B/c202236235762e1c871ad0ccb60c8ee5ba337b9a/config.json?%2FQwen%2FQwen3.5-9B%2Fresolve%2Fmain%2Fconfig.json=&etag=%2227
+                    3ce437e01baf96a07cd9eb3d5f48bac8d7c657%22 "HTTP/1.1 200 OK"                                                                                                                         
+           INFO     HTTP Request: GET https://huggingface.co/api/models/Qwen/Qwen3.5-9B?blobs=true "HTTP/1.1 200 OK"                                                                                    
+           INFO     HTTP Request: HEAD https://huggingface.co/Qwen/Qwen3.5-9B/resolve/main/config.json "HTTP/1.1 307 Temporary Redirect"                                                                
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+           WARNING  Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.                                           
+           INFO     HTTP Request: HEAD                                                                                                                                                                  
+                    https://huggingface.co/api/resolve-cache/models/Qwen/Qwen3.5-9B/c202236235762e1c871ad0ccb60c8ee5ba337b9a/config.json?%2FQwen%2FQwen3.5-9B%2Fresolve%2Fmain%2Fconfig.json=&etag=%2227
+                    3ce437e01baf96a07cd9eb3d5f48bac8d7c657%22 "HTTP/1.1 200 OK"                                                                                                                         
+           INFO     HTTP Request: HEAD https://huggingface.co/Qwen/Qwen3.5-9B/resolve/main/model.safetensors "HTTP/1.1 404 Not Found"                                                                   
+           INFO     HTTP Request: HEAD https://huggingface.co/Qwen/Qwen3.5-9B/resolve/main/model.safetensors.index.json "HTTP/1.1 307 Temporary Redirect"                                               
+           INFO     HTTP Request: HEAD                                                                                                                                                                  
+                    https://huggingface.co/api/resolve-cache/models/Qwen/Qwen3.5-9B/c202236235762e1c871ad0ccb60c8ee5ba337b9a/model.safetensors.index.json?%2FQwen%2FQwen3.5-9B%2Fresolve%2Fmain%2Fmodel.
+                    safetensors.index.json=&etag=%22e4c1cb7dba5096b43b9d92bc781aba5e3aa8acd8%22 "HTTP/1.1 200 OK"                                                                                       
+           INFO     HTTP Request: HEAD https://huggingface.co/Qwen/Qwen3.5-9B/resolve/main/model.safetensors.index.json "HTTP/1.1 307 Temporary Redirect"                                               
+           INFO     HTTP Request: HEAD                                                                                                                                                                  
+                    https://huggingface.co/api/resolve-cache/models/Qwen/Qwen3.5-9B/c202236235762e1c871ad0ccb60c8ee5ba337b9a/model.safetensors.index.json?%2FQwen%2FQwen3.5-9B%2Fresolve%2Fmain%2Fmodel.
+                    safetensors.index.json=&etag=%22e4c1cb7dba5096b43b9d92bc781aba5e3aa8acd8%22 "HTTP/1.1 200 OK"                                                                                       
+Parse safetensors files:   0%|          | 0/4 [00:00<?, ?it/s]           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen3.5-9B/resolve/main/model.safetensors-00002-of-00004.safetensors "HTTP/1.1 302 Found"                                             
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen3.5-9B/resolve/main/model.safetensors-00004-of-00004.safetensors "HTTP/1.1 302 Found"                                             
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen3.5-9B/resolve/main/model.safetensors-00003-of-00004.safetensors "HTTP/1.1 302 Found"                                             
+           INFO     HTTP Request: GET https://huggingface.co/Qwen/Qwen3.5-9B/resolve/main/model.safetensors-00001-of-00004.safetensors "HTTP/1.1 302 Found"                                             
+[11:16:54] INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/69a194f2d29af86e5f085743/7b709e3cdec6630a3c7b151efa17f03183489d03287bf9cb97454153f4ecb873?user_id=public&X-Xet-Cas-Uid=public&xip=cTVw9jN_R_4
+                    &response-content-disposition=inline%3B+filename*%3DUTF-8%27%27model.safetensors-00002-of-00004.safetensors%3B+filename%3D%22model.safetensors-00002-of-00004.safetensors%22%3B&Expi
+                    res=1796818613&Policy=eyJTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNjlhMTk0ZjJkMjlhZjg2ZTVmMDg1NzQzLzdiNzA5ZTNjZGVjNjYzMGEzYzdiMTUxZWZhMT
+                    dmMDMxODM0ODlkMDMyODdiZjljYjk3NDU0MTUzZjRlY2I4NzNcXD91c2VyX2lkPXB1YmxpYyZYLVhldC1DYXMtVWlkPXB1YmxpYyZ4aXA9Y1RWdzlqTl9SXzQmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW
+                    5hbWUlMkElM0RVVEYtOCUyNyUyN21vZGVsLnNhZmV0ZW5zb3JzLTAwMDAyLW9mLTAwMDA0LnNhZmV0ZW5zb3JzJTNCK2ZpbGVuYW1lJTNEJTIybW9kZWwuc2FmZXRlbnNvcnMtMDAwMDItb2YtMDAwMDQuc2FmZXRlbnNvcnMlMjIlM0IiLC
+                    JDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MTc5NjgxODYxM319fV19&Signature=MEYCIQCeI3Mk6JIuh6NYxWF6heup9BoDGEE9EQcKSEkEFJiamAIhANvXbOtSGo2VjtwekK6k-ePRLVCipkgg7413Rp8ZOOm
+                    L&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorithm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                       
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/69a194f2d29af86e5f085743/69e03ef8ea69638c0ef6360da111c81b8701efac19848c687038964a4b6ac250?user_id=public&xip=cTVw9jN_R_4&X-Xet-Cas-Uid=public
+                    &response-content-disposition=inline%3B+filename*%3DUTF-8%27%27model.safetensors-00004-of-00004.safetensors%3B+filename%3D%22model.safetensors-00004-of-00004.safetensors%22%3B&Expi
+                    res=1796818613&Policy=eyJTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNjlhMTk0ZjJkMjlhZjg2ZTVmMDg1NzQzLzY5ZTAzZWY4ZWE2OTYzOGMwZWY2MzYwZGExMT
+                    FjODFiODcwMWVmYWMxOTg0OGM2ODcwMzg5NjRhNGI2YWMyNTBcXD91c2VyX2lkPXB1YmxpYyZ4aXA9Y1RWdzlqTl9SXzQmWC1YZXQtQ2FzLVVpZD1wdWJsaWMmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW
+                    5hbWUlMkElM0RVVEYtOCUyNyUyN21vZGVsLnNhZmV0ZW5zb3JzLTAwMDA0LW9mLTAwMDA0LnNhZmV0ZW5zb3JzJTNCK2ZpbGVuYW1lJTNEJTIybW9kZWwuc2FmZXRlbnNvcnMtMDAwMDQtb2YtMDAwMDQuc2FmZXRlbnNvcnMlMjIlM0IiLC
+                    JDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MTc5NjgxODYxM319fV19&Signature=MEUCIQDI-xRSySIJRgC%7Ea1ygICf1v2eeC%7Ew1ScJA6fa6-Q1WEQIgNT4ZcIBsLol5R8peuS59eOszeoxlkHiuvYZZfP1
+                    F7ZE_&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorithm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                   
+           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/69a194f2d29af86e5f085743/7bcbd85ef394b0b8b10a242bb175c4b4e672a83fb3fc46da8319460de3edacce?response-content-disposition=inline%3B+filename*%3D
+                    UTF-8%27%27model.safetensors-00001-of-00004.safetensors%3B+filename%3D%22model.safetensors-00001-of-00004.safetensors%22%3B&X-Xet-Cas-Uid=public&user_id=public&xip=cTVw9jN_R_4&Expi
+                    res=1796818613&Policy=eyJTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNjlhMTk0ZjJkMjlhZjg2ZTVmMDg1NzQzLzdiY2JkODVlZjM5NGIwYjhiMTBhMjQyYmIxNz
+                    VjNGI0ZTY3MmE4M2ZiM2ZjNDZkYTgzMTk0NjBkZTNlZGFjY2VcXD9yZXNwb25zZS1jb250ZW50LWRpc3Bvc2l0aW9uPWlubGluZSUzQitmaWxlbmFtZSUyQSUzRFVURi04JTI3JTI3bW9kZWwuc2FmZXRlbnNvcnMtMDAwMDEtb2YtMDAwMD
+                    Quc2FmZXRlbnNvcnMlM0IrZmlsZW5hbWUlM0QlMjJtb2RlbC5zYWZldGVuc29ycy0wMDAwMS1vZi0wMDAwNC5zYWZldGVuc29ycyUyMiUzQiZYLVhldC1DYXMtVWlkPXB1YmxpYyZ1c2VyX2lkPXB1YmxpYyZ4aXA9Y1RWdzlqTl9SXzQiLC
+                    JDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MTc5NjgxODYxM319fV19&Signature=MEQCIDYdK3qjL%7E32iRZc6PZI-KBA%7EjLQGZ2scsEcFMZNiH2NAiBkXbejLmv6ifpQM9ADxyVxQvWZUjH1xCF1UWn32rM
+                    Vlw__&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorithm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                   
+Parse safetensors files:  25%|██▌       | 1/4 [00:00<00:00,  9.80it/s]           INFO     HTTP Request: GET                                                                                                                                                                   
+                    https://us.aws.cdn.hf.co/xet-bridge-us/69a194f2d29af86e5f085743/b56057d566829843f8688c32899ae599053cfb7766c2a94b3b6b2b805ad338b8?xip=cTVw9jN_R_4&user_id=public&response-content-dis
+                    position=inline%3B+filename*%3DUTF-8%27%27model.safetensors-00003-of-00004.safetensors%3B+filename%3D%22model.safetensors-00003-of-00004.safetensors%22%3B&X-Xet-Cas-Uid=public&Expi
+                    res=1796818613&Policy=eyJTdGF0ZW1lbnQiOlt7IlJlc291cmNlIjoiaHR0cHM6Ly91cy5hd3MuY2RuLmhmLmNvL3hldC1icmlkZ2UtdXMvNjlhMTk0ZjJkMjlhZjg2ZTVmMDg1NzQzL2I1NjA1N2Q1NjY4Mjk4NDNmODY4OGMzMjg5OW
+                    FlNTk5MDUzY2ZiNzc2NmMyYTk0YjNiNmIyYjgwNWFkMzM4YjhcXD94aXA9Y1RWdzlqTl9SXzQmdXNlcl9pZD1wdWJsaWMmcmVzcG9uc2UtY29udGVudC1kaXNwb3NpdGlvbj1pbmxpbmUlM0IrZmlsZW5hbWUlMkElM0RVVEYtOCUyNyUyN2
+                    1vZGVsLnNhZmV0ZW5zb3JzLTAwMDAzLW9mLTAwMDA0LnNhZmV0ZW5zb3JzJTNCK2ZpbGVuYW1lJTNEJTIybW9kZWwuc2FmZXRlbnNvcnMtMDAwMDMtb2YtMDAwMDQuc2FmZXRlbnNvcnMlMjIlM0ImWC1YZXQtQ2FzLVVpZD1wdWJsaWMiLC
+                    JDb25kaXRpb24iOnsiRGF0ZUxlc3NUaGFuIjp7IkVwb2NoVGltZSI6MTc5NjgxODYxM319fV19&Signature=MEQCICl2BGxM4w3fqpCdLSEAGUBT%7EAqG8LitR7uB6yDFDEemAiAmjyGTERWuGllMCQ09PSwYC-oCUSBJwpdXLpEo%7Erm
+                    gJA__&Key-Pair-Id=01KXEF4KZ1B6FV465MAWR4M21F&Hash-Algorithm=SHA256 "HTTP/1.1 206 Partial Content"                                                                                   
+Parse safetensors files: 100%|██████████| 4/4 [00:00<00:00, 19.17it/s]Parse safetensors files: 100%|██████████| 4/4 [00:00<00:00, 17.84it/s]
+           INFO     asking vllm's own Python whether it has an MTP draft for Qwen/Qwen3.5-9B (up to 180 s)                                                                                              
+[11:17:05] WARNING  vllm: EAGLE3 head BLR2/Qwen3.5-9B-Eagle3-ShareGPT found by a Hub search; its config fits Qwen/Qwen3.5-9B on vllm (rigtune.heads); it has not been run by rigtune before             
+           WARNING  vllm: drafts with EAGLE3 head BLR2/Qwen3.5-9B-Eagle3-ShareGPT; sglang's best head for this model is yuyijiong/Qwen3.5-9B-Eagle3, which vllm does not load, ranks lower, or refused  
+                    before                                                                                                                                                                              
+           WARNING  vllm: dflash drafter z-lab/Qwen3.5-9B-DFlash found by a Hub search, drafting 15 tokens a step (its block size); it has not been run by rigtune before                               
+           INFO     asking vLLM's own Python which batch it runs on NVIDIA A100 80GB PCIe (once per install and GPU)                                                                                    
+[11:17:16] INFO     vllm: 26/27 configs feasible                                                                                                                                                        
+-> calibrate
+  quant vllm/bf16/ctx8192/b64/gmu0.95 ...
+           INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 65145 --max-model-len 8192 --max-num-seqs 64 --gpu-memory-utilization 
+                    0.95 --dtype bfloat16                                                                                                                                                               
+[11:19:55] INFO     HTTP Request: GET https://huggingface.co/api/models/Qwen/Qwen3.5-9B "HTTP/1.1 200 OK"                                                                                               
+           INFO     HTTP Request: GET https://huggingface.co/api/models/Qwen/Qwen3.5-9B/tree/main/additional_chat_templates?recursive=false&expand=false "HTTP/1.1 404 Not Found"                       
+           INFO     HTTP Request: GET https://huggingface.co/api/models/Qwen/Qwen3.5-9B/tree/main?recursive=true&expand=false "HTTP/1.1 200 OK"                                                         
+[11:19:56] INFO     HTTP Request: GET https://huggingface.co/api/models/Qwen/Qwen3.5-9B "HTTP/1.1 200 OK"                                                                                               
+  quant vllm/bf16/ctx8192/b64/gmu0.95  573.2 tok/s at 8 users  TTFT 59 ms (p95 91)  0.520 J/tok
+[11:20:18] INFO     stage 1 kept: [('vllm', 'bf16')]                                                                                                                                                    
+           WARNING  suffix decoding not offered (asked /usr/bin/python3): arctic-inference is not installed in vLLM's Python; see docs/usage.md#suffix-decoding, then run `rigtune recalibrate`. Install
+                    line: CMAKE_ARGS="-DPython_EXECUTABLE=/usr/bin/python3" /usr/bin/python3 -m pip install --no-cache-dir --force-reinstall arctic-inference==0.1.1                                    
+   spec vllm/bf16/ctx8192/b64/gmu0.95/sd=mtp:3 ...
+           INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 56438 --max-model-len 8192 --max-num-seqs 64 --gpu-memory-utilization 
+                    0.95 --dtype bfloat16 --speculative-config {"method": "mtp", "num_speculative_tokens": 3}                                                                                           
+   spec vllm/bf16/ctx8192/b64/gmu0.95/sd=mtp:3  1049.5 tok/s at 8 users  TTFT 71 ms (p95 100)  0.284 J/tok
+   spec vllm/bf16/ctx8192/b64/gmu0.95/sd=mtp:1 ...
+[11:22:56] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 56368 --max-model-len 8192 --max-num-seqs 64 --gpu-memory-utilization 
+                    0.95 --dtype bfloat16 --speculative-config {"method": "mtp", "num_speculative_tokens": 1}                                                                                           
+   spec vllm/bf16/ctx8192/b64/gmu0.95/sd=mtp:1  888.2 tok/s at 8 users  TTFT 62 ms (p95 104)  0.328 J/tok
+   spec vllm/bf16/ctx8192/b43/gmu0.95/pb2048/sd=dflash:z-lab/Qwen3.5-9B-DFlash:15 ...
+[11:25:06] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 49995 --max-model-len 8192 --max-num-seqs 43 --gpu-memory-utilization 
+                    0.95 --max-num-batched-tokens 2048 --dtype bfloat16 --speculative-config {"method": "dflash", "num_speculative_tokens": 15, "model": "z-lab/Qwen3.5-9B-DFlash", "revision":         
+                    "5fc3b3d474760f18c516db87d84c37edbfd3ede6"}                                                                                                                                         
+   spec vllm/bf16/ctx8192/b43/gmu0.95/pb2048/sd=dflash:z-lab/Qwen3.5-9B-DFlash:15  1008.0 tok/s at 8 users  TTFT 88 ms (p95 118)  0.294 J/tok
+   spec vllm/bf16/ctx8192/b64/gmu0.95/sd=eagle3:BLR2/Qwen3.5-9B-Eagle3-ShareGPT:6 ...
+[11:28:00] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 16039 --max-model-len 8192 --max-num-seqs 64 --gpu-memory-utilization 
+                    0.95 --dtype bfloat16 --speculative-config {"method": "eagle3", "model": "BLR2/Qwen3.5-9B-Eagle3-ShareGPT", "num_speculative_tokens": 6}                                            
+   spec vllm/bf16/ctx8192/b64/gmu0.95/sd=eagle3:BLR2/Qwen3.5-9B-Eagle3-ShareGPT:6  790.3 tok/s at 8 users  TTFT 68 ms (p95 93)  0.375 J/tok
+   spec vllm/bf16/ctx8192/b64/gmu0.95/sd=ngram_gpu:4 ...
+[11:30:32] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 26057 --max-model-len 8192 --max-num-seqs 64 --gpu-memory-utilization 
+                    0.95 --dtype bfloat16 --speculative-config {"method": "ngram_gpu", "num_speculative_tokens": 4, "prompt_lookup_max": 4, "prompt_lookup_min": 2}                                     
+   spec vllm/bf16/ctx8192/b64/gmu0.95/sd=ngram_gpu:4  632.7 tok/s at 8 users  TTFT 61 ms (p95 92)  0.470 J/tok
+   spec vllm/bf16/ctx8192/b64/gmu0.95/sd=eagle3:BLR2/Qwen3.5-9B-Eagle3-ShareGPT:2 ...
+[11:32:30] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 20944 --max-model-len 8192 --max-num-seqs 64 --gpu-memory-utilization 
+                    0.95 --dtype bfloat16 --speculative-config {"method": "eagle3", "model": "BLR2/Qwen3.5-9B-Eagle3-ShareGPT", "num_speculative_tokens": 2}                                            
+   spec vllm/bf16/ctx8192/b64/gmu0.95/sd=eagle3:BLR2/Qwen3.5-9B-Eagle3-ShareGPT:2  859.1 tok/s at 8 users  TTFT 66 ms (p95 102)  0.346 J/tok
+ memory vllm/bf16/ctx16384/b64/gmu0.95 ...
+[11:34:33] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 47798 --max-model-len 16384 --max-num-seqs 64 --gpu-memory-utilization
+                    0.95 --dtype bfloat16                                                                                                                                                               
+ memory vllm/bf16/ctx16384/b64/gmu0.95  575.4 tok/s at 8 users  TTFT 60 ms (p95 101)  0.515 J/tok
+[11:36:28] INFO     stage 2 chose: {('vllm', 'bf16'): 'vllm/bf16/ctx16384/b64/gmu0.95'}                                                                                                                 
+  batch vllm/bf16/ctx16384/b16/gmu0.95 ...
+           INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 17776 --max-model-len 16384 --max-num-seqs 16 --gpu-memory-utilization
+                    0.95 --dtype bfloat16                                                                                                                                                               
+  batch vllm/bf16/ctx16384/b16/gmu0.95  594.1 tok/s at 8 users  TTFT 59 ms (p95 102)  0.497 J/tok
+  batch vllm/bf16/ctx16384/b256/gmu0.95 ...
+[11:38:21] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 56481 --max-model-len 16384 --max-num-seqs 256                        
+                    --gpu-memory-utilization 0.95 --dtype bfloat16                                                                                                                                      
+  batch vllm/bf16/ctx16384/b256/gmu0.95  558.5 tok/s at 8 users  TTFT 58 ms (p95 94)  0.530 J/tok
+prefill vllm/bf16/ctx8192/b64/gmu0.95/pb2048/sd=mtp:3 ...
+[11:40:36] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 62048 --max-model-len 8192 --max-num-seqs 64 --gpu-memory-utilization 
+                    0.95 --max-num-batched-tokens 2048 --dtype bfloat16 --speculative-config {"method": "mtp", "num_speculative_tokens": 3}                                                             
+prefill vllm/bf16/ctx8192/b64/gmu0.95/pb2048/sd=mtp:3  1056.7 tok/s at 8 users  TTFT 68 ms (p95 95)  0.280 J/tok
+prefill vllm/bf16/ctx8192/b64/gmu0.95/pb8192/sd=mtp:3 ...
+[11:42:13] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 46653 --max-model-len 8192 --max-num-seqs 64 --gpu-memory-utilization 
+                    0.95 --max-num-batched-tokens 8192 --dtype bfloat16 --speculative-config {"method": "mtp", "num_speculative_tokens": 3}                                                             
+prefill vllm/bf16/ctx8192/b64/gmu0.95/pb8192/sd=mtp:3  1046.1 tok/s at 8 users  TTFT 68 ms (p95 94)  0.285 J/tok
+prefill vllm/bf16/ctx8192/b64/gmu0.95/pb16384/sd=mtp:3 ...
+[11:44:05] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 21337 --max-model-len 8192 --max-num-seqs 64 --gpu-memory-utilization 
+                    0.95 --max-num-batched-tokens 16384 --dtype bfloat16 --speculative-config {"method": "mtp", "num_speculative_tokens": 3}                                                            
+prefill vllm/bf16/ctx8192/b64/gmu0.95/pb16384/sd=mtp:3  1037.5 tok/s at 8 users  TTFT 74 ms (p95 94)  0.288 J/tok
+kernels vllm/bf16/ctx8192/b64/gmu0.95/sd=mtp:3/kern=cg=FULL ...
+[11:46:00] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 37527 --max-model-len 8192 --max-num-seqs 64 --gpu-memory-utilization 
+                    0.95 --dtype bfloat16 --speculative-config {"method": "mtp", "num_speculative_tokens": 3} --compilation-config {"cudagraph_mode":"FULL"}                                            
+kernels vllm/bf16/ctx8192/b64/gmu0.95/sd=mtp:3/kern=cg=FULL  1036.2 tok/s at 8 users  TTFT 77 ms (p95 117)  0.286 J/tok
+kernels vllm/bf16/ctx8192/b64/gmu0.95/sd=mtp:3/kern=attn=FLASHINFER ...
+[11:47:50] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 38215 --max-model-len 8192 --max-num-seqs 64 --gpu-memory-utilization 
+                    0.95 --dtype bfloat16 --speculative-config {"method": "mtp", "num_speculative_tokens": 3} --attention-backend FLASHINFER                                                            
+kernels vllm/bf16/ctx8192/b64/gmu0.95/sd=mtp:3/kern=attn=FLASHINFER  941.5 tok/s at 8 users  TTFT 90 ms (p95 122)  0.309 J/tok
+confirm vllm/bf16/ctx8192/b64/gmu0.95/sd=mtp:3 ...
+[11:49:50] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 56077 --max-model-len 8192 --max-num-seqs 64 --gpu-memory-utilization 
+                    0.95 --dtype bfloat16 --speculative-config {"method": "mtp", "num_speculative_tokens": 3}                                                                                           
+confirm vllm/bf16/ctx8192/b64/gmu0.95/sd=mtp:3  1044.5 tok/s at 8 users  TTFT 68 ms (p95 95)  0.285 J/tok
+[11:51:32] INFO     saved profile                                                                                                                                                                       
+                    /vol/runs/hc-answers-qwen35-9b-a100/rigtune-home/profiles/ec023688068d3f32/Qwen__Qwen3.5-9B/balanced-file-train-d03d5896-budget-2100s-kernel-auto-spec-all-ttft-p95.json            
+                                                                        Calibration                                                                         
+┏━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━┳━━━━━┳━━━━━━┳━━━━━━━┳━━━━━━━━┓
+┃ stage   ┃ config                                                                    ┃  tok/s ┃ TTFT ms ┃ TPOT ms ┃ peak MB ┃   W ┃  MHz ┃ J/tok ┃ status ┃
+┡━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━╇━━━━━╇━━━━━━╇━━━━━━━╇━━━━━━━━┩
+│ quant   │ vllm/bf16/ctx8192/b64/gmu0.95                                             │  573.2 │      59 │    12.4 │   77091 │ 298 │ 1332 │ 0.520 │ ok     │
+│ spec    │ vllm/bf16/ctx8192/b64/gmu0.95/sd=mtp:3                                    │ 1049.5 │      71 │     6.4 │   77137 │ 298 │ 1296 │ 0.284 │ ok     │
+│ spec    │ vllm/bf16/ctx8192/b64/gmu0.95/sd=mtp:1                                    │  888.2 │      62 │     7.9 │   77187 │ 293 │ 1308 │ 0.328 │ ok     │
+│ spec    │ vllm/bf16/ctx8192/b43/gmu0.95/pb2048/sd=dflash:z-lab/Qwen3.5-9B-DFlash:15 │ 1008.0 │      88 │     6.7 │   77015 │ 298 │ 1206 │ 0.294 │ ok     │
+│ spec    │ vllm/bf16/ctx8192/b64/gmu0.95/sd=eagle3:BLR2/Qwen3.5-9B-Eagle3-ShareGPT:6 │  790.3 │      68 │     8.4 │   76785 │ 297 │ 1293 │ 0.375 │ ok     │
+│ spec    │ vllm/bf16/ctx8192/b64/gmu0.95/sd=ngram_gpu:4                              │  632.7 │      61 │    10.9 │   77075 │ 297 │ 1308 │ 0.470 │ ok     │
+│ spec    │ vllm/bf16/ctx8192/b64/gmu0.95/sd=eagle3:BLR2/Qwen3.5-9B-Eagle3-ShareGPT:2 │  859.1 │      66 │     7.8 │   76733 │ 298 │ 1336 │ 0.346 │ ok     │
+│ memory  │ vllm/bf16/ctx16384/b64/gmu0.95                                            │  575.4 │      60 │    12.4 │   77091 │ 297 │ 1335 │ 0.515 │ ok     │
+│ batch   │ vllm/bf16/ctx16384/b16/gmu0.95                                            │  594.1 │      59 │    12.4 │   77057 │ 296 │ 1332 │ 0.497 │ ok     │
+│ batch   │ vllm/bf16/ctx16384/b256/gmu0.95                                           │  558.5 │      58 │    12.3 │   77133 │ 297 │ 1335 │ 0.530 │ ok     │
+│ prefill │ vllm/bf16/ctx8192/b64/gmu0.95/pb2048/sd=mtp:3                             │ 1056.7 │      68 │     6.3 │   77137 │ 297 │ 1307 │ 0.280 │ ok     │
+│ prefill │ vllm/bf16/ctx8192/b64/gmu0.95/pb8192/sd=mtp:3                             │ 1046.1 │      68 │     6.3 │   78159 │ 300 │ 1308 │ 0.285 │ ok     │
+│ prefill │ vllm/bf16/ctx8192/b64/gmu0.95/pb16384/sd=mtp:3                            │ 1037.5 │      74 │     6.4 │   78063 │ 299 │ 1310 │ 0.288 │ ok     │
+│ kernels │ vllm/bf16/ctx8192/b64/gmu0.95/sd=mtp:3/kern=cg=FULL                       │ 1036.2 │      77 │     6.4 │   77233 │ 298 │ 1310 │ 0.286 │ ok     │
+│ kernels │ vllm/bf16/ctx8192/b64/gmu0.95/sd=mtp:3/kern=attn=FLASHINFER               │  941.5 │      90 │     7.1 │   77865 │ 291 │ 1363 │ 0.309 │ ok     │
+│ confirm │ vllm/bf16/ctx8192/b64/gmu0.95/sd=mtp:3                                    │ 1044.5 │      68 │     6.3 │   77223 │ 300 │ 1307 │ 0.285 │ ok     │
+└─────────┴───────────────────────────────────────────────────────────────────────────┴────────┴─────────┴─────────┴─────────┴─────┴──────┴───────┴────────┘
+objective: balanced   workload: file-train-d03d5896
+backend: vllm 0.33.0  (flashinfer 0.7.2.post1, tokenizers 0.23.3, torch 2.14.0+cu130, transformers 5.20.2)
+config:   vllm/bf16/ctx8192/b64/gmu0.95/sd=mtp:3
+options: budget=2100s, kernel=auto, spec=all, ttft=p95
+launch:   /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 0 --max-model-len 8192 --max-num-seqs 64 --gpu-memory-utilization 0.95 --dtype bfloat16 
+--speculative-config {"method": "mtp", "num_speculative_tokens": 3}
+note: vllm: EAGLE3 head BLR2/Qwen3.5-9B-Eagle3-ShareGPT found by a Hub search; its config fits Qwen/Qwen3.5-9B on vllm (rigtune.heads); it has not been run by rigtune before
+note: vllm: drafts with EAGLE3 head BLR2/Qwen3.5-9B-Eagle3-ShareGPT; sglang's best head for this model is yuyijiong/Qwen3.5-9B-Eagle3, which vllm does not load, ranks lower, or refused before
+note: vllm: dflash drafter z-lab/Qwen3.5-9B-DFlash found by a Hub search, drafting 15 tokens a step (its block size); it has not been run by rigtune before
+note: vllm mtp:3: kept at 3 tokens: from its acceptance curve (0.84, 0.66, 0.51) and a drafted token costing 0.22 of a step at 8 users (573 tok/s without speculation, 1049 with), no shorter draft is 
+predicted faster
+note: vllm eagle3:BLR2/Qwen3.5-9B-Eagle3-ShareGPT:6 at 2 tokens, predicted 1.52x the speed without speculation from its acceptance curve (0.57, 0.28, 0.17, 0.11, 0.08, 0.06) and a drafted token 
+costing 0.11 of a step at 8 users (573 tok/s without speculation, 790 with): measured 859 tok/s
+note: kernel auto on vllm: trying cg=FULL, attn=FLASHINFER, attn=FLASH_ATTN, attn=TRITON_ATTN
+note: re-measured the best configuration of 3 shortlisted (the budget ran out) and chose on the fresh runs: the pick measured 1049 tok/s in the search and 1045 re-measured
+note: calibration budget of 2100s reached after 16 trials; skipped 11: kernels vllm/bf16/ctx8192/b64/gmu0.95/sd=mtp:3/kern=attn=FLASH_ATTN; kernels 
+vllm/bf16/ctx8192/b64/gmu0.95/sd=mtp:3/kern=attn=TRITON_ATTN; combine vllm/bf16/ctx8192/b64/gmu0.95/pb2048/sd=mtp:3/kern=cg=FULL; combine vllm/bf16/ctx8192/b64/gmu0.95/pb8192/sd=mtp:3/kern=cg=FULL; 
+prefill vllm/bf16/ctx8192/b43/gmu0.95/pb8192/sd=dflash:z-lab/Qwen3.5-9B-DFlash:15; and 6 more
+note: winner scored at concurrency 8: 1044.5 tok/s, TTFT 68 ms (p95 95), 0.285 J/tok
+note: vllm dflash:z-lab/Qwen3.5-9B-DFlash:15 does not fit at batch 64; tried at batch 43, the largest that fits and covers the workload's 8 users
+note: vllm: suffix decoding not tried: arctic-inference is not installed in vLLM's Python; see docs/usage.md#suffix-decoding, then run `rigtune recalibrate`
+note: vllm: MTP is not paired with the fp8_e5m2 KV cache through FlashInfer on this card, by analogy with EAGLE3, which shares its proposer path and is excluded after vLLM's draft model failed so on 
+an A40; unproven for MTP
+note: calibration took 2056s over 16 trials
+note: workload: file-train-d03d5896: 32 train.jsonl prompts of up to 1536 tokens, answers up to 512 tokens (natural stop), concurrency 1/4/8, TTFT ceiling 500 ms, TPOT ceiling 50 ms
+Trade-offs under balanced: max tok_s; ttft_p95_ms<=500; tpot_ms<=50
+
+| why | configuration | users | stage | tok/s | p95 TTFT ms | TPOT ms | request ms | J/tok | W | peak MiB | misses |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| the pick | vllm/bf16/ctx8192/b64/gmu0.95/sd=mtp:3 | 8 | spec | 1049.5 | 100 | 6.4 | 2506 | 0.284 | 298 | 77137 | - |
+| best tok/s, limits ignored (within noise of the pick) | vllm/bf16/ctx8192/b64/gmu0.95/pb2048/sd=mtp:3 | 8 | prefill | 1056.7 | 95 | 6.3 | 2544 | 0.280 | 297 | 77137 | - |
+| best p95 TTFT ms, limits ignored | vllm/bf16/ctx8192/b64/gmu0.95 | 8 | quant | 573.2 | 91 | 12.4 | 4630 | 0.520 | 298 | 77091 | - |
+| best TPOT ms, limits ignored (within noise of the pick) | vllm/bf16/ctx8192/b64/gmu0.95/pb8192/sd=mtp:3 | 8 | prefill | 1046.1 | 94 | 6.3 | 2485 | 0.285 | 300 | 78159 | - |
+| best request ms, limits ignored (within noise of the pick) | vllm/bf16/ctx8192/b64/gmu0.95/pb8192/sd=mtp:3 | 8 | prefill | 1046.1 | 94 | 6.3 | 2485 | 0.285 | 300 | 78159 | - |
+| best J/tok, limits ignored (within noise of the pick) | vllm/bf16/ctx8192/b64/gmu0.95/pb2048/sd=mtp:3 | 8 | prefill | 1056.7 | 95 | 6.3 | 2544 | 0.280 | 297 | 77137 | - |
+| best W, limits ignored | vllm/bf16/ctx8192/b64/gmu0.95/sd=mtp:3/kern=attn=FLASHINFER | 8 | kernels | 941.5 | 122 | 7.1 | 2855 | 0.309 | 291 | 77865 | - |
+| best peak MiB, limits ignored | vllm/bf16/ctx8192/b64/gmu0.95/sd=eagle3:BLR2/Qwen3.5-9B-Eagle3-ShareGPT:2 | 8 | spec | 859.1 | 102 | 7.8 | 2999 | 0.346 | 298 | 76733 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms (within noise of the pick) | vllm/bf16/ctx8192/b64/gmu0.95/pb2048/sd=mtp:3 | 8 | prefill | 1056.7 | 95 | 6.3 | 2544 | 0.280 | 297 | 77137 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms (within noise of the pick) | vllm/bf16/ctx8192/b64/gmu0.95/pb8192/sd=mtp:3 | 8 | prefill | 1046.1 | 94 | 6.3 | 2485 | 0.285 | 300 | 78159 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms | vllm/bf16/ctx8192/b64/gmu0.95/sd=eagle3:BLR2/Qwen3.5-9B-Eagle3-ShareGPT:6 | 8 | spec | 790.3 | 93 | 8.4 | 3313 | 0.375 | 297 | 76785 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms | vllm/bf16/ctx8192/b64/gmu0.95/sd=ngram_gpu:4 | 8 | spec | 632.7 | 92 | 10.9 | 4139 | 0.470 | 297 | 77075 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms | vllm/bf16/ctx8192/b64/gmu0.95 | 8 | quant | 573.2 | 91 | 12.4 | 4630 | 0.520 | 298 | 77091 | - |
+
+- without ttft_p95_ms<=500: no recorded configuration does better on tok_s
+- without tpot_ms<=50: no recorded configuration does better on tok_s
+- recorded points only: configurations the search never tried are absent, so each cost is a floor
+- search-stage rows are each configuration's run during the search (the best of noisy runs picked it out); confirm rows are fresh re-measurements
