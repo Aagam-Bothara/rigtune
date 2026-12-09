@@ -85,6 +85,46 @@ def test_a_model_s_unused_head_is_proposed_only_where_the_engine_offers_it():
     assert propose(seed.model_copy(update={"spec_decode": "ngram_gpu:4"}), qwen, 80, 512, 8, _all_offered)[0] == []
 
 
+def test_a_head_the_seed_s_batch_cannot_hold_is_tried_where_the_engine_fits_it():
+    """The engine's own configuration for the setting stands in for the seed's: on the A100 drop-in session the MTP
+    head did not fit at the command's 256 requests at once, and the rule was dropped while the search later found
+    the head the best change it measured."""
+    qwen = ArchInfo(architecture="Qwen3_5ForConditionalGeneration", num_layers=32, hidden_size=4096,
+                    num_attention_heads=16, num_kv_heads=4, head_dim=256, vocab_size=248320, max_position_embeddings=262144,
+                    mtp_layers=1)
+    seed = Config(backend="vllm", quant="bf16", ctx=32768, batch=256, gpu_memory_utilization=0.9)
+
+    def fitted(cfg):
+        return [cfg.model_copy(update={"spec_decode": "ngram_gpu:4"}),
+                cfg.model_copy(update={"spec_decode": "mtp:3", "batch": 92})]
+
+    found, notes = propose(seed, qwen, 80, 512, 8, fitted)
+    assert [(p.rule, p.config.key()) for p in found] == [
+        ("qwen35-own-mtp-head-unused", "vllm/bf16/ctx32768/b92/gmu0.90/sd=mtp:3")]
+    assert ("rule qwen35-own-mtp-head-unused: mtp:3 tried at 92 requests at once, the most the planner fits it at "
+            "(the command has 256)") in notes
+
+
+def test_the_a100_session_s_own_model_and_card_propose_the_head_at_a_batch_that_fits():
+    from pathlib import Path
+
+    from rigtune.backends import get_backend
+    from rigtune.calibrate.workload import get_workload
+    from rigtune.models import Profile
+    from rigtune.pipeline import PlanResult, SearchOptions, seed_proposals_for
+
+    session = Path(__file__).parent.parent / "benchmarks/sessions/2026-12/dropin-qwen9b-a100/profile.json"
+    p = Profile.model_validate_json(session.read_text(encoding="utf-8"))
+    seed = Config(backend="vllm", quant="bf16", ctx=32768, batch=256, gpu_memory_utilization=0.90)
+    plan = PlanResult(hw=p.hardware, spec=None, candidates=["vllm"], prepared={"vllm": p.prepared})
+    found, notes = seed_proposals_for(p.hardware, plan, {"vllm": get_backend("vllm")}, seed, get_workload("default"),
+                                      SearchOptions(speculative_all=True))
+    assert [(rule, cfg.spec_decode) for rule, cfg, _ in found] == [("qwen35-own-mtp-head-unused", "mtp:3")]
+    (cfg,) = [cfg for _, cfg, _ in found]
+    assert 8 <= cfg.batch < 256 and (cfg.ctx, cfg.quant) == (32768, "bf16")  # the workload's 8 users still fit
+    assert not any("not offered" in n for n in notes)
+
+
 def test_conditions_read_as_named():
     arch = _inkling()
     assert holds({"seed_spec": "any"}, RECIPE, arch, 80, 512, 8)

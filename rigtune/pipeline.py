@@ -1173,11 +1173,14 @@ def seed_proposals_for(hw: HardwareDescriptor, plan: "PlanResult", reg: Dict[str
 
     backend, model = reg[seed.backend], plan.prepared[seed.backend]
 
-    def offered(cfg: Config) -> Optional[List[str]]:
+    busiest = max(workload.concurrencies, default=0) or None
+
+    def offered(cfg: Config) -> Optional[List[Config]]:
         if not opts.speculative:
             return None
-        try:  # what the spec stage itself would offer: --speculative all's methods only under it
-            return [v.spec_decode for v in backend.spec_variants(cfg, model, hw, opts.speculative_all) if v.spec_decode]
+        try:  # what the spec stage itself would offer, at the batch it would try each at (spec_stage_fn)
+            return [v for v in backend.spec_variants(cfg, model, hw, opts.speculative_all, min_batch=busiest)
+                    if v.spec_decode]
         except Exception as exc:  # as the stages treat it (_offers_more): nothing offered, not a failed calibration
             logger.debug("no speculation variants for %s: %s", cfg.key(), exc)
             return []

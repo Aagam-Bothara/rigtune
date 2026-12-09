@@ -23,7 +23,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from importlib import resources
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from rigtune import speculative as sp
 from rigtune.models import ArchInfo, Config
@@ -93,13 +93,16 @@ def _changed(seed: Config, change: Dict[str, Any]) -> Config:
 
 
 def propose(seed: Config, arch: ArchInfo, gpu_gib: float, prefill_tokens: int, max_users: int,
-            offered_specs: Callable[[Config], Optional[Sequence[str]]],
+            offered_specs: Callable[[Config], Optional[Sequence[Union[str, Config]]]],
             refusal: Callable[[Config], Optional[str]] = lambda cfg: None,
             rules: Optional[List[Dict[str, Any]]] = None) -> Tuple[List[Proposal], List[str]]:
     """The changes worth measuring against this seed, and notes on rules that held but were not tried.
     `offered_specs(cfg)` lists the speculation settings the engine offers for `cfg` with no speculation (None:
-    speculation is off); a proposed drafter is tried only as offered. `refusal(cfg)` is the engine's reason it would
-    not launch a configuration (backend.config_refusal), None when it would."""
+    speculation is off), each as its setting or as the configuration the engine would try it in; a proposed drafter is
+    tried only as offered, and in that configuration where one is given: a drafter whose memory does not fit the
+    seed's batch is tried at the batch the planner fits it at, as the speculation stage would, rather than not at all.
+    `refusal(cfg)` is the engine's reason it would not launch a configuration (backend.config_refusal), None when it
+    would."""
     proposals: List[Proposal] = []
     notes: List[str] = []
     for r in rules if rules is not None else load_rules():
@@ -114,11 +117,18 @@ def propose(seed: Config, arch: ArchInfo, gpu_gib: float, prefill_tokens: int, m
             if offered is None:
                 notes.append(f"rule {r['id']} held, but speculation is off (--speculative off): not tried")
                 continue
-            if spec not in offered:
-                same = sorted(s for s in offered if _spec_kind(s) == _spec_kind(spec))
+            as_offered = {(o.spec_decode if isinstance(o, Config) else o): o for o in offered}
+            if spec not in as_offered:
+                same = sorted(s for s in as_offered if _spec_kind(s) == _spec_kind(spec))
                 notes.append(f"rule {r['id']} held, but this engine is not offered {spec} here"
                              + (f" (only {', '.join(same)})" if same else "") + ": not tried")
                 continue
+            fitted = as_offered[spec]
+            if isinstance(fitted, Config):  # the engine's own configuration for it, at the batch it fits
+                cfg = _changed(fitted, {k: v for k, v in r["try"].items() if k != "spec_decode"})
+                if cfg.batch != seed.batch:
+                    notes.append(f"rule {r['id']}: {spec} tried at {cfg.batch} requests at once, the most the "
+                                 f"planner fits it at (the command has {seed.batch})")
         why_not = refusal(cfg)
         if why_not:
             notes.append(f"rule {r['id']} held, but {cfg.key()} would not launch ({why_not}): not tried")
