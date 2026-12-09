@@ -1,0 +1,14 @@
+pick:     vllm/bf16/ctx65536/b64/gmu0.95/sd=mtp:1
+launch:   /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 0 --max-model-len 65536 --max-num-seqs 64 --gpu-memory-utilization 0.95 --dtype bfloat16
+--speculative-config {"method": "mtp", "num_speculative_tokens": 1}
+your command:
+  seed vllm/bf16/ctx32768/b256/gmu0.90: 578 tok/s; the pick vllm/bf16/ctx65536/b64/gmu0.95/sd=mtp:1: 714 tok/s (+23%)
+  changed from your command:
+    context (--max-model-len): 32768 -> 65536
+    requests at once (--max-num-seqs): 256 -> 64
+    GPU memory fraction (--gpu-memory-utilization): 0.90 -> 0.95
+    speculative decoding (--speculative-config): the engine's own -> mtp:1  (without this change: 576 tok/s, +33% with it)  [drafted tokens are checked by the model, yet sampled answers can differ: --speculative off keeps yours]
+  kept as your command has it: weights bf16
+  no --max-num-seqs; vLLM's default on this GPU, 256
+  every trial keeps the command's weight precision (bf16), KV-cache type (the engine's default), context of at least 32,768 tokens
+  rule qwen35-own-mtp-head-unused held, but this engine is not offered mtp:3 here: not tried

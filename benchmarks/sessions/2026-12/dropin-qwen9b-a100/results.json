@@ -1,0 +1,40 @@
+{
+  "command": "vllm serve Qwen/Qwen3.5-9B --max-model-len 32768",
+  "model": "Qwen/Qwen3.5-9B",
+  "gpu": "NVIDIA A100 80GB PCIe, 81920 MiB, 620.70.06",
+  "steps": {
+    "cold": {
+      "ready_s": 1250.6,
+      "load": {
+        "users": 8,
+        "requests": 96,
+        "tokens": 24576,
+        "wall_s": 27.5,
+        "tok_s": 893.0,
+        "latency_p50_s": 2.26
+      }
+    },
+    "warm": {
+      "ready_s": 105.1,
+      "load": {
+        "users": 8,
+        "requests": 96,
+        "tokens": 24576,
+        "wall_s": 27.5,
+        "tok_s": 893.5,
+        "latency_p50_s": 2.27
+      }
+    },
+    "bare": {
+      "ready_s": 245.1,
+      "load": {
+        "users": 8,
+        "requests": 96,
+        "tokens": 24576,
+        "wall_s": 39.2,
+        "tok_s": 626.2,
+        "latency_p50_s": 3.26
+      }
+    }
+  }
+}
