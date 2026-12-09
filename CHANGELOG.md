@@ -33,7 +33,8 @@
   another machine with the same GPU, in one file with a manifest and every file's sha256. Import checks the
   profile as `serve --profile` does, writes only listed, matching, regular files inside the kernel cache, never
   over one already there, and prints the command that serves it. A bundle holds every configuration the
-  calibration compiled, and compiled caches can hold the exporting machine's paths. Unmeasured end to end.
+  calibration compiled, and compiled caches can hold the exporting machine's paths. Measured end to end on fresh
+  Modal A100s (135 s warm vs 297 s cold).
 - `rigtune serve <model> --profile FILE` serves a profile's pick calibrated on another machine with the same GPU,
   without calibrating. It refuses, saying why, when the GPUs, the engine or its libraries differ, when the model was
   a local folder this machine lacks, or when the pick is disaggregated; a different CPU, RAM, driver or CUDA is a

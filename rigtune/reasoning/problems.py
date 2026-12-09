@@ -24,7 +24,9 @@ import functools
 import hashlib
 import json
 import logging
+import os
 import re
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -290,6 +292,18 @@ def omni_problems_from_rows(rows: Iterable[Dict[str, Any]]) -> List[Problem]:
     return list(out.values())
 
 
+def _write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def load_omni(min_level: int = 6, split: Optional[str] = None, revision: str = OMNI_REVISION,
               cache_dir: Optional[Path] = None) -> Tuple[List[Problem], str]:
     """Omni-MATH's problems at `min_level` and above (one `split`, or all), sorted by id, and a sha256 of the dataset
@@ -304,9 +318,7 @@ def load_omni(min_level: int = 6, split: Optional[str] = None, revision: str = O
         with open(path, encoding="utf-8") as fh:
             problems = omni_problems_from_rows(json.loads(line) for line in fh if line.strip())
         if cache is not None:
-            cache.parent.mkdir(parents=True, exist_ok=True)
-            cache.write_text("".join(json.dumps(p.to_json(), sort_keys=True) + "\n" for p in problems),
-                             encoding="utf-8")
+            _write_atomic(cache, "".join(json.dumps(p.to_json(), sort_keys=True) + "\n" for p in problems))
     problems = sorted((p for p in problems if p.level >= min_level), key=lambda p: p.id)
     if split is not None:
         problems = [p for p in problems if split_of(p) == split]
@@ -333,9 +345,7 @@ def load_math(levels: Sequence[int] = (4, 5), split: Optional[str] = None, revis
                                    revision=revision)
             problems += problems_from_rows(pq.read_table(path).to_pylist(), subject, ALL_LEVELS)
         if cache is not None:
-            cache.parent.mkdir(parents=True, exist_ok=True)
-            cache.write_text("".join(json.dumps(p.to_json(), sort_keys=True) + "\n" for p in problems),
-                             encoding="utf-8")
+            _write_atomic(cache, "".join(json.dumps(p.to_json(), sort_keys=True) + "\n" for p in problems))
     problems = sorted((p for p in problems if p.level in levels), key=lambda p: p.id)
     if split is not None:
         problems = [p for p in problems if split_of(p) == split]

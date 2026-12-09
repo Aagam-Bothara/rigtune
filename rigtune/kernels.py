@@ -19,6 +19,7 @@ Engine facts, read in vLLM v0.29.0 / v0.33.0:
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 # key -> what it sets, per engine. `pass.<flag>` (vLLM) is one PassConfig flag.
@@ -276,10 +277,10 @@ def release(version: Optional[str], parts: int) -> Optional[Tuple[int, ...]]:
     """The first `parts` numbers of an engine version, or None when it does not start with that many."""
     out: List[int] = []
     for piece in (version or "").split("."):
-        digits = "".join(ch for ch in piece[:4] if ch.isdigit()) if piece[:1].isdigit() else ""
-        if not digits or len(out) == parts:
+        m = re.match(r"(\d+)", piece)
+        if not m or len(out) == parts:
             break
-        out.append(int(digits))
+        out.append(int(m.group(1)))
     return tuple(out) if len(out) == parts else None
 
 

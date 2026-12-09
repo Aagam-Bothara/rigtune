@@ -5,6 +5,8 @@ build/
 dist/
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+.claude/
 .venv/
 *.gguf
 # Local research notes and reports: working material, not part of the project

@@ -60,13 +60,27 @@ def plain(value):
         return str(value)
 
 
+# A credential flag ends in one of these words (--api-key, --hf-token, --admin-api-key, --ssl-keyfile-password), or is
+# one of the engine's own secret settings below. A flag that only mentions a token (--max-num-batched-tokens,
+# --tokenizer, --long-prefill-token-threshold) keeps its default.
+_SECRET_WORDS = ("key", "token", "secret", "password")
+_SECRET_OPTIONS = ("watermark_key_b", "watermark_config", "hicache_storage_backend_extra_config",
+                   "unified_cache_external_linker_config")
+
+
+def _is_secret_option(option: str) -> bool:
+    low = option.lower().lstrip("-").replace("-", "_")
+    return low.rsplit("_", 1)[-1] in _SECRET_WORDS or low in _SECRET_OPTIONS
+
+
 def parser_flags(parser):
-    """Every option string the parser takes -> its choices and default."""
+    """Every option string the parser takes -> its choices and default (never defaults of credential flags)."""
     out = {}
     for action in parser._actions:
         choices = None if action.choices is None else [plain(c) for c in action.choices]
         for option in action.option_strings:
-            out[option] = {"choices": choices, "default": plain(action.default)}
+            default = None if _is_secret_option(option) else plain(action.default)
+            out[option] = {"choices": choices, "default": default}
     return out
 
 

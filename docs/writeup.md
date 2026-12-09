@@ -101,7 +101,7 @@ The four objectives are all constrained argmax:
 |---|---|---|
 | throughput | max tok/s | — |
 | latency | min request latency (TTFT p50 + TPOT × output tokens) | tok/s ≥ floor |
-| balanced | max tok/s | TTFT p50 ≤ ceiling |
+| balanced | max tok/s | TTFT p95 ≤ ceiling (p50 with `--ttft-percentile 50`) |
 | efficiency | min J/token | tok/s ≥ floor |
 
 The floor defaults to 50% of the best tok/s observed in the same calibration, so it is relative to the machine, not an absolute number that would be meaningless across an A100 and a laptop. The ceiling defaults to 500 ms. If no configuration satisfies the constraint, the least-violating one wins and the profile records that the constraint was relaxed. There is deliberately no weighted score: a weight is a hidden preference, a constraint is a stated one, and the calibration table is saved in full so the choice can be audited.
@@ -173,7 +173,7 @@ A profile is keyed by `(hardware_hash, model, objective)`. The hash covers the *
 
 ## 8. Limitations
 
-- One GPU. Tensor parallel is a stage the search does not have yet.
+- Multi-GPU coverage is still partial. `--layout replicas|tp|auto` and `--phases disaggregated|auto` are implemented and measured on dual A40s and dual NVLinked A100s, though disaggregated prefill/decode has not yet been measured at a scale where it beats unified serving.
 - One change at a time. The stages adopt a change only when it pays on its own, and the combination stage joins only changes that came close to the leader alone, so an interaction neither change shows alone is missed. Given the same time, random sampling of the same settings matched the staged search on an A40 and an A100 and found such an interaction on an RTX 4090 (a draft model with an int8 KV cache and a 16k prefill budget, 29% faster than the pick; [benchmarks](benchmarks.md#llama-31-8b-on-four-gpus)). Spending part of the budget on random draws around the leader (`--explore on`) did not fix it; trying speculative decoding first and tuning the other settings on each of the two best speculation methods did, on that card (1041 tok/s against random search's 1041, in 43 minutes against 66). On the A40 and A100 it kept the ties already there (506 against 505, and 1155 against 1160) with a third fewer trials. It catches settings that pay only with a speculation method; other interactions would still be missed.
 - The synthetic workload is a proxy. A deployment with 4k-token prompts or 2k-token outputs sits elsewhere on the throughput/latency curve. Live re-tuning under real traffic is on the roadmap.
 - `runtime_workspace` is a constant per backend, not a function of model size; large models with many CUDA graphs will exceed it, which the stage-2 "largest safe" walk absorbs at the cost of one failed launch.

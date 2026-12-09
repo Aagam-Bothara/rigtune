@@ -238,6 +238,7 @@ def search(target_id: str, revision: Optional[str], seeds: Iterable[str] = (), h
         info = hub.model_info(target_id, revision)
         found.aliases = [target_id, *_base_models(_card(info))]
     except Exception as exc:  # a gated target answers no card anonymously: searched by name alone
+        found.complete = found.complete and not transient(exc)
         found.aliases = [target_id]
         found.notes.append(f"{target_id}'s own card not read ({type(exc).__name__}); its base model is not an alias")
     seen: Dict[str, Candidate] = {}
@@ -312,13 +313,19 @@ def _read_kept(path: Path) -> Optional[Search]:
 
 def _keep(path: Path, found: Search) -> None:
     """Write atomically: both engines' backends search in one calibration and read what the first one kept."""
+    tmp: Optional[Path] = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False) as fh:
+            tmp = Path(fh.name)
             fh.write(found.to_json())
-        os.replace(fh.name, path)
+        os.replace(tmp, path)
+        tmp = None
     except OSError as exc:
         logger.warning("could not keep the drafter search for %s: %s", found.target, exc)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 def from_local_cache(target_id: str, revision: Optional[str], seeds: Iterable[str], today: str) -> Optional[Search]:
@@ -411,14 +418,20 @@ def refuse(repo: str, sha: Optional[str], release: str, reason: str, target: str
                                       "target_revision": target_revision, "reason": reason[:300],
                                       "day": today or date.today().isoformat()})
     path = _refused_path()
+    tmp: Optional[Path] = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False) as fh:
+            tmp = Path(fh.name)
             json.dump(kept, fh, sort_keys=True, indent=1)
-        os.replace(fh.name, path)
+        os.replace(tmp, path)
+        tmp = None
     except OSError as exc:
         logger.warning("could not record %s refusing %s: %s", release, repo, exc)
         return False
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
     return True
 
 

@@ -61,9 +61,8 @@ rigtune = "rigtune.cli:main"
 where = ["."]
 include = ["rigtune*"]
 
-# The bundled eval set and its licence, and the expert rows. rigtune/data is not a package, so without this
-# the wheel leaves them out, and `--eval-set gsm8k` or `compare --expert` would work from a checkout and fail
-# once installed.
+# Bundled data files (eval set + licence, expert rows, intent rules, seed recipes, and conformance records).
+# rigtune/data is not a package, so without this the wheel leaves them out.
 [tool.setuptools.package-data]
 rigtune = ["data/*.jsonl", "data/*.txt", "data/*.json", "data/conformance/*.json"]
 

@@ -1,5 +1,5 @@
 # rigtune on the official vLLM image, which brings CUDA, PyTorch and vLLM.
-# vLLM 0.29 needs an NVIDIA driver 580+; on older drivers build with
+# vLLM 0.33 needs a recent NVIDIA driver (595+); 0.29 needs 580+; on older drivers build with
 #   --build-arg BASE_IMAGE=vllm/vllm-openai:v0.11.0
 # CI builds this file on python:3.12-slim to check its own steps without pulling the vLLM image.
 #
@@ -10,7 +10,7 @@
 #
 # The two volumes keep downloaded models and calibrated profiles across restarts, so calibration runs
 # once per machine. llama.cpp is not included; mount a llama-server binary and set LLAMA_SERVER to use it.
-ARG BASE_IMAGE=vllm/vllm-openai:v0.29.0
+ARG BASE_IMAGE=vllm/vllm-openai:v0.33.0
 FROM ${BASE_IMAGE}
 
 WORKDIR /opt/rigtune

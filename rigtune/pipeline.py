@@ -1117,8 +1117,13 @@ def keeping_seed(hw: HardwareDescriptor, plan: PlanResult, reg: Dict[str, BaseBa
             notes.append(f"seed: {ENGINE_NAMES.get(name, name)} has no {seed.quant} weights planned, so only the "
                          "command and its changes are measured on it")
             continue
-        grid = (be.candidate_configs(hw, pm, min_ctx=max(workload.min_ctx, seed.ctx))
-                or be.candidate_configs(hw, pm, min_ctx=workload.min_ctx)) if "context" in keep else [c for c, _ in kept]
+        if "context" in keep:
+            grid = (be.candidate_configs(hw, pm, min_ctx=max(workload.min_ctx, seed.ctx))
+                    or be.candidate_configs(hw, pm, min_ctx=workload.min_ctx))
+        elif own and "kv" in keep and seed.kv_dtype != "auto":
+            grid = be.candidate_configs(hw, pm, min_ctx=workload.min_ctx)
+        else:
+            grid = [c for c, _ in kept]
         update: Dict[str, Any] = {}
         if own and "precision" in keep:
             update["quant"] = seed.quant

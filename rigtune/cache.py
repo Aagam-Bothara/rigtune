@@ -36,18 +36,47 @@ def logs_dir() -> Path:
     return rigtune_home() / "logs"
 
 
+_EXTRA_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+_UNSAFE_PORTABLE_EXTRA = frozenset({
+    "trust_remote_code", "host", "port", "api_key", "admin_api_key", "hf_token", "token",
+    "ssl_keyfile", "ssl_certfile", "ssl_ca_certs", "ssl_keyfile_password",
+})
+
+
+def _looks_local_path(p: str) -> bool:
+    """True for POSIX absolute, Windows drive/UNC absolute, or relative dot paths on any OS."""
+    return (os.path.isabs(p) or p.startswith(("/", "\\", "."))
+            or (len(p) >= 2 and p[0].isalpha() and p[1] == ":"))
+
+
+def _safe_token(text: str) -> str:
+    s = str(text).replace("/", "_").replace("\\", "_").replace(":", "_")
+    if ".." in s:
+        return hashlib.sha256(str(text).encode("utf-8")).hexdigest()[:16]
+    return s
+
+
+def _ensure_under(root: Path, target: Path) -> Path:
+    resolved_root = root.resolve()
+    resolved_target = target.resolve()
+    if resolved_root not in resolved_target.parents:
+        raise ValueError(f"path {target} escapes {root}")
+    return target
+
+
 def profile_path(hw_hash: str, model: ModelSpec, objective: str, workload: str = "default",
                  power: str = "off", phases: str = "unified", options: Optional[Dict[str, str]] = None) -> Path:
-    name = objective if workload == "default" else f"{objective}-{workload}"
+    name = _safe_token(objective if workload == "default" else f"{objective}-{workload}")
     if power != "off":
-        name += f"-power-{power}"
+        name += f"-power-{_safe_token(power)}"
     if phases != "unified":
-        name += f"-phases-{phases}"
+        name += f"-phases-{_safe_token(phases)}"
     for k in sorted(options or {}):
-        name += f"-{k}-{str(options[k]).replace('/', '_')}"
+        name += f"-{_safe_token(k)}-{_safe_token(str(options[k]))}"
     if model.revision is not None:  # an explicitly requested revision (ModelSpec.revision) is its own profile
         name += "-rev-" + hashlib.sha256(model.revision.encode()).hexdigest()[:16]
-    return profiles_dir() / hw_hash / model.safe_id / f"{name}.json"
+    root = profiles_dir()
+    return _ensure_under(root, root / _safe_token(hw_hash) / model.safe_id / f"{name}.json")
 
 
 def save(profile: Profile, requested: Optional[ModelSpec] = None) -> Path:
@@ -169,10 +198,17 @@ def portable_problems(profile: Profile, hw: HardwareDescriptor) -> Tuple[List[st
         host.append(f"it keeps {prepared.arch.num_layers - cfg.n_gpu_layers} layers on the CPU")
     if host and (cpu_differs or ram_differs):
         refuse.extend(f"{why}, and this machine's CPU or RAM differs" for why in host)
+    if cfg.extra:
+        bad_keys = [k for k in sorted(cfg.extra)
+                    if not _EXTRA_KEY_RE.match(k) or k.replace("-", "_").lower() in _UNSAFE_PORTABLE_EXTRA]
+        if bad_keys:
+            refuse.append(f"its extra flags include {', '.join(bad_keys)}, which --profile does not allow")
     if prepared is not None:
+        if prepared.spec.hf_id.lower() != profile.model_id.lower():
+            refuse.append(f"its prepared model ({prepared.spec.hf_id}) does not match {profile.model_id}")
         local = [p for p in (prepared.hf_path, *prepared.gguf_paths.values(), *prepared.hf_paths.values(),
                              *prepared.draft_paths.values())
-                 if p and (os.path.isabs(p) or p.startswith(".")) and not Path(p).exists()]
+                 if p and _looks_local_path(p) and not Path(p).exists()]
         refuse.extend(f"its model files are at {p}, which this machine does not have" for p in local)
     if not host:
         if cpu_differs:
@@ -197,6 +233,11 @@ def _release(version: str) -> Optional[Tuple[int, ...]]:
     return tuple(int(x) for x in m.groups() if x is not None) if m else None
 
 
+def _local_tag(version: str) -> str:
+    """PEP 440 local version tag (e.g. 'cu124' in '2.5.1+cu124'), or ''."""
+    return version.partition("+")[2]
+
+
 def library_changes(profile: Profile, hw: HardwareDescriptor) -> Tuple[List[str], List[str]]:
     """The winning engine's libraries that differ from calibration: (changes that invalidate the profile, changes
     that only earn a note), per LIBRARY_MATCH. Libraries are compared only when both sides recorded some: profiles
@@ -216,7 +257,8 @@ def library_changes(profile: Profile, hw: HardwareDescriptor) -> Tuple[List[str]
         text = f"{name} {a or 'absent'} -> {b or 'absent'}"
         depth = LIBRARY_MATCH.get(name)
         ra, rb = (_release(a), _release(b)) if a and b else (None, None)
-        if depth is not None and ra is not None and rb is not None and ra[:depth] == rb[:depth]:
+        same_local = (a is not None and b is not None and _local_tag(a) == _local_tag(b))
+        if depth is not None and ra is not None and rb is not None and ra[:depth] == rb[:depth] and same_local:
             patch.append(text)
         else:
             changed.append(text)
@@ -251,7 +293,8 @@ def reuse_notes(profile: Profile, hw: HardwareDescriptor, model: ModelSpec) -> L
 
 def delete(hw: HardwareDescriptor, model: ModelSpec, objective: Optional[str] = None,
            workload: str = "default") -> int:
-    base = profiles_dir() / hardware_hash(hw) / model.safe_id
+    root = profiles_dir()
+    base = _ensure_under(root, root / hardware_hash(hw) / model.safe_id)
     n = 0
     if objective:
         p = profile_path(hardware_hash(hw), model, objective, workload)

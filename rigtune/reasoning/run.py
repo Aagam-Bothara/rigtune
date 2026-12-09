@@ -53,6 +53,8 @@ class SequenceLimit:
             finally:
                 if priority:
                     self._urgent -= 1
+                    if self._urgent == 0:
+                        self._cond.notify_all()
             self._tick()
             self.used += n
             self.peak = max(self.peak, self.used)

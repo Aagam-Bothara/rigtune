@@ -930,6 +930,7 @@ class VllmBackend(BaseBackend):
             facts.forget("vllm", _vllm_python(), _vllm_package())
             _engine_facts.cache_clear()
             _own_head.cache_clear()
+            _asked_batch_defaults.cache_clear()
         return _engine_facts()
 
     def supports(self, hw: HardwareDescriptor, model: ModelSpec) -> bool:

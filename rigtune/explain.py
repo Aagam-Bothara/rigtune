@@ -7,7 +7,7 @@ nothing here can disagree with what was measured: a number is shown only when a 
 
 from __future__ import annotations
 
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from rigtune.models import Config, Profile, TrialResult
 
@@ -35,9 +35,9 @@ def seed_trial(profile: Profile) -> Optional[TrialResult]:
     """The trial of the command the calibration was seeded with, as it ran; None for a profile without one. The
     precision stage's own trial stands for a seed whose settings it had already measured (the search's note names
     which)."""
-    for r in profile.calibration_table:
-        if r.stage == "seed":
-            return r
+    seeded = [r for r in profile.calibration_table if r.stage == "seed"]
+    if seeded:
+        return next((r for r in seeded if r.ok), seeded[0])
     key = next((n[len("seed measured as "):] for n in profile.notes if n.startswith("seed measured as ")), None)
     return next((r for r in profile.calibration_table if key is not None and r.config.key() == key), None)
 
@@ -74,7 +74,13 @@ def _without(pick: Config, seed: Config, field: str) -> Config:
         if k in seed.extra:
             extra[k] = seed.extra[k]
         return pick.model_copy(update={"extra": extra})
-    return pick.model_copy(update={field: getattr(seed, field)})
+    update: Dict[str, Any] = {field: getattr(seed, field)}
+    if field == "spec_decode" and getattr(seed, field) is None:
+        update["spec_head_quant"] = None
+        if pick.gmu_before_spec is not None:
+            update["gpu_memory_utilization"] = pick.gmu_before_spec
+            update["gmu_before_spec"] = None
+    return pick.model_copy(update=update)
 
 
 def _pair(profile: Profile, a: str, b: str) -> Optional[Tuple[float, float]]:
@@ -82,7 +88,7 @@ def _pair(profile: Profile, a: str, b: str) -> Optional[Tuple[float, float]]:
     else both from the search's own runs; None when they never ran on the same footing. One engine's closed-loop
     trials only (a replica set or a prefill/decode pair has the same key and another speed)."""
     rows = [r for r in profile.calibration_table
-            if r.ok and r.replicas == 1 and r.disagg is None and not r.metrics.open_loop]
+            if r.ok and r.replicas == 1 and r.disagg is None and not r.metrics.open_loop and r.stage != "power"]
     for confirm in (True, False):
         runs = [[r.metrics.tok_s for r in rows if r.config.key() == k and (r.stage == "confirm") == confirm]
                 for k in (a, b)]

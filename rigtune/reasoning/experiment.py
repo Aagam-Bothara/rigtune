@@ -73,8 +73,22 @@ async def preemptions(base_url: str) -> Optional[float]:
             text = (await client.get("/metrics")).text
     except Exception:
         return None
-    values = [float(line.rsplit(" ", 1)[1]) for line in text.splitlines()
-              if line.startswith("vllm:num_preemptions_total") and not line.startswith("#")]
+    values: List[float] = []
+    for line in text.splitlines():
+        if line.startswith("#") or not line.startswith("vllm:num_preemptions_total"):
+            continue
+        rest = line[len("vllm:num_preemptions_total"):]
+        if rest and rest[0] not in ("{", " ", "\t"):
+            continue
+        parts = line.split()
+        # Prometheus text exposition: `metric{labels} value [timestamp]`
+        if len(parts) < 2:
+            continue
+        val_tok = parts[-2] if len(parts) >= 3 and parts[-1].isdigit() else parts[-1]
+        try:
+            values.append(float(val_tok))
+        except ValueError:
+            continue
     return sum(values) if values else None
 
 

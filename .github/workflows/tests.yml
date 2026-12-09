@@ -51,8 +51,22 @@ jobs:
       - run: pip install build twine
       - run: python -m build
       - run: twine check --strict dist/*
-      # The bundled eval set is package data, which a wheel drops unless pyproject.toml lists it.
-      - run: python -m zipfile -l dist/*.whl | grep -q "rigtune/data/gsm8k.jsonl"
+      # Package data (eval set, expert rows, intent rules, recipes, conformance records) must all land in the wheel.
+      - run: |
+          python -c '
+          import glob, zipfile
+          names = set(zipfile.ZipFile(glob.glob("dist/*.whl")[0]).namelist())
+          required = [
+              "rigtune/data/gsm8k.jsonl",
+              "rigtune/data/expert_rows.json",
+              "rigtune/data/intent_rules.json",
+              "rigtune/data/recipes.json",
+              "rigtune/data/conformance/vllm-0.33.0.json",
+              "rigtune/data/conformance/sglang-0.5.23.json",
+          ]
+          missing = [r for r in required if r not in names]
+          assert not missing, f"wheel missing package data: {missing}"
+          '
 
   docker:
     runs-on: ubuntu-latest

@@ -798,7 +798,7 @@ def conformance(
     hub: str = HUB_OPT,
 ) -> None:
     """Check on this machine's GPU that an installed engine release does what rigtune plans for, and write the record
-    that adds it to the checked releases. Exits 0 when the release is certified. Has never run on a GPU."""
+    that adds it to the checked releases. Exits 0 when the release is certified."""
     from rigtune import conformance as cf
     from rigtune.backends import registry
     from rigtune.hardware import probe as _probe
@@ -1668,7 +1668,7 @@ def explain(
     else:  # a model may have several cached profiles: the one calibrated from a command is the one meant
         found = [pr for _, pr in profile_cache.list_profiles() if which.lower() in pr.model_id.lower()]
         if not found:
-            err.print(f"[red]no cached profile matching {which}[/]", markup=True)
+            err.print(f"no cached profile matching {which}", style="red", markup=False)
             raise typer.Exit(2)
     p, lines = next(((pr, told) for pr in found if (told := explain_lines(pr))), (found[0], []))
     if not lines:
@@ -1879,7 +1879,7 @@ def serve(
         err.print(f"[dim]starting prefill engine on GPU {profile.disagg.prefill_gpu} and decode engine on GPU "
                   f"{profile.disagg.decode_gpu} ...[/]")
         sup.start()
-        app_ = create_pd_app(sup.prefill_url, sup.decode_url, profile=profile, status_fn=sup.status)
+        app_ = create_pd_app(lambda: sup.prefill_url, lambda: sup.decode_url, profile=profile, status_fn=sup.status)
         upstream = f"prefill {sup.prefill_url}, decode {sup.decode_url}"
     elif profile.replicas > 1:
         from rigtune.layout import ReplicaSupervisor, create_lb_app
@@ -2031,7 +2031,12 @@ def bundle_import(
         for r in res.refusals:
             err.print(f"[red]not imported: {r}[/]")
         raise typer.Exit(2)
-    dest = profile_out or bundle.with_name(bundle.name.split(".")[0] + ".profile.json")
+    stem = bundle.name
+    for suf in (".tar.gz", ".tgz", ".tar"):
+        if stem.endswith(suf) and len(stem) > len(suf):
+            stem = stem[:-len(suf)]
+            break
+    dest = profile_out or bundle.with_name(f"{stem}.profile.json")
     dest.write_text(res.profile.model_dump_json(indent=1), encoding="utf-8")
     console.print(f"kernel cache: {res.written} files added, {res.kept} already there; profile written to {dest}")
     console.print(f"serve it with: rigtune serve {res.profile.model_id} --profile {dest}", markup=False)
@@ -2188,10 +2193,10 @@ def _drop_in_start(argv: Sequence[str]) -> Optional[int]:
 
     commands = set(typer.main.get_command(app).commands)
     for i, tok in enumerate(argv):
-        if tok in commands:
+        if tok in commands and all(t in ("-v", "--verbose") for t in argv[:i]):
             return None
         nxt = argv[i + 1] if i + 1 < len(argv) else None
-        if (tok in ("vllm", "sglang") and nxt == "serve") or (_PYTHON.match(Path(tok).name) and nxt == "-m"):
+        if (Path(tok).name in ("vllm", "sglang") and nxt == "serve") or (_PYTHON.match(Path(tok).name) and nxt == "-m"):
             return i
     return None
 
@@ -2221,7 +2226,7 @@ def drop_in_argv(argv: Sequence[str], environ=os.environ, said: Optional[List[st
     if start is None:
         return None
     before, command = [t for t in argv[:start] if t != "--"], list(argv[start:])
-    if "--help" in command or "-h" in command:
+    if "--help" in before or "-h" in before or "--help" in command or "-h" in command:
         return ["serve", "--help"]
     envs = sorted(t.split("=", 1)[0] for t in before if ENV.match(t))
     if envs:
@@ -2253,7 +2258,7 @@ def drop_in_argv(argv: Sequence[str], environ=os.environ, said: Optional[List[st
     as_is = bool(named & {"--as-is", "--skip-calibration"})
     budget = [] if named & {"--budget", "--as-is", "--skip-calibration"} else ["--budget", DROP_IN_BUDGET]
     held = [] if as_is else _drop_in_keep(named)
-    fastest = not as_is and not named & set(DROP_IN_GOAL) and not any("ttft" in v for v in _limits(opts))
+    fastest = not as_is and not named & set(DROP_IN_GOAL) and not any("ttft" in v.lower() for v in _limits(opts))
     promise = fastest and not named & set(DROP_IN_NO_PROMISE)
     # Every speculation method, the checkpoint's own MTP head and the Hub's drafters included: the largest measured
     # gains (Qwen3.5's MTP head, a DSpark drafter for Qwen3-8B) are among them, not in --speculative on's list.
@@ -2334,7 +2339,8 @@ def _drop_in_command(command: List[str]):
     if tls:  # rigtune's server would answer in plain HTTP on the port the command's clients reach over HTTPS
         raise ValueError(f"the command sets up HTTPS ({', '.join(tls)}), which rigtune's own server does not serve "
                          "yet")
-    lost = [f"--{name}" for name in found if name in SECRET[engine] and name not in CARRIED and not is_tls(name)]
+    lost = [f"--{name}" for name in found
+            if name.partition(".")[0] in SECRET[engine] and name.partition(".")[0] not in CARRIED and not is_tls(name)]
     if lost:  # an admin key, a storage credential: left out, the engine would run without what the command gave it
         raise ValueError(f"{', '.join(lost)}: a secret of the engine's own, which rigtune does not carry to it")
     if "served-model-name" in found:

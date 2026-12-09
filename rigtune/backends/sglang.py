@@ -1006,12 +1006,15 @@ class SglangBackend(BaseBackend):
                 return 0.0
             extra = sglang_logits_bytes(spec, model, batch) + sglang_rehearsal_bytes(spec, model, batch)
         outside = extra + self.memory_model(hw).runtime_workspace + MIN_SAFETY_MARGIN
-        return math.floor((1 - outside / hw.gpu.vram_total_bytes) * 100) / 100
+        return max(0.0, math.floor((1 - outside / hw.gpu.vram_total_bytes) * 100) / 100)
 
     def spec_retry_floor(self, cfg: Config, model: PreparedModel, hw: HardwareDescriptor) -> Optional[float]:
         """How low an out-of-memory retry may take a second-model spec trial: SPEC_RETRY_DEPTH below its cap."""
         cap = self.spec_fraction(cfg.spec_decode, model, hw, cfg.batch)
-        return round(cap - self.SPEC_RETRY_DEPTH, 2) if cap else None
+        if not cap or cap <= 0:
+            return None
+        floor = round(cap - self.SPEC_RETRY_DEPTH, 2)
+        return max(0.05, floor)
 
     def spec_variants(self, cfg: Config, model: PreparedModel, hw: Optional[HardwareDescriptor] = None,
                       all_methods: bool = False, min_batch: Optional[int] = None) -> List[Config]:

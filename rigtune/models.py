@@ -6,6 +6,7 @@ profile cache and printed by the CLI without importing any backend.
 
 from __future__ import annotations
 
+import hashlib
 import time
 from typing import Any, ClassVar, Dict, List, Literal, Optional, Tuple
 
@@ -105,7 +106,10 @@ class ModelSpec(BaseModel):
 
     @property
     def safe_id(self) -> str:
-        return self.hf_id.replace("/", "__")
+        s = self.hf_id.replace("\\", "__").replace("/", "__").replace(":", "_")
+        if not s or s in (".", "..") or ".." in s or s.startswith("."):
+            return "model-" + hashlib.sha256(self.hf_id.encode("utf-8")).hexdigest()[:16]
+        return s
 
 
 class ArchInfo(BaseModel):

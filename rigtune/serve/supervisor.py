@@ -217,8 +217,9 @@ class Supervisor:
             self.restarts += 1
             delay = min(60.0, 2.0 ** self.restarts)
             logger.warning("backend unhealthy; restart %d/%d in %.0fs", self.restarts, self.max_restarts, delay)
-            if self.process is not None:
-                self.process.stop()
+            with self._lock:
+                if self.process is not None:
+                    self.process.stop()
             if self._stop.wait(delay):  # a shutdown during the backoff ends it, and launches nothing
                 return
             try:

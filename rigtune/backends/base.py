@@ -101,15 +101,22 @@ class Process:
         kwargs = {}
         if sys.platform != "win32":
             kwargs["start_new_session"] = True  # own process group so we can kill children
-        self._proc = subprocess.Popen(
-            self.spec.args,
-            env=env,
-            cwd=self.spec.cwd,
-            stdout=stdout,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            **kwargs,
-        )
+        try:
+            self._proc = subprocess.Popen(
+                self.spec.args,
+                env=env,
+                cwd=self.spec.cwd,
+                stdout=stdout,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                **kwargs,
+            )
+        except Exception:
+            if self._log_fh is not None:
+                self._log_fh.close()
+                self._log_fh = None
+            raise
+        self._reaped = False
         self.started_at = time.monotonic()
         return self
 
@@ -138,38 +145,45 @@ class Process:
         return False
 
     def stop(self, grace: float = 15.0) -> None:
-        if self._proc is None:
-            return
-        if self.alive():
-            try:
-                if sys.platform != "win32":
-                    os.killpg(self._proc.pid, signal.SIGTERM)  # own session: group id == server pid
-                else:
-                    self._proc.terminate()
-            except Exception:
-                pass
-            try:
-                self._proc.wait(timeout=grace)
-            except subprocess.TimeoutExpired:
+        try:
+            if self._proc is None:
+                return
+            if self.alive():
                 try:
                     if sys.platform != "win32":
-                        os.killpg(self._proc.pid, signal.SIGKILL)
+                        os.killpg(self._proc.pid, signal.SIGTERM)  # own session: group id == server pid
                     else:
-                        self._proc.kill()
+                        self._proc.terminate()
                 except Exception:
                     pass
-                self._proc.wait(timeout=10)
-        if sys.platform != "win32":
-            # The server can be gone while its children are not: a vLLM API server that died leaves
-            # VLLM::EngineCore holding the GPU, and every later trial then sees less memory. The
-            # children share the server's process group, so reap whatever is left of it.
-            try:
-                os.killpg(self._proc.pid, signal.SIGKILL)
-            except OSError:
-                pass
-        if self._log_fh:
-            self._log_fh.close()
+                try:
+                    self._proc.wait(timeout=grace)
+                except subprocess.TimeoutExpired:
+                    try:
+                        if sys.platform != "win32":
+                            os.killpg(self._proc.pid, signal.SIGKILL)
+                        else:
+                            self._proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        self._proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        logger.warning("backend pid %s did not exit after SIGKILL", self._proc.pid)
+            if sys.platform != "win32" and not getattr(self, "_reaped", False):
+                # The server can be gone while its children are not: a vLLM API server that died leaves
+                # VLLM::EngineCore holding the GPU, and every later trial then sees less memory. The
+                # children share the server's process group, so reap whatever is left of it.
+                try:
+                    os.killpg(self._proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            self._reaped = True
+        finally:
+            fh = self._log_fh
             self._log_fh = None
+            if fh is not None:
+                fh.close()
 
     def log_size(self) -> int:
         """Bytes in the log so far: where log_since starts reading the lines written after this point."""

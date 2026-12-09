@@ -37,7 +37,7 @@ from rigtune.calibrate.objectives import Constraints, capacity_level, pick, rank
 from rigtune.calibrate.workload import Workload, with_minimum_requests
 from rigtune.disagg import ProcessServer, _free_ports, nvidia_gpus
 from rigtune.models import Config, HardwareDescriptor, PreparedModel, Profile, TrialMetrics, TrialResult
-from rigtune.serve.proxy import HOP_BY_HOP, media_refusal
+from rigtune.serve.proxy import HOP_BY_HOP, media_refusal, normalize_v1_path
 from rigtune.serve.streaming import ClosingStreamingResponse, ManagedResponse
 
 logger = logging.getLogger(__name__)
@@ -64,7 +64,8 @@ def create_lb_app(upstreams: List[str], profile: Optional[Profile] = None,
 
     @asynccontextmanager
     async def lifespan(_: Any):
-        state["client"] = httpx.AsyncClient(timeout=request_timeout)
+        limits = httpx.Limits(max_connections=1024, max_keepalive_connections=128)
+        state["client"] = httpx.AsyncClient(timeout=request_timeout, limits=limits)
         try:
             yield
         finally:
@@ -108,14 +109,18 @@ def create_lb_app(upstreams: List[str], profile: Optional[Profile] = None,
 
     @app.api_route("/v1/{path:path}", methods=["GET", "POST"])
     async def forward(path: str, request: Request) -> Response:
+        norm = normalize_v1_path(path)
+        if norm is None:
+            return JSONResponse({"error": {"message": "invalid request path", "type": "invalid_request_error"}},
+                                status_code=400)
         client: httpx.AsyncClient = state["client"]
         body = await request.body()
-        refused = media_refusal(profile, request.method, path, body)  # a text-only pick's replicas take no media
+        refused = media_refusal(profile, request.method, norm, body)  # a text-only pick's replicas take no media
         if refused is not None:
             return refused
         i = _choose()
         headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP}
-        req = client.build_request(request.method, f"{upstreams[i]}/v1/{path}", content=body,
+        req = client.build_request(request.method, f"{upstreams[i]}/v1/{norm}", content=body,
                                    headers=headers, params=request.query_params)
         try:
             up = await client.send(req, stream=True)
@@ -132,7 +137,13 @@ def create_lb_app(upstreams: List[str], profile: Optional[Profile] = None,
         if "text/event-stream" in up.headers.get("content-type", ""):
             return ClosingStreamingResponse(managed.iter_bytes(), close=managed.close, status_code=up.status_code,
                                             media_type="text/event-stream", background=BackgroundTask(managed.close))
-        content = await managed.read()
+        try:
+            content = await managed.read()
+        except httpx.HTTPError as exc:
+            logger.warning("load balancer: replica %d failed mid-response: %s", i, exc)
+            status = 504 if isinstance(exc, httpx.TimeoutException) else 502
+            return JSONResponse({"error": {"message": f"replica {i} unavailable: {exc}", "type": "upstream_error"}},
+                                status_code=status)
         return Response(content=content, status_code=up.status_code, media_type=up.headers.get("content-type"))
 
     return app

@@ -1075,6 +1075,7 @@ class StagedSearch:
     _confirming: bool = False  # the confirm stage has begun: the budget it held back is its own
     _trial_seconds: List[float] = field(default_factory=list)
     _skipped: List[str] = field(default_factory=list)
+    _budget_skipped_keys: set = field(default_factory=set)
     _noted_contenders: set = field(default_factory=set)
     _spec_tried: set = field(default_factory=set)  # engines whose speculation stage has run (decide_after_spec)
     _tier_tried: set = field(default_factory=set)  # engines whose tier stage has run
@@ -1222,9 +1223,13 @@ class StagedSearch:
             return self._done[key]
         # The seed is the user's own command, the floor the pick is held to: the budget never skips it.
         if stage != "seed" and self._over_budget():
-            self._skipped.append(f"{stage} {key}")
-            return self._skip(TrialResult(config=cfg, stage=stage, metrics=TrialMetrics(), launched=False,
-                                          error=BUDGET_SKIPPED, failure_kind="skipped_budget"))
+            res = TrialResult(config=cfg, stage=stage, metrics=TrialMetrics(), launched=False,
+                              error=BUDGET_SKIPPED, failure_kind="skipped_budget")
+            if key not in self._budget_skipped_keys:
+                self._budget_skipped_keys.add(key)
+                self._skipped.append(f"{stage} {key}")
+                return self._skip(res)
+            return res
         if (cfg.backend, cfg.quant) in self._quant_blocked:
             return self._skip(TrialResult(
                 config=cfg, stage=stage, metrics=TrialMetrics(), launched=False,
@@ -2026,12 +2031,19 @@ class StagedSearch:
         if self.gate is not None and shortlist:
             self.gate.final_target = shortlist[0].base_key()  # grade the likely pick's own configuration on its run
         runs: Dict[str, List[TrialResult]] = {c.key(): [] for c in shortlist}
+        stopped = False
         for _ in range(max(1, self.confirm_rounds)):
             for cfg in shortlist:
                 res = self._remeasure(cfg)
                 if res is None:
+                    stopped = True
                     break
                 runs[cfg.key()].append(res)
+            if stopped:
+                break
+        measured = sum(1 for c in shortlist if runs[c.key()])
+        if measured == 0:
+            return None
         reps: List[TrialResult] = []
         for cfg in shortlist:
             order = rank(runs[cfg.key()], self.objective, self.constraints)  # the successful runs, best first
@@ -2049,7 +2061,6 @@ class StagedSearch:
         if not reps:
             return None
         winner, _ = pick(reps, self.objective, self.constraints, self._prefer())
-        measured = sum(1 for c in shortlist if runs[c.key()])
         note = "re-measured the best " + (f"{measured} configurations" if measured > 1 else "configuration")
         if measured < len(shortlist):
             note += f" of {len(shortlist)} shortlisted (the budget ran out)"
@@ -2267,9 +2278,12 @@ class StagedSearch:
             # With a budget, try the variations before the memory and batch sweeps: on Dolly-15k prompts a
             # 10-minute budget spent all its trials on those sweeps and served at stock speed, while the gain
             # (vLLM's draft model and fp8 cache) sat in the variation stages. Every engine within the band
-            # gets them, since SGLang led that first stage.
+            # gets them, since SGLang led that first stage. When spec_first is set, run spec before kv/prefix
+            # so a quantized KV cache cannot take the lead and block speculation on Ampere.
+            pre_stages = ([s for s in self.variant_stages if s[0] == "spec"]
+                          + [s for s in self.variant_stages if s[0] != "spec"]) if self.spec_first else self.variant_stages
             for base in self._contenders("the precision stage"):
-                for name, fn in self.variant_stages:
+                for name, fn in pre_stages:
                     self.stage_variants(name, fn, backend=base.backend)
         chosen = self.stage_memory(feasible, kept)
         self.stage_batch(feasible, chosen)
@@ -2297,7 +2311,7 @@ class StagedSearch:
         if self.confirm_top > 0:
             pool = self.stage_confirm() or pool  # the choice is made on the fresh runs alone
         if self.power_points:
-            leader, _ = pick(pool, self.objective, self.constraints)
+            leader, _ = pick(pool, self.objective, self.constraints, self._prefer())
             if leader is not None:
                 before = len(self.results)
                 self.stage_power(leader.config.model_copy(update={"power_limit_w": None, "sm_clock_mhz": None}))

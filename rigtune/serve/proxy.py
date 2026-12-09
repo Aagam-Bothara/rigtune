@@ -62,10 +62,25 @@ def _ask_for_usage(raw: bytes) -> bytes:
 MEDIA_PARTS = frozenset({"image_url", "input_image", "image", "input_audio", "audio_url", "video_url", "video"})
 
 
+def normalize_v1_path(path: str) -> Optional[str]:
+    """Normalize a `/v1/{path}` suffix, returning None if it tries to escape `/v1/`."""
+    if "\\" in path or "\x00" in path:
+        return None
+    parts = []
+    for seg in path.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            return None
+        parts.append(seg)
+    return "/".join(parts)
+
+
 def media_refusal(profile: Optional[Profile], method: str, path: str, raw: bytes) -> Optional[JSONResponse]:
     """HTTP 400 for a chat request with image, audio or video content when the profile is served text-only
     (Config.text_only: vLLM --language-model-only), rather than let the engine fail it obscurely; else None."""
-    if profile is None or not profile.config.text_only or method != "POST" or path.strip("/") != "chat/completions":
+    norm = normalize_v1_path(path)
+    if profile is None or not profile.config.text_only or method != "POST" or norm != "chat/completions":
         return None
     try:
         body = json.loads(raw)
@@ -96,7 +111,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        state["client"] = httpx.AsyncClient(base_url=upstream_base_url, timeout=request_timeout)
+        limits = httpx.Limits(max_connections=1024, max_keepalive_connections=128)
+        state["client"] = httpx.AsyncClient(base_url=upstream_base_url, timeout=request_timeout, limits=limits)
         try:
             yield
         finally:
@@ -117,8 +133,8 @@ def create_app(
     async def get_profile() -> JSONResponse:
         if profile is None:
             return JSONResponse({"error": "no profile (running with defaults)"}, status_code=404)
-        data = profile.model_dump(mode="json")
-        # Keep the wire payload small: the full hardware descriptor and trial table are large.
+        data = profile.model_dump(mode="json", exclude={"hardware", "prepared", "prepared_all"})
+        # Keep the wire payload small and free of local machine paths/UUIDs.
         data["calibration_table"] = [
             {
                 "stage": t["stage"],
@@ -147,9 +163,13 @@ def create_app(
 
     @app.api_route("/v1/{path:path}", methods=["GET", "POST", "DELETE", "OPTIONS"])
     async def passthrough(path: str, request: Request) -> Response:
+        norm = normalize_v1_path(path)
+        if norm is None:
+            return JSONResponse({"error": {"message": "invalid request path", "type": "invalid_request_error"}},
+                                status_code=400)
         client: httpx.AsyncClient = state["client"]
         body = await request.body()
-        refused = media_refusal(profile, request.method, path, body)
+        refused = media_refusal(profile, request.method, norm, body)
         if refused is not None:
             return refused
         if watch is not None:
@@ -157,7 +177,7 @@ def create_app(
         headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP}
         upstream_req = client.build_request(
             request.method,
-            f"/v1/{path}",
+            f"/v1/{norm}",
             content=body,
             headers=headers,
             params=request.query_params,

@@ -174,16 +174,26 @@ def _text(output: Any) -> str:
     return output or ""
 
 
+_SECRET_ENV_PARTS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL")
+
+
+def _probe_env() -> Dict[str, str]:
+    """Environment for probe subprocesses: keeps Python/library paths, strips credentials, hides GPUs."""
+    env = {k: v for k, v in os.environ.items() if not any(p in k.upper() for p in _SECRET_ENV_PARTS)}
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    return env
+
+
 def run_script(python: str, script: Path, args: Sequence[str] = (), timeout: float = PROBE_TIMEOUT,
                run: Callable[..., Any] = subprocess.run) -> Tuple[str, str]:
     """(stdout, why a key has no answer) of a probe script run by `python`. Never raises.
 
     It runs in rigtune's environment, which the engine inherits, so it imports what a launch would (PYTHONPATH
-    included), with CUDA_VISIBLE_DEVICES="" so that nothing it imports can take a GPU, and from an empty directory, as
-    rigtune.speculative.run_suffix_probe does, so that a relative entry on PYTHONPATH ("." or "") finds nothing lying in
-    the current one in the engine's place. (The script's own folder, not the current one, is first on its
-    sys.path.)"""
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES="")
+    included), without credential variables, with CUDA_VISIBLE_DEVICES="" so that nothing it imports can take a GPU,
+    and from an empty directory, as rigtune.speculative.run_suffix_probe does, so that a relative entry on PYTHONPATH
+    ("." or "") finds nothing lying in the current one in the engine's place. (The script's own folder, not the
+    current one, is first on its sys.path.)"""
+    env = _probe_env()
     try:
         with tempfile.TemporaryDirectory(prefix="rigtune-probe-") as empty:
             out = run([python, str(script), *args], capture_output=True, timeout=timeout, cwd=empty, env=env)

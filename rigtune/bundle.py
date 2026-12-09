@@ -17,7 +17,9 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import tarfile
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -116,12 +118,23 @@ def read(bundle: Path) -> tuple:
     """(manifest, profile) from a bundle, without extracting its cache."""
     try:
         with tarfile.open(bundle) as tar:
+            for name in (MANIFEST, PROFILE):
+                info = tar.getmember(name)
+                if not info.isfile():
+                    raise BundleError(f"refused: {name!r} in the bundle is not a regular file")
             manifest = json.loads(tar.extractfile(MANIFEST).read())  # type: ignore[union-attr]
             profile = Profile.model_validate_json(tar.extractfile(PROFILE).read())  # type: ignore[union-attr]
+    except BundleError:
+        raise
     except (OSError, KeyError, ValueError, tarfile.TarError, AttributeError) as exc:
         raise BundleError(f"{bundle} is not a rigtune bundle: {exc}") from None
+    if not isinstance(manifest, dict):
+        raise BundleError(f"{bundle} is not a rigtune bundle: manifest must be a JSON object")
     if manifest.get("schema") != SCHEMA:
         raise BundleError(f"{bundle} is a bundle of schema {manifest.get('schema')}; this rigtune reads {SCHEMA}")
+    files = manifest.get("files", {})
+    if not isinstance(files, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in files.items()):
+        raise BundleError(f"{bundle} is not a rigtune bundle: manifest files must map paths to hex digests")
     return manifest, profile
 
 
@@ -141,11 +154,14 @@ def import_(bundle: Path, hw: HardwareDescriptor, cache_dir: Optional[Path] = No
     digests: Dict[str, str] = manifest.get("files", {})
     root = cache_dir.resolve()
     with tarfile.open(bundle) as tar:
-        planned = []  # every member is checked before any is written, so a refusal leaves nothing behind
+        planned = []  # every member is checked and verified before any is committed, so a refusal leaves nothing behind
+        seen = set()
         for member in tar.getmembers():
             path = _member_path(member)
             if path.parts[:1] != (CACHE,) or len(path.parts) < 2:
                 if member.name in (MANIFEST, PROFILE):
+                    if not member.isfile():
+                        raise BundleError(f"refused: {member.name!r} in the bundle is not a regular file")
                     continue
                 raise BundleError(f"refused: the bundle holds {member.name!r}, outside {CACHE}/")
             if member.isdir():
@@ -153,29 +169,58 @@ def import_(bundle: Path, hw: HardwareDescriptor, cache_dir: Optional[Path] = No
             if not member.isfile():
                 raise BundleError(f"refused: {member.name!r} in the bundle is not a regular file")
             rel = PurePosixPath(*path.parts[1:]).as_posix()
+            if rel in seen:
+                raise BundleError(f"refused: duplicate entry {member.name!r} in the bundle")
+            seen.add(rel)
             if rel not in digests:
                 raise BundleError(f"refused: {member.name!r} is not in the bundle's manifest")
             dest = (root / rel).resolve()
             if root not in dest.parents:
                 raise BundleError(f"refused: {member.name!r} would be written outside the kernel cache")
             planned.append((member, rel, dest))
-        for member, rel, dest in planned:
-            if dest.exists():
-                result.kept += 1
-                continue
-            src = tar.extractfile(member)
-            if src is None:
-                raise BundleError(f"refused: {member.name!r} could not be read")
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dest.with_name(dest.name + ".rigtune-import")
-            h = hashlib.sha256()
-            with open(tmp, "wb") as fh:
-                for chunk in iter(lambda: src.read(1 << 20), b""):
-                    h.update(chunk)
-                    fh.write(chunk)
-            if h.hexdigest() != digests[rel]:
-                tmp.unlink()
-                raise BundleError(f"refused: {member.name!r} does not match the bundle's manifest")
-            tmp.replace(dest)
-            result.written += 1
+        staged: List[tuple] = []
+        root.mkdir(parents=True, exist_ok=True)
+        try:
+            for member, rel, dest in planned:
+                src = tar.extractfile(member)
+                if src is None:
+                    raise BundleError(f"refused: {member.name!r} could not be read")
+                fd, tmp_name = tempfile.mkstemp(dir=root, prefix=".rigtune-import-", suffix=".tmp")
+                tmp = Path(tmp_name)
+                h = hashlib.sha256()
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        for chunk in iter(lambda: src.read(1 << 20), b""):
+                            h.update(chunk)
+                            fh.write(chunk)
+                except Exception:
+                    tmp.unlink(missing_ok=True)
+                    raise
+                if h.hexdigest() != digests[rel]:
+                    tmp.unlink(missing_ok=True)
+                    raise BundleError(f"refused: {member.name!r} does not match the bundle's manifest")
+                staged.append((tmp, dest))
+            for tmp, dest in staged:
+                if dest.exists():
+                    tmp.unlink(missing_ok=True)
+                    result.kept += 1
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.link(tmp, dest)
+                    tmp.unlink(missing_ok=True)
+                    result.written += 1
+                except FileExistsError:
+                    tmp.unlink(missing_ok=True)
+                    result.kept += 1
+                except OSError:
+                    if dest.exists():
+                        tmp.unlink(missing_ok=True)
+                        result.kept += 1
+                    else:
+                        tmp.replace(dest)
+                        result.written += 1
+        finally:
+            for tmp, _ in staged:
+                tmp.unlink(missing_ok=True)
     return result

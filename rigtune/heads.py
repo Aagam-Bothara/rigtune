@@ -141,7 +141,9 @@ def target_layer_ids(cfg: Dict[str, Any], kind: str) -> Optional[List[int]]:
         if kind == "eagle3":
             return _listed(cfg.get("eagle_aux_hidden_state_layer_ids"))
         ids = _listed(cfg.get("aux_hidden_state_layer_ids"))
-        return [i - 1 for i in ids] if ids is not None else None
+        if ids is None:
+            return None
+        return [i - 1 if isinstance(i, int) and not isinstance(i, bool) else i for i in ids]
     if kind == "eagle3":
         top = _listed(cfg.get("eagle_aux_hidden_state_layer_ids"))
         return top if top else _listed((cfg.get("eagle_config") or {}).get("eagle_aux_hidden_state_layer_ids"))
@@ -243,7 +245,9 @@ def check_head(target: ArchInfo, cfg: Dict[str, Any], engine: str, *, files: Opt
             evidence["captured_layer_ids"] = captured if captured is not None else "defaults"
             # Both engines capture in layer order whatever order the config lists (vLLM interfaces.py line 1617:
             # tuple(sorted(set(layers)))), so the lists are compared as sets.
-            if set(captured if captured is not None else eagle3_defaults(target)) != set(ids):
+            cap_list = captured if captured is not None else eagle3_defaults(target)
+            if (any(isinstance(x, bool) or not isinstance(x, int) for x in cap_list)
+                    or set(cap_list) != set(ids)):
                 unknown.append("layer_ids_unread_by_engine")
     elif kind != "eagle3":  # an EAGLE3 head without ids is trained on, and gets, the target's defaults
         unknown.append("layer_ids_unread")
@@ -251,7 +255,7 @@ def check_head(target: ArchInfo, cfg: Dict[str, Any], engine: str, *, files: Opt
     if kind in ("dflash", "dspark"):
         if mask is None:
             unknown.append("mask_token_unread")
-        elif not isinstance(mask, int) or not 0 <= mask < target.vocab_size:
+        elif isinstance(mask, bool) or not isinstance(mask, int) or not 0 <= mask < target.vocab_size:
             refused.append("mask_token_outside_vocab")
     if layer.get("quantization_config") or cfg.get("quantization_config") or (
             files is not None and "hf_quant_config.json" in set(files)):

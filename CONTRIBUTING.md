@@ -42,8 +42,8 @@ Publishing a GitHub release uploads the package to PyPI through trusted publishi
 
 One-time setup on pypi.org, under Account settings, Publishing: add a pending publisher with project name `rigtune`, owner `Aagam-Bothara`, repository `rigtune`, workflow `release.yml` and environment `pypi`. Then, for each release:
 
-1. Set `version` in `pyproject.toml` and push.
-2. Create a GitHub release with a tag `v<version>` (for example `v0.1.0`); the workflow builds, checks and publishes it.
+1. Set `version` in `pyproject.toml` and `__version__` in `rigtune/__init__.py` to the same version, update `CHANGELOG.md`, and push.
+2. Create a GitHub release with a tag `v<version>` (for example `v0.4.0`); the workflow verifies version parity, builds, checks and publishes it.
 
 llmtrace, the GPU tracer rigtune prefers for telemetry, is not a dependency on PyPI: the name `llmtrace` there belongs to an unrelated project, and PyPI refuses git dependencies. Without it rigtune samples the GPU through `pynvml` (the `nvml` extra) or falls back to process-level `psutil` numbers.
 

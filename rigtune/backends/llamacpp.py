@@ -97,7 +97,7 @@ class LlamaCppBackend(BaseBackend):
             if ref is None:
                 continue
             if ref.startswith("hf://"):
-                repo, _, fname = ref[len("hf://"):].rpartition("/")
+                repo, fname = _split_hf_ref(ref)
                 path = download_gguf(GGUFCandidate(repo_id=repo, filename=fname, quant=q))
                 model.gguf_paths[q] = str(path)
                 model.weights_bytes[q] = path.stat().st_size
@@ -114,7 +114,7 @@ class LlamaCppBackend(BaseBackend):
                     model.weights_bytes.pop(q, None)
         for draft, ref in list(model.draft_paths.items()):
             if ref.startswith("hf://"):
-                repo, _, fname = ref[len("hf://"):].rpartition("/")
+                repo, fname = _split_hf_ref(ref)
                 try:
                     model.draft_paths[draft] = str(download_gguf(GGUFCandidate(repo_id=repo, filename=fname,
                                                                                quant="Q8_0")))
@@ -291,9 +291,19 @@ class LlamaCppCpuBackend(LlamaCppBackend):
         return c
 
 
+def _split_hf_ref(ref: str) -> tuple:
+    """Split `hf://<owner>/<repo>/<filename-with-optional-subdirs>` into `(repo_id, filename)`."""
+    body = ref[len("hf://"):]
+    parts = body.split("/", 2)
+    if len(parts) == 3:
+        return f"{parts[0]}/{parts[1]}", parts[2]
+    repo, _, fname = body.rpartition("/")
+    return repo, fname
+
+
 def _quant_from_filename(path: str) -> Optional[str]:
     base = os.path.basename(path).upper()
-    for q in GGUF_QUANTS + ("F16", "BF16", "F32"):
+    for q in GGUF_QUANTS + ("BF16", "F16", "F32"):
         if q in base:
             return q
     return None

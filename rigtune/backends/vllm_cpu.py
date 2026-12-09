@@ -66,8 +66,12 @@ class VllmCpuBackend(VllmBackend):
         )
 
     def launch_spec(self, cfg: Config, model: PreparedModel, port: int) -> LaunchSpec:
+        reason = self.config_refusal(cfg, model)
+        if reason:
+            raise ValueError(reason)
         args = [
             *vllm_serve_head(model.hf_path or model.spec.hf_id),
+            "--served-model-name", model.spec.hf_id,
             "--host", "127.0.0.1",
             "--port", str(port),
             "--max-model-len", str(cfg.ctx),

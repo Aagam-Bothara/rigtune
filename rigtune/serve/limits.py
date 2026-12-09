@@ -131,7 +131,9 @@ class ServingMiddleware:
         if self._slots is None:
             self._slots = anyio.Semaphore(self.limits.max_in_flight or 1)
         slots = self._slots
-        if slots.value == 0:
+        try:
+            slots.acquire_nowait()
+        except anyio.WouldBlock:
             if self.waiting >= self.limits.waiting_room:
                 await _error(scope, receive, send, 429, "inference capacity and its queue are full; retry later",
                              {"retry-after": "1"})
@@ -148,8 +150,6 @@ class ServingMiddleware:
                 await _error(scope, receive, send, 429, f"waited {self.limits.queue_timeout:g} s for inference "
                              "capacity; retry later", {"retry-after": "1"})
                 return
-        else:
-            await slots.acquire()
         self.in_flight += 1
         try:
             await self._serve(scope, receive, send)

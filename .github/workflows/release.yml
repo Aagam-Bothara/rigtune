@@ -19,11 +19,35 @@ jobs:
       - run: twine check --strict dist/*
       # twine check reads only the metadata: rigtune 0.2.0 reached PyPI as a wheel with no code in it, built from
       # a commit that had deleted the old package without adding the new one. Install the wheel and run it.
-      - name: Check the wheel contains the package and runs
+      - name: Check the wheel contains the package, data and matching version, and runs
         run: |
-          python -m zipfile -l dist/*.whl | grep -q "rigtune/cli.py"
-          python -m zipfile -l dist/*.whl | grep -q "rigtune/data/gsm8k.jsonl"
+          python -c '
+          import glob, os, tomllib, zipfile
+          with open("pyproject.toml", "rb") as fh:
+              pv = tomllib.load(fh)["project"]["version"]
+          names = set(zipfile.ZipFile(glob.glob("dist/*.whl")[0]).namelist())
+          required = [
+              "rigtune/cli.py",
+              "rigtune/data/gsm8k.jsonl",
+              "rigtune/data/expert_rows.json",
+              "rigtune/data/intent_rules.json",
+              "rigtune/data/recipes.json",
+              "rigtune/data/conformance/vllm-0.33.0.json",
+              "rigtune/data/conformance/sglang-0.5.23.json",
+          ]
+          missing = [r for r in required if r not in names]
+          assert not missing, f"wheel missing files: {missing}"
+          tag = os.environ.get("GITHUB_REF_NAME", "")
+          if tag.startswith("v"):
+              assert tag[1:] == pv, f"tag {tag} does not match pyproject.toml version {pv}"
+          '
           pip install dist/*.whl
+          python -c '
+          import tomllib, rigtune
+          with open("pyproject.toml", "rb") as fh:
+              pv = tomllib.load(fh)["project"]["version"]
+          assert rigtune.__version__ == pv, f"rigtune.__version__ ({rigtune.__version__}) != pyproject.toml ({pv})"
+          '
           cd "$RUNNER_TEMP" && rigtune --help
       - uses: actions/upload-artifact@v4
         with:

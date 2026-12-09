@@ -183,15 +183,23 @@ def decode_request_body(body: Dict[str, Any], prefill_response: Dict[str, Any]) 
     return dec
 
 
-def create_pd_app(prefill_url: str, decode_url: str, profile: Optional[Profile] = None,
+def create_pd_app(prefill_url: Any, decode_url: Any, profile: Optional[Profile] = None,
                   status_fn: Optional[Callable[[], Dict[str, Any]]] = None,
                   request_timeout: Optional[float] = None):
-    """OpenAI-compatible front end that splits every completion across the two engines."""
+    """OpenAI-compatible front end that splits every completion across the two engines.
+    `prefill_url` and `decode_url` may be strings or zero-arg callables (so supervisor restarts update routes)."""
     state: Dict[str, Any] = {}
+
+    def _prefill_url() -> str:
+        return prefill_url() if callable(prefill_url) else prefill_url
+
+    def _decode_url() -> str:
+        return decode_url() if callable(decode_url) else decode_url
 
     @asynccontextmanager
     async def lifespan(_: Any):
-        state["client"] = httpx.AsyncClient(timeout=request_timeout)
+        limits = httpx.Limits(max_connections=1024, max_keepalive_connections=128)
+        state["client"] = httpx.AsyncClient(timeout=request_timeout, limits=limits)
         try:
             yield
         finally:
@@ -205,7 +213,7 @@ def create_pd_app(prefill_url: str, decode_url: str, profile: Optional[Profile] 
 
     @app.get("/health")
     async def health() -> JSONResponse:
-        body: Dict[str, Any] = {"status": "ok", "prefill": prefill_url, "decode": decode_url}
+        body: Dict[str, Any] = {"status": "ok", "prefill": _prefill_url(), "decode": _decode_url()}
         if status_fn is not None:
             body["backend"] = status_fn()
             if not body["backend"].get("ready", body["backend"].get("alive", True)):
@@ -225,21 +233,29 @@ def create_pd_app(prefill_url: str, decode_url: str, profile: Optional[Profile] 
     @app.get("/v1/models")
     async def models() -> Response:
         try:
-            r = await state["client"].get(decode_url + "/v1/models")
+            r = await state["client"].get(_decode_url() + "/v1/models")
         except httpx.HTTPError as exc:
             return _err(f"decode engine unavailable: {exc}")
         return Response(content=r.content, status_code=r.status_code, media_type=r.headers.get("content-type"))
 
     async def _split(path: str, request: Request) -> Response:
         client: httpx.AsyncClient = state["client"]
-        body = await request.json()
+        try:
+            body = await request.json()
+        except ValueError:
+            return JSONResponse({"error": {"message": "request body must be valid JSON",
+                                           "type": "invalid_request_error"}}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": {"message": "request body must be a JSON object",
+                                           "type": "invalid_request_error"}}, status_code=400)
         headers = {"X-Request-Id": request.headers.get("x-request-id") or uuid.uuid4().hex}
         if request.headers.get("authorization"):
             headers["Authorization"] = request.headers["authorization"]
         try:
-            pre = await client.post(prefill_url + path, json=prefill_request_body(body), headers=headers)
+            pre = await client.post(_prefill_url() + path, json=prefill_request_body(body), headers=headers)
         except httpx.HTTPError as exc:
-            return _err(f"prefill engine unavailable: {exc}")
+            return _err(f"prefill engine unavailable: {exc}",
+                        504 if isinstance(exc, httpx.TimeoutException) else 502)
         if pre.status_code != 200:
             logger.warning("prefill engine returned HTTP %d: %s", pre.status_code, pre.text[:300])
             return Response(content=pre.content, status_code=pre.status_code,
@@ -248,17 +264,22 @@ def create_pd_app(prefill_url: str, decode_url: str, profile: Optional[Profile] 
             pre_json = pre.json()
         except ValueError:
             return _err("prefill engine returned a non-JSON response")
-        req = client.build_request("POST", decode_url + path, json=decode_request_body(body, pre_json),
+        req = client.build_request("POST", _decode_url() + path, json=decode_request_body(body, pre_json),
                                    headers=headers)
         try:
             up = await client.send(req, stream=True)
         except httpx.HTTPError as exc:
-            return _err(f"decode engine unavailable: {exc}")
+            return _err(f"decode engine unavailable: {exc}",
+                        504 if isinstance(exc, httpx.TimeoutException) else 502)
         managed = ManagedResponse(up)  # closed once, whether the stream ends, fails or is cancelled early
         if "text/event-stream" in up.headers.get("content-type", ""):
             return ClosingStreamingResponse(managed.iter_bytes(), close=managed.close, status_code=up.status_code,
                                             media_type="text/event-stream", background=BackgroundTask(managed.close))
-        content = await managed.read()
+        try:
+            content = await managed.read()
+        except httpx.HTTPError as exc:
+            return _err(f"decode engine unavailable: {exc}",
+                        504 if isinstance(exc, httpx.TimeoutException) else 502)
         return Response(content=content, status_code=up.status_code, media_type=up.headers.get("content-type"))
 
     @app.post("/v1/completions")

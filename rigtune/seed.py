@@ -196,11 +196,15 @@ def _flags(engine: str, rest: List[str],
                 raise ValueError(f"--{base} takes no value (give it or leave it out)")
             value, i = True, i + 1
         elif eq:
+            if base in SECRET[engine] and not value:
+                raise ValueError(f"--{base} needs a value")
             i += 1
         elif i + 1 < len(rest) and (not rest[i + 1].startswith("-") or _number(rest[i + 1])):
             value, i = rest[i + 1], i + 2
+            if base in SECRET[engine] and not value:
+                raise ValueError(f"--{base} needs a value")
         elif base in SECRET[engine]:
-            value, i = "", i + 1
+            raise ValueError(f"--{base} needs a value")
         else:
             raise ValueError(f"--{base} needs a value (or is a switch rigtune does not know to take none)")
         if spans is not None:
@@ -331,7 +335,12 @@ def sglang_spec(flags: Dict[str, Any], model: str, notes: List[str]) -> str:
     if algo in ("DFLASH", "DSPARK"):
         if not path:
             raise ValueError(f"SGLang's {algo} needs --speculative-draft-model-path")
-        k = given("speculative-num-draft-tokens") - 1 if algo == "DFLASH" else given("speculative-dspark-block-size")
+        if algo == "DFLASH":
+            k = given("speculative-num-draft-tokens") - 1
+            if k < 1:
+                raise ValueError("--speculative-num-draft-tokens must be at least 2 for DFLASH")
+        else:
+            k = given("speculative-dspark-block-size")
         return sp.block_drafter(algo.lower(), str(path), k)
     if algo in ("NEXTN", "EAGLE") and (path is None or path == model):
         return sp.mtp(given("speculative-num-steps"))
@@ -356,10 +365,11 @@ def _quant(seed: Seed, name: str, value: Any) -> None:
 def _dtype(seed: Seed, name: str, value: Any) -> None:
     d = str(value).lower()
     if d == "auto":
+        seed.fields.pop("dtype_given", None)
         return
     if d not in DTYPES:
         raise ValueError(f"--{name} {d} is not one rigtune launches (bfloat16 or float16)")
-    seed.fields.setdefault("dtype_given", DTYPES[d])
+    seed.fields["dtype_given"] = DTYPES[d]
 
 
 def _ctx(seed: Seed, name: str, value: Any) -> None:
@@ -538,7 +548,10 @@ def server_flags(tokens: List[str]) -> Tuple[str, List[str], Dict[str, Any]]:
     found: Dict[str, Any] = {}
     drop = set()
     for name, value, start, end in spans:
-        if name in SERVER_FLAGS or name in SECRET[engine] or is_tls(name):
+        base = name.partition(".")[0]
+        if name in SERVER_FLAGS or base in SECRET[engine] or is_tls(name):
+            if name == "api-key" and name in found and found[name] != value:
+                raise ValueError("multiple --api-key values are not supported")
             found[name] = value
             drop.update(range(head + start, head + end))
     return engine, [t for j, t in enumerate(tokens) if j not in drop], found
