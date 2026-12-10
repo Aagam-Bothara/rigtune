@@ -29,6 +29,15 @@ In November 2026 I tested it against everything I could find: stock vLLM and SGL
 
 ‡ The H200 run was vLLM only, against stock, bare stock, stock with fp8 weights (1,233 tok/s) and vLLM's expert rows. Its answers were graded on 300 GSM8K items, the others on all 1,319.
 
+In December I measured busier servers, against stock vLLM, vLLM launched bare (model and port only) and the expert settings, three interleaved rounds on held-out prompts:
+
+| Held-out prompts, output tok/s | rigtune | stock vLLM | best expert setting | answers vs stock (95% bound, −3 allowed) |
+|---|---|---|---|---|
+| Qwen4-35B-A3B-FP8 (MoE), H100 80 GB, 64 users | **4461–4559** | 3293 | 3280 (batched tokens 16384) | 198/200 vs 198/200, −1.9 points |
+| Qwen3.5-9B, A100 SXM 80 GB, 32 users | **2179–2251** | 1576 | 1610 (vLLM fp8 KV) | 289/300 vs 285/300, +0.1 points |
+
+That's +37.1% on Qwen4 and +40.7% on Qwen3.5-9B over stock vLLM. Qwen4 needed only `--trust-remote-code`, no Qwen4-specific code, and the pick was an fp8 KV cache, a 16,384-token prefill budget and the model's MTP head drafting one token. Bare vLLM scored 196/200 on the same items, a loss the answer check flags ([Qwen4 session](https://github.com/Aagam-Bothara/rigtune/tree/main/benchmarks/sessions/2026-12/hc-kernels-qwen4-35b-a3b-h100/), [Qwen3.5 session](https://github.com/Aagam-Bothara/rigtune/tree/main/benchmarks/sessions/2026-12/hc-answers-qwen35-9b-a100/)).
+
 **What won.** On Qwen it was the model's own multi-token-prediction (MTP) head, which sits in the checkpoint and is off by default. On the H200 it added fp8 weights and an fp8 KV cache, which the Ampere runs left out. On Gemma it was suffix decoding, which reuses text from the prompt. Different model and card, different winner. That's the whole reason to measure instead of guess.
 
 **New, and not yet a head-to-head.** Most models have no MTP head, so rigtune now searches the Hugging Face Hub for drafters built for your model (EAGLE3 heads, DFlash and DSpark drafters), checks each one's config against what vLLM and SGLang will actually load, and picks how many tokens a drafter guesses from the engine's own acceptance counts. On Qwen3-8B on an A100 it found a DeepSeek DSpark drafter that no list of mine included and served **1,822 tok/s against 705 for stock vLLM (2.58×)** on Dolly prompts, at lower time-to-first-token. That's one calibration run with one measurement per trial and ungraded answers, not the comparison above ([session](https://github.com/Aagam-Bothara/rigtune/tree/main/benchmarks/sessions/2026-11/modal-roundc-qwen3-8b/)). SGLang, calibrated the same way, picked the same DSpark drafter: 1,682 tok/s against 710 for stock SGLang (2.37×).
@@ -36,8 +45,8 @@ In November 2026 I tested it against everything I could find: stock vLLM and SGL
 **Before you get excited, here's what this doesn't show:**
 - **On Qwen, most of the gain is MTP.** You could turn it on yourself if you read the model card, and none of the expert rows did. With it on, SGLang reached 937–948 tok/s in the A100 calibration, so a careful engineer would close much of the gap by hand.
 - **The Gemma gain depends on your prompts.** Suffix decoding shines when answers copy from their context, so expect less on open-ended chat.
-- **I only measured 1–8 users.** At that load the batch settings the other tools search can't really kick in yet.
-- **Three models on three cards, one session each.** If you've got different hardware, I'd honestly love to see where it breaks.
+- **The other tools only ran at 8 users.** At that load the batch settings they search can't really kick in yet, and the 32–64-user runs compared stock vLLM and the expert settings, not auto_tune or llm-optimizer.
+- **A handful of models and cards, one session each.** If you've got different hardware, I'd honestly love to see where it breaks.
 
 **How it was measured.** vLLM 0.33.0 and SGLang 0.5.23. rigtune tuned on 300 Dolly prompts, then every row was measured three times, interleaved, on 300 prompts it never saw. Every other tool got the same card, the same hour and the same latency limits. I tried AIConfigurator too, but it had no data for the A40 or for Qwen3.5's hybrid layers, so it couldn't give an answer. The H200 run is one command on [Modal](https://github.com/Aagam-Bothara/rigtune/blob/main/benchmarks/modal_calibrate.py), about $10, if you want to check it yourself ([how](https://github.com/Aagam-Bothara/rigtune/tree/main/benchmarks/sessions/2026-11/h200-qwen3.5-35b-a3b/)).
 
