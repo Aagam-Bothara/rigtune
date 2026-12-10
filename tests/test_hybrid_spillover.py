@@ -1,0 +1,733 @@
+"""Tests for SLO-triggered hybrid spillover (`rigtune.serve.hybrid` and `rigtune.serve.proxy`)."""
+from __future__ import annotations
+
+import asyncio
+import json
+import socket
+import threading
+import time
+from typing import Any, Dict, List
+
+import httpx
+import pytest
+import uvicorn
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from rigtune.drift import TrafficWatch
+from rigtune.serve.hybrid import (
+    HybridTracker,
+    SpilloverTarget,
+    extract_usage_tokens,
+    parse_spillover,
+    rewrite_model_in_body,
+    scrub_secret,
+)
+from rigtune.serve.proxy import create_app
+
+
+# ---------------------------------------------------------------------------
+# Helpers: lightweight fake local & cloud OpenAI-compatible servers
+# ---------------------------------------------------------------------------
+
+
+class _Server:
+    def __init__(self, app: FastAPI):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        self.config = uvicorn.Config(app, host="127.0.0.1", port=self.port, log_level="error")
+        self.server = uvicorn.Server(self.config)
+        self.thread = threading.Thread(target=self.server.run, daemon=True)
+
+    def __enter__(self) -> "_Server":
+        self.thread.start()
+        deadline = time.time() + 10
+        while not self.server.started and time.time() < deadline:
+            time.sleep(0.02)
+        assert self.server.started
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.server.should_exit = True
+        self.thread.join(timeout=5)
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+
+def _make_fake_backend(
+    tag: str,
+    prompt_tokens: int = 100,
+    completion_tokens: int = 50,
+    prefix: str = "",
+) -> FastAPI:
+    app = FastAPI()
+    app.state.requests: List[Dict[str, Any]] = []
+    app.state.headers: List[Dict[str, str]] = []
+    app.state.queries: List[str] = []
+    app.state.entered = threading.Event()
+    app.state.release = threading.Event()
+    app.state.release.set()
+
+    @app.get(f"{prefix}/v1/models")
+    async def models() -> Dict[str, Any]:
+        return {"object": "list", "data": [{"id": f"{tag}-model", "object": "model"}]}
+
+    @app.post(f"{prefix}/v1/chat/completions")
+    async def chat_completions(req: Request):
+        body = await req.json()
+        app.state.requests.append(body)
+        app.state.headers.append({k.lower(): v for k, v in req.headers.items()})
+        app.state.queries.append(str(req.url.query))
+        app.state.entered.set()
+
+        if body.get("stream"):
+            async def gen():
+                # Emit first chunk after gate opens so streaming holds the local slot while open.
+                while not app.state.release.is_set():
+                    await asyncio.sleep(0.01)
+                yield f"data: {json.dumps({'choices': [{'delta': {'content': f'{tag}:hello '}}]})}\n\n"
+                yield f"data: {json.dumps({'choices': [{'delta': {'content': 'world'}}]})}\n\n"
+                if (body.get("stream_options") or {}).get("include_usage"):
+                    usage = {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens}
+                    yield f"data: {json.dumps({'choices': [], 'usage': usage})}\n\n"
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(gen(), media_type="text/event-stream")
+
+        while not app.state.release.is_set():
+            await asyncio.sleep(0.01)
+        return JSONResponse(
+            {
+                "id": f"chatcmpl-{tag}",
+                "model": body.get("model", f"{tag}-model"),
+                "choices": [{"message": {"role": "assistant", "content": f"reply-from-{tag}"}}],
+                "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens},
+            }
+        )
+
+    return app
+
+
+# ---------------------------------------------------------------------------
+# Unit tests: parse_spillover, SpilloverTarget, helpers
+# ---------------------------------------------------------------------------
+
+
+def test_parse_spillover_url_and_model_variants():
+    t1 = parse_spillover("https://api.openai.com/")
+    assert t1.base_url == "https://api.openai.com"
+    assert t1.model_name is None
+    assert t1.safe_url == "https://api.openai.com"
+
+    t2 = parse_spillover("https://api.openai.com@gpt-4o-mini")
+    assert t2.base_url == "https://api.openai.com"
+    assert t2.model_name == "gpt-4o-mini"
+
+    t3 = parse_spillover("https://api.openai.com/v1@gpt-4.1-mini")
+    assert t3.base_url == "https://api.openai.com/v1"
+    assert t3.model_name == "gpt-4.1-mini"
+    assert t3.endpoint_path("chat/completions") == "/v1/chat/completions"
+
+    # HuggingFace-style model ID with slashes.
+    t4 = parse_spillover("https://api.together.xyz@meta-llama/Llama-3.1-8B-Instruct-Turbo")
+    assert t4.base_url == "https://api.together.xyz"
+    assert t4.model_name == "meta-llama/Llama-3.1-8B-Instruct-Turbo"
+    assert t4.endpoint_path("chat/completions") == "/v1/chat/completions"
+
+    t5 = parse_spillover("https://openrouter.ai/api/v1@Qwen/Qwen2.5-72B-Instruct")
+    assert t5.base_url == "https://openrouter.ai/api/v1"
+    assert t5.model_name == "Qwen/Qwen2.5-72B-Instruct"
+    assert t5.endpoint_path("chat/completions") == "/api/v1/chat/completions"
+
+    t6 = parse_spillover("http://127.0.0.1:9001@cloud-model")
+    assert t6.base_url == "http://127.0.0.1:9001"
+    assert t6.model_name == "cloud-model"
+
+    t7 = parse_spillover("http://[::1]:8080@cloud-model")
+    assert t7.base_url == "http://[::1]:8080"
+    assert t7.model_name == "cloud-model"
+    assert t7.safe_url == "http://[::1]:8080"
+
+
+def test_parse_spillover_does_not_misread_userinfo_and_redacts_secrets():
+    t1 = parse_spillover("http://user@host")
+    assert t1.base_url == "http://user@host"
+    assert t1.model_name is None
+    assert t1.safe_url == "http://host"
+
+    t2 = parse_spillover(
+        "https://api.example.com:8443/v1?api_key=query-secret",
+        key_env="CLOUD_KEY",
+        price="0.50,1.50",
+        environ={"CLOUD_KEY": "sk-top-secret-999"},
+    )
+    assert t2.model_name is None
+    assert t2.api_key == "sk-top-secret-999"
+    assert t2.input_price_per_1m == pytest.approx(0.50)
+    assert t2.output_price_per_1m == pytest.approx(1.50)
+    assert t2.safe_url == "https://api.example.com:8443/v1"
+
+    # A password in the URL is the other way to give credentials (never with a key variable too).
+    t2b = parse_spillover("https://alice:super-secret-pass@api.example.com:8443/v1")
+    assert t2b.safe_url == "https://api.example.com:8443/v1"
+
+    # Secrets must never appear in safe_url, repr, str, or tracker snapshots.
+    for target in (t2, t2b):
+        for text in (target.safe_url, repr(target), str(target), json.dumps(HybridTracker(2).snapshot(target))):
+            assert "sk-top-secret-999" not in text
+            assert "super-secret-pass" not in text
+            assert "query-secret" not in text
+
+    # Userinfo AND @MODEL together.
+    t3 = parse_spillover("http://user:pass@api.example.com:8080/v1@gpt-4o")
+    assert t3.safe_url == "http://api.example.com:8080/v1"
+    assert t3.model_name == "gpt-4o"
+
+    t4 = parse_spillover("http://user@host:8080@my-model")
+    assert t4.safe_url == "http://host:8080"
+    assert t4.model_name == "my-model"
+
+
+@pytest.mark.parametrize(
+    "raw,key_env,price,env",
+    [
+        ("", None, None, {}),
+        ("ftp://api.example.com", None, None, {}),
+        ("api.example.com", None, None, {}),
+        ("https://", None, None, {}),
+        ("https://api.openai.com@", None, None, {}),
+        ("https://api.openai.com/v1@", None, None, {}),
+        ("https://api.openai.com", "MISSING_KEY", None, {}),
+        ("https://api.openai.com", "EMPTY_KEY", None, {"EMPTY_KEY": "   "}),
+        ("https://api.openai.com", "", None, {}),
+        ("https://api.openai.com", None, "0.50", {}),
+        ("https://api.openai.com", None, "0.50,1.50,2.00", {}),
+        ("https://api.openai.com", None, "-0.5,1.5", {}),
+        ("https://api.openai.com", None, "nan,1.5", {}),
+        ("https://api.openai.com", None, "0.5,inf", {}),
+        ("https://api.openai.com", None, "abc,1.5", {}),
+    ],
+)
+def test_parse_spillover_validation_errors(raw, key_env, price, env):
+    with pytest.raises(ValueError):
+        parse_spillover(raw, key_env=key_env, price=price, environ=env)
+
+
+def test_rewrite_model_extract_usage_and_scrub_secret():
+    body = json.dumps({"model": "local-llama", "messages": [{"role": "user", "content": "hi"}]}).encode()
+    rewritten = json.loads(rewrite_model_in_body(body, "gpt-4o-mini"))
+    assert rewritten["model"] == "gpt-4o-mini"
+    assert rewritten["messages"][0]["content"] == "hi"
+    assert rewrite_model_in_body(body, None) == body
+    assert rewrite_model_in_body(b"not-json", "gpt-4o") == b"not-json"
+
+    usage_json = json.dumps({"usage": {"prompt_tokens": 120, "completion_tokens": 45}}).encode()
+    assert extract_usage_tokens(usage_json, "application/json") == (120, 45)
+    assert extract_usage_tokens(b"plain text", "text/plain") == (0, 0)
+
+    target = SpilloverTarget(base_url="https://u:pw123@api.example.com/v1?tok=q999")
+    cleaned = scrub_secret("failed https://u:pw123@api.example.com/v1?tok=q999", target)
+    assert "pw123" not in cleaned
+    assert "q999" not in cleaned
+    assert "https://api.example.com/v1" in cleaned
+    keyed = SpilloverTarget(base_url="https://api.example.com/v1?tok=q999", api_key="sk-abc-secret")
+    cleaned = scrub_secret("failed https://api.example.com/v1?tok=q999 with sk-abc-secret", keyed)
+    assert "sk-abc-secret" not in cleaned and "q999" not in cleaned
+
+
+# ---------------------------------------------------------------------------
+# Unit tests: HybridTracker accounting & blended cost math
+# ---------------------------------------------------------------------------
+
+
+def test_hybrid_tracker_slots_and_blended_cost():
+    now = [1000.0]
+    tracker = HybridTracker(max_local_in_flight=2, gpu_hourly_usd=3.60, clock=lambda: now[0])
+    target = parse_spillover(
+        "https://api.example.com@cloud-model",
+        key_env="K",
+        price="1.00,2.00",
+        environ={"K": "sk-secret-key"},
+    )
+
+    assert tracker.try_acquire_local() is True
+    assert tracker.try_acquire_local() is True
+    assert tracker.try_acquire_local() is False
+    assert tracker.local_in_flight == 2
+
+    tracker.release_local()
+    assert tracker.local_in_flight == 1
+    assert tracker.try_acquire_local() is True
+    tracker.release_local()
+    tracker.release_local()
+    assert tracker.local_in_flight == 0
+
+    # Advance 1 hour -> $3.60 local GPU cost.
+    now[0] += 3600.0
+    tracker.record("local", ok=True, input_tokens=500_000, output_tokens=1_000_000)
+    tracker.record("spillover", ok=True, input_tokens=1_000_000, output_tokens=500_000)
+    tracker.record("spillover", ok=False, input_tokens=0, output_tokens=0)
+
+    snap = tracker.snapshot(target)
+    assert snap["enabled"] is True
+    assert snap["target_url"] == "https://api.example.com"
+    assert snap["target_model"] == "cloud-model"
+    assert snap["local_requests"] == 1
+    assert snap["spilled_requests"] == 2
+    assert snap["spill_rate_pct"] == pytest.approx(66.67)
+    assert snap["local_errors"] == 0
+    assert snap["spilled_errors"] == 1
+    assert snap["tokens"] == {
+        "local_input": 500_000,
+        "local_output": 1_000_000,
+        "spilled_input": 1_000_000,
+        "spilled_output": 500_000,
+    }
+    # Spilled API cost: (1M * $1.00) + (0.5M * $2.00) = $2.00. Total: $3.60 + $2.00 = $5.60.
+    # Total output tokens: 1.5M -> blended = $5.60 / 1.5 = $3.733333... per 1M output tokens.
+    assert snap["cost_usd"]["local_gpu_usd"] == pytest.approx(3.60)
+    assert snap["cost_usd"]["spilled_api_usd"] == pytest.approx(2.00)
+    assert snap["cost_usd"]["total_usd"] == pytest.approx(5.60)
+    assert snap["cost_usd"]["blended_per_1m_output_tokens"] == pytest.approx(5.60 / 1.5)
+    assert "sk-secret-key" not in json.dumps(snap)
+
+
+# ---------------------------------------------------------------------------
+# End-to-end async HTTP tests
+# ---------------------------------------------------------------------------
+
+
+async def test_single_request_routes_to_local_and_disabled_mode_unchanged():
+    local_app = _make_fake_backend("local", prompt_tokens=40, completion_tokens=20)
+    cloud_app = _make_fake_backend("cloud", prompt_tokens=40, completion_tokens=20)
+    with _Server(local_app) as local_srv, _Server(cloud_app) as cloud_srv:
+        # 1) Disabled mode (spillover=None): zero behavior change, /rigtune/hybrid -> {"enabled": False}.
+        plain_app = create_app(local_srv.url)
+        async with plain_app.router.lifespan_context(plain_app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(plain_app), base_url="http://proxy") as c:
+                h = await c.get("/rigtune/hybrid")
+                assert h.status_code == 200 and h.json() == {"enabled": False}
+                r = await c.post("/v1/chat/completions", json={"model": "local-7b", "messages": []})
+                assert r.status_code == 200
+                assert "x-rigtune-route" not in r.headers
+                assert r.json()["id"] == "chatcmpl-local"
+
+        # 2) Hybrid mode: single request stays local and never touches cloud.
+        target = parse_spillover(
+            f"{cloud_srv.url}@cloud-70b",
+            key_env="SPILL_KEY",
+            price="0.50,1.50",
+            environ={"SPILL_KEY": "sk-never-leak-me"},
+        )
+        hybrid_app = create_app(
+            local_srv.url,
+            spillover=target,
+            max_local_in_flight=1,
+            gpu_hourly_usd=2.0,
+        )
+        async with hybrid_app.router.lifespan_context(hybrid_app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(hybrid_app), base_url="http://proxy") as c:
+                r = await c.post("/v1/chat/completions", json={"model": "local-7b", "messages": []})
+                assert r.status_code == 200
+                assert r.headers["x-rigtune-route"] == "local"
+                assert r.json()["id"] == "chatcmpl-local"
+                assert len(cloud_app.state.requests) == 0
+
+                # Non-POST requests bypass spillover slots and route locally without X-Rigtune-Route.
+                models = await c.get("/v1/models")
+                assert models.status_code == 200
+                assert models.json()["data"][0]["id"] == "local-model"
+                assert "x-rigtune-route" not in models.headers
+
+                snap = (await c.get("/rigtune/hybrid")).json()
+                assert snap["enabled"] is True
+                assert snap["local_requests"] == 1
+                assert snap["spilled_requests"] == 0
+                assert snap["local_in_flight"] == 0
+                assert snap["tokens"]["local_input"] == 40
+                assert snap["tokens"]["local_output"] == 20
+
+
+async def test_concurrent_burst_spills_overflow_rewrites_model_auth_and_streams_sse():
+    local_app = _make_fake_backend("local", prompt_tokens=100, completion_tokens=50)
+    cloud_app = _make_fake_backend("cloud", prompt_tokens=200, completion_tokens=80)
+    secret_key = "sk-cloud-secret-token-xyz"
+
+    with _Server(local_app) as local_srv, _Server(cloud_app) as cloud_srv:
+        target = parse_spillover(
+            f"{cloud_srv.url}@cloud-model-v2",
+            key_env="CLOUD_API_KEY",
+            price="1.00,3.00",
+            environ={"CLOUD_API_KEY": secret_key},
+        )
+        watch = TrafficWatch({"name": "chat", "ttft_ceiling_ms": 500.0})
+        proxy_app = create_app(
+            local_srv.url,
+            watch=watch,
+            spillover=target,
+            max_local_in_flight=1,
+            gpu_hourly_usd=1.80,
+        )
+
+        # Hold the first local request open while sending a second streaming burst request.
+        local_app.state.entered.clear()
+        local_app.state.release.clear()
+
+        async with proxy_app.router.lifespan_context(proxy_app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(proxy_app), base_url="http://proxy") as c:
+
+                async def run_stream(payload: Dict[str, Any], extra_headers: Dict[str, str] | None = None):
+                    chunks: List[str] = []
+                    async with c.stream(
+                        "POST",
+                        "/v1/chat/completions",
+                        json=payload,
+                        headers=extra_headers or {},
+                    ) as resp:
+                        route = resp.headers.get("x-rigtune-route")
+                        ctype = resp.headers.get("content-type", "")
+                        async for line in resp.aiter_lines():
+                            if line:
+                                chunks.append(line)
+                    return resp.status_code, route, ctype, chunks
+
+                # Start request #1 (streaming) -> takes the single local slot and blocks on local_app.state.release.
+                task1 = asyncio.create_task(
+                    run_stream({"model": "local-8b", "messages": [{"role": "user", "content": "one"}], "stream": True})
+                )
+                deadline = time.time() + 5
+                while not local_app.state.entered.is_set() and time.time() < deadline:
+                    await asyncio.sleep(0.01)
+                assert local_app.state.entered.is_set()
+
+                # Verify mid-flight snapshot shows 1 local slot occupied.
+                mid_snap = (await c.get("/rigtune/hybrid")).json()
+                assert mid_snap["local_in_flight"] == 1
+
+                # Request #2 arrives while local slot is full -> MUST spill to cloud API!
+                # Also send a client Authorization header to ensure it is replaced (not leaked).
+                status2, route2, ctype2, lines2 = await run_stream(
+                    {"model": "local-8b", "messages": [{"role": "user", "content": "two"}], "stream": True},
+                    extra_headers={"Authorization": "Bearer client-local-token"},
+                )
+                assert status2 == 200
+                assert route2 == "spillover"
+                assert "text/event-stream" in ctype2
+                assert any("cloud:hello " in ln for ln in lines2)
+                assert lines2[-1] == "data: [DONE]"
+
+                # Cloud upstream received rewritten model name, cloud Bearer key, and include_usage.
+                assert len(cloud_app.state.requests) == 1
+                assert cloud_app.state.requests[0]["model"] == "cloud-model-v2"
+                assert cloud_app.state.requests[0]["stream_options"]["include_usage"] is True
+                assert cloud_app.state.headers[0]["authorization"] == f"Bearer {secret_key}"
+
+                # Release local request #1 and await its completion.
+                local_app.state.release.set()
+                status1, route1, ctype1, lines1 = await task1
+                assert status1 == 200
+                assert route1 == "local"
+                assert "text/event-stream" in ctype1
+                assert any("local:hello " in ln for ln in lines1)
+                assert lines1[-1] == "data: [DONE]"
+                assert local_app.state.requests[0]["model"] == "local-8b"
+
+                # Slot is now released -> request #3 routes back to local!
+                r3 = await c.post(
+                    "/v1/chat/completions",
+                    json={"model": "local-8b", "messages": [{"role": "user", "content": "three"}]},
+                )
+                assert r3.status_code == 200
+                assert r3.headers["x-rigtune-route"] == "local"
+
+                # Check final /rigtune/hybrid snapshot.
+                hybrid_resp = await c.get("/rigtune/hybrid")
+                assert hybrid_resp.status_code == 200
+                assert secret_key not in hybrid_resp.text
+                snap = hybrid_resp.json()
+                assert snap["enabled"] is True
+                assert snap["target_url"] == cloud_srv.url
+                assert snap["target_model"] == "cloud-model-v2"
+                assert snap["max_local_in_flight"] == 1
+                assert snap["local_in_flight"] == 0
+                assert snap["local_requests"] == 2
+                assert snap["spilled_requests"] == 1
+                assert snap["spill_rate_pct"] == pytest.approx(33.33)
+                assert snap["local_errors"] == 0
+                assert snap["spilled_errors"] == 0
+                assert snap["tokens"] == {
+                    "local_input": 200,      # 100 (stream) + 100 (non-stream)
+                    "local_output": 100,     # 50 (stream) + 50 (non-stream)
+                    "spilled_input": 200,
+                    "spilled_output": 80,
+                }
+                # Spilled API cost: (200 * 1.00 + 80 * 3.00) / 1e6 = 0.00044 USD.
+                expected_api_usd = (200 * 1.00 + 80 * 3.00) / 1_000_000.0
+                assert snap["cost_usd"]["spilled_api_usd"] == pytest.approx(expected_api_usd)
+                assert snap["cost_usd"]["local_gpu_usd"] >= 0.0
+                assert snap["cost_usd"]["total_usd"] == pytest.approx(
+                    snap["cost_usd"]["local_gpu_usd"] + expected_api_usd
+                )
+                assert snap["cost_usd"]["blended_per_1m_output_tokens"] == pytest.approx(
+                    snap["cost_usd"]["total_usd"] * 1_000_000.0 / 180.0
+                )
+
+
+async def test_spillover_error_scrubs_secrets_and_counts_error():
+    local_app = _make_fake_backend("local")
+    with _Server(local_app) as local_srv:
+        # Unreachable spillover port with userinfo + query + api_key.
+        target = parse_spillover("http://user:pw-hidden@127.0.0.1:9/v1?secret=q-hidden@cloud-m")
+        proxy_app = create_app(local_srv.url, spillover=target, max_local_in_flight=1)
+
+        local_app.state.entered.clear()
+        local_app.state.release.clear()
+
+        async with proxy_app.router.lifespan_context(proxy_app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(proxy_app), base_url="http://proxy") as c:
+                task1 = asyncio.create_task(
+                    c.post("/v1/chat/completions", json={"model": "local", "messages": []})
+                )
+                try:
+                    deadline = time.time() + 5
+                    while not local_app.state.entered.is_set() and time.time() < deadline:
+                        await asyncio.sleep(0.01)
+
+                    failed = await c.post("/v1/chat/completions", json={"model": "local", "messages": []})
+                    assert failed.status_code == 502
+                    assert failed.headers["x-rigtune-route"] == "spillover"
+                    assert "pw-hidden" not in failed.text
+                    assert "q-hidden" not in failed.text
+
+                    # Path traversal check still returns 400 (%2e%2e bypasses httpx client-side normalization).
+                    bad_path = await c.post("/v1/%2e%2e/health", json={})
+                    assert bad_path.status_code == 400
+                finally:
+                    local_app.state.release.set()
+
+                ok_resp = await task1
+                assert ok_resp.status_code == 200
+                assert ok_resp.headers["x-rigtune-route"] == "local"
+
+                snap = (await c.get("/rigtune/hybrid")).json()
+                assert snap["local_requests"] == 1
+                assert snap["local_errors"] == 0
+                assert snap["spilled_requests"] == 1
+                assert snap["spilled_errors"] == 1
+                assert snap["local_in_flight"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Local-only requests, the headers a spilled request carries, and the CLI's refusals
+# ---------------------------------------------------------------------------
+
+
+async def _hold_local(c: httpx.AsyncClient, local_app: FastAPI) -> "asyncio.Task[httpx.Response]":
+    """Send one request the local engine holds (its release gate closed) and wait until it is there."""
+    local_app.state.release.clear()
+    local_app.state.entered.clear()
+    held = asyncio.create_task(c.post("/v1/chat/completions", json={"model": "local-7b", "messages": []}))
+    for _ in range(500):
+        if local_app.state.entered.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert local_app.state.entered.is_set()
+    return held
+
+
+async def test_a_local_only_request_never_spills_and_counts_in_the_local_load():
+    local_app = _make_fake_backend("local")
+    cloud_app = _make_fake_backend("cloud")
+    with _Server(local_app) as local_srv, _Server(cloud_app) as cloud_srv:
+        app = create_app(local_srv.url, spillover=parse_spillover(f"{cloud_srv.url}@cloud-70b"), max_local_in_flight=1)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://proxy") as c:
+                held = await _hold_local(c, local_app)
+                pinned = asyncio.create_task(c.post("/v1/chat/completions", json={"model": "local-7b", "messages": []},
+                                                    headers={"X-Rigtune-Policy": "Local-Only"}))
+                await asyncio.sleep(0.3)
+                assert (await c.get("/rigtune/hybrid")).json()["local_in_flight"] == 2  # over the limit, and seen
+                spilled = await c.post("/v1/chat/completions", json={"model": "local-7b", "messages": []})
+                assert spilled.headers["x-rigtune-route"] == "spillover"
+                local_app.state.release.set()
+                assert (await held).headers["x-rigtune-route"] == "local"
+                assert (await pinned).headers["x-rigtune-route"] == "local"
+                snap = (await c.get("/rigtune/hybrid")).json()
+    assert len(cloud_app.state.requests) == 1  # only the request that was not pinned
+    assert snap["local_only_requests"] == 1 and snap["local_in_flight"] == 0
+    # The header is rigtune's own: neither engine sees it.
+    assert all("x-rigtune-policy" not in h for h in local_app.state.headers + cloud_app.state.headers)
+
+
+async def test_a_spilled_request_carries_only_its_content_headers_and_the_remote_key():
+    local_app = _make_fake_backend("local")
+    cloud_app = _make_fake_backend("cloud")
+    with _Server(local_app) as local_srv, _Server(cloud_app) as cloud_srv:
+        target = parse_spillover(f"{cloud_srv.url}@cloud-70b", key_env="K", environ={"K": "sk-remote"})
+        app = create_app(local_srv.url, spillover=target, max_local_in_flight=1)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://proxy") as c:
+                held = await _hold_local(c, local_app)
+                r = await c.post("/v1/chat/completions", json={"model": "local-7b", "messages": []},
+                                 headers={"Authorization": "Bearer client-secret", "Cookie": "session=abc",
+                                          "X-Api-Key": "client-key", "X-Custom": "mine", "Accept": "application/json"})
+                local_app.state.release.set()
+                await held
+    assert r.headers["x-rigtune-route"] == "spillover"
+    sent = cloud_app.state.headers[-1]
+    assert sent["authorization"] == "Bearer sk-remote"
+    assert sent["accept"] == "application/json" and sent["content-type"].startswith("application/json")
+    for leaked in ("cookie", "x-api-key", "x-custom"):
+        assert leaked not in sent, leaked
+    assert "client-secret" not in json.dumps(sent)
+    assert cloud_app.state.requests[-1]["model"] == "cloud-70b"
+
+
+def test_spillover_needs_its_local_limit():
+    target = parse_spillover("https://api.example.com/v1@m")
+    with pytest.raises(ValueError):
+        create_app("http://127.0.0.1:1", spillover=target)
+    with pytest.raises(ValueError):
+        create_app("http://127.0.0.1:1", max_local_in_flight=4)
+
+
+def test_the_cli_refuses_spillover_options_it_cannot_honour():
+    from typer.testing import CliRunner
+
+    from rigtune import cli
+
+    runner = CliRunner()
+    r = runner.invoke(cli.app, ["serve", "org/m", "--spillover-price", "0.5,1.5"])
+    assert r.exit_code == 2 and "--spillover-endpoint" in r.output
+    r = runner.invoke(cli.app, ["serve", "org/m", "--spillover-endpoint", "https://api.example.com/v1@m",
+                                "--max-in-flight", "4"])
+    assert r.exit_code == 2 and "spillover-max-local" in r.output
+    r = runner.invoke(cli.app, ["serve", "org/m", "--spillover-endpoint", "ftp://nope"])
+    assert r.exit_code == 2
+    for layout in (["--phases", "disaggregated"], ["--layout", "replicas"]):  # refused before any calibration
+        r = runner.invoke(cli.app, ["serve", "org/m", "--spillover-endpoint", "https://api.example.com/v1@m", *layout],
+                          env={"COLUMNS": "250"})
+        assert r.exit_code == 2 and "one local engine" in r.output, layout
+
+
+async def test_a_spillover_url_with_a_path_and_query_is_used_as_given():
+    local_app = _make_fake_backend("local")
+    cloud_app = _make_fake_backend("cloud", prefix="/api")
+    with _Server(local_app) as local_srv, _Server(cloud_app) as cloud_srv:
+        target = parse_spillover(f"{cloud_srv.url}/api/v1?api-version=2024-10@cloud-70b")
+        app = create_app(local_srv.url, spillover=target, max_local_in_flight=1)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://proxy") as c:
+                held = await _hold_local(c, local_app)
+                r = await c.post("/v1/chat/completions?key=client-secret", json={"model": "local-7b", "messages": []})
+                local_app.state.release.set()
+                await held
+    assert r.status_code == 200 and r.headers["x-rigtune-route"] == "spillover"
+    assert r.json()["id"] == "chatcmpl-cloud"  # reached /api/v1/chat/completions, not /api/v1/api/v1/...
+    assert cloud_app.state.queries == ["api-version=2024-10"]  # the URL's own query, never the client's
+
+
+def test_the_remote_credentials_come_one_way_and_the_client_is_built_on_the_origin():
+    with pytest.raises(ValueError, match="one way"):
+        parse_spillover("https://user:pw@gw.example.com/v1@m", key_env="K", environ={"K": "sk-x"})
+    t = parse_spillover("https://user:pw@gw.example.com/v1?a=1@m")
+    assert t.origin == "https://user:pw@gw.example.com" and t.query_params == [("a", "1")]
+    assert t.endpoint_path("chat/completions") == "/v1/chat/completions"
+    assert parse_spillover("https://openrouter.ai/api/v1@m").endpoint_path("chat/completions") == \
+        "/api/v1/chat/completions"
+
+
+async def test_a_remote_error_is_reported_without_the_key_or_the_url_query(monkeypatch):
+    local_app = _make_fake_backend("local")
+    with _Server(local_app) as local_srv:
+        target = parse_spillover("http://127.0.0.1:9/v1?token=qsecret@m", key_env="K", environ={"K": "sk-secret-xyz"})
+        real_send = httpx.AsyncClient.send
+
+        async def send(self, request, **kw):
+            if request.url.port == 9:
+                raise httpx.ConnectError(f"cannot reach {request.url} with sk-secret-xyz", request=request)
+            return await real_send(self, request, **kw)
+
+        monkeypatch.setattr(httpx.AsyncClient, "send", send)
+        app = create_app(local_srv.url, spillover=target, max_local_in_flight=1)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://proxy") as c:
+                held = await _hold_local(c, local_app)
+                r = await c.post("/v1/chat/completions", json={"model": "m", "messages": []})
+                local_app.state.release.set()
+                await held
+                snap = (await c.get("/rigtune/hybrid")).json()
+    assert r.status_code == 502 and r.headers["x-rigtune-route"] == "spillover"
+    assert "sk-secret-xyz" not in r.text and "qsecret" not in r.text and "[REDACTED]" in r.text
+    assert snap["spilled_errors"] == 1
+
+
+async def test_a_stream_the_client_drops_counts_as_an_error():
+    local_app = _make_fake_backend("local")
+    cloud_app = FastAPI()
+
+    @cloud_app.post("/v1/chat/completions")
+    async def slow_stream(req: Request):
+        async def gen():
+            yield f"data: {json.dumps({'choices': [{'delta': {'content': 'first'}}]})}\n\n"
+            await asyncio.sleep(5)  # the client is gone long before this
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(gen(), media_type="text/event-stream")
+
+    with _Server(local_app) as local_srv, _Server(cloud_app) as cloud_srv:
+        proxy = create_app(local_srv.url, spillover=parse_spillover(f"{cloud_srv.url}@m"), max_local_in_flight=1)
+        with _Server(proxy) as proxy_srv:  # a real server: it sees the client leave
+            async with httpx.AsyncClient(base_url=proxy_srv.url) as c:
+                held = await _hold_local(c, local_app)
+                async with c.stream("POST", "/v1/chat/completions",
+                                    json={"model": "m", "messages": [], "stream": True}) as r:
+                    assert r.headers["x-rigtune-route"] == "spillover"
+                    async for _ in r.aiter_bytes():
+                        break  # the client goes away after the first chunk
+                local_app.state.release.set()
+                await held
+                snap = {}
+                for _ in range(200):
+                    snap = (await c.get("/rigtune/hybrid")).json()
+                    if snap["spilled_requests"]:
+                        break
+                    await asyncio.sleep(0.02)
+    assert snap["spilled_requests"] == 1 and snap["spilled_errors"] == 1 and snap["local_in_flight"] == 0
+
+
+async def test_a_client_that_leaves_at_done_has_a_complete_answer():
+    local_app = _make_fake_backend("local")
+    cloud_app = FastAPI()
+
+    @cloud_app.post("/v1/chat/completions")
+    async def done_then_linger(req: Request):
+        async def gen():
+            yield 'data: {"choices": [{"delta": {"content": "all of it"}}]}' + "\n\n"
+            yield "data: [DONE]" + "\n\n"
+            await asyncio.sleep(1)  # the connection stays open a moment after [DONE]
+
+        return StreamingResponse(gen(), media_type="text/event-stream")
+
+    with _Server(local_app) as local_srv, _Server(cloud_app) as cloud_srv:
+        proxy = create_app(local_srv.url, spillover=parse_spillover(f"{cloud_srv.url}@m"), max_local_in_flight=1)
+        with _Server(proxy) as proxy_srv:
+            async with httpx.AsyncClient(base_url=proxy_srv.url) as c:
+                held = await _hold_local(c, local_app)
+                async with c.stream("POST", "/v1/chat/completions",
+                                    json={"model": "m", "messages": [], "stream": True}) as r:
+                    async for line in r.aiter_lines():
+                        if line == "data: [DONE]":
+                            break  # a hand-written client stops here
+                local_app.state.release.set()
+                await held
+                snap = {}
+                for _ in range(200):
+                    snap = (await c.get("/rigtune/hybrid")).json()
+                    if snap["spilled_requests"]:
+                        break
+                    await asyncio.sleep(0.02)
+    assert snap["spilled_requests"] == 1 and snap["spilled_errors"] == 0

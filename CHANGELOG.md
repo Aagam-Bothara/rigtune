@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- **Hybrid spillover (`rigtune serve --spillover-endpoint URL[@MODEL]`):** a POST that finds every local slot taken
+  goes to a second OpenAI-compatible API instead of queueing. The local limit is the busiest load the pick was
+  measured to serve within its limits (`--spillover-max-local measured`, the default) or a number you give.
+  `X-Rigtune-Policy: local-only` keeps a request on the local engine whatever the load (and counts it in the load);
+  a spilled request carries only its body, content type, accepted types and the remote key
+  (`--spillover-key-env`), never the client's credentials, cookies or other headers. Replies say where they were
+  served (`X-Rigtune-Route: local | spillover`), and `/rigtune/hybrid` counts local and spilled requests, their
+  tokens and, with `--spillover-price`, what the spilled ones cost. The URL may carry a path and its own query
+  (`https://host/api/v1?api-version=...`, sent with every spilled request in place of the client's); the remote's
+  connection must open within 10 s, after which a spilled request waits as long as a local one. Single-engine
+  profiles only (refused before calibrating), and not with `--max-in-flight`, which would hold requests back before
+  they could spill.
+
 ## 0.4.0 (2026-12-10)
 
 The release behind the December 2026 results: the prefix form (`rigtune vllm serve ...`, +74% over the same command

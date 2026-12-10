@@ -10,7 +10,7 @@ import json
 import logging
 import time
 from contextlib import asynccontextmanager
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, cast
 
 import anyio
 import httpx
@@ -19,6 +19,16 @@ from fastapi.responses import JSONResponse
 from starlette.background import BackgroundTask
 
 from rigtune.models import Profile
+from rigtune.serve.hybrid import (
+    PRIVACY_HEADER,
+    HybridTracker,
+    SpilloverTarget,
+    extract_usage_tokens,
+    rewrite_model_in_body,
+    scrub_secret,
+    spillover_headers,
+    wants_local_only,
+)
 from rigtune.serve.streaming import ClosingStreamingResponse, StreamObserver
 
 logger = logging.getLogger(__name__)
@@ -100,23 +110,71 @@ def media_refusal(profile: Optional[Profile], method: str, path: str, raw: bytes
     return None
 
 
+class _StreamUsageSink:
+    """What a StreamObserver reports to: the drift watch, if any, and the request's token counts for the hybrid
+    accounting."""
+
+    def __init__(self, watch: Any = None) -> None:
+        self._watch = watch
+        self.input_tokens: int = 0
+        self.output_tokens: int = 0
+
+    def record_ttft(self, ms: float) -> None:
+        if self._watch is not None:
+            self._watch.record_ttft(ms)
+
+    def record_response(self, content: bytes, media_type: str = "") -> None:
+        self.input_tokens, self.output_tokens = extract_usage_tokens(content, media_type)
+        if self._watch is not None:
+            self._watch.record_response(content, media_type)
+
+
+def _with_route(headers: Dict[str, str], route: Optional[str]) -> Dict[str, str]:
+    """The response headers, saying where a hybrid request was served (`X-Rigtune-Route: local | spillover`)."""
+    if route is None:
+        return headers
+    out = {k: v for k, v in headers.items() if k.lower() != "x-rigtune-route"}
+    out["X-Rigtune-Route"] = route
+    return out
+
+
 def create_app(
     upstream_base_url: str,
     profile: Optional[Profile] = None,
     status_fn=None,
     request_timeout: Optional[float] = None,
     watch=None,
+    spillover: Optional[SpilloverTarget] = None,
+    max_local_in_flight: Optional[int] = None,
+    gpu_hourly_usd: Optional[float] = None,
 ) -> FastAPI:
-    state: Dict[str, Any] = {"client": None}
+    """The proxy in front of the local engine. With `spillover` and `max_local_in_flight`, a POST that finds every
+    local slot taken goes to `spillover` instead (hybrid.py), unless it is marked local-only; without them the
+    proxy is exactly the plain pass-through it always was."""
+    if (spillover is None) != (max_local_in_flight is None):
+        raise ValueError("spillover and max_local_in_flight go together")
+    tracker: Optional[HybridTracker] = (
+        HybridTracker(max_local_in_flight=max_local_in_flight, gpu_hourly_usd=gpu_hourly_usd)
+        if spillover is not None and max_local_in_flight is not None else None
+    )
+    state: Dict[str, Any] = {"client": None, "spillover_client": None}
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         limits = httpx.Limits(max_connections=1024, max_keepalive_connections=128)
         state["client"] = httpx.AsyncClient(base_url=upstream_base_url, timeout=request_timeout, limits=limits)
+        if spillover is not None:
+            state["spillover_client"] = httpx.AsyncClient(
+                base_url=spillover.origin, timeout=httpx.Timeout(None, connect=spillover.connect_timeout_s),
+                limits=limits)
         try:
             yield
         finally:
-            await state["client"].aclose()
+            try:
+                await state["client"].aclose()
+            finally:
+                if state["spillover_client"] is not None:
+                    await state["spillover_client"].aclose()
 
     app = FastAPI(title="rigtune", version=profile.rigtune_version if profile else "dev", lifespan=lifespan)
 
@@ -161,32 +219,43 @@ def create_app(
             return JSONResponse({"error": "no traffic watch (serving without a profile)"}, status_code=404)
         return JSONResponse(watch.report())
 
+    @app.get("/rigtune/hybrid")
+    async def hybrid() -> JSONResponse:
+        """Hybrid spillover: local and spilled requests, their tokens, and what they cost."""
+        if tracker is None or spillover is None:
+            return JSONResponse({"enabled": False})
+        return JSONResponse(tracker.snapshot(spillover))
+
     @app.api_route("/v1/{path:path}", methods=["GET", "POST", "DELETE", "OPTIONS"])
     async def passthrough(path: str, request: Request) -> Response:
         norm = normalize_v1_path(path)
         if norm is None:
             return JSONResponse({"error": {"message": "invalid request path", "type": "invalid_request_error"}},
                                 status_code=400)
-        client: httpx.AsyncClient = state["client"]
         body = await request.body()
         refused = media_refusal(profile, request.method, norm, body)
         if refused is not None:
             return refused
-        if watch is not None:
-            body = _ask_for_usage(body)
-        headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP}
-        upstream_req = client.build_request(
-            request.method,
-            f"/v1/{norm}",
-            content=body,
-            headers=headers,
-            params=request.query_params,
-        )
-        started = time.perf_counter()
-        if watch is not None:
-            watch.began()
+
+        # Hybrid: a POST takes a local slot, or spills when they are all taken; a local-only one takes a slot
+        # whatever the load. Anything else (GET /v1/models, say) is served locally, uncounted.
+        route: Optional[str] = None
+        acquired_local = False
+        if tracker is not None and request.method == "POST":
+            if wants_local_only(request.headers):
+                tracker.acquire_local_pinned()
+                route, acquired_local = "local", True
+            elif tracker.try_acquire_local():
+                route, acquired_local = "local", True
+            else:
+                route = "spillover"
+
         upstream: Optional[httpx.Response] = None
         finished = False
+        watch_began = False
+        req_ok = False
+        req_input_tokens = 0
+        req_output_tokens = 0
 
         async def finish() -> None:
             """Close the upstream and end the request's accounting, once, however the request ends."""
@@ -199,53 +268,109 @@ def create_app(
                     if upstream is not None:
                         await upstream.aclose()
             finally:
-                if watch is not None:
+                if acquired_local and tracker is not None:
+                    tracker.release_local()
+                if route is not None and tracker is not None:
+                    tracker.record(route, ok=req_ok, input_tokens=req_input_tokens, output_tokens=req_output_tokens)
+                if watch is not None and watch_began:
                     watch.ended()
                     if watch.should_warn():
                         logger.warning("traffic no longer looks like the calibrated workload: %s; "
                                        "`rigtune recalibrate` would re-tune for it", "; ".join(watch.findings()))
 
         try:
+            if watch is not None or route is not None:
+                body = _ask_for_usage(body)
+            if route == "spillover" and spillover is not None:
+                client: httpx.AsyncClient = state["spillover_client"]
+                body = rewrite_model_in_body(body, spillover.model_name)
+                headers = spillover_headers(request.headers, spillover)
+                target_path = spillover.endpoint_path(norm)
+                params: Any = spillover.query_params  # the URL's own query, never the client's
+            else:
+                client = state["client"]
+                drop = HOP_BY_HOP | ({PRIVACY_HEADER} if tracker is not None else set())
+                headers = {k: v for k, v in request.headers.items() if k.lower() not in drop}
+                target_path = f"/v1/{norm}"
+                params = request.query_params
+            upstream_req = client.build_request(
+                request.method,
+                target_path,
+                content=body,
+                headers=headers,
+                params=params,
+            )
+            started = time.perf_counter()
+            if watch is not None:
+                watch.began()
+                watch_began = True
             upstream = await client.send(upstream_req, stream=True)
             media = upstream.headers.get("content-type", "")
+            req_ok = 200 <= upstream.status_code < 400
             if "text/event-stream" in media:
                 # The bytes pass through as they arrive; the observer reads each reply's events from a copy, for
-                # the drift report's time to first token and token counts.
-                observer = StreamObserver(watch, started) if watch is not None else None
+                # the drift report's time to first token and token counts (a spilled reply's time is not the
+                # local engine's, so only its counts are kept).
+                sink: Optional[_StreamUsageSink] = None
+                observer: Optional[StreamObserver] = None
+                if route is not None:
+                    sink = _StreamUsageSink(watch=watch)
+                    observer = StreamObserver(cast(Any, sink), started,
+                                              time_first=watch is not None and route == "local")
+                elif watch is not None:
+                    observer = StreamObserver(watch, started)
                 stream = upstream
+                completed = False  # the whole stream reached the client: its end, or its final `data: [DONE]`
 
                 async def finish_stream() -> None:
+                    nonlocal req_input_tokens, req_output_tokens, req_ok
+                    if not completed:  # an upstream error, or the client went away before the end
+                        req_ok = False
                     if observer is not None:
                         observer.finish()
+                    if sink is not None:
+                        req_input_tokens, req_output_tokens = sink.input_tokens, sink.output_tokens
                     await finish()
 
                 async def tee():
+                    nonlocal completed
+                    tail = b""  # the end of the previous chunk, for a [DONE] split across two
                     try:
                         # Decoded: Content-Encoding is dropped from the forwarded headers.
                         async for chunk in stream.aiter_bytes():
                             if observer is not None:
                                 observer.feed(chunk)
+                            if b"[DONE]" in tail + chunk:  # a client may leave as soon as it has read it
+                                completed = True
+                            tail = chunk[-16:]
                             yield chunk
+                        completed = True
                     finally:
                         await finish_stream()
 
                 return ClosingStreamingResponse(
                     tee(), close=finish_stream, status_code=upstream.status_code,
-                    headers=_filtered(upstream.headers), media_type="text/event-stream",
+                    headers=_with_route(_filtered(upstream.headers), route), media_type="text/event-stream",
                     background=BackgroundTask(finish_stream),
                 )
             content = await upstream.aread()
+            if route is not None:
+                req_input_tokens, req_output_tokens = extract_usage_tokens(content, media)
             if watch is not None:
                 watch.record_response(content, media)
             await finish()
-            return Response(content=content, status_code=upstream.status_code, headers=_filtered(upstream.headers))
+            return Response(content=content, status_code=upstream.status_code,
+                            headers=_with_route(_filtered(upstream.headers), route))
         except httpx.HTTPError as exc:
+            req_ok = False
             await finish()
-            logger.warning("upstream error: %s", exc)
+            detail = scrub_secret(str(exc), spillover if route == "spillover" else None)
+            logger.warning("upstream error: %s", detail)
             status = 504 if isinstance(exc, httpx.TimeoutException) else 502
-            return JSONResponse({"error": {"message": f"backend unavailable: {exc}", "type": "upstream_error"}},
-                                status_code=status)
+            return JSONResponse({"error": {"message": f"backend unavailable: {detail}", "type": "upstream_error"}},
+                                status_code=status, headers={"X-Rigtune-Route": route} if route is not None else None)
         except BaseException:
+            req_ok = False
             await finish()
             raise
 
