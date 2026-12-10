@@ -1884,6 +1884,15 @@ def serve(
         None, "--spillover-price",
         help="The remote API's USD per 1M input,output tokens (e.g. 0.50,1.50), to report what spilled requests "
              "cost at /rigtune/hybrid"),
+    spillover_omit: Optional[str] = typer.Option(
+        None, "--spillover-omit",
+        help="Top-level request fields to leave out of spilled requests, comma-separated, for a remote that refuses "
+             "them (e.g. temperature: newer Claude models take only the default); the local engine still gets them"),
+    spillover_set: Optional[List[str]] = typer.Option(
+        None, "--spillover-set",
+        help="FIELD=JSON to set in spilled requests (repeatable), e.g. thinking='{\"type\": \"disabled\"}' in bash "
+             "or zsh, 'thinking={\\\"type\\\": \\\"disabled\\\"}' in Windows PowerShell 5.1; the local engine never "
+             "sees it. Values are on the command line, where other users of the machine can read them: no secrets"),
     spillover_max_local: Optional[str] = typer.Option(
         None, "--spillover-max-local", callback=_in_flight,
         help="Local requests in flight before spilling: a whole number, or 'measured' (the default: the busiest "
@@ -1904,10 +1913,15 @@ def serve(
 
     spillover_target = None
     if spillover_endpoint:
-        from rigtune.serve.hybrid import parse_spillover
+        from rigtune.serve.hybrid import parse_body_edits, parse_spillover
 
         try:
-            spillover_target = parse_spillover(spillover_endpoint, key_env=spillover_key_env, price=spillover_price)
+            parse_body_edits(spillover_omit, spillover_set)
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc), param_hint="--spillover-omit/--spillover-set") from None
+        try:
+            spillover_target = parse_spillover(spillover_endpoint, key_env=spillover_key_env, price=spillover_price,
+                                               omit=spillover_omit, set_fields=spillover_set)
         except ValueError as exc:
             raise typer.BadParameter(str(exc), param_hint="--spillover-endpoint") from None
         if max_in_flight is not None:
@@ -1918,9 +1932,10 @@ def serve(
             raise typer.BadParameter("--spillover-endpoint serves one local engine, not "
                                      + ("disaggregated prefill and decode" if phases == "disaggregated"
                                         else "replicas"), param_hint="--spillover-endpoint")
-    elif spillover_key_env or spillover_price or spillover_max_local:
-        raise typer.BadParameter("--spillover-key-env, --spillover-price and --spillover-max-local need "
-                                 "--spillover-endpoint", param_hint="--spillover-endpoint")
+    elif (spillover_key_env is not None or spillover_price is not None or spillover_max_local is not None
+          or spillover_omit is not None or spillover_set):
+        raise typer.BadParameter("--spillover-key-env, --spillover-price, --spillover-omit, --spillover-set and "
+                                 "--spillover-max-local need --spillover-endpoint", param_hint="--spillover-endpoint")
 
     api_key = os.environ.get(api_key_env) or None
     if require_api_key and not api_key:
@@ -2009,7 +2024,11 @@ def serve(
                          else int(spillover_max_local))
             err.print(f"[dim]hybrid spillover: up to {max_local} requests in flight locally, the rest to "
                       f"{spillover_target.safe_url}"
-                      + ("" if spillover_target.model_name else " (with the model name the client sends)") + "[/]")
+                      + ("" if spillover_target.model_name else " (with the model name the client sends)")
+                      + (f"; spilled requests leave out {', '.join(spillover_target.omit_fields)}"
+                         if spillover_target.omit_fields else "")
+                      + (f"; spilled requests set {', '.join(n for n, _ in spillover_target.set_fields)}"
+                         if spillover_target.set_fields else "") + "[/]")
         app_ = create_app(sup.base_url, profile=profile, status_fn=sup.status,
                           watch=TrafficWatch(profile.workload_spec),
                           spillover=spillover_target, max_local_in_flight=max_local, gpu_hourly_usd=gpu_hourly_usd)

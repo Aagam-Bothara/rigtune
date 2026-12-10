@@ -28,8 +28,8 @@ from rigtune.serve.hybrid import (
     extract_usage_tokens,
     refusal_pause_s,
     refused_by_remote,
-    rewrite_model_in_body,
     scrub_secret,
+    spill_body,
     spillover_headers,
     wants_local_only,
 )
@@ -309,7 +309,7 @@ def create_app(
                     remote: httpx.AsyncClient = state["spillover_client"]
                     return remote, remote.build_request(
                         request.method, spillover.endpoint_path(norm),
-                        content=rewrite_model_in_body(body, spillover.model_name),
+                        content=spill_body(body, spillover),
                         headers=spillover_headers(request.headers, spillover),
                         params=spillover.query_params)  # the URL's own query, never the client's
                 local: httpx.AsyncClient = state["client"]
@@ -350,7 +350,9 @@ def create_app(
                         if tracker.rejected(norm):
                             logger.warning("the spillover API would not take a request to /v1/%s (%s); it was served "
                                            "locally, as any other it will not take will be, while the rest still "
-                                           "spill (said at most once a minute)", norm, refusal)
+                                           "spill (said at most once a minute; a field the remote refuses can be "
+                                           "left out of spilled requests with --spillover-omit, or set with "
+                                           "--spillover-set)", norm, refusal)
                     elif tracker.refused(pause_s, pause_path):
                         logger.warning("the spillover API refused a request to /v1/%s (%s); %s overflow is served "
                                        "locally for the next %.0f s", norm, refusal,

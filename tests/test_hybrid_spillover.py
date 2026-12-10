@@ -567,6 +567,61 @@ async def test_a_spilled_request_carries_only_its_content_headers_and_the_remote
     assert cloud_app.state.requests[-1]["model"] == "cloud-70b"
 
 
+async def test_spilled_requests_are_edited_for_the_remote_and_local_ones_are_not():
+    local_app = _make_fake_backend("local")
+    cloud_app = _make_fake_backend("cloud")
+    body = {"model": "local-7b", "messages": [{"role": "user", "content": "hi"}], "temperature": 0, "top_p": 0.9,
+            "chat_template_kwargs": {"enable_thinking": False}}
+    with _Server(local_app) as local_srv, _Server(cloud_app) as cloud_srv:
+        target = parse_spillover(f"{cloud_srv.url}@cloud-70b", omit="temperature, top_p",
+                                 set_fields=['thinking={"type": "disabled"}', "max_tokens=64"])
+        app = create_app(local_srv.url, spillover=target, max_local_in_flight=1)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://proxy") as c:
+                held = await _hold_local(c, local_app)
+                spilled = await c.post("/v1/chat/completions", json=body)
+                local_app.state.release.set()
+                await held
+                local = await c.post("/v1/chat/completions", json=body)
+                snap = (await c.get("/rigtune/hybrid")).json()
+    assert spilled.headers["x-rigtune-route"] == "spillover" and local.headers["x-rigtune-route"] == "local"
+    sent = cloud_app.state.requests[-1]
+    assert sent == {"model": "cloud-70b", "messages": [{"role": "user", "content": "hi"}],
+                    "chat_template_kwargs": {"enable_thinking": False}, "thinking": {"type": "disabled"},
+                    "max_tokens": 64}
+    got = local_app.state.requests[-1]
+    assert got["temperature"] == 0 and got["top_p"] == 0.9 and "thinking" not in got and got["model"] == "local-7b"
+    assert snap["spilled_fields_left_out"] == ["temperature", "top_p"]
+    assert snap["spilled_fields_set"] == ["thinking", "max_tokens"]
+
+
+def test_which_spilled_request_edits_are_refused():
+    from rigtune.serve.hybrid import spill_body
+
+    for omit, sets, says in (
+        ("model", None, "URL@MODEL"),
+        ("stream", None, "depend on it"),
+        (None, ["messages=[]"], "depend on it"),
+        ("temp-erature", None, "not a request field name"),
+        (None, ["thinking={not json"], "not JSON"),
+        (None, ["thinking"], "FIELD=JSON"),
+        ("temperature", ["temperature=1"], "both left out and set"),
+        ("top_p,top_p", None, "edited once"),
+        (" , ", None, "at least one field"),
+        (None, ["temperature=NaN"], "not JSON"),  # a remote cannot parse it
+        (None, ["top_p=Infinity"], "not JSON"),
+    ):
+        with pytest.raises(ValueError, match=says):
+            parse_spillover("https://api.example.com/v1@m", omit=omit, set_fields=sets)
+    with pytest.raises(ValueError) as err:  # a malformed item's value is never repeated back
+        parse_spillover("https://api.example.com/v1@m", set_fields=['metadata:{"user_id": "SECRET"}'])
+    assert "SECRET" not in str(err.value) and "FIELD=JSON" in str(err.value)
+    target = parse_spillover("https://api.example.com/v1@m", omit="temperature")
+    assert spill_body(b"not json", target) == b"not json" and spill_body(b"[1, 2]", target) == b"[1, 2]"
+    assert json.loads(spill_body(b'{"model": "x", "temperature": 0}', target)) == {"model": "m"}
+    assert "omit_fields=('temperature',)" in repr(target)
+
+
 def test_spillover_needs_its_local_limit():
     target = parse_spillover("https://api.example.com/v1@m")
     with pytest.raises(ValueError):
@@ -583,6 +638,12 @@ def test_the_cli_refuses_spillover_options_it_cannot_honour():
     runner = CliRunner()
     r = runner.invoke(cli.app, ["serve", "org/m", "--spillover-price", "0.5,1.5"])
     assert r.exit_code == 2 and "--spillover-endpoint" in r.output
+    for edit in (["--spillover-omit", "temperature"], ["--spillover-set", "thinking={}"], ["--spillover-omit", ""]):
+        r = runner.invoke(cli.app, ["serve", "org/m", *edit], env={"COLUMNS": "250"})
+        assert r.exit_code == 2 and "need --spillover-endpoint" in r.output, edit
+    r = runner.invoke(cli.app, ["serve", "org/m", "--spillover-endpoint", "https://api.example.com/v1@m",
+                                "--spillover-omit", "model"], env={"COLUMNS": "250"})
+    assert r.exit_code == 2 and "URL@MODEL" in r.output and "--spillover-omit/--spillover-set" in r.output
     r = runner.invoke(cli.app, ["serve", "org/m", "--spillover-endpoint", "https://api.example.com/v1@m",
                                 "--max-in-flight", "4"])
     assert r.exit_code == 2 and "spillover-max-local" in r.output

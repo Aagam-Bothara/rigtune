@@ -18,12 +18,19 @@
   from its JSON error with the key and URL secrets taken out, cut where it starts quoting a structure (a best
   effort to keep the request's own text out of the log); an error body is read for at most 2 s.
   `/rigtune/hybrid` counts local and spilled requests, refusals, the requests served locally instead of spilling,
-  their
-  tokens and, with `--spillover-price`, what the spilled ones cost. The URL may carry a path and its own query
+  their tokens and, with `--spillover-price`, what the spilled ones cost. The URL may carry a path and its own query
   (`https://host/api/v1?api-version=...`, sent with every spilled request in place of the client's); the remote's
   connection must open within 10 s, after which a spilled request waits as long as a local one. Single-engine
   profiles only (refused before calibrating), and not with `--max-in-flight`, which would hold requests back before
   they could spill.
+- **Spilled-request edits (`rigtune serve --spillover-omit FIELD,... --spillover-set FIELD=JSON`):** for a remote
+  API that refuses what the local engine takes, a spilled request's top-level fields can be left out or set, e.g.
+  `--spillover-omit temperature` for Claude models that take only the default sampling temperature behind
+  Anthropic's OpenAI-compatible endpoint, or `--spillover-set thinking='{"type": "disabled"}'` (in Windows
+  PowerShell 5.1, `'thinking={\"type\": \"disabled\"}'`). Values must be strict JSON (no NaN) and are on the
+  command line, so not for secrets. The local engine always gets the request unedited. `model` (set by
+  `URL@MODEL`), `messages`, `prompt`, `input`, `stream` and `stream_options` cannot be edited; `/rigtune/hybrid`
+  lists the edited fields by name.
 
 ## 0.4.0 (2026-12-10)
 

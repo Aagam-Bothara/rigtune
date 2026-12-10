@@ -17,7 +17,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 # How long to wait for a connection to the remote API. Once connected, a request waits as long as a local one
@@ -132,6 +132,63 @@ def _validate_http_url(url: str) -> str:
     return urlunsplit((parsed.scheme, parsed.netloc, clean_path, parsed.query, parsed.fragment))
 
 
+# Fields a spilled-body edit may not touch: the model is set by URL@MODEL, the prompt is the request, and the proxy
+# relies on `stream` and `stream_options` (for the usage it accounts) being as the client and the proxy set them.
+PROTECTED_FIELDS = frozenset({"model", "messages", "prompt", "input", "stream", "stream_options"})
+_FIELD_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _no_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
+def _json_value(text: str) -> Any:
+    """A set value: strict JSON (no NaN or Infinity, which a remote cannot parse)."""
+    return json.loads(text, parse_constant=_no_constant)
+
+
+def parse_body_edits(omit: Optional[str], set_fields: Optional[Sequence[str]]) -> Tuple[Tuple[str, ...],
+                                                                                      Tuple[Tuple[str, str], ...]]:
+    """`--spillover-omit` (comma-separated names) and `--spillover-set` (each FIELD=JSON) as checked edits;
+    ValueError names the option, and never repeats a value."""
+    omit_fields = tuple(name.strip() for name in (omit or "").split(",") if name.strip())
+    if omit is not None and not omit_fields:
+        raise ValueError("--spillover-omit needs at least one field name")
+    pairs = []
+    for item in set_fields or ():
+        name, sep, value = item.partition("=")
+        if not sep or not name.strip():
+            raise ValueError("--spillover-set expects FIELD=JSON (an item has no '=', or no field name before "
+                             "it)")
+        pairs.append((name.strip(), value.strip()))
+    _check_body_edits(omit_fields, tuple(pairs))
+    return omit_fields, tuple(pairs)
+
+
+def _check_body_edits(omit: Tuple[str, ...], set_pairs: Tuple[Tuple[str, str], ...]) -> None:
+    """Refuse an edit of a protected or malformed field, a value that is not JSON, or a field both left out and
+    set."""
+    names = list(omit) + [name for name, _ in set_pairs]
+    for name in names:
+        if not isinstance(name, str) or not _FIELD_NAME.fullmatch(name):
+            raise ValueError(f"spilled-request edits: {name!r} is not a request field name (letters, digits "
+                             "and _)")
+        if name in PROTECTED_FIELDS:
+            raise ValueError(f"spilled-request edits: {name!r} cannot be edited ("
+                             + ("the remote's model name goes in URL@MODEL" if name == "model" else
+                                "the proxy and the request depend on it") + ")")
+    for name, text in set_pairs:
+        try:
+            _json_value(text)
+        except ValueError as exc:
+            raise ValueError(f"--spillover-set: the value for {name!r} is not JSON ({exc})") from None
+    both = set(omit) & {name for name, _ in set_pairs}
+    if both:
+        raise ValueError(f"spilled-request edits: {', '.join(sorted(both))} cannot be both left out and set")
+    if len(set(names)) != len(names):
+        raise ValueError("spilled-request edits: each field can be edited once")
+
+
 @dataclass(frozen=True)
 class SpilloverTarget:
     """Remote OpenAI-compatible API endpoint used when local concurrency slots are full."""
@@ -142,8 +199,13 @@ class SpilloverTarget:
     input_price_per_1m: Optional[float] = None
     output_price_per_1m: Optional[float] = None
     connect_timeout_s: float = DEFAULT_SPILLOVER_CONNECT_TIMEOUT_S
+    # Edits to a spilled request's top-level JSON fields, for a remote that refuses what the local engine takes: the
+    # fields left out, and (field, JSON text) pairs set. The local engine always gets the request as it came.
+    omit_fields: Tuple[str, ...] = ()
+    set_fields: Tuple[Tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
+        _check_body_edits(self.omit_fields, self.set_fields)
         normalized = _validate_http_url(self.base_url)
         object.__setattr__(self, "base_url", normalized)
         parsed = urlsplit(normalized)
@@ -166,7 +228,8 @@ class SpilloverTarget:
             f"SpilloverTarget(base_url={self.safe_url!r}, model_name={self.model_name!r}, "
             f"input_price_per_1m={self.input_price_per_1m!r}, "
             f"output_price_per_1m={self.output_price_per_1m!r}, "
-            f"connect_timeout_s={self.connect_timeout_s!r})"
+            f"connect_timeout_s={self.connect_timeout_s!r}, omit_fields={self.omit_fields!r}, "
+            f"set_fields={tuple(name for name, _ in self.set_fields)!r})"
         )
 
     @property
@@ -301,8 +364,11 @@ def parse_spillover(
     key_env: Optional[str] = None,
     price: Optional[str] = None,
     environ: Optional[Mapping[str, str]] = None,
+    omit: Optional[str] = None,
+    set_fields: Optional[Sequence[str]] = None,
 ) -> SpilloverTarget:
-    """Parse a spillover target specification (`URL` or `URL@MODEL`), optional API key env var, and prices."""
+    """Parse a spillover target specification (`URL` or `URL@MODEL`), optional API key env var, prices, and the
+    edits made to spilled requests: `omit`, comma-separated field names, and `set_fields`, each `FIELD=JSON`."""
     url_part, model_name = _split_url_and_model(raw)
 
     api_key: Optional[str] = None
@@ -321,13 +387,37 @@ def parse_spillover(
     if price is not None:
         input_price, output_price = _parse_price(price)
 
+    omit_fields, pairs = parse_body_edits(omit, set_fields)
+
     return SpilloverTarget(
         base_url=url_part,
         model_name=model_name,
         api_key=api_key,
         input_price_per_1m=input_price,
         output_price_per_1m=output_price,
+        omit_fields=omit_fields,
+        set_fields=pairs,
     )
+
+
+def spill_body(raw: bytes, target: SpilloverTarget) -> bytes:
+    """The body a spilled request is sent with: the client's, with the remote's model name (URL@MODEL) and the
+    target's field edits. A body that is not a JSON object is sent as it came."""
+    if not target.omit_fields and not target.set_fields:
+        return rewrite_model_in_body(raw, target.model_name)
+    try:
+        body = json.loads(raw) if raw else None
+    except (ValueError, UnicodeDecodeError):
+        return raw
+    if not isinstance(body, dict):
+        return raw
+    if target.model_name:
+        body["model"] = target.model_name
+    for name in target.omit_fields:
+        body.pop(name, None)
+    for name, text in target.set_fields:
+        body[name] = _json_value(text)
+    return json.dumps(body).encode("utf-8")
 
 
 def rewrite_model_in_body(raw: bytes, model_name: Optional[str]) -> bytes:
@@ -556,6 +646,8 @@ class HybridTracker:
             "enabled": True,
             "target_url": target.safe_url,
             "target_model": target.model_name,
+            "spilled_fields_left_out": list(target.omit_fields),
+            "spilled_fields_set": [name for name, _ in target.set_fields],
             "max_local_in_flight": self.max_local_in_flight,
             "local_in_flight": local_in_flight,
             "local_requests": local_requests,
