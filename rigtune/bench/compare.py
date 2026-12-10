@@ -317,9 +317,13 @@ def with_levels(workload: Workload, levels: List[int]) -> Tuple[Workload, str]:
     """The workload measured at these numbers of users instead of its own, named `<name>-c<levels>` so its
     results never stand in for the workload's own, and a note saying so. A synthetic workload with fewer
     prompts than twice its busiest level gets that many (as the high-concurrency preset sends 256 for 128
-    users), so the busiest level can keep every slot busy; a file is what it holds, and the note says when it
-    is short."""
+    users), so the busiest level can keep every slot busy. A prompt file or dataset is split across the levels,
+    each level taking its own prompts, so the count per level rises to what the file can give each (up to twice
+    the busiest level), and the note says when it is still short. Its prompts are counted from the file, as a
+    file workload holds none until they are loaded."""
     from dataclasses import replace
+
+    from rigtune.calibrate import datasets
 
     wanted = tuple(sorted(set(levels)))
     if not wanted or wanted[0] < 1:
@@ -329,12 +333,34 @@ def with_levels(workload: Workload, levels: List[int]) -> Tuple[Workload, str]:
     note = (f"measured at {', '.join(map(str, wanted))} users instead of the workload's own "
             f"{', '.join(map(str, workload.concurrencies))}")
     busiest = wanted[-1]
-    if workload.source == "synthetic" and workload.n_prompts < 2 * busiest:
-        changed = replace(changed, n_prompts=2 * busiest, prompts=[])  # generated afresh, as many as asked
-        note += f", with {2 * busiest} prompts per level instead of {workload.n_prompts}"
-    elif workload.source != "synthetic" and len(workload.prompts) < 2 * busiest:
-        note += (f"; the prompt file holds {len(workload.prompts)} prompts, fewer than twice the busiest "
+    if workload.sessions:
+        return changed, note
+    if workload.source == "synthetic":
+        if workload.n_prompts < 2 * busiest:
+            changed = replace(changed, n_prompts=2 * busiest, prompts=[])  # generated afresh, as many as asked
+            note += f", with {2 * busiest} prompts per level instead of {workload.n_prompts}"
+        return changed, note
+    total = len(workload.prompts)
+    if not total:
+        try:
+            if workload.source.startswith(datasets.FILE_PREFIX):
+                total = len(datasets.read_prompt_file(workload.source[len(datasets.FILE_PREFIX):]))
+            else:
+                total = len(datasets.pool(workload.source))
+        except Exception:
+            total = workload.n_prompts
+    if not workload.prompts and total > 0:
+        per_level = max(1, min(max(workload.n_prompts, 2 * busiest), total // len(wanted)))
+        if per_level > workload.n_prompts:
+            changed = replace(changed, n_prompts=per_level, prompts=[])
+            note += f", with {per_level} prompts per level instead of {workload.n_prompts}"
+    avail = len(workload.prompts) if workload.prompts else changed.n_prompts
+    if total < 2 * busiest:
+        note += (f"; the prompt file holds {total} prompts, fewer than twice the busiest "
                  "level, so that level may not stay full")
+    elif avail < 2 * busiest:
+        note += (f"; the prompt file holds {total} prompts ({avail} per level across {len(wanted)} levels), "
+                 "fewer than twice the busiest level, so that level may not stay full")
     return changed, note
 
 

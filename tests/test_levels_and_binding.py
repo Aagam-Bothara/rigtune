@@ -9,7 +9,7 @@ from typer.testing import CliRunner
 from rigtune.bench import compare
 from rigtune.bench.compare import ComparisonResult, ComparisonRow, with_levels
 from rigtune.bench.verdict import binding_notes, score
-from rigtune.calibrate.workload import Workload, get_workload
+from rigtune.calibrate.workload import Workload, get_workload, workload_from_file
 from rigtune.models import Config, TrialMetrics
 from rigtune.pipeline import calibrate, prepare_and_plan, select
 from tests.test_compare import CompareRunner
@@ -132,3 +132,34 @@ def test_levels_on_the_command_line(tmp_path, monkeypatch, hw_a100):
     assert r.exit_code == 0, r.output
     names = sorted(p.name for p in out.iterdir())
     assert all("__default-c16-32__balanced" in n for n in names) and len(names) == 4
+
+
+def test_a_prompt_file_is_counted_from_the_file_and_split_across_the_levels(tmp_path):
+    # 300 prompts under chat (32 per level) at 8, 32 and 64 users: 100 per level, and the count is the file's, never
+    # "0 prompts" (a file workload holds none until they are loaded).
+    def prompt_file(n):
+        f = tmp_path / f"p{n}.jsonl"
+        f.write_text("\n".join(f'{{"prompt": "Question {i}?"}}' for i in range(n)) + "\n", encoding="utf-8")
+        return workload_from_file(f, template=get_workload("chat"))
+
+    wl300 = prompt_file(300)
+    assert wl300.prompts == [] and wl300.n_prompts == 32
+    changed, note = with_levels(wl300, [8, 32, 64])
+    assert changed.n_prompts == 100
+    assert "holds 0 prompts" not in note
+    assert "with 100 prompts per level instead of 32" in note
+    assert "300 prompts (100 per level across 3 levels)" in note
+
+    # 400 prompts give 128 per level, twice the busiest: no short-file note.
+    changed400, note400 = with_levels(prompt_file(400), [8, 32, 64])
+    assert changed400.n_prompts == 128 and "fewer than twice" not in note400
+
+    # A file shorter than twice the busiest level says how many it holds.
+    _, note20 = with_levels(prompt_file(20), [8, 32])
+    assert "holds 20 prompts, fewer than twice" in note20
+
+    # Session workloads say nothing about flat prompts.
+    sess = Workload(name="s", n_prompts=4, prefill_tokens=64, decode_tokens=64, concurrencies=(1, 4),
+                    source="file:/tmp/s.jsonl", sessions=True)
+    _, sess_note = with_levels(sess, [8, 32])
+    assert "prompt file holds" not in sess_note
