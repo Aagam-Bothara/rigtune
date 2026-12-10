@@ -31,6 +31,34 @@ LOCAL_ONLY = "local-only"
 SPILLOVER_HEADERS = frozenset({"content-type", "accept"})
 
 
+def refused_by_remote(status: int) -> bool:
+    """Whether the remote API turned a spilled request down in a way the local engine can make up for: rate
+    limited (429), unavailable (5xx, 408), or misconfigured here (401, 403, 404: a wrong key, URL or model). A 400 is
+    the request's own fault, and goes back to the client as it is."""
+    return status in (401, 403, 404, 408, 429) or status >= 500
+
+
+# How long spilling pauses after the remote refuses a request: a wrong key, URL or model (401, 403, 404) will not
+# mend itself soon; a 429 says how long in Retry-After (within these bounds); anything else is a short outage.
+PAUSE_MISCONFIGURED_S = 60.0
+PAUSE_DEFAULT_S = 5.0
+PAUSE_MAX_S = 300.0
+
+
+def refusal_pause_s(status: Optional[int], retry_after: Optional[str] = None) -> float:
+    """Seconds to stop spilling after a refusal (status None: the remote could not be reached)."""
+    if status in (401, 403, 404):
+        return PAUSE_MISCONFIGURED_S
+    if status == 429 and retry_after:
+        try:
+            seconds = float(retry_after.strip())
+        except ValueError:
+            return PAUSE_DEFAULT_S  # an HTTP date: the default is close enough
+        if math.isfinite(seconds):
+            return min(max(seconds, 1.0), PAUSE_MAX_S)
+    return PAUSE_DEFAULT_S
+
+
 def wants_local_only(headers: Mapping[str, str]) -> bool:
     """Whether the request asks never to leave this machine (`X-Rigtune-Policy: local-only`)."""
     return any(k.lower() == PRIVACY_HEADER and v.strip().lower() == LOCAL_ONLY for k, v in headers.items())
@@ -335,6 +363,10 @@ class HybridTracker:
         self.max_local_in_flight: int = int(max_local_in_flight)
         self.local_in_flight: int = 0
         self.pinned_requests: int = 0
+        self.fallback_requests: int = 0
+        self.refusals: int = 0
+        self.paused_until: float = 0.0
+        self.paused_paths: Dict[str, float] = {}  # a 404 says the remote lacks that path, not the others
         self.local_requests: int = 0
         self.spilled_requests: int = 0
         self.local_errors: int = 0
@@ -359,6 +391,34 @@ class HybridTracker:
         with self._lock:
             self.local_in_flight += 1
             self.pinned_requests += 1
+
+    def acquire_local_fallback(self) -> None:
+        """A local slot, past the limit, for a request that would have spilled: the remote refused it before any
+        reply, or spilling is paused after a refusal."""
+        with self._lock:
+            self.local_in_flight += 1
+            self.fallback_requests += 1
+
+    def refused(self, pause_s: float, path: Optional[str] = None) -> bool:
+        """The remote refused a spilled request: pause spilling for `pause_s` (never shortening a pause already
+        running), for every request, or only for `path`'s (after a 404). True when this starts a pause, so the caller
+        says so once, not once per request."""
+        with self._lock:
+            now = self._clock()
+            until = self.paused_until if path is None else self.paused_paths.get(path, 0.0)
+            starts = now >= until
+            if path is None:
+                self.paused_until = max(until, now + pause_s)
+            else:
+                self.paused_paths[path] = max(until, now + pause_s)
+            self.refusals += 1
+            return starts
+
+    def spilling_paused(self, path: Optional[str] = None) -> bool:
+        """Whether a request (to `path`) is kept local after a refusal."""
+        with self._lock:
+            now = self._clock()
+            return now < self.paused_until or (path is not None and now < self.paused_paths.get(path, 0.0))
 
     def release_local(self) -> None:
         """Release a previously acquired local serving slot."""
@@ -390,6 +450,11 @@ class HybridTracker:
         with self._lock:
             local_in_flight = self.local_in_flight
             pinned_requests = self.pinned_requests
+            fallback_requests = self.fallback_requests
+            refusals = self.refusals
+            now = self._clock()
+            paused_s = max(0.0, self.paused_until - now)
+            paused_paths = {p: round(u - now, 1) for p, u in self.paused_paths.items() if u > now}
             local_requests = self.local_requests
             spilled_requests = self.spilled_requests
             local_errors = self.local_errors
@@ -431,6 +496,10 @@ class HybridTracker:
             "local_in_flight": local_in_flight,
             "local_requests": local_requests,
             "local_only_requests": pinned_requests,
+            "spillover_refusals": refusals,
+            "served_locally_instead_of_spilling": fallback_requests,
+            "spillover_paused_for_s": round(paused_s, 1),
+            "spillover_paused_paths": paused_paths,
             "spilled_requests": spilled_requests,
             "spill_rate_pct": spill_rate_pct,
             "local_errors": local_errors,

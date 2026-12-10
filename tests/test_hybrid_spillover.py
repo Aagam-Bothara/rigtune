@@ -476,48 +476,29 @@ async def test_concurrent_burst_spills_overflow_rewrites_model_auth_and_streams_
                 )
 
 
-async def test_spillover_error_scrubs_secrets_and_counts_error():
+async def test_a_spillover_the_remote_cannot_take_is_served_locally():
     local_app = _make_fake_backend("local")
     with _Server(local_app) as local_srv:
-        # Unreachable spillover port with userinfo + query + api_key.
+        # Unreachable spillover port, with credentials and a query in its URL.
         target = parse_spillover("http://user:pw-hidden@127.0.0.1:9/v1?secret=q-hidden@cloud-m")
         proxy_app = create_app(local_srv.url, spillover=target, max_local_in_flight=1)
-
-        local_app.state.entered.clear()
-        local_app.state.release.clear()
-
         async with proxy_app.router.lifespan_context(proxy_app):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(proxy_app), base_url="http://proxy") as c:
-                task1 = asyncio.create_task(
-                    c.post("/v1/chat/completions", json={"model": "local", "messages": []})
-                )
-                try:
-                    deadline = time.time() + 5
-                    while not local_app.state.entered.is_set() and time.time() < deadline:
-                        await asyncio.sleep(0.01)
-
-                    failed = await c.post("/v1/chat/completions", json={"model": "local", "messages": []})
-                    assert failed.status_code == 502
-                    assert failed.headers["x-rigtune-route"] == "spillover"
-                    assert "pw-hidden" not in failed.text
-                    assert "q-hidden" not in failed.text
-
-                    # Path traversal check still returns 400 (%2e%2e bypasses httpx client-side normalization).
-                    bad_path = await c.post("/v1/%2e%2e/health", json={})
-                    assert bad_path.status_code == 400
-                finally:
-                    local_app.state.release.set()
-
-                ok_resp = await task1
-                assert ok_resp.status_code == 200
-                assert ok_resp.headers["x-rigtune-route"] == "local"
-
+                held = await _hold_local(c, local_app)
+                refused = asyncio.create_task(c.post("/v1/chat/completions", json={"model": "local", "messages": []}))
+                await asyncio.sleep(0.3)
+                # Path traversal check still returns 400 (%2e%2e bypasses httpx client-side normalization).
+                assert (await c.post("/v1/%2e%2e/health", json={})).status_code == 400
+                local_app.state.release.set()
+                ok_resp, served = await held, await refused
                 snap = (await c.get("/rigtune/hybrid")).json()
-                assert snap["local_requests"] == 1
-                assert snap["local_errors"] == 0
-                assert snap["spilled_requests"] == 1
-                assert snap["spilled_errors"] == 1
-                assert snap["local_in_flight"] == 0
+    assert ok_resp.status_code == 200 and ok_resp.headers["x-rigtune-route"] == "local"
+    # The remote could not be reached: the request waited for the local engine instead of failing.
+    assert served.status_code == 200 and served.headers["x-rigtune-route"] == "local"
+    assert served.json()["id"] == "chatcmpl-local"
+    assert snap["spilled_requests"] == 0 and snap["spillover_refusals"] == 1  # never counted as spilled too
+    assert snap["local_requests"] == 2 and snap["served_locally_instead_of_spilling"] == 1
+    assert snap["spill_rate_pct"] == 0.0 and snap["local_in_flight"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -640,7 +621,7 @@ def test_the_remote_credentials_come_one_way_and_the_client_is_built_on_the_orig
         "/api/v1/chat/completions"
 
 
-async def test_a_remote_error_is_reported_without_the_key_or_the_url_query(monkeypatch):
+async def test_a_remote_refusal_is_logged_without_the_key_or_the_url_query(monkeypatch, caplog):
     local_app = _make_fake_backend("local")
     with _Server(local_app) as local_srv:
         target = parse_spillover("http://127.0.0.1:9/v1?token=qsecret@m", key_env="K", environ={"K": "sk-secret-xyz"})
@@ -656,13 +637,46 @@ async def test_a_remote_error_is_reported_without_the_key_or_the_url_query(monke
         async with app.router.lifespan_context(app):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://proxy") as c:
                 held = await _hold_local(c, local_app)
-                r = await c.post("/v1/chat/completions", json={"model": "m", "messages": []})
+                with caplog.at_level("WARNING", logger="rigtune.serve.proxy"):
+                    refused = asyncio.create_task(c.post("/v1/chat/completions", json={"model": "m", "messages": []}))
+                    await asyncio.sleep(0.3)
+                    local_app.state.release.set()
+                    await held
+                    r = await refused
+    assert r.status_code == 200 and r.headers["x-rigtune-route"] == "local"
+    logged = " ".join(rec.getMessage() for rec in caplog.records)
+    assert "refused a request" in logged and "[REDACTED]" in logged
+    assert "sk-secret-xyz" not in logged and "qsecret" not in logged
+
+
+@pytest.mark.parametrize("status, served_by", [(429, "local"), (503, "local"), (401, "local"), (400, "spillover")])
+async def test_which_remote_refusals_are_served_locally(status, served_by):
+    local_app = _make_fake_backend("local")
+    cloud_app = FastAPI()
+
+    @cloud_app.post("/v1/chat/completions")
+    async def refuse(req: Request):
+        return JSONResponse({"error": {"message": f"remote says {status}"}}, status_code=status)
+
+    with _Server(local_app) as local_srv, _Server(cloud_app) as cloud_srv:
+        app = create_app(local_srv.url, spillover=parse_spillover(f"{cloud_srv.url}@m"), max_local_in_flight=1)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://proxy") as c:
+                held = await _hold_local(c, local_app)
+                second = asyncio.create_task(c.post("/v1/chat/completions", json={"model": "m", "messages": []}))
+                await asyncio.sleep(0.3)
                 local_app.state.release.set()
                 await held
+                r = await second
                 snap = (await c.get("/rigtune/hybrid")).json()
-    assert r.status_code == 502 and r.headers["x-rigtune-route"] == "spillover"
-    assert "sk-secret-xyz" not in r.text and "qsecret" not in r.text and "[REDACTED]" in r.text
-    assert snap["spilled_errors"] == 1
+    assert r.headers["x-rigtune-route"] == served_by
+    if served_by == "local":
+        assert r.status_code == 200 and snap["served_locally_instead_of_spilling"] == 1
+        assert snap["spillover_refusals"] == 1 and snap["spilled_requests"] == 0
+    else:  # a bad request is the request's own fault: the client gets the remote's answer
+        assert r.status_code == 400 and "remote says 400" in r.text
+        assert snap["spillover_refusals"] == 0 and snap["spilled_errors"] == 1
+    assert snap["local_in_flight"] == 0
 
 
 async def test_a_stream_the_client_drops_counts_as_an_error():
@@ -731,3 +745,92 @@ async def test_a_client_that_leaves_at_done_has_a_complete_answer():
                         break
                     await asyncio.sleep(0.02)
     assert snap["spilled_requests"] == 1 and snap["spilled_errors"] == 0
+
+
+def test_how_long_spilling_pauses_after_a_refusal():
+    from rigtune.serve.hybrid import refusal_pause_s
+
+    assert refusal_pause_s(401) == refusal_pause_s(404) == 60.0  # a wrong key, URL or model will not mend soon
+    assert refusal_pause_s(429, "2") == 2.0
+    assert refusal_pause_s(429, "0") == 1.0 and refusal_pause_s(429, "99999") == 300.0
+    assert refusal_pause_s(429, "Wed, 21 Oct 2026 07:28:00 GMT") == 5.0
+    assert refusal_pause_s(503) == refusal_pause_s(None) == refusal_pause_s(429) == 5.0
+
+
+async def test_after_a_refusal_overflow_stays_local_without_asking_again(caplog):
+    local_app = _make_fake_backend("local")
+    cloud_app = FastAPI()
+    cloud_app.state.calls = 0
+
+    @cloud_app.post("/v1/chat/completions")
+    async def wrong_key(req: Request):
+        cloud_app.state.calls += 1
+        return JSONResponse({"error": {"message": "invalid api key"}}, status_code=401)
+
+    with _Server(local_app) as local_srv, _Server(cloud_app) as cloud_srv:
+        app = create_app(local_srv.url, spillover=parse_spillover(f"{cloud_srv.url}@m"), max_local_in_flight=1)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://proxy") as c:
+                held = await _hold_local(c, local_app)
+                with caplog.at_level("WARNING", logger="rigtune.serve.proxy"):
+                    overflow = []
+                    for _ in range(4):
+                        overflow.append(asyncio.create_task(
+                            c.post("/v1/chat/completions", json={"model": "m", "messages": []})))
+                        await asyncio.sleep(0.2)
+                    local_app.state.release.set()
+                    await held
+                    replies = [await task for task in overflow]
+                snap = (await c.get("/rigtune/hybrid")).json()
+    assert [r.headers["x-rigtune-route"] for r in replies] == ["local"] * 4
+    assert cloud_app.state.calls == 1  # asked once; the next three waited for the local engine
+    assert snap["spillover_refusals"] == 1 and snap["served_locally_instead_of_spilling"] == 4
+    assert snap["spillover_paused_for_s"] > 50
+    assert sum("refused a request" in rec.getMessage() for rec in caplog.records) == 1
+
+
+async def test_a_refused_spill_reaches_the_local_engine_as_the_client_sent_it():
+    local_app = _make_fake_backend("local")
+    cloud_app = FastAPI()
+
+    @cloud_app.post("/v1/chat/completions")
+    async def down(req: Request):
+        return JSONResponse({"error": {"message": "overloaded"}}, status_code=503)
+
+    with _Server(local_app) as local_srv, _Server(cloud_app) as cloud_srv:
+        target = parse_spillover(f"{cloud_srv.url}@cloud-70b", key_env="K", environ={"K": "sk-remote"})
+        app = create_app(local_srv.url, spillover=target, max_local_in_flight=1)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://proxy") as c:
+                held = await _hold_local(c, local_app)
+                refused = asyncio.create_task(c.post("/v1/chat/completions?client_q=1",
+                                                     json={"model": "local-7b", "messages": []},
+                                                     headers={"X-Custom": "mine"}))
+                await asyncio.sleep(0.3)
+                local_app.state.release.set()
+                await held
+                assert (await refused).headers["x-rigtune-route"] == "local"
+    assert local_app.state.requests[-1]["model"] == "local-7b"  # not the remote's model name
+    assert local_app.state.queries[-1] == "client_q=1"
+    sent = local_app.state.headers[-1]
+    assert sent.get("x-custom") == "mine" and "sk-remote" not in json.dumps(sent)
+
+
+
+async def test_a_404_pauses_spilling_only_for_its_own_path():
+    local_app = _make_fake_backend("local")
+    cloud_app = _make_fake_backend("cloud")  # serves chat, not embeddings
+    with _Server(local_app) as local_srv, _Server(cloud_app) as cloud_srv:
+        app = create_app(local_srv.url, spillover=parse_spillover(f"{cloud_srv.url}@m"), max_local_in_flight=1)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://proxy") as c:
+                held = await _hold_local(c, local_app)
+                embeddings = asyncio.create_task(c.post("/v1/embeddings", json={"model": "m", "input": "x"}))
+                await asyncio.sleep(0.3)
+                snap = (await c.get("/rigtune/hybrid")).json()
+                chat = await c.post("/v1/chat/completions", json={"model": "m", "messages": []})
+                local_app.state.release.set()
+                await held
+                await embeddings
+    assert snap["spillover_paused_for_s"] == 0.0 and list(snap["spillover_paused_paths"]) == ["embeddings"]
+    assert chat.headers["x-rigtune-route"] == "spillover" and chat.json()["id"] == "chatcmpl-cloud"

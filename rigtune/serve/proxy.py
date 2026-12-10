@@ -10,7 +10,7 @@ import json
 import logging
 import time
 from contextlib import asynccontextmanager
-from typing import Any, Dict, Optional, cast
+from typing import Any, Dict, Optional, Tuple, cast
 
 import anyio
 import httpx
@@ -24,6 +24,8 @@ from rigtune.serve.hybrid import (
     HybridTracker,
     SpilloverTarget,
     extract_usage_tokens,
+    refusal_pause_s,
+    refused_by_remote,
     rewrite_model_in_body,
     scrub_secret,
     spillover_headers,
@@ -247,6 +249,9 @@ def create_app(
                 route, acquired_local = "local", True
             elif tracker.try_acquire_local():
                 route, acquired_local = "local", True
+            elif tracker.spilling_paused(norm):  # the remote refused lately: overflow waits for the engine
+                tracker.acquire_local_fallback()
+                route, acquired_local = "local", True
             else:
                 route = "spillover"
 
@@ -281,30 +286,53 @@ def create_app(
         try:
             if watch is not None or route is not None:
                 body = _ask_for_usage(body)
-            if route == "spillover" and spillover is not None:
-                client: httpx.AsyncClient = state["spillover_client"]
-                body = rewrite_model_in_body(body, spillover.model_name)
-                headers = spillover_headers(request.headers, spillover)
-                target_path = spillover.endpoint_path(norm)
-                params: Any = spillover.query_params  # the URL's own query, never the client's
-            else:
-                client = state["client"]
+
+            def build(to: Optional[str]) -> Tuple[httpx.AsyncClient, httpx.Request]:
+                if to == "spillover" and spillover is not None:
+                    remote: httpx.AsyncClient = state["spillover_client"]
+                    return remote, remote.build_request(
+                        request.method, spillover.endpoint_path(norm),
+                        content=rewrite_model_in_body(body, spillover.model_name),
+                        headers=spillover_headers(request.headers, spillover),
+                        params=spillover.query_params)  # the URL's own query, never the client's
+                local: httpx.AsyncClient = state["client"]
                 drop = HOP_BY_HOP | ({PRIVACY_HEADER} if tracker is not None else set())
-                headers = {k: v for k, v in request.headers.items() if k.lower() not in drop}
-                target_path = f"/v1/{norm}"
-                params = request.query_params
-            upstream_req = client.build_request(
-                request.method,
-                target_path,
-                content=body,
-                headers=headers,
-                params=params,
-            )
+                return local, local.build_request(
+                    request.method, f"/v1/{norm}", content=body,
+                    headers={k: v for k, v in request.headers.items() if k.lower() not in drop},
+                    params=request.query_params)
+
+            client, upstream_req = build(route)
             started = time.perf_counter()
             if watch is not None:
                 watch.began()
                 watch_began = True
-            upstream = await client.send(upstream_req, stream=True)
+            if route == "spillover" and tracker is not None:
+                refusal: Optional[str] = None
+                pause_s = refusal_pause_s(None)
+                pause_path: Optional[str] = None  # a 404 pauses only its own path
+                try:
+                    upstream = await client.send(upstream_req, stream=True)
+                    if refused_by_remote(upstream.status_code):
+                        refusal = f"HTTP {upstream.status_code}"
+                        pause_s = refusal_pause_s(upstream.status_code, upstream.headers.get("retry-after"))
+                        pause_path = norm if upstream.status_code == 404 else None
+                        await upstream.aclose()
+                        upstream = None
+                except httpx.HTTPError as exc:
+                    refusal = scrub_secret(str(exc) or type(exc).__name__, spillover)
+                if refusal is not None:
+                    # Nothing has reached the client yet: serve it locally, past the limit, rather than fail it, and
+                    # keep the next overflow local for a while instead of asking again.
+                    if tracker.refused(pause_s, pause_path):
+                        logger.warning("the spillover API refused a request to /v1/%s (%s); %s overflow is served "
+                                       "locally for the next %.0f s", norm, refusal,
+                                       f"/v1/{norm}" if pause_path else "all", pause_s)
+                    tracker.acquire_local_fallback()
+                    route, acquired_local = "local", True
+                    client, upstream_req = build("local")
+            if upstream is None:
+                upstream = await client.send(upstream_req, stream=True)
             media = upstream.headers.get("content-type", "")
             req_ok = 200 <= upstream.status_code < 400
             if "text/event-stream" in media:

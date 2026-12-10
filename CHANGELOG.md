@@ -8,7 +8,13 @@
   `X-Rigtune-Policy: local-only` keeps a request on the local engine whatever the load (and counts it in the load);
   a spilled request carries only its body, content type, accepted types and the remote key
   (`--spillover-key-env`), never the client's credentials, cookies or other headers. Replies say where they were
-  served (`X-Rigtune-Route: local | spillover`), and `/rigtune/hybrid` counts local and spilled requests, their
+  served (`X-Rigtune-Route: local | spillover`). A spilled request the remote API turns down before replying
+  (unreachable, 429, 5xx, or 401/403/404 from a wrong key, URL or model) is served locally instead of failing, past
+  the limit; a 400 goes back to the client as it is. After a refusal the overflow stays local for a while instead of
+  asking again (60 s after a 401 or 403; after a 404, 60 s for that path only; a 429's Retry-After; 5 s otherwise),
+  with one warning in the log per pause.
+  `/rigtune/hybrid` counts local and spilled requests, refusals, the requests served locally instead of spilling,
+  their
   tokens and, with `--spillover-price`, what the spilled ones cost. The URL may carry a path and its own query
   (`https://host/api/v1?api-version=...`, sent with every spilled request in place of the client's); the remote's
   connection must open within 10 s, after which a spilled request waits as long as a local one. Single-engine
