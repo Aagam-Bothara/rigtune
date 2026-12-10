@@ -649,8 +649,8 @@ async def test_a_remote_refusal_is_logged_without_the_key_or_the_url_query(monke
     assert "sk-secret-xyz" not in logged and "qsecret" not in logged
 
 
-@pytest.mark.parametrize("status, served_by", [(429, "local"), (503, "local"), (401, "local"), (400, "spillover")])
-async def test_which_remote_refusals_are_served_locally(status, served_by):
+@pytest.mark.parametrize("status", [429, 503, 401, 400, 413, 422])
+async def test_which_remote_refusals_are_served_locally(status):
     local_app = _make_fake_backend("local")
     cloud_app = FastAPI()
 
@@ -669,14 +669,116 @@ async def test_which_remote_refusals_are_served_locally(status, served_by):
                 await held
                 r = await second
                 snap = (await c.get("/rigtune/hybrid")).json()
-    assert r.headers["x-rigtune-route"] == served_by
-    if served_by == "local":
-        assert r.status_code == 200 and snap["served_locally_instead_of_spilling"] == 1
-        assert snap["spillover_refusals"] == 1 and snap["spilled_requests"] == 0
-    else:  # a bad request is the request's own fault: the client gets the remote's answer
-        assert r.status_code == 400 and "remote says 400" in r.text
-        assert snap["spillover_refusals"] == 0 and snap["spilled_errors"] == 1
-    assert snap["local_in_flight"] == 0
+    assert r.headers["x-rigtune-route"] == "local"
+    assert r.status_code == 200 and snap["served_locally_instead_of_spilling"] == 1
+    assert snap["spilled_requests"] == 0 and snap["local_in_flight"] == 0
+    if status in (400, 413, 422):  # this request's matter: counted apart, nothing paused
+        assert snap["spillover_rejected_requests"] == 1 and snap["spillover_refusals"] == 0
+        assert snap["spillover_paused_for_s"] == 0.0 and not snap["spillover_paused_paths"]
+    else:
+        assert snap["spillover_refusals"] == 1 and snap["spillover_rejected_requests"] == 0
+
+
+async def test_a_request_the_remote_will_not_take_is_served_locally_and_the_rest_still_spill(caplog):
+    local_app = _make_fake_backend("local")
+    cloud_app = FastAPI()
+    cloud_app.state.calls = 0
+
+    @cloud_app.post("/v1/chat/completions")
+    async def picky(req: Request):
+        cloud_app.state.calls += 1
+        if "temperature" in await req.json():
+            return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message":
+                                 "temperature: only the default is supported for this model (key sk-remote)"}},
+                                status_code=400)
+        return JSONResponse({"id": "chatcmpl-cloud", "choices": [{"message": {"content": "hi"}}]})
+
+    with _Server(local_app) as local_srv, _Server(cloud_app) as cloud_srv:
+        target = parse_spillover(f"{cloud_srv.url}@m", key_env="K", environ={"K": "sk-remote"})
+        app = create_app(local_srv.url, spillover=target, max_local_in_flight=1)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://proxy") as c:
+                held = await _hold_local(c, local_app)
+                with caplog.at_level("WARNING", logger="rigtune.serve.proxy"):
+                    rejected = []
+                    for _ in range(2):
+                        rejected.append(asyncio.create_task(c.post(
+                            "/v1/chat/completions", json={"model": "m", "messages": [], "temperature": 0})))
+                        await asyncio.sleep(0.3)
+                    plain = await c.post("/v1/chat/completions", json={"model": "m", "messages": []})
+                    snap = (await c.get("/rigtune/hybrid")).json()
+                    local_app.state.release.set()
+                    await held
+                    replies = [await task for task in rejected]
+    assert [r.headers["x-rigtune-route"] for r in replies] == ["local", "local"]
+    assert all(r.status_code == 200 for r in replies)
+    assert plain.headers["x-rigtune-route"] == "spillover"  # one client's rejected requests stop no one else
+    assert cloud_app.state.calls == 3  # nothing paused: each was asked
+    assert snap["spillover_rejected_requests"] == 2 and snap["spillover_refusals"] == 0
+    assert not snap["spillover_paused_paths"] and snap["spillover_paused_for_s"] == 0.0
+    warnings = [rec.getMessage() for rec in caplog.records if "would not take" in rec.getMessage()]
+    assert len(warnings) == 1  # at most once a minute per path
+    assert "HTTP 400: temperature: only the default is supported" in warnings[0]
+    assert "sk-remote" not in warnings[0] and "[REDACTED]" in warnings[0]
+
+
+async def test_a_refusal_whose_body_stalls_is_still_served_locally_soon():
+    local_app = _make_fake_backend("local")
+    cloud_app = FastAPI()
+
+    @cloud_app.post("/v1/chat/completions")
+    async def stalls(req: Request):
+        async def gen():
+            yield b'{"error": {"message": "overloa'
+            await asyncio.sleep(30)  # the rest never comes in time; the client has no read timeout
+
+        return StreamingResponse(gen(), status_code=503, media_type="application/json")
+
+    with _Server(local_app) as local_srv, _Server(cloud_app) as cloud_srv:
+        app = create_app(local_srv.url, spillover=parse_spillover(f"{cloud_srv.url}@m"), max_local_in_flight=1)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://proxy") as c:
+                held = await _hold_local(c, local_app)
+                t0 = time.monotonic()
+                second = asyncio.create_task(c.post("/v1/chat/completions", json={"model": "m", "messages": []}))
+                await asyncio.sleep(0.3)
+                local_app.state.release.set()
+                await held
+                r = await asyncio.wait_for(second, timeout=15)
+                waited = time.monotonic() - t0
+                snap = (await c.get("/rigtune/hybrid")).json()
+    assert r.status_code == 200 and r.headers["x-rigtune-route"] == "local"
+    assert waited < 10 and snap["spillover_refusals"] == 1 and snap["spillover_paused_for_s"] > 0
+
+
+def test_an_error_reply_is_summed_up_in_one_short_line_without_secrets_or_the_request():
+    from rigtune.serve.hybrid import error_hint
+
+    key = "sk-live-" + "0123456789" * 30  # longer than the hint: scrubbed before it is shortened
+    target = parse_spillover("https://gw.example.com/v1?sig=QSECRET@m", key_env="K", environ={"K": key})
+    assert error_hint(b'{"error": {"message": "bad\\n  temperature"}}') == "bad temperature"
+    assert error_hint(b'{"error": "plain string"}') == "plain string"
+    assert error_hint(b'{"detail": "not found"}') == "not found"
+    assert error_hint(b'{"error": {"type": "overloaded_error"}}') == "overloaded_error"
+    assert error_hint(b"<html>Bad Gateway</html>") == "" and error_hint(b"") == ""  # not JSON: no hint
+    assert error_hint(json.dumps({"message": "x" * 500}).encode()) == "x" * 157 + "..."
+    said = error_hint(json.dumps({"error": {"message": f"bad key {key} for gw?sig=QSECRET"}}).encode(), target)
+    assert "sk-live" not in said and "QSECRET" not in said and said.startswith("bad key [REDACTED]")
+    # A server that echoes the request back: its prompt never reaches the log.
+    fastapi_422 = {"detail": [{"loc": ["body", "messages"], "msg": "bad", "input": {"content": "my SSN is 078"}}]}
+    assert "SSN" not in error_hint(json.dumps(fastapi_422).encode())
+    pydantic = {"error": {"message": "1 validation error: field required [type=missing, input_value={'messages': "
+                                     "[{'content': 'my SSN is 078'}]}, input_type=dict]"}}
+    said = error_hint(json.dumps(pydantic).encode())
+    assert "SSN" not in said and said == "1 validation error: field required (the rest left out)"
+    for echoed in ("Unexpected message {'role': 'user', 'content': 'my SSN is 078'}",
+                   'bad body ["messages", {"content": "my SSN is 078"}]'):
+        assert "SSN" not in error_hint(json.dumps({"error": {"message": echoed}}).encode())
+    # One query value on its own, and a key the remote masked itself.
+    said = error_hint(json.dumps({"error": {"message": "signature QSECRET has expired"}}).encode(), target)
+    assert "QSECRET" not in said
+    said = error_hint(json.dumps({"error": {"message": f"invalid key {key[:20]}****"}}).encode(), target)
+    assert "0123456789" not in said and "[REDACTED]" in said
 
 
 async def test_a_stream_the_client_drops_counts_as_an_error():

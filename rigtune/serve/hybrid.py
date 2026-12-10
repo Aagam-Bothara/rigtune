@@ -13,6 +13,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -32,14 +33,55 @@ SPILLOVER_HEADERS = frozenset({"content-type", "accept"})
 
 
 def refused_by_remote(status: int) -> bool:
-    """Whether the remote API turned a spilled request down in a way the local engine can make up for: rate
-    limited (429), unavailable (5xx, 408), or misconfigured here (401, 403, 404: a wrong key, URL or model). A 400 is
-    the request's own fault, and goes back to the client as it is."""
-    return status in (401, 403, 404, 408, 429) or status >= 500
+    """Whether the remote API turned a spilled request down in a way the local engine can make up for: it would not
+    take this request (400, 413, 422: a field or a size its model does not accept, such as a sampling temperature
+    newer Claude models refuse, while the local engine takes the same body), it is rate limited (429), unavailable
+    (5xx, 408), or misconfigured here (401, 403, 404: a wrong key, URL or model)."""
+    return status in (400, 401, 403, 404, 408, 413, 422, 429) or status >= 500
+
+
+# A request the remote would not take is that request's matter, not the remote's: it is served locally, nothing
+# pauses (one client's malformed request must not stop the others spilling), and the log says so at most once a
+# minute per path.
+REQUEST_REJECTIONS = frozenset({400, 413, 422})
+REJECTION_WARN_EVERY_S = 60.0
+
+# Where an error message may start echoing the request back (pydantic's `input_value=...`, a JSON `input` field, or
+# any quoted structure): the log keeps what comes before. A best effort: a server can quote a request in prose.
+_ECHO_MARKERS = ("input_value=", "'input':", '"input":', "{", "[")
+
+
+def error_hint(content: bytes, target: Optional["SpilloverTarget"] = None, limit: int = 160) -> str:
+    """One line from a JSON error reply, for the log: its message (`error.message` in OpenAI and Anthropic style,
+    a string `message` or `detail`) or else `error.type`. It is cut where the server may start echoing the request
+    back (_ECHO_MARKERS), then the remote key and URL secrets are taken out, before it is shortened. A best effort: a
+    server can still quote a request in prose. A reply that is not JSON (an HTML error page, say) gives no hint: its
+    text is not parsed, so it cannot be scrubbed reliably."""
+    try:
+        body = json.loads(content)
+    except (ValueError, UnicodeDecodeError):
+        return ""
+    if not isinstance(body, dict):
+        return ""
+    err = body.get("error")
+    text = ""
+    for candidate in ((err.get("message") if isinstance(err, dict) else err), body.get("message"),
+                      body.get("detail")):
+        if isinstance(candidate, str) and candidate.strip():
+            text = candidate
+            break
+    if not text and isinstance(err, dict) and isinstance(err.get("type"), str):
+        text = err["type"]
+    cut = min((at for at in (text.find(m) for m in _ECHO_MARKERS) if at != -1), default=-1)
+    if cut != -1:
+        text = text[:cut].rstrip(" ,:;=([{") + " (the rest left out)"
+    text = " ".join(scrub_secret(text, target).split())
+    return text if len(text) <= limit else text[:limit - 3] + "..."
 
 
 # How long spilling pauses after the remote refuses a request: a wrong key, URL or model (401, 403, 404) will not
-# mend itself soon; a 429 says how long in Retry-After (within these bounds); anything else is a short outage.
+# mend itself soon; a 429 says how long in Retry-After (within these bounds); anything else (an outage) is retried
+# soon. A request the remote would not take (REQUEST_REJECTIONS) pauses nothing.
 PAUSE_MISCONFIGURED_S = 60.0
 PAUSE_DEFAULT_S = 5.0
 PAUSE_MAX_S = 300.0
@@ -328,12 +370,16 @@ def extract_usage_tokens(content: bytes, media_type: str = "") -> Tuple[int, int
 
 
 def scrub_secret(text: str, target: Optional[SpilloverTarget]) -> str:
-    """Remove spillover API keys, URL credentials, and query strings from error text."""
+    """Remove spillover API keys, URL credentials, and query strings from error text: the key whole, or any run
+    that begins with its first 12 characters (a remote that masks the rest itself), the URL's password, and its
+    query string whole or any one of its values."""
     if target is None or not text:
         return text
     cleaned = text
     if target.api_key:
         cleaned = cleaned.replace(target.api_key, "[REDACTED]")
+        if len(target.api_key) >= 16:
+            cleaned = re.sub(re.escape(target.api_key[:12]) + r"\S*", "[REDACTED]", cleaned)
     if target.base_url != target.safe_url:
         cleaned = cleaned.replace(target.base_url, target.safe_url)
         parsed = urlsplit(target.base_url)
@@ -341,6 +387,9 @@ def scrub_secret(text: str, target: Optional[SpilloverTarget]) -> str:
             cleaned = cleaned.replace(parsed.password, "[REDACTED]")
         if parsed.query:
             cleaned = cleaned.replace(parsed.query, "[REDACTED]")
+            for _, value in parse_qsl(parsed.query):
+                if len(value) >= 4:
+                    cleaned = cleaned.replace(value, "[REDACTED]")
     return cleaned
 
 
@@ -367,6 +416,8 @@ class HybridTracker:
         self.refusals: int = 0
         self.paused_until: float = 0.0
         self.paused_paths: Dict[str, float] = {}  # a 404 says the remote lacks that path, not the others
+        self.rejections: int = 0
+        self._rejection_warned: Dict[str, float] = {}  # path -> when its last rejection was logged
         self.local_requests: int = 0
         self.spilled_requests: int = 0
         self.local_errors: int = 0
@@ -414,6 +465,18 @@ class HybridTracker:
             self.refusals += 1
             return starts
 
+    def rejected(self, path: str) -> bool:
+        """The remote would not take one spilled request (REQUEST_REJECTIONS): counted, nothing paused. True when
+        its warning is due: the first for `path`, then at most one a minute."""
+        with self._lock:
+            self.rejections += 1
+            now = self._clock()
+            last = self._rejection_warned.get(path)
+            if last is not None and now - last < REJECTION_WARN_EVERY_S:
+                return False
+            self._rejection_warned[path] = now
+            return True
+
     def spilling_paused(self, path: Optional[str] = None) -> bool:
         """Whether a request (to `path`) is kept local after a refusal."""
         with self._lock:
@@ -452,6 +515,7 @@ class HybridTracker:
             pinned_requests = self.pinned_requests
             fallback_requests = self.fallback_requests
             refusals = self.refusals
+            rejections = self.rejections
             now = self._clock()
             paused_s = max(0.0, self.paused_until - now)
             paused_paths = {p: round(u - now, 1) for p, u in self.paused_paths.items() if u > now}
@@ -497,6 +561,7 @@ class HybridTracker:
             "local_requests": local_requests,
             "local_only_requests": pinned_requests,
             "spillover_refusals": refusals,
+            "spillover_rejected_requests": rejections,
             "served_locally_instead_of_spilling": fallback_requests,
             "spillover_paused_for_s": round(paused_s, 1),
             "spillover_paused_paths": paused_paths,

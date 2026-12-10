@@ -9,10 +9,14 @@
   a spilled request carries only its body, content type, accepted types and the remote key
   (`--spillover-key-env`), never the client's credentials, cookies or other headers. Replies say where they were
   served (`X-Rigtune-Route: local | spillover`). A spilled request the remote API turns down before replying
-  (unreachable, 429, 5xx, or 401/403/404 from a wrong key, URL or model) is served locally instead of failing, past
-  the limit; a 400 goes back to the client as it is. After a refusal the overflow stays local for a while instead of
-  asking again (60 s after a 401 or 403; after a 404, 60 s for that path only; a 429's Retry-After; 5 s otherwise),
-  with one warning in the log per pause.
+  (unreachable, 429, 5xx, 401/403/404 from a wrong key, URL or model, or 400/413/422 for a request it will not
+  take, such as a sampling temperature newer Claude models refuse) is served locally instead of failing, past the
+  limit. After a refusal of the remote's own the overflow stays local for a while instead of asking again (60 s after
+  a 401 or 403; after a 404, 60 s for that path only; a 429's Retry-After; 5 s otherwise), with one warning in the
+  log per pause; a request it will not take pauses nothing, so one client's requests never stop the others spilling
+  (`spillover_rejected_requests`, a warning at most once a minute per path). Warnings give the remote's reason
+  from its JSON error with the key and URL secrets taken out, cut where it starts quoting a structure (a best
+  effort to keep the request's own text out of the log); an error body is read for at most 2 s.
   `/rigtune/hybrid` counts local and spilled requests, refusals, the requests served locally instead of spilling,
   their
   tokens and, with `--spillover-price`, what the spilled ones cost. The URL may carry a path and its own query

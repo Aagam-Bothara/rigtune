@@ -21,8 +21,10 @@ from starlette.background import BackgroundTask
 from rigtune.models import Profile
 from rigtune.serve.hybrid import (
     PRIVACY_HEADER,
+    REQUEST_REJECTIONS,
     HybridTracker,
     SpilloverTarget,
+    error_hint,
     extract_usage_tokens,
     refusal_pause_s,
     refused_by_remote,
@@ -129,6 +131,21 @@ class _StreamUsageSink:
         self.input_tokens, self.output_tokens = extract_usage_tokens(content, media_type)
         if self._watch is not None:
             self._watch.record_response(content, media_type)
+
+
+async def _read_head(resp: httpx.Response, limit: int = 4096, wait_s: float = 2.0) -> bytes:
+    """What arrives of a reply's body (an error's, for its message) within `wait_s`, up to `limit` bytes: never all
+    of a large one, and never waiting on one that stalls (the spillover client has no read timeout)."""
+    head = b""
+    with anyio.move_on_after(wait_s):
+        try:
+            async for chunk in resp.aiter_bytes():
+                head += chunk
+                if len(head) >= limit:
+                    break
+        except httpx.HTTPError:
+            pass
+    return head[:limit]
 
 
 def _with_route(headers: Dict[str, str], route: Optional[str]) -> Dict[str, str]:
@@ -309,22 +326,32 @@ def create_app(
                 watch_began = True
             if route == "spillover" and tracker is not None:
                 refusal: Optional[str] = None
+                rejected = False  # the remote would not take this one request: nothing pauses
                 pause_s = refusal_pause_s(None)
                 pause_path: Optional[str] = None  # a 404 pauses only its own path
                 try:
                     upstream = await client.send(upstream_req, stream=True)
-                    if refused_by_remote(upstream.status_code):
-                        refusal = f"HTTP {upstream.status_code}"
-                        pause_s = refusal_pause_s(upstream.status_code, upstream.headers.get("retry-after"))
-                        pause_path = norm if upstream.status_code == 404 else None
+                    status = upstream.status_code
+                    if refused_by_remote(status):
+                        hint = error_hint(await _read_head(upstream), spillover)
+                        refusal = f"HTTP {status}" + (f": {hint}" if hint else "")
+                        rejected = status in REQUEST_REJECTIONS
+                        pause_s = refusal_pause_s(status, upstream.headers.get("retry-after"))
+                        pause_path = norm if status == 404 else None
                         await upstream.aclose()
                         upstream = None
                 except httpx.HTTPError as exc:
                     refusal = scrub_secret(str(exc) or type(exc).__name__, spillover)
                 if refusal is not None:
-                    # Nothing has reached the client yet: serve it locally, past the limit, rather than fail it, and
-                    # keep the next overflow local for a while instead of asking again.
-                    if tracker.refused(pause_s, pause_path):
+                    # Nothing has reached the client yet: serve it locally, past the limit, rather than fail it; after
+                    # a refusal of the remote's own (not of this request), keep the next overflow local for a while
+                    # instead of asking again.
+                    if rejected:
+                        if tracker.rejected(norm):
+                            logger.warning("the spillover API would not take a request to /v1/%s (%s); it was served "
+                                           "locally, as any other it will not take will be, while the rest still "
+                                           "spill (said at most once a minute)", norm, refusal)
+                    elif tracker.refused(pause_s, pause_path):
                         logger.warning("the spillover API refused a request to /v1/%s (%s); %s overflow is served "
                                        "locally for the next %.0f s", norm, refusal,
                                        f"/v1/{norm}" if pause_path else "all", pause_s)
