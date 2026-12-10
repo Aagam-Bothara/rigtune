@@ -54,6 +54,28 @@ That's +37.1% on Qwen4 and +40.7% on Qwen3.5-9B over stock vLLM. Qwen4 needed on
 
 Raw files are in [benchmarks/sessions/2026-11](https://github.com/Aagam-Bothara/rigtune/tree/main/benchmarks/sessions/2026-11/). The full method and limits are in [docs/benchmarks.md](https://github.com/Aagam-Bothara/rigtune/blob/main/docs/benchmarks.md#2026-models-on-current-engines).
 
+## When your GPU is full: overflow to a cloud API
+
+*New since 0.4.0: on `main` now (`pip install git+https://github.com/Aagam-Bothara/rigtune`), and in the next release.*
+
+`rigtune serve` can keep your GPU at the load it handles within its latency limits and send the requests past that to any OpenAI-compatible API instead of queueing them. A request marked `X-Rigtune-Policy: local-only` never leaves your machine, and a request the remote refuses is served locally instead of failing.
+
+```bash
+rigtune serve Qwen/Qwen3.5-9B --spillover-endpoint https://api.anthropic.com/v1@claude-haiku-5-5 \
+  --spillover-key-env ANTHROPIC_API_KEY --spillover-omit temperature --spillover-max-local 32
+```
+
+On one A100 serving Qwen3.5-9B, up to 32 requests at a time and the rest to Claude Haiku 5.5 (held-out chat prompts, three interleaved rounds, 5,616 requests, none failed):
+
+| | GPU alone | GPU + overflow to Haiku 5.5 |
+|---|---|---|
+| 64 users: p95 time to the whole answer | 9.6 s | **5.5 s** |
+| 96 users: p95 time to the whole answer | 13.4 s | **5.2 s** |
+| 96 users: output tok/s | 3,730 | **8,808** |
+| GSM8K, 200 items at 64 users | 189/200 | **194/200** |
+
+What it doesn't do: save money (at those loads it costs about twice the busy GPU's rate per token, $0.44–0.49 against $0.20–0.22 per million, though less than Haiku alone at $0.55), or speed up the first token (Haiku's p95 is about 0.85 s, the GPU's 0.2–0.7 s). It buys a latency bound at peaks without a second GPU. The limit of 32 was set by hand from an earlier measurement on this card, because the calibration's own measured limit only goes up to 8 users ([session](https://github.com/Aagam-Bothara/rigtune/tree/main/benchmarks/sessions/2026-12/overflow-qwen9b-haiku55-a100/)). I also tested routing each coding request between Haiku 5.5 and Sonnet 5.5, and it saved 24% for two fewer of 102 tasks solved, so I didn't build it ([session](https://github.com/Aagam-Bothara/rigtune/tree/main/benchmarks/sessions/2026-12/router-opportunity-polyglot-py/)).
+
 ## Earlier results on Llama 3.1 8B
 
 On vLLM 0.29, rigtune beat a fixed rule of thumb (fp8 weights and KV cache, a short context, batch 256) by 56–97% on an RTX 4090, an A100 and an A40, and the rule itself was **slower than changing nothing** on both Ampere cards, because an fp8 KV cache costs throughput there ([full sessions](https://github.com/Aagam-Bothara/rigtune/blob/main/docs/benchmarks.md#llama-31-8b-on-four-gpus)).
@@ -100,7 +122,7 @@ docker run --gpus all --ipc=host -p 8000:8000 -v ~/.cache/huggingface:/root/.cac
 
 ### Supported hardware
 
-Linux, Python 3.10–3.13.
+Linux, Python 3.10–3.14.
 - **NVIDIA GPUs of compute capability 7.5 or newer** run vLLM, SGLang and llama.cpp. I've measured on an A40, A100, H100 NVL, H200, L4 and RTX 4090.
 - **Older NVIDIA GPUs and x86 CPUs** run llama.cpp.
 - **Never benchmarked:** vLLM-CPU and pre-Turing GPUs ([details](https://github.com/Aagam-Bothara/rigtune/blob/main/docs/benchmarks.md#hardware-and-engines-measured)).
