@@ -1,0 +1,2 @@
+--profile: calibrated with 906 GiB of RAM, served with 847 GiB
+--profile: not served here: it was calibrated on NVIDIA A100 80GB PCIe (80 GiB) and this machine has NVIDIA A100-SXM4-80GB (80 GiB)

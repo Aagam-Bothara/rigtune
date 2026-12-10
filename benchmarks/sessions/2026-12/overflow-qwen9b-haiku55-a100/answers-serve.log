@@ -1,0 +1,36 @@
+--profile: calibrated with 847 GiB of RAM, served with 1024 GiB
+objective: balanced   workload: file-train-d03d5896
+backend: vllm 0.33.0  (flashinfer 0.7.2.post1, tokenizers 0.23.3, torch 2.14.0+cu130, transformers 5.20.2)
+config:   vllm/bf16/ctx16384/b138/gmu0.95/sd=mtp:3
+options: spec=all, ttft=p95
+launch:   /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 0 --max-model-len 16384 --max-num-seqs 138 --gpu-memory-utilization 0.95 --dtype 
+bfloat16 --speculative-config {"method": "mtp", "num_speculative_tokens": 3}
+note: vllm: EAGLE3 head BLR2/Qwen3.5-9B-Eagle3-ShareGPT found by a Hub search; its config fits Qwen/Qwen3.5-9B on vllm (rigtune.heads); it has not been run by rigtune before
+note: vllm: drafts with EAGLE3 head BLR2/Qwen3.5-9B-Eagle3-ShareGPT; sglang's best head for this model is yuyijiong/Qwen3.5-9B-Eagle3, which vllm does not load, ranks lower, or refused before
+note: vllm: dflash drafter z-lab/Qwen3.5-9B-DFlash found by a Hub search, drafting 15 tokens a step (its block size); it has not been run by rigtune before
+note: vllm mtp:3: its draft length not tuned: no trial without speculation at the same settings and number of users to weigh a drafted token's cost against
+note: vllm eagle3:BLR2/Qwen3.5-9B-Eagle3-ShareGPT:6 at 2 tokens, predicted 1.52x the speed without speculation from its acceptance curve (0.57, 0.28, 0.16, 0.11, 0.08, 0.06) and a drafted token 
+costing 0.11 of a step at 8 users (586 tok/s without speculation, 803 with): measured 876 tok/s
+note: re-measured the best 3 configurations and chose on the fresh runs: the pick measured 1065 tok/s in the search and 1059 re-measured
+note: winner scored at concurrency 8: 1059.2 tok/s, TTFT 81 ms (p95 126), 0.347 J/tok
+note: vllm mtp:1 does not fit at batch 256; tried at batch 204, the largest that fits and covers the workload's 8 users
+note: vllm mtp:3 does not fit at batch 256; tried at batch 138, the largest that fits and covers the workload's 8 users
+note: vllm: dflash drafter z-lab/Qwen3.5-9B-DFlash tried with max_num_batched_tokens 4096: vLLM runs no more than that // 16 requests with it, and 2048 would hold batch 256 to 128
+note: vllm dflash:z-lab/Qwen3.5-9B-DFlash:15 does not fit at batch 256; tried at batch 40, the largest that fits and covers the workload's 8 users
+note: vllm: suffix decoding not tried: arctic-inference is not installed in vLLM's Python; see docs/usage.md#suffix-decoding, then run `rigtune recalibrate`
+note: vllm: MTP is not paired with the fp8_e5m2 KV cache through FlashInfer on this card, by analogy with EAGLE3, which shares its proposer path and is excluded after vLLM's draft model failed so on 
+an A40; unproven for MTP
+note: vllm ngram_gpu:4 at batch 138 does not fit: its recurrent state alone is 34.4 GiB (690 states of 51.0 MiB); the search does not lower the batch for a speculation setting
+note: vllm eagle3:BLR2/Qwen3.5-9B-Eagle3-ShareGPT:6 at batch 138 does not fit: its recurrent state alone is 49.5 GiB (966 states of 52.5 MiB); the search does not lower the batch for a speculation 
+setting
+note: calibration took 2937s over 22 trials
+note: workload: file-train-d03d5896: 32 train.jsonl prompts of up to 1536 tokens, answers up to 512 tokens (natural stop), concurrency 1/4/8, TTFT ceiling 500 ms, TPOT ceiling 50 ms
+starting vllm ...
+[15:05:04] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 63821 --max-model-len 16384 --max-num-seqs 138                        
+                    --gpu-memory-utilization 0.95 --dtype bfloat16 --speculative-config {"method": "mtp", "num_speculative_tokens": 3}                                                                  
+[15:06:56] INFO     vllm ready on http://127.0.0.1:63821 (pid 11)                                                                                                                                       
+           INFO     vllm ready in 112 s: weights 17 s, compile cache hit, kernel warm-up 0.4 s, CUDA graphs 15 s                                                                                        
+hybrid spillover: up to 32 requests in flight locally, the rest to https://api.anthropic.com/v1; spilled requests leave out temperature; spilled requests set thinking
+rigtune listening on http://127.0.0.1:8000/v1  (backend vllm on http://127.0.0.1:63821)
+[15:07:05] WARNING  traffic no longer looks like the calibrated workload: prompts are 5.7x longer than the profile was tuned for (median 86 tokens against 15); answers are 3.2x shorter than the       
+                    profile was tuned for (median 161 tokens against 512); traffic runs at 32 concurrent requests; the profile was measured at 1/4/8; `rigtune recalibrate` would re-tune for it        

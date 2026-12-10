@@ -1,0 +1,6 @@
+gpu: NVIDIA A100-SXM4-80GB, 81920 MiB, 620.70.06
+$ rigtune serve Qwen/Qwen3.5-9B --profile /vol/runs/overflow-qwen9b-haiku55-a100-answers/rigtune-home/profiles/60e02f6d8e919683/Qwen__Qwen3.5-9B/balanced-file-train-d03d5896-spec-all-ttft-p95.json --port 8000 --spillover-endpoint https://api.anthropic.com/v1@claude-haiku-5-5 --spillover-key-env ANTHROPIC_API_KEY --spillover-price 0.1,0.5 --spillover-omit temperature --spillover-set thinking={"type": "disabled"} --spillover-max-local 32
+serve ready in 120.2 s; local limit 32
+answers gpu-only: {"users": 64, "items": 200, "answered": 200, "spilled": 0, "cut_off": 3}
+answers overflow: {"users": 64, "items": 200, "answered": 200, "spilled": 135, "cut_off": 1}
+answers haiku: {"users": 64, "items": 200, "answered": 200, "spilled": 0, "cut_off": 0}
