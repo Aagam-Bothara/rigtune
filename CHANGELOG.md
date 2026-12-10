@@ -39,6 +39,8 @@
     OpenAI-compatible endpoints (such as Luminal or hosted APIs) interleaved under the exact same workload, limits,
     answer grader (`--check-answers`, graded against the stock reference), and verdict scorer, without ever serializing
     bearer tokens. Added `benchmarks/modal_high_conc_kernels.py` for GPU validation.
+- **Python 3.14:** rigtune installs on Python 3.14 (the bound was `<3.14`), as the `vllm/vllm-openai:qwen4` image
+  ships it; CI runs the suite on 3.14 against the newest dependency releases.
 - **Security and reliability hardening:** blocked `/v1/` path traversal and `media_refusal` dot-segment bypasses in
   the proxy and load balancer; stripped credential environment variables and secret flag defaults from engine probes;
   hardened `seed._flags` secret parsing and dotted-secret stripping; sanitized `ModelSpec.safe_id` and enforced cache
