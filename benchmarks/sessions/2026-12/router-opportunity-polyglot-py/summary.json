@@ -1,0 +1,111 @@
+{
+  "tasks": 34,
+  "repeats": 3,
+  "spent_usd": 3.881,
+  "configs": {
+    "sonnet": {
+      "per_repeat": {
+        "0": {
+          "passed": 33,
+          "passed_first": 31,
+          "n": 34,
+          "usd": 0.4803,
+          "escalated": 3
+        },
+        "1": {
+          "passed": 34,
+          "passed_first": 31,
+          "n": 34,
+          "usd": 0.464748,
+          "escalated": 3
+        },
+        "2": {
+          "passed": 33,
+          "passed_first": 29,
+          "n": 34,
+          "usd": 0.49544,
+          "escalated": 5
+        }
+      },
+      "skipped": 0
+    },
+    "haiku": {
+      "per_repeat": {
+        "2": {
+          "passed": 31,
+          "passed_first": 20,
+          "n": 34,
+          "usd": 0.05468,
+          "escalated": 14
+        },
+        "0": {
+          "passed": 31,
+          "passed_first": 20,
+          "n": 34,
+          "usd": 0.056814,
+          "escalated": 14
+        },
+        "1": {
+          "passed": 30,
+          "passed_first": 23,
+          "n": 34,
+          "usd": 0.051599,
+          "escalated": 11
+        }
+      },
+      "skipped": 0
+    },
+    "sonnet-low": {
+      "per_repeat": {
+        "1": {
+          "passed": 32,
+          "passed_first": 29,
+          "n": 34,
+          "usd": 0.388096,
+          "escalated": 5
+        },
+        "2": {
+          "passed": 33,
+          "passed_first": 27,
+          "n": 34,
+          "usd": 0.410682,
+          "escalated": 7
+        },
+        "0": {
+          "passed": 32,
+          "passed_first": 29,
+          "n": 34,
+          "usd": 0.385906,
+          "escalated": 5
+        }
+      },
+      "skipped": 0
+    },
+    "cascade": {
+      "per_repeat": {
+        "0": {
+          "passed": 33,
+          "passed_first": 19,
+          "n": 34,
+          "usd": 0.370787,
+          "escalated": 15
+        },
+        "2": {
+          "passed": 33,
+          "passed_first": 19,
+          "n": 34,
+          "usd": 0.360394,
+          "escalated": 15
+        },
+        "1": {
+          "passed": 32,
+          "passed_first": 19,
+          "n": 34,
+          "usd": 0.361554,
+          "escalated": 15
+        }
+      },
+      "skipped": 0
+    }
+  }
+}
