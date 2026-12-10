@@ -15,7 +15,14 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from rigtune import kernels, paths, speculative
 from rigtune.spec_length import graph_cap_for, probe_tokens
-from rigtune.backends.base import BaseBackend, LaunchSpec, LlmtraceHooks, ctx_grid, render_extra
+from rigtune.backends.base import (
+    BaseBackend,
+    LaunchSpec,
+    LlmtraceHooks,
+    ctx_grid,
+    remote_code_allowed,
+    render_extra,
+)
 from rigtune.hfconfig import dtype_bytes, kv_element_bytes, load_arch
 from rigtune.introspect import OWN_DRAFTER_FILE
 from rigtune.memory import HybridKV, MemoryModel, estimate
@@ -1438,6 +1445,8 @@ class VllmBackend(BaseBackend):
             args += ["--tensor-parallel-size", str(cfg.tp)]
         if model.spec.revision and cfg.quant not in PREQUANTIZED:
             args += ["--revision", model.spec.revision]
+        if remote_code_allowed(cfg, model):
+            args += ["--trust-remote-code"]
         args += render_extra(cfg.extra, skip=("attention_backend",))
         env = {}
         # Kernel settings, each confirmed by the engine probe in config_refusal above. Their attention backend
@@ -1531,4 +1540,5 @@ class VllmBackend(BaseBackend):
             tokenizer_id=model.spec.hf_id,
             gpu_ids=[hw.gpu.index] if hw.gpu else [],
             metrics_path="/metrics",  # vllm:prefix_cache_queries and vllm:prefix_cache_hits, on by default
+            trust_remote_code=model.spec.trust_remote_code,
         )

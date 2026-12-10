@@ -13,7 +13,7 @@ from typing import Dict, Iterator, List, Optional, Tuple
 from rigtune import paths
 from rigtune.hardware import hardware_hash
 from rigtune.hfconfig import snapshot_revision
-from rigtune.models import HardwareDescriptor, ModelSpec, Profile
+from rigtune.models import HardwareDescriptor, ModelSpec, Profile, is_flags_file_flag, is_trust_remote_code_flag
 
 logger = logging.getLogger(__name__)
 
@@ -75,8 +75,16 @@ def profile_path(hw_hash: str, model: ModelSpec, objective: str, workload: str =
         name += f"-{_safe_token(k)}-{_safe_token(str(options[k]))}"
     if model.revision is not None:  # an explicitly requested revision (ModelSpec.revision) is its own profile
         name += "-rev-" + hashlib.sha256(model.revision.encode()).hexdigest()[:16]
+    if model.trust_remote_code:  # a profile that runs the repository's code is never reused without the flag
+        name += "-trust-remote-code"
     root = profiles_dir()
     return _ensure_under(root, root / _safe_token(hw_hash) / model.safe_id / f"{name}.json")
+
+
+def _trusts_remote_code(profile: Profile) -> bool:
+    """Whether any of a profile's prepared models was calibrated with --trust-remote-code."""
+    models = [profile.prepared, *profile.prepared_all.values()]
+    return any(pm is not None and pm.spec.trust_remote_code for pm in models)
 
 
 def save(profile: Profile, requested: Optional[ModelSpec] = None) -> Path:
@@ -88,10 +96,12 @@ def save(profile: Profile, requested: Optional[ModelSpec] = None) -> Path:
     `requested` the prepared model's revision is used, which is the requested one whenever nothing was pinned, so
     profiles calibrated without verified drafts keep the names they always had."""
     if requested is not None:
-        revision = requested.revision
+        revision, trusting = requested.revision, requested.trust_remote_code
     else:
         revision = profile.prepared.spec.revision if profile.prepared is not None else None
-    path = profile_path(profile.hardware_hash, ModelSpec(hf_id=profile.model_id, revision=revision),
+        trusting = _trusts_remote_code(profile)
+    path = profile_path(profile.hardware_hash,
+                        ModelSpec(hf_id=profile.model_id, revision=revision, trust_remote_code=trusting),
                         profile.objective, profile.workload, profile.power_mode, profile.phases, profile.options)
     path.parent.mkdir(parents=True, exist_ok=True)
     # A staging file of its own per writer, so two saves of one profile never replace each other's half-written
@@ -118,6 +128,11 @@ def load(hw: HardwareDescriptor, model: ModelSpec, objective: str, workload: str
         profile = Profile.model_validate_json(path.read_text(encoding="utf-8"))
     except Exception as exc:
         logger.warning("ignoring unreadable profile %s: %s", path, exc)
+        return None
+    if _trusts_remote_code(profile) != model.trust_remote_code:
+        # Filed under the other name by an older rigtune: never launch remote code this run did not ask for.
+        logger.info("cached profile %s trust_remote_code, this run does not; recalibrating",
+                    "was calibrated with" if _trusts_remote_code(profile) else "was calibrated without")
         return None
     reason = invalid_reason(profile, hw) or revision_reason(profile, model)
     if reason:
@@ -164,7 +179,9 @@ def portable_problems(profile: Profile, hw: HardwareDescriptor) -> Tuple[List[st
     carried to another machine with the same GPU, where what the GPU work depends on must match: the GPUs, the engine
     and its libraries, and a model it can load. A pick that leans on the host (a KV-cache tier sized for its RAM,
     llama.cpp layers on its CPU, a CPU-only engine) is refused when the host differs; otherwise a different CPU, RAM,
-    driver or CUDA is a warning."""
+    driver or CUDA is a warning. A profile that runs a repository's own code (trust_remote_code, in its model or in
+    its flags, any spelling) is always refused: what it would load is the file's to say, so it is calibrated on the
+    machine that runs it, with the flag."""
     refuse: List[str] = []
     warn: List[str] = []
     old_cpu, new_cpu = profile.hardware.cpu, hw.cpu
@@ -200,9 +217,13 @@ def portable_problems(profile: Profile, hw: HardwareDescriptor) -> Tuple[List[st
         refuse.extend(f"{why}, and this machine's CPU or RAM differs" for why in host)
     if cfg.extra:
         bad_keys = [k for k in sorted(cfg.extra)
-                    if not _EXTRA_KEY_RE.match(k) or k.replace("-", "_").lower() in _UNSAFE_PORTABLE_EXTRA]
+                    if not _EXTRA_KEY_RE.match(k) or k.replace("-", "_").lower() in _UNSAFE_PORTABLE_EXTRA
+                    or is_trust_remote_code_flag(k) or is_flags_file_flag(k)]
         if bad_keys:
             refuse.append(f"its extra flags include {', '.join(bad_keys)}, which --profile does not allow")
+    if _trusts_remote_code(profile):
+        refuse.append("it runs the model repository's own code (trust_remote_code); calibrate it on this machine "
+                      "with --trust-remote-code")
     if prepared is not None:
         if prepared.spec.hf_id.lower() != profile.model_id.lower():
             refuse.append(f"its prepared model ({prepared.spec.hf_id}) does not match {profile.model_id}")

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import List, Optional
 
-from rigtune.backends.base import LaunchSpec, LlmtraceHooks, ctx_grid, render_extra
+from rigtune.backends.base import LaunchSpec, LlmtraceHooks, ctx_grid, remote_code_allowed, render_extra
 from rigtune.backends.vllm import vllm_serve_head
 from rigtune.backends.vllm import PAGED_KV_FRACTION, VllmBackend
 from rigtune.hfconfig import load_arch
@@ -82,6 +82,8 @@ class VllmCpuBackend(VllmBackend):
             args += ["--max-num-batched-tokens", str(cfg.prefill_budget)]
         if model.spec.revision:
             args += ["--revision", model.spec.revision]
+        if remote_code_allowed(cfg, model):
+            args += ["--trust-remote-code"]
         args += render_extra(cfg.extra)
         kv_gib = max(4, math.ceil(kv_cache_bytes(model, cfg, int(cfg.ctx * cfg.batch * PAGED_KV_FRACTION)) / GiB))
         env = {
@@ -94,5 +96,5 @@ class VllmCpuBackend(VllmBackend):
     def workload_hooks(self, hw: HardwareDescriptor, model: PreparedModel) -> LlmtraceHooks:
         return LlmtraceHooks(
             health_path="/health", model_name=model.spec.hf_id, tokenizer_id=model.spec.hf_id, gpu_ids=[],
-            process_memory=True,
+            process_memory=True, trust_remote_code=model.spec.trust_remote_code,
         )

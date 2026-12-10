@@ -13,7 +13,14 @@ from pathlib import Path
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
 
 from rigtune import kernels, kvtier, speculative
-from rigtune.backends.base import BaseBackend, LaunchSpec, LlmtraceHooks, ctx_grid, render_extra
+from rigtune.backends.base import (
+    BaseBackend,
+    LaunchSpec,
+    LlmtraceHooks,
+    ctx_grid,
+    remote_code_allowed,
+    render_extra,
+)
 from rigtune.backends.vllm import FALLBACK_ARCHS, PAGED_KV_FRACTION
 from rigtune.hfconfig import dtype_bytes, load_arch
 from rigtune.memory import HOST_TIER_RESERVE, MIN_SAFETY_MARGIN, HybridKV, MemoryModel, estimate
@@ -921,6 +928,8 @@ class SglangBackend(BaseBackend):
             args += ["--tp-size", str(cfg.tp)]
         if revision:
             args += ["--revision", revision]
+        if remote_code_allowed(cfg, model):
+            args += ["--trust-remote-code"]
         args += render_extra(cfg.extra)
         if cfg.kernels is not None:
             args += kernels.sglang_args(kernels.parse(cfg.kernels))
@@ -1120,4 +1129,5 @@ class SglangBackend(BaseBackend):
             model_name=model.spec.hf_id,  # --served-model-name
             tokenizer_id=model.spec.hf_id,
             gpu_ids=[hw.gpu.index] if hw.gpu else [],
+            trust_remote_code=model.spec.trust_remote_code,
         )

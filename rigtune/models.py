@@ -100,9 +100,34 @@ class HardwareDescriptor(BaseModel):
 # --------------------------------------------------------------------------- model
 
 
+def flag_name(key: str) -> str:
+    """An engine flag's name as the engine reads it: no dashes in front, no "=value" or ".subkey" after it,
+    underscores for dashes, lower case (a Config.extra key may carry any of those)."""
+    return str(key).strip().lstrip("-").split("=", 1)[0].split(".", 1)[0].replace("-", "_").lower()
+
+
+def _abbreviates(name: str, flag: str) -> bool:
+    return len(name) >= 3 and flag.startswith(name)
+
+
+def is_trust_remote_code_flag(key: str) -> bool:
+    """Whether an engine flag (a Config.extra key, any spelling) is --trust-remote-code or an abbreviation of it,
+    which the engines' argparse expands (--trust-remote)."""
+    return _abbreviates(flag_name(key), "trust_remote_code")
+
+
+def is_flags_file_flag(key: str) -> bool:
+    """Whether an engine flag is --config (or an abbreviation): both engines read more flags from that file, which
+    rigtune would not see (the seed parser refuses it for the same reason)."""
+    return _abbreviates(flag_name(key), "config")
+
+
 class ModelSpec(BaseModel):
     hf_id: str
     revision: Optional[str] = None
+    # Opt-in (--trust-remote-code): the engines and AutoTokenizer may run code from the model repository. The only
+    # source of that consent: an engine flag in Config.extra never grants it (is_trust_remote_code_flag).
+    trust_remote_code: bool = False
 
     @property
     def safe_id(self) -> str:

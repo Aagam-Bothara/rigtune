@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import signal
@@ -16,7 +17,15 @@ from typing import Dict, List, Optional, Protocol, Tuple, runtime_checkable
 import httpx
 
 from rigtune.memory import HOST_TIER_RESERVE, MemoryModel
-from rigtune.models import Config, HardwareDescriptor, ModelSpec, PreparedModel
+from rigtune.models import (
+    Config,
+    HardwareDescriptor,
+    ModelSpec,
+    PreparedModel,
+    flag_name,
+    is_flags_file_flag,
+    is_trust_remote_code_flag,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +56,8 @@ class LlmtraceHooks:
     tier_details_field: Optional[str] = None
     # Extra HTTP headers sent to the server (e.g. Authorization for external OpenAI endpoints); never logged/saved.
     headers: Dict[str, str] = field(default_factory=dict)
+    # Forwarded to AutoTokenizer.from_pretrained when the model repo carries custom tokenizer code.
+    trust_remote_code: bool = False
 
 
 @dataclass
@@ -237,14 +248,102 @@ def ctx_grid(max_pos: int, min_ctx: int = 0) -> List[int]:
     return grid[:CTX_GRID_WIDTH]
 
 
-def render_extra(extra: Dict[str, object], skip: Tuple[str, ...] = ()) -> List[str]:
-    """Extra launch flags. `True` renders as a bare flag; `False` and None are dropped."""
+# Engine flags (vLLM and SGLang spellings) that name a repository, or a revision of one, to load: a model,
+# tokenizer, config, generation config or draft model.
+_REPO_FLAGS = ("model", "model_path", "tokenizer", "tokenizer_path", "hf_config_path", "generation_config",
+               "speculative_config", "speculative_draft_model_path", "speculative_model", "draft_model")
+_REVISION_FLAGS = ("revision", "code_revision", "tokenizer_revision", "speculative_draft_model_revision",
+                   "speculative_model_revision")
+_SPEC_REPO_KEYS = ("model", "draft_model", "speculative_model")
+_SPEC_REVISION_KEYS = ("revision", "code_revision", "tokenizer_revision")
+
+
+def _points_elsewhere(key: str, value: object, model: PreparedModel) -> bool:
+    """Whether an extra flag can make a launch load a repository other than the user's own: one of _REPO_FLAGS or
+    _REVISION_FLAGS, or an abbreviation of one (argparse expands those), naming another id, path or revision. A flag
+    naming the user's own repository or revision does not, nor does a speculative config that names neither a model
+    nor a revision (ngram, suffix, the checkpoint's own MTP head). A key that carries its value or a sub-key
+    ("tokenizer=...", "speculative_config.model") counts whenever its flag is one of them."""
+    norm = flag_name(key)
+    if len(norm) < 3:
+        return False
+    is_repo = any(flag.startswith(norm) for flag in _REPO_FLAGS)
+    is_revision = any(flag.startswith(norm) for flag in _REVISION_FLAGS)
+    if not (is_repo or is_revision):
+        return False
+    if "=" in str(key) or "." in str(key):
+        return True
+    own = {str(p).strip().lower() for p in (model.spec.hf_id, model.hf_path) if p}
+    own_revision = (model.spec.revision or "").strip().lower()
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if is_revision and not is_repo:
+            return text != own_revision
+        if text in own or (norm == "generation_config" and text in ("auto", "vllm")):
+            return False
+    if norm == "speculative_config":
+        payload = value
+        if isinstance(value, str):
+            try:
+                payload = json.loads(value)
+            except ValueError:
+                return True
+        if not isinstance(payload, dict):
+            return True
+        named = [payload.get(k) for k in _SPEC_REPO_KEYS if payload.get(k)]
+        revisions = [payload.get(k) for k in _SPEC_REVISION_KEYS if payload.get(k)]
+        return (any(str(n).strip().lower() not in own for n in named)
+                or any(str(r).strip().lower() != own_revision for r in revisions))
+    return value is not None and value is not False
+
+
+def remote_code_allowed(cfg: Config, model: PreparedModel) -> bool:
+    """Whether a launch passes --trust-remote-code. The opt-in (ModelSpec.trust_remote_code: the user's flag, or
+    their own seed command's) covers the repository the user named, never one rigtune or a config chose: not a
+    pre-quantized checkpoint from another uploader (PreparedModel.hf_paths), not a speculative draft model from
+    another repository (which an engine may load with the target's setting), and not an extra flag that points the
+    launch at another draft or tokenizer. Such a launch goes without the flag, and fails as a trial if that
+    repository needs its own code."""
+    if not model.spec.trust_remote_code or model.hf_paths.get(cfg.quant):
+        return False
+    if any(_points_elsewhere(k, v, model) for k, v in cfg.extra.items()):
+        return False
+    if cfg.spec_decode:
+        from rigtune import speculative
+
+        if speculative.parse(cfg.spec_decode)[1] is not None:
+            return False
+    return True
+
+
+def _looks_like_an_option(value: str) -> bool:
+    """A value that starts with "-" and is not a number (a negative number stays a separate value)."""
+    if not value.startswith("-"):
+        return False
+    try:
+        float(value)
+    except ValueError:
+        return True
+    return False
+
+
+def render_extra(extra: Dict[str, object], skip: Tuple[str, ...] = (), attach: bool = True) -> List[str]:
+    """Extra launch flags. `True` renders as a bare flag; `False` and None are dropped. --trust-remote-code (any
+    spelling) is never taken from them: it comes from ModelSpec.trust_remote_code alone (remote_code_allowed). A
+    value that looks like an option ("--trust-remote-code" given as some flag's value) is attached, `--flag=value`,
+    so the engine's parser never reads it as an option of its own (`attach`; off for llama.cpp, whose parser is not
+    argparse). --config, which reads more flags from a file, is never rendered."""
     out: List[str] = []
     for k, v in extra.items():
-        if k in skip or v is None or v is False:
+        if k in skip or v is None or v is False or is_trust_remote_code_flag(k) or is_flags_file_flag(k):
             continue
         flag = f"--{k.replace('_', '-')}"
-        out += [flag] if v is True else [flag, str(v)]
+        if v is True:
+            out.append(flag)
+        elif attach and _looks_like_an_option(str(v)):
+            out.append(f"{flag}={v}")  # attached, so a value can never be read as an option of its own
+        else:
+            out += [flag, str(v)]
     return out
 
 

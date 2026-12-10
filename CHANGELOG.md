@@ -39,6 +39,14 @@
     OpenAI-compatible endpoints (such as Luminal or hosted APIs) interleaved under the exact same workload, limits,
     answer grader (`--check-answers`, graded against the stock reference), and verdict scorer, without ever serializing
     bearer tokens. Added `benchmarks/modal_high_conc_kernels.py` for GPU validation.
+- **`--trust-remote-code`** on `plan`, `bench`, `recalibrate`, `compare` and `serve`, and taken from a `--seed` or
+  prefix-form command that passes it: for model repositories with their own tokenizer or model code, such as Qwen4.
+  Off by default, and it covers the repository you name only: a launch that loads another uploader's pre-quantized
+  checkpoint, or a draft model, tokenizer or revision from another repository, goes without it, and an engine flag
+  inside a profile or a `--rows` file never turns it on (in any spelling, or hidden in another flag's value, which is
+  now passed as `--flag=value` when it starts with `-`; `--config` flag files are never passed on). Profiles
+  calibrated with it are cached apart and reused only with it;
+  `serve --profile` and `bundle import` refuse them (calibrate on the machine that runs the model instead).
 - **Python 3.14:** rigtune installs on Python 3.14 (the bound was `<3.14`), as the `vllm/vllm-openai:qwen4` image
   ships it; CI runs the suite on 3.14 against the newest dependency releases.
 - **Security and reliability hardening:** blocked `/v1/` path traversal and `media_refusal` dot-segment bypasses in

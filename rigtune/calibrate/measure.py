@@ -1468,7 +1468,7 @@ def run_trial(
     is total joules / total tokens across all levels; peak memory is the max.
     """
     if counter is None:
-        counter = TokenCounter.for_model(hooks.tokenizer_id)
+        counter = TokenCounter.for_model(hooks.tokenizer_id, trust_remote_code=hooks.trust_remote_code)
     workload.ensure_prompts()
     if counter.available and not workload.fitted:
         workload.fit_prompts(counter)

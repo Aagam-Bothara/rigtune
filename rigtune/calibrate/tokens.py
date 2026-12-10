@@ -44,21 +44,23 @@ class TokenCounter:
             return None
 
     @classmethod
-    def for_model(cls, hf_id: Optional[str], token: Optional[str] = None) -> "TokenCounter":
+    def for_model(cls, hf_id: Optional[str], token: Optional[str] = None,
+                  trust_remote_code: bool = False) -> "TokenCounter":
         if not hf_id:
             return cls()
-        if hf_id in cls._cache:
-            return cls._cache[hf_id]
-        counter = cls._load(hf_id, token)
-        cls._cache[hf_id] = counter
+        key = f"{hf_id}#trust-remote-code" if trust_remote_code else hf_id
+        if key in cls._cache:
+            return cls._cache[key]
+        counter = cls._load(hf_id, token, trust_remote_code=trust_remote_code)
+        cls._cache[key] = counter
         return counter
 
     @classmethod
-    def _load(cls, hf_id: str, token: Optional[str]) -> "TokenCounter":
+    def _load(cls, hf_id: str, token: Optional[str], trust_remote_code: bool = False) -> "TokenCounter":
         try:
             from transformers import AutoTokenizer  # type: ignore
 
-            tok = AutoTokenizer.from_pretrained(hf_id, token=token)
+            tok = AutoTokenizer.from_pretrained(hf_id, token=token, trust_remote_code=trust_remote_code)
             return cls(lambda s: len(tok.encode(s, add_special_tokens=False)), name=f"transformers:{hf_id}")
         except Exception as exc:
             logger.debug("transformers tokenizer unavailable for %s: %s", hf_id, exc)

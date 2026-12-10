@@ -192,7 +192,7 @@ def test_compare_with_external_endpoint_runs_interleaved_grades_and_verdicts(hw_
     from rigtune.calibrate.tokens import TokenCounter
     from tests.test_cache_and_pipeline import _profile
 
-    monkeypatch.setattr(TokenCounter, "for_model", classmethod(lambda cls, hf_id, token=None: cls()))
+    monkeypatch.setattr(TokenCounter, "for_model", classmethod(lambda cls, hf_id, token=None, trust_remote_code=False: cls()))
 
     seen_auth: List[str] = []
     app = FastAPI()

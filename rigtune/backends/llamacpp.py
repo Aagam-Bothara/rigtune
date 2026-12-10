@@ -246,7 +246,7 @@ class LlamaCppBackend(BaseBackend):
             args += ["-ctk", cfg.kv_dtype, "-ctv", cfg.kv_dtype]
         if cfg.spec_decode:
             args += self._spec_args(cfg.spec_decode, model, binary)
-        args += render_extra(cfg.extra, skip=("threads",))
+        args += render_extra(cfg.extra, skip=("threads",), attach=False)
         env = {}
         if not self.cuda:
             env["CUDA_VISIBLE_DEVICES"] = ""

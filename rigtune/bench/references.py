@@ -122,6 +122,8 @@ class BareStock(BaseBackend):
         args += ["--host", "127.0.0.1", "--port", str(port)]
         if model.spec.revision:
             args += ["--revision", model.spec.revision]
+        if model.spec.trust_remote_code:
+            args += ["--trust-remote-code"]
         return LaunchSpec(args=args, env={})
 
 

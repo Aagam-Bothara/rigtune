@@ -817,7 +817,8 @@ def _run_endpoint_row(ep: EndpointRow, spec: ModelSpec, workload: Workload, obje
     if progress:
         progress(ep.label, None)
     headers = {"Authorization": f"Bearer {ep.api_key}"} if ep.api_key else {}
-    hooks = LlmtraceHooks(model_name=ep.model_name or spec.hf_id, tokenizer_id=spec.hf_id, headers=headers)
+    hooks = LlmtraceHooks(model_name=ep.model_name or spec.hf_id, tokenizer_id=spec.hf_id, headers=headers,
+                          trust_remote_code=spec.trust_remote_code)
     try:
         m = run_trial(ep.base_url, hooks, workload, answers=answers, on_level=on_level)
         row.metrics = m

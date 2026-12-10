@@ -186,6 +186,21 @@ def _search_view(objective: str, cons):
     return SearchView(err, objective=objective, constraints=cons, fallback=_progress_for(objective, cons))
 
 
+def _seed_trusts_remote_code(seed: Optional[str]) -> bool:
+    """Whether a `--seed` command passes --trust-remote-code itself, in any spelling the seed parser keeps (a
+    seed that does not parse says no; the seed parser reports why when it is used)."""
+    if not seed or seed == "recipe":
+        return False
+    from rigtune.models import is_trust_remote_code_flag
+    from rigtune.seed import parse_command
+
+    try:
+        parsed = parse_command(seed)
+    except ValueError:
+        return False
+    return any(is_trust_remote_code_flag(k) and v is not False and v is not None for k, v in parsed.extra.items())
+
+
 def _portable_profile(path: Path, model: str) -> Profile:
     """`serve --profile`: the profile at `path`, checked against this machine (cache.portable_problems)."""
     from rigtune import cache as profile_cache
@@ -554,6 +569,11 @@ DRAFTS_OPT = typer.Option("table", "--drafts", callback=_drafts,
 DRAFT_OPT = typer.Option(None, "--draft", help="Extra draft repository or directory; enables verified checking.")
 HUB_OPT = typer.Option("on", "--hub", callback=_on_off,
                        help="off: pair evidence from local files/cache only (also HF_HUB_OFFLINE=1).")
+TRUST_REMOTE_CODE_OPT = typer.Option(
+    False, "--trust-remote-code",
+    help="Allow the named Hugging Face repository's own tokenizer or model code (passes --trust-remote-code to "
+         "vLLM/SGLang and AutoTokenizer; also taken from a --seed command that passes it). Profiles calibrated "
+         "with it are cached apart, reused only with it, and never served from --profile or a bundle.")
 
 
 def _kernel(value: Optional[str]) -> Optional[str]:
@@ -978,6 +998,7 @@ def plan(
     draft: Optional[str] = DRAFT_OPT,
     hub: str = HUB_OPT,
     speculative: str = SPEC_OPT,
+    trust_remote_code: bool = TRUST_REMOTE_CODE_OPT,
 ) -> None:
     """Print feasible configs (after the memory planner) without running them."""
     from rigtune.hardware import probe as _probe
@@ -985,7 +1006,7 @@ def plan(
 
     wl = _workload(workload, workload_file, sessions, session_pool, session_turns, history, session_system)
     hw = _probe()
-    spec = ModelSpec(hf_id=model)
+    spec = ModelSpec(hf_id=model, trust_remote_code=trust_remote_code)
     if drafts == "verified" or draft:
         from rigtune.pairing import pin_target
         spec = pin_target(spec, draft=draft, hub=hub)
@@ -1080,6 +1101,7 @@ def bench(
     eval_attempts: int = EVAL_ATTEMPTS_OPT,
     arrival_rate: Optional[str] = RATE_OPT,
     rate_check: str = RATE_CHECK_OPT,
+    trust_remote_code: bool = TRUST_REMOTE_CODE_OPT,
 ) -> None:
     """Run calibration and print the table; do not serve."""
     from rigtune import cache as profile_cache
@@ -1100,7 +1122,8 @@ def bench(
     _check_kv_tier(kv_tier, wl)
     _check_min_requests(min_requests, wl)
     hw = _probe()
-    spec = ModelSpec(hf_id=model)
+    trust_remote_code = trust_remote_code or _seed_trusts_remote_code(seed)
+    spec = ModelSpec(hf_id=model, trust_remote_code=trust_remote_code)
     if drafts == "verified" or draft:
         from rigtune.pairing import pin_target
         spec = pin_target(spec, draft=draft, hub=hub)
@@ -1145,7 +1168,7 @@ def bench(
     console.print(_trial_table(profile.calibration_table, winner=_winner_key(profile)))
     _print_profile(profile)
     if save:  # before the table: nothing printed after a calibration can lose it
-        profile_cache.save(profile, ModelSpec(hf_id=model))
+        profile_cache.save(profile, ModelSpec(hf_id=model, trust_remote_code=trust_remote_code))
     _print_tradeoffs(profile, objective, cons)
 
 
@@ -1200,6 +1223,7 @@ def recalibrate(
     eval_attempts: int = EVAL_ATTEMPTS_OPT,
     arrival_rate: Optional[str] = RATE_OPT,
     rate_check: str = RATE_CHECK_OPT,
+    trust_remote_code: bool = TRUST_REMOTE_CODE_OPT,
 ) -> None:
     """Force a calibration rerun and overwrite the cached profile."""
     from rigtune.pipeline import resolve_profile
@@ -1212,7 +1236,9 @@ def recalibrate(
     _check_kv_tier(kv_tier, wl)
     _check_min_requests(min_requests, wl)
     view = _search_view(objective, cons)
-    profile = _calibrating(view, resolve_profile, ModelSpec(hf_id=model), objective, force_backend=backend, recalibrate=True,
+    trust_remote_code = trust_remote_code or _seed_trusts_remote_code(seed)
+    profile = _calibrating(view, resolve_profile, ModelSpec(hf_id=model, trust_remote_code=trust_remote_code), objective,
+                           force_backend=backend, recalibrate=True,
                               workload=wl, constraints=cons,
                               progress=view.progress, on_stage=view.on_stage,
                               power_mode=power, phases=phases, kv_connector=kv_connector,
@@ -1333,6 +1359,7 @@ def compare(
     eval_attempts: int = EVAL_ATTEMPTS_OPT,
     arrival_rate: Optional[str] = RATE_OPT,
     rate_check: str = RATE_CHECK_OPT,
+    trust_remote_code: bool = TRUST_REMOTE_CODE_OPT,
 ) -> None:
     """Measure rigtune's pick vs stock defaults (and Ollama) on one workload; write a results JSON."""
     from rigtune.bench import compare as _compare, to_markdown
@@ -1403,7 +1430,8 @@ def compare(
             raise typer.BadParameter(f"{levels!r}: numbers of users of at least 1, comma-separated",
                                      param_hint="--levels")
     hw = _probe()
-    spec = ModelSpec(hf_id=model)
+    trust_remote_code = trust_remote_code or _seed_trusts_remote_code(seed)
+    spec = ModelSpec(hf_id=model, trust_remote_code=trust_remote_code)
     view = _search_view(objective, cons)
     profile = _calibrating(view, resolve_profile, spec, objective, force_backend=backend, workload=wl, constraints=cons,
                               progress=view.progress, hw=hw, on_stage=view.on_stage,
@@ -1844,6 +1872,7 @@ def serve(
         None, "--profile", exists=True, dir_okay=False,
         help="Serve this profile's pick, calibrated on this or another machine with the same GPU, instead of the "
              "cached one; nothing is calibrated, and the calibration options are not used"),
+    trust_remote_code: bool = TRUST_REMOTE_CODE_OPT,
 ) -> None:
     """Discover hardware, calibrate once (cached), then serve an OpenAI-compatible API."""
     import dataclasses
@@ -1878,7 +1907,9 @@ def serve(
     _check_rate(objective, arrival_rate)
     _check_kv_tier(kv_tier, wl)
     _check_min_requests(min_requests, wl)
-    spec = ModelSpec(hf_id=model)
+    # A --seed command that already says --trust-remote-code (the prefix form) has opted in itself.
+    trust_remote_code = trust_remote_code or _seed_trusts_remote_code(seed)
+    spec = ModelSpec(hf_id=model, trust_remote_code=trust_remote_code)
     if profile_file is not None:
         profile = _portable_profile(profile_file, model)
     else:
