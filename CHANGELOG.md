@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-12-10)
+
+The release behind the December 2026 results: the prefix form (`rigtune vllm serve ...`, +74% over the same command
+on Qwen3.5-9B on an A100), the Hugging Face Hub drafter search, `--kernel auto`, and what Qwen4 needs (Python 3.14 and
+`--trust-remote-code`), with which Qwen4-35B-A3B-FP8 on an H100 measured +37% over stock vLLM at 64 users, GSM8K
+unchanged ([sessions](benchmarks/sessions/2026-12/)).
 
 - **Drop-in prefix form (`rigtune [options] vllm serve ...` / `sglang serve` / `python -m sglang.launch_server`):**
   put `rigtune` in front of an existing serving command to measure it and candidate changes for up to 20 minutes

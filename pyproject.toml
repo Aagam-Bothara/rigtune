@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rigtune"
-version = "0.3.0"
+version = "0.4.0"
 description = "Autotuner for LLM serving: finds which engine (vLLM, SGLang or llama.cpp) and which settings run your model fastest on your GPU and your traffic, then serves the winner"
 readme = "README.md"
 requires-python = ">=3.10,<3.15"
