@@ -114,10 +114,16 @@ def main() -> None:
                         assert routes == {"remote"} and s["gpu_usd"] == 0 and s["remote_usd"] > 0, s
                     if row == "overflow" and users == 6:
                         assert "spillover" in routes and s["spilled"] > 0 and s["remote_usd"] > 0, s
-            items = load_eval_set("gsm8k", limit=6).items
+            items = [{"messages": it.messages} for it in load_eval_set("gsm8k", limit=6).items]
             graded = asyncio.run(driver.answer_row("overflow", items, users=6))
             assert len(graded) == 6 and {g["route"] for g in graded} <= {"local", "spillover"}, graded
-            assert all(g["answered"] for g in graded), graded
+            assert all(g["answered"] and g["text"] for g in graded), graded
+            answers = pathlib.Path(__file__).resolve().parent / "_overflow_smoke_answers.jsonl"
+            answers.write_text("".join(json.dumps(g) + "\n" for g in graded), encoding="utf-8")
+            from overflow_grade import grade
+            rows = grade(answers, 6)
+            answers.unlink()
+            assert rows["overflow"]["n"] == 6 and rows["overflow"]["unanswered"] == 0, rows
     spilled = [b for b in remote_seen if b.get("model") == mo.REMOTE_MODEL and "chat_template_kwargs" in b]
     assert spilled and all("temperature" not in b for b in spilled), "the proxy sent a temperature to the remote"
     assert all(b.get("temperature") == 0 for b in local_seen), "the local engine lost its temperature"

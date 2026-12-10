@@ -212,7 +212,9 @@ class Driver:
         return recs, wall
 
     async def answer_row(self, row: str, items, users: int) -> list:
-        """Each labelled item answered once through `row`, `users` at a time, graded, with its route."""
+        """Each labelled item ({"messages": ...}) answered once through `row`, `users` at a time, with its route and
+        text. Graded afterwards by benchmarks/overflow_grade.py with rigtune's own grader: Modal's Python, which runs
+        this, does not have rigtune (it is installed into the engine image's Python)."""
         import asyncio
 
         import httpx
@@ -226,11 +228,10 @@ class Driver:
             async def user() -> None:
                 while not queue.empty():
                     i, item = queue.get_nowait()
-                    r = await self.one(client, row, item.messages, 1024)
+                    r = await self.one(client, row, item["messages"], 1024)
                     graded.append({"row": row, "item": i, "route": r["route"], "status": r["status"],
-                                   "finish": r["finish"], "right": bool(r["text"]) and item.grade(r["text"]),
-                                   "answered": bool(r["text"]), "completion_tokens": r["completion_tokens"],
-                                   "error": r["error"]})
+                                   "finish": r["finish"], "text": r["text"], "answered": bool(r["text"]),
+                                   "completion_tokens": r["completion_tokens"], "error": r["error"]})
 
             await asyncio.gather(*(user() for _ in range(users)))
         return sorted(graded, key=lambda g: g["item"])
@@ -238,8 +239,8 @@ class Driver:
 
 @app.function(image=image, volumes={"/vol": volume}, secrets=[modal.Secret.from_name("anthropic")],
               gpu="A100-80GB", timeout=3 * 3600)
-def run(name: str, heldout_jsonl: str, levels: str, rounds: int, per_user: int, check_items: int,
-        gpu_hourly_usd: float, max_local: int) -> dict:
+def run(name: str, heldout_jsonl: str, levels: str, rounds: int, per_user: int, items_json: str,
+        gpu_hourly_usd: float, max_local: int, source_run: str = SOURCE_RUN) -> dict:
     import asyncio
     import json
     import os
@@ -253,7 +254,7 @@ def run(name: str, heldout_jsonl: str, levels: str, rounds: int, per_user: int, 
 
     out = pathlib.Path("/vol/runs") / name
     out.mkdir(parents=True, exist_ok=True)
-    src = pathlib.Path("/vol/runs") / SOURCE_RUN
+    src = pathlib.Path("/vol/runs") / source_run
     home = out / "rigtune-home"
     if not home.exists():
         shutil.copytree(src / "rigtune-home", home)
@@ -305,9 +306,9 @@ def run(name: str, heldout_jsonl: str, levels: str, rounds: int, per_user: int, 
               "--spillover-key-env", "ANTHROPIC_API_KEY", "--spillover-price", f"{REMOTE_PRICE[0]},{REMOTE_PRICE[1]}",
               *SPILL_ARGS, *(["--spillover-max-local", str(max_local)] if max_local > 0 else [])]
     results["max_local_given"] = max_local or None
-    attempts = []
-    if found:
-        attempts.append(["rigtune", "serve", MODEL, "--profile", str(max(found)[1]), *common])
+    attempts = []  # each cached profile, newest first (a card it was not made on refuses it at once)
+    for _, path in sorted(found, reverse=True):
+        attempts.append(["rigtune", "serve", MODEL, "--profile", str(path), *common])
     attempts.append(["rigtune", "serve", MODEL, "--workload", "chat", "--workload-file", str(train),
                      "--speculative", "all", *common])
 
@@ -380,28 +381,19 @@ def run(name: str, heldout_jsonl: str, levels: str, rounds: int, per_user: int, 
                     say(f"round {rnd + 1} users {users} {row}: {json.dumps(s)}")
                     keep()
 
-        # Answers at twice the local limit, each answer's route kept.
-        if check_items > 0:
-            from rigtune.evalset import load_eval_set
-
-            items = load_eval_set("gsm8k", limit=check_items).items
+        # Answers at twice the local limit, each answer's route and text kept; graded on the laptop afterwards.
+        items = json.loads(items_json) if items_json else []
+        if items:
             users = 2 * limit if limit else 32
-
             with open(out / "answers.jsonl", "a") as ans_log:
                 for row in rows_order:
-                    graded = asyncio.run(driver.answer_row(row, items, users))
-                    for g in graded:
+                    answered = asyncio.run(driver.answer_row(row, items, users))
+                    for g in answered:
                         ans_log.write(json.dumps(g) + "\n")
-                    by_route: dict = {}
-                    for g in graded:
-                        b = by_route.setdefault(g["route"] or "none", {"n": 0, "right": 0, "cut_off": 0})
-                        b["n"] += 1
-                        b["right"] += g["right"]
-                        b["cut_off"] += g["finish"] == "length"
                     results["answers"][row] = {"users": users, "items": len(items),
-                                               "right": sum(g["right"] for g in graded),
-                                               "answered": sum(g["answered"] for g in graded),
-                                               "by_route": by_route}
+                                               "answered": sum(g["answered"] for g in answered),
+                                               "spilled": sum(g["route"] == "spillover" for g in answered),
+                                               "cut_off": sum(g["finish"] == "length" for g in answered)}
                     say(f"answers {row}: {json.dumps(results['answers'][row])}")
                     keep()
         results["hybrid_at_end"] = httpx.get(f"http://127.0.0.1:{PORT}/rigtune/hybrid", timeout=10).json()
@@ -419,7 +411,7 @@ def run(name: str, heldout_jsonl: str, levels: str, rounds: int, per_user: int, 
 @app.local_entrypoint()
 def main(name: str = "overflow-qwen9b-haiku55-a100", levels: str = "", rounds: int = 3, per_user: int = 3,
          check_items: int = 200, gpu_hourly_usd: float = 2.69, max_local: int = 32, hours: float = 2.5,
-         spawn: bool = False) -> None:
+         source_run: str = SOURCE_RUN, spawn: bool = False) -> None:
     """--max-local 32: the source run measured this pick at 32 users within its limits (p95 time to first token
     432 ms against the chat workload's 500 ms); its profile records only 8, the most its calibration measured, which
     is what `--spillover-max-local measured` would use. 0 leaves rigtune's default."""
@@ -432,8 +424,14 @@ def main(name: str = "overflow-qwen9b-haiku55-a100", levels: str = "", rounds: i
         subprocess.run([sys.executable, str(REPO / "benchmarks" / "make_dolly_prompts.py"), "--offset", "300",
                         "--out", f"{tmp}/dolly-heldout.jsonl"], check=True)
         heldout = pathlib.Path(tmp, "dolly-heldout.jsonl").read_text(encoding="utf-8")
+    items_json = ""
+    if check_items > 0:  # loaded here, where rigtune is installed, and graded here afterwards (overflow_grade.py)
+        sys.path.insert(0, str(REPO))
+        from rigtune.evalset import load_eval_set
+
+        items_json = json.dumps([{"messages": it.messages} for it in load_eval_set("gsm8k", limit=check_items).items])
     fn = run.with_options(timeout=int(hours * 3600))
-    args = (name, heldout, levels, rounds, per_user, check_items, gpu_hourly_usd, max_local)
+    args = (name, heldout, levels, rounds, per_user, items_json, gpu_hourly_usd, max_local, source_run)
     if spawn:  # with `modal run --detach`: a dropped local connection cannot cancel the run
         call = fn.spawn(*args)
         print(f"spawned {call.object_id}; results go to runs/{name}/ on the volume (results.json)")
