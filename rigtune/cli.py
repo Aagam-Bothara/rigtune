@@ -99,7 +99,8 @@ def _print_profile(p: Profile) -> None:
                       f"prefill GPU {p.disagg.prefill_gpu}: {p.disagg.prefill.key()}")
         console.print(f"          decode GPU {p.disagg.decode_gpu}: {p.disagg.decode.key()}")
     if p.replicas > 1:
-        console.print(f"[bold]layout[/]:  {p.replicas} replicas, one per GPU, behind a load balancer")
+        each = "one per GPU" if p.config.tp <= 1 else f"each a tensor-parallel engine on {p.config.tp} GPUs"
+        console.print(f"[bold]layout[/]:  {p.replicas} replicas, {each}, behind a load balancer")
     elif p.config.tp > 1:
         console.print(f"[bold]layout[/]:  tensor parallel across {p.config.tp} GPUs")
     if p.options:
@@ -672,7 +673,8 @@ EVAL_ATTEMPTS_OPT = typer.Option(3, "--eval-attempts", min=0,
                                       "grading pass)")
 LAYOUT_OPT = typer.Option("single", "--layout", callback=_layout,
                           help="Multi-GPU layout: single (default), replicas (one engine per GPU behind a load "
-                               "balancer), tp (tensor parallel), auto (measure both, keep the better)")
+                               "balancer), tp (tensor parallel), auto (measure both, and on 4+ GPUs replicas of "
+                               "tensor-parallel engines, keep the best)")
 COMBINE_OPT = typer.Option("on", "--combine", callback=_on_off,
                            help="After tuning one setting at a time, measure the leader with each adopted "
                                 "change undone, then combinations of the settings that came close on their "
@@ -2028,9 +2030,11 @@ def serve(
     elif profile.replicas > 1:
         from rigtune.layout import ReplicaSupervisor, create_lb_app
 
-        gpus = [g.index for g in profile.hardware.gpus if g.vendor == "nvidia"][: profile.replicas]
+        gpus = [g.index for g in profile.hardware.gpus
+                if g.vendor == "nvidia"][: profile.replicas * max(1, profile.config.tp)]
         sup = ReplicaSupervisor(be, profile.config, profile.prepared, gpus, log_dir=profile_cache.logs_dir() / spec.safe_id)
-        err.print(f"[dim]starting {len(gpus)} {profile.backend} replicas on GPUs {gpus} ...[/]")
+        err.print(f"[dim]starting {len(sup.groups)} {profile.backend} replicas on GPUs "
+                  f"{sup.groups if profile.config.tp > 1 else sup.gpus} ...[/]")
         sup.start()
         app_ = create_lb_app(sup.urls, profile=profile, status_fn=sup.status, spillover=spillover_target,
                              max_local_in_flight=max_local, gpu_hourly_usd=local_gpus_hourly_usd)

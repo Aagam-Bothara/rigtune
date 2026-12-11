@@ -11,7 +11,7 @@ import re
 import shutil
 import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from rigtune import kernels, paths, speculative
 from rigtune.spec_length import graph_cap_for, probe_tokens
@@ -1404,7 +1404,8 @@ class VllmBackend(BaseBackend):
 
     # ---- launch
 
-    def launch_spec(self, cfg: Config, model: PreparedModel, port: int) -> LaunchSpec:
+    def launch_spec(self, cfg: Config, model: PreparedModel, port: int,
+                    gpus: Optional[Sequence[int]] = None) -> LaunchSpec:
         refusal = self.config_refusal(cfg, model)
         if refusal:
             raise ValueError(refusal)
@@ -1463,9 +1464,11 @@ class VllmBackend(BaseBackend):
         # PCIe-only GPUs: peer-to-peer can hang at start-up inside containers. Measured on a pair of
         # A40s: NCCL's P2P path hangs at init, and with only that disabled the engine's custom
         # all-reduce (CUDA IPC, also P2P) hangs next. With both off it starts in under a minute.
-        if cfg.tp > 1 and nvlink_between(list(range(cfg.tp))) is False:
+        # `gpus`: the GPUs this engine runs on (a replica's group); else 0..tp-1.
+        if cfg.tp > 1 and nvlink_between(list(gpus) if gpus else list(range(cfg.tp))) is False:
             env["NCCL_P2P_DISABLE"] = "1"
-            args += ["--disable-custom-all-reduce"]
+            if "--disable-custom-all-reduce" not in args:  # a seed command may have it already
+                args += ["--disable-custom-all-reduce"]
         if self.report_reuse and feature("prompt_tokens_details"):
             args += ["--enable-prompt-tokens-details"]
         if cfg.kv_tier is not None:

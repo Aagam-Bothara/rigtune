@@ -189,7 +189,7 @@ def portable_problems(profile: Profile, hw: HardwareDescriptor) -> Tuple[List[st
     ram_differs = old_cpu.ram_total_bytes // 2**30 != new_cpu.ram_total_bytes // 2**30
     if profile.disagg is not None:
         refuse.append("it serves disaggregated prefill and decode on fixed GPUs; calibrate it on this machine")
-    need = max(profile.config.tp or 1, profile.replicas, 1)
+    need = max(1, profile.config.tp or 1) * max(1, profile.replicas)  # replicas of tensor-parallel engines too
     old_gpus, new_gpus = profile.hardware.gpus[:need], hw.gpus[:need]
     if old_gpus and len(new_gpus) < len(old_gpus):
         refuse.append(f"it needs {len(old_gpus)} GPU(s) and this machine has {len(hw.gpus)}")

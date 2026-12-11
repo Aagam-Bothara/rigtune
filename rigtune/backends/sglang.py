@@ -10,7 +10,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 from rigtune import kernels, kvtier, speculative
 from rigtune.backends.base import (
@@ -882,7 +882,8 @@ class SglangBackend(BaseBackend):
             return kernels.sglang_unconfirmed(kernels.parse(cfg.kernels), _engine_facts())
         return None
 
-    def launch_spec(self, cfg: Config, model: PreparedModel, port: int) -> LaunchSpec:
+    def launch_spec(self, cfg: Config, model: PreparedModel, port: int,
+                    gpus: Optional[Sequence[int]] = None) -> LaunchSpec:
         refusal = self.config_refusal(cfg, model)
         if refusal:
             raise ValueError(refusal)
@@ -937,9 +938,11 @@ class SglangBackend(BaseBackend):
         # PCIe-only GPUs: peer-to-peer can hang at start-up inside containers. Measured on a pair of
         # A40s: NCCL's P2P path hangs at init, and with only that disabled the engine's custom
         # all-reduce (CUDA IPC, also P2P) hangs next. With both off it starts in under a minute.
-        if cfg.tp > 1 and nvlink_between(list(range(cfg.tp))) is False:
+        # `gpus`: the GPUs this engine runs on (a replica's group); else 0..tp-1.
+        if cfg.tp > 1 and nvlink_between(list(gpus) if gpus else list(range(cfg.tp))) is False:
             env["NCCL_P2P_DISABLE"] = "1"
-            args += ["--disable-custom-all-reduce"]
+            if "--disable-custom-all-reduce" not in args:  # a seed command may have it already
+                args += ["--disable-custom-all-reduce"]
         # SGLang's own counter, sglang:cached_tokens_total, needs --enable-metrics too, so only the per-reply count.
         if self.report_reuse and feature("cache_report"):
             args += ["--enable-cache-report"]

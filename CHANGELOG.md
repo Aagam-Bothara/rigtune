@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **`--layout auto` measures replicas of tensor-parallel engines on 4+ GPUs (TP x DP):** as many tp=2 replicas as
+  the GPUs hold (2 on 4 GPUs, 3 on 6, 4 on 8), and tp=4 from 8 GPUs, each sharded at the single-GPU winner's
+  batch and with the freed memory spent on batch, as plain tensor parallelism is: 2 more trials on 4 GPUs, 4 on
+  8. `--layout replicas` stays one engine per GPU, whatever tp the single-GPU pick carries. The pick is served on
+  the same consecutive GPU groups (a GPU left over is not used), each replica a tensor-parallel engine pinned to
+  its group. `serve --profile` and the cache count a TP x DP profile's GPUs as replicas x tp. A `--layout auto`
+  profile cached before this is reused as it is. Not yet measured on GPUs.
+- **A tensor-parallel engine turns NCCL peer-to-peer off unless NVLink joins every pair of its GPUs:** NVML's
+  peer-to-peer NVLink status, which an NVSwitch machine reports for every pair, rather than each GPU having some
+  link (eight cards bridged in pairs have one each, and four of them cross PCIe). Where NVML cannot say for a pair,
+  each GPU is judged alone, as before. A replica's engine judges the GPUs of its own group (a replica on GPUs 2 and
+  3); an engine over the whole machine, and the profile's recorded launch arguments, still judge NVML's GPUs
+  0..tp-1, which are not the engine's when rigtune runs under CUDA_VISIBLE_DEVICES. A seed command's own
+  `--disable-custom-all-reduce` is no longer repeated.
 - **cost_per_mtok pays for every GPU a trial runs on:** `--gpu-hourly-usd` is one GPU's price, and a replicas,
   tensor-parallel or disaggregated trial now pays it for each of its GPUs wherever trials are ranked by cost. A
   cost goal is still calibrated on one GPU only (a custom goal is refused with a multi-GPU layout), so what this

@@ -35,6 +35,26 @@ def test_nvlink_detection(monkeypatch):
     assert nvlink_between([0, 1]) is None
 
 
+def test_nvlink_must_join_every_pair_where_nvml_can_say(monkeypatch):
+    """Eight cards bridged in pairs each have a link, but a group of four crosses PCIe between its pairs."""
+    pairs = {(0, 1), (2, 3), (4, 5), (6, 7)}
+    fake = _fake_nvml({i: [1] for i in range(8)})
+    fake.NVML_P2P_CAPS_INDEX_NVLINK, fake.NVML_P2P_STATUS_OK = 2, 0
+    fake.nvmlDeviceGetP2PStatus = lambda a, b, cap: 0 if cap == 2 and (min(a, b), max(a, b)) in pairs else 1
+    monkeypatch.setitem(sys.modules, "pynvml", fake)
+    assert nvlink_between([2, 3]) is True and nvlink_between([0, 1, 2, 3]) is False
+    fake.nvmlDeviceGetP2PStatus = lambda a, b, cap: 0  # NVSwitch: every pair
+    assert nvlink_between([0, 1, 2, 3]) is True
+
+    def cannot_say(a, b, cap):
+        raise _NotSupported()
+
+    fake.nvmlDeviceGetP2PStatus = cannot_say  # judged per GPU, as before
+    assert nvlink_between([0, 1, 2, 3]) is True
+    monkeypatch.setitem(sys.modules, "pynvml", _fake_nvml({0: [1], 1: None}))
+    assert nvlink_between([0, 1]) is False
+
+
 def test_tensor_parallel_shapes_leave_room_for_nccl():
     from rigtune.layout import TP_MAX_GPU_MEMORY_UTILIZATION, tp_candidates
     from rigtune.models import Config

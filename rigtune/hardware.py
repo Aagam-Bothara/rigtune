@@ -117,10 +117,13 @@ def _smi_bytes(value: str) -> Optional[int]:
 
 
 def nvlink_between(indices: List[int]) -> Optional[bool]:
-    """Whether every GPU in `indices` has an active NVLink; None when NVML cannot tell.
+    """Whether NVLink joins every pair of GPUs in `indices`, from NVML's peer-to-peer NVLink status (an NVSwitch
+    machine reports it for every pair); where NVML cannot say for a pair, whether each GPU has an active NVLink.
+    None when NVML cannot tell at all.
 
     Tensor parallelism over PCIe alone can hang in NCCL's peer-to-peer path inside containers
-    (measured on a pair of A40s), so a tensor-parallel launch needs to know its interconnect.
+    (measured on a pair of A40s), so a tensor-parallel launch needs to know its interconnect. Each GPU having
+    a link is not enough: eight cards bridged in pairs have one each, and a group of four crosses PCIe.
     """
     try:
         import pynvml  # type: ignore
@@ -129,8 +132,17 @@ def nvlink_between(indices: List[int]) -> Optional[bool]:
     except Exception:
         return None
     try:
-        for i in indices:
-            h = pynvml.nvmlDeviceGetHandleByIndex(i)
+        handles = [pynvml.nvmlDeviceGetHandleByIndex(i) for i in indices]
+        pair_status = getattr(pynvml, "nvmlDeviceGetP2PStatus", None)
+        if pair_status is not None and len(handles) > 1:
+            nvlink = getattr(pynvml, "NVML_P2P_CAPS_INDEX_NVLINK", 2)
+            ok = getattr(pynvml, "NVML_P2P_STATUS_OK", 0)
+            try:
+                return all(pair_status(a, b, nvlink) == ok
+                           for k, a in enumerate(handles) for b in handles[k + 1:])
+            except Exception:
+                pass  # this NVML cannot say for a pair: judge each GPU alone
+        for h in handles:
             active = False
             for link in range(18):  # NVML_NVLINK_MAX_LINKS
                 try:

@@ -12,7 +12,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Protocol, Tuple, runtime_checkable
+from typing import Dict, List, Optional, Protocol, Sequence, Tuple, Union, runtime_checkable
 
 import httpx
 
@@ -602,11 +602,18 @@ class BaseBackend:
         """Verified full-model/assistant pairs; opt-in and unsupported by default."""
         return []
 
-    def replica_launch_spec(self, cfg: Config, model: PreparedModel, port: int, gpu_index: int) -> LaunchSpec:
-        """One full engine pinned to one GPU, for the replicas layout. Without a KV-cache tier: its host RAM
-        was budgeted for one engine, and every replica would take it again."""
-        spec = self.launch_spec(cfg.model_copy(update={"kv_tier": None}), model, port)
-        spec.env = {**spec.env, "CUDA_VISIBLE_DEVICES": str(gpu_index)}
+    def replica_launch_spec(self, cfg: Config, model: PreparedModel, port: int,
+                            gpu_index: Union[int, Sequence[int]]) -> LaunchSpec:
+        """One full engine pinned to one GPU, or to a group of cfg.tp GPUs, for the replicas layout. Without a
+        KV-cache tier: its host RAM was budgeted for one engine, and every replica would take it again. A group's
+        tensor-parallel engine judges peer-to-peer by NVLink between the group's own GPUs (launch_spec's `gpus`)."""
+        group = [gpu_index] if isinstance(gpu_index, int) else list(gpu_index)
+        tier_free = cfg.model_copy(update={"kv_tier": None})
+        if len(group) > 1 and self.supports_tp:
+            spec = self.launch_spec(tier_free, model, port, gpus=group)  # type: ignore[call-arg]
+        else:
+            spec = self.launch_spec(tier_free, model, port)
+        spec.env = {**spec.env, "CUDA_VISIBLE_DEVICES": ",".join(str(g) for g in group)}
         return spec
 
     def launch_spec(self, cfg: Config, model: PreparedModel, port: int) -> LaunchSpec:

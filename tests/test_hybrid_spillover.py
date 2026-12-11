@@ -669,6 +669,7 @@ def _serve_with(monkeypatch, profile, args):
         def __init__(self, *a, **kw):
             self.urls = ["http://127.0.0.1:9", "http://127.0.0.1:10"]
             self.base_url = self.urls[0]
+            self.groups, self.gpus = [[0], [1]], [0, 1]  # as ReplicaSupervisor reports them
 
         def start(self):
             pass
