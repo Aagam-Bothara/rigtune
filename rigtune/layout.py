@@ -63,7 +63,7 @@ def create_lb_app(upstreams: List[str], profile: Optional[Profile] = None,
     if not upstreams:
         raise ValueError("load balancer needs at least one upstream")
     bal = Balancer(len(upstreams))
-    state: Dict[str, Any] = {"inflight": bal.inflight, "served": bal.served, "balancer": bal}
+    state: Dict[str, Any] = {"inflight": bal.inflight, "chosen": bal.chosen, "balancer": bal}
 
     @asynccontextmanager
     async def lifespan(_: Any):
@@ -117,23 +117,33 @@ def create_lb_app(upstreams: List[str], profile: Optional[Profile] = None,
         prompt = Prompt()
         if request.method == "POST":  # a large body (images) is digested off the event loop
             prompt = read_prompt(body) if len(body) < BIG_BODY else await anyio.to_thread.run_sync(read_prompt, body)
-        i = bal.choose(prompt)
-        epoch = bal.epoch(i)
-        try:
-            headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP}
-            req = client.build_request(request.method, f"{upstreams[i]}/v1/{norm}", content=body,
-                                       headers=headers, params=request.query_params)
-            up = await client.send(req, stream=True)
-        except httpx.HTTPError as exc:
-            bal.release(i)
-            if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):  # down or restarting: an empty cache
-                bal.mark_down(i)
-            logger.warning("load balancer: replica %d unavailable: %s", i, exc)
-            return JSONResponse({"error": {"message": f"replica {i} unavailable: {exc}", "type": "upstream_error"}},
-                                status_code=502)
-        except BaseException:  # cancelled while connecting, or a request httpx cannot build: the slot is released
-            bal.release(i)
-            raise
+        headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP}
+        tried: List[int] = []
+        while True:
+            i = bal.choose(prompt, exclude=tried)
+            epoch = bal.epoch(i)
+            try:
+                req = client.build_request(request.method, f"{upstreams[i]}/v1/{norm}", content=body,
+                                           headers=headers, params=request.query_params)
+                up = await client.send(req, stream=True)
+                break
+            except httpx.HTTPError as exc:
+                bal.release(i)
+                if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+                    # Down or restarting: its cache is empty, and the request never reached it, so another replica
+                    # can take it. A request that did reach its engine (a timeout, a dropped stream) is never resent.
+                    bal.mark_down(i)
+                    tried.append(i)
+                    if len(tried) < len(upstreams):
+                        logger.warning("load balancer: replica %d unreachable (%s); sending the request to another",
+                                       i, exc)
+                        continue
+                logger.warning("load balancer: replica %d unavailable: %s", i, exc)
+                return JSONResponse({"error": {"message": f"replica {i} unavailable: {exc}",
+                                               "type": "upstream_error"}}, status_code=502)
+            except BaseException:  # cancelled while connecting, or a request httpx cannot build: the slot is released
+                bal.release(i)
+                raise
 
         def done() -> None:
             bal.release(i)

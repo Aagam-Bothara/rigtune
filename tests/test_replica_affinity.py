@@ -237,7 +237,7 @@ def test_users_sharing_a_long_system_prompt_spread_after_a_quiet_start(replicas,
     system = "".join(rng.choice("abcdefgh ") for _ in range(system_chars))
     ask = lambda k: "same question" if qlen == (0, 0) else f"Question {k:05d}: " + "x" * rng.randint(*qlen)  # noqa: E731
     bal, over = _closed_loop(replicas, users, system, ask, 300 * replicas)
-    assert min(bal.served) >= 0.15 * sum(bal.served), bal.served  # no replica left idle
+    assert min(bal.chosen) >= 0.15 * sum(bal.chosen), bal.chosen  # no replica left idle
     assert over <= 0, over  # never further ahead than the bound
 
 
@@ -368,7 +368,7 @@ def test_the_front_end_sends_a_returning_conversation_back_to_its_replica(stream
             assert client.get("/v1/models").status_code == 200
             snap = client.get("/rigtune/cluster").json()
             assert [r["url"] for r in snap["replicas"]] == [sa.url, sb.url]
-            assert sum(r["sent_where_prefix_expected_cached"] for r in snap["replicas"]) == 5
+            assert sum(r["chosen_where_prefix_expected_cached"] for r in snap["replicas"]) == 5
             assert [r["in_flight"] for r in snap["replicas"]] == [0, 0]
             assert sorted([a.state.count, b.state.count]) == [0, 6]
 
@@ -397,12 +397,17 @@ def test_an_unreachable_replica_is_forgotten_and_traffic_moves_to_the_live_one()
             context = "f" * 8000
             assert _who(client.post("/v1/chat/completions", content=_chat(context))) == "b"
             sb.__exit__(None, None, None)  # b's engine dies
-            codes = [client.post("/v1/chat/completions", content=_chat(context, "ok", f"t{k}")).status_code
-                     for k in range(6)]
-            assert codes[0] == 502 and codes[1:] == [200] * 5, codes  # one failure, then the live replica
+            bal = app.state.lb["balancer"]
+            bal.mark_down(1)  # bump a's epoch, so an answer paired with the wrong replica's epoch would not count
+            bal._down_until[1] = 0.0
+            first = client.post("/v1/chat/completions", content=_chat(context, "ok", "t"))  # tries b, then goes to a
+            assert _who(first) == "a" and bal.directory.sizes()[1] > 0  # a's answer is remembered against a
+            replies = [client.post("/v1/chat/completions", content=_chat(context, "ok", f"t{k}")) for k in range(5)]
+            assert [_who(r) for r in replies] == ["a"] * 5
             snap = client.get("/rigtune/cluster").json()["replicas"]
             assert snap[0]["unreachable"] and snap[0]["prefix_blocks_remembered"] == 0
-            assert a.state.count == 5 and app.state.lb["inflight"] == [0, 0]
+            assert snap[0]["could_not_connect"] == 1 and snap[1]["prefix_blocks_remembered"] > 0  # a's answers count
+            assert a.state.count == 6 and app.state.lb["inflight"] == [0, 0]
 
 
 def test_an_answer_that_ends_after_its_replica_was_marked_down_is_not_remembered():
@@ -446,6 +451,91 @@ def test_an_answer_that_ends_after_its_replica_was_marked_down_is_not_remembered
                 import time
                 time.sleep(0.02)
             assert bal.directory.sizes() == [0] and app.state.lb["inflight"] == [0]
+
+
+def test_when_no_replica_can_be_reached_each_is_tried_once_then_502():
+    from rigtune.layout import create_lb_app
+
+    dead = [f"http://127.0.0.1:{_Server(_engine('x')).port}" for _ in range(3)]  # ports bound once, never served
+    app = create_lb_app(dead)
+    bal = app.state.lb["balancer"]
+    for i in range(3):
+        bal.mark_down(i)  # all already known down: the down filter keeps every one, so only exclusion stops repeats
+    bal.inflight[1] = bal.inflight[2] = 1  # replica 0 is the cheapest every time, unless it is excluded
+    with TestClient(app) as client:
+        r = client.post("/v1/chat/completions", content=_chat("x"))
+        assert r.status_code == 502 and "unavailable" in r.json()["error"]["message"]
+        assert app.state.lb["chosen"] == [1, 1, 1] and app.state.lb["inflight"] == [0, 1, 1]
+
+
+def test_a_request_that_reached_its_engine_is_never_sent_again():
+    """A timeout means the engine may be working on it: sending it elsewhere would run it twice."""
+    import time
+
+    from rigtune.layout import create_lb_app
+
+    slow, fast = FastAPI(), _engine("fast")
+    slow.state.count = 0
+
+    async def hang(req: Request):
+        await req.json()
+        slow.state.count += 1
+        import anyio
+        await anyio.sleep(3)
+        return {"choices": [{"message": {"content": "slow"}}]}
+
+    slow.add_api_route("/v1/chat/completions", hang, methods=["POST"])
+    with _Server(slow) as ss, _Server(fast) as sf:
+        app = create_lb_app([ss.url, sf.url], request_timeout=0.5)
+        with TestClient(app) as client:
+            t = time.monotonic()
+            r = client.post("/v1/chat/completions", content=_chat("x"))  # the first request goes to replica 0, slow
+            assert r.status_code == 502 and time.monotonic() - t < 2.5
+            assert slow.state.count == 1 and fast.state.count == 0
+            assert not client.get("/rigtune/cluster").json()["replicas"][0]["unreachable"]  # slow is not down
+
+
+def test_a_request_whose_connection_dropped_after_the_engine_read_it_is_never_sent_again():
+    """An engine that reads the whole request and then drops the connection may be running it: a 502, not a retry."""
+    import socket
+    import threading
+
+    from rigtune.layout import create_lb_app
+
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    seen = []
+
+    def dropper():
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            data = b""
+            while b"\r\n\r\n" not in data:
+                data += conn.recv(65536)
+            head, _, rest = data.partition(b"\r\n\r\n")
+            length = int(next(ln.split(b":")[1] for ln in head.split(b"\r\n") if ln.lower().startswith(b"content-length")))
+            while len(rest) < length:
+                rest += conn.recv(65536)
+            seen.append(len(rest))
+            conn.close()  # read it all, then hang up without a reply
+
+    threading.Thread(target=dropper, daemon=True).start()
+    fast = _engine("fast")
+    try:
+        with _Server(fast) as sf:
+            app = create_lb_app([f"http://127.0.0.1:{srv.getsockname()[1]}", sf.url])
+            with TestClient(app) as client:
+                r = client.post("/v1/chat/completions", content=_chat("x"))  # the first request goes to replica 0
+                assert r.status_code == 502
+                assert len(seen) == 1 and fast.state.count == 0
+                snap = client.get("/rigtune/cluster").json()["replicas"]
+                assert not snap[0]["unreachable"] and snap[0]["could_not_connect"] == 0
+    finally:
+        srv.close()
 
 
 def test_a_request_httpx_cannot_build_does_not_leak_a_slot():

@@ -146,7 +146,8 @@ class PrefixDirectory:
 class Balancer:
     """Choose a replica for each request and keep the in-flight counts. Thread-safe.
 
-    `inflight` and `served` are plain lists that a caller may read (app.state.lb); only this class changes them.
+    `inflight` and `chosen` are plain lists that a caller may read (app.state.lb); only this class changes them.
+    `chosen` counts attempts: a request whose connection failed is counted on each replica it was tried on.
     """
 
     def __init__(self, n: int, load_tokens: float = LOAD_TOKENS, directory: Optional[PrefixDirectory] = None,
@@ -154,8 +155,9 @@ class Balancer:
         if n < 1:
             raise ValueError("a balancer needs at least one replica")
         self.inflight = [0] * n
-        self.served = [0] * n
-        self.cache_sent = [0] * n  # requests sent where the directory expected some of the prompt cached
+        self.chosen = [0] * n
+        self.chosen_cached = [0] * n  # chosen where the directory expected some of the prompt cached
+        self.unreachable = [0] * n  # attempts whose connection failed (mark_down)
         self.load_tokens = float(load_tokens)
         self.directory = directory or PrefixDirectory(n, clock=clock)
         self._down_until = [0.0] * n
@@ -187,9 +189,9 @@ class Balancer:
             tied = [i for i in pool if costs[i] == low]
             i = tied[next(self._rr) % len(tied)]
             self.inflight[i] += 1
-            self.served[i] += 1
+            self.chosen[i] += 1
             if cached[i]:
-                self.cache_sent[i] += 1
+                self.chosen_cached[i] += 1
             return i
 
     def release(self, i: int) -> None:
@@ -212,14 +214,16 @@ class Balancer:
         with self._lock:
             self._down_until[i] = self._clock() + for_s
             self._epoch[i] += 1
+            self.unreachable[i] += 1
         self.directory.forget(i)
 
     def snapshot(self) -> Dict[str, Any]:
         sizes = self.directory.sizes()
         now = self._clock()
         with self._lock:
-            return {"replicas": [{"in_flight": self.inflight[i], "served": self.served[i],
-                                  "sent_where_prefix_expected_cached": self.cache_sent[i],
+            return {"replicas": [{"in_flight": self.inflight[i], "chosen": self.chosen[i],
+                                  "chosen_where_prefix_expected_cached": self.chosen_cached[i],
+                                  "could_not_connect": self.unreachable[i],
                                   "prefix_blocks_remembered": sizes[i],
                                   "unreachable": self._down_until[i] > now} for i in range(len(self.inflight))],
                     "load_tokens": self.load_tokens}
