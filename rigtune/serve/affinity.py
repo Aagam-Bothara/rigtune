@@ -1,0 +1,225 @@
+"""Which replica should take a request: the one that already holds its prompt prefix, unless that one is busier.
+
+Each replica's engine keeps a prefix cache. A balancer that ignores it computes a conversation's history again on
+whichever GPU the next turn lands on. One that only follows it piles every request that shares a system prompt onto
+the replica that served the first one: the others never compute that prompt, so they never look warm. So every replica
+is scored the same way, the prompt tokens it would compute, minus the ones it is expected to hold, plus a fixed cost for
+each request it already has in flight, and no replica may run further ahead of the least busy one than a small bound
+(max_ahead). The cheapest replica within the bound wins; ties go round robin, so idle replicas still alternate. The
+bound sends the overflow of a warm replica to the others, which then hold the shared prefix too.
+
+What a replica holds is a guess. The directory remembers, per replica, the prompts it answered (2xx) recently, as keyed
+digests of 256-character blocks of a canonical form of the request (never the text; the key is random per process).
+The engine evicts on its own, so an entry also expires after a while, and a replica's entries are dropped when it
+cannot be reached. A wrong guess costs little: the load term and the bound keep the replicas level.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import itertools
+import json
+import math
+import os
+import threading
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+BLOCK_CHARS = 256  # about 64 tokens
+MAX_BLOCKS = 512  # digests up to about 32k tokens of prompt; a longer one is scored on its first 32k
+CHARS_PER_TOKEN = 4
+# The cost of one more request in flight on a replica, in prompt tokens it would compute. Larger keeps a conversation
+# on its replica under more load; smaller spreads sooner. A starting point, not a measured value.
+LOAD_TOKENS = 1024
+TTL_S = 600.0
+MAX_ENTRIES = 16384  # per replica: about 1M tokens of distinct prefixes
+DOWN_S = 5.0  # a replica that could not be reached is left out for this long
+AHEAD_MIN = 2  # a replica may run this many requests ahead of the least busy one,
+AHEAD_SHARE = 0.25  # or this share of the average load per replica, if that is more
+
+_KEY = os.urandom(16)
+
+
+@dataclass(frozen=True)
+class Prompt:
+    """A request's prompt as the balancer sees it: cumulative block digests and a token estimate."""
+
+    blocks: Tuple[bytes, ...] = ()
+    tokens: int = 0
+
+
+def _text(body: Mapping[str, Any], limit: int = MAX_BLOCKS * BLOCK_CHARS) -> str:
+    """A canonical form of what the engine reads first: the model, tools and system instructions, then each message
+    (or the prompt), each as sorted JSON so no two different requests read alike. Stops after `limit` characters."""
+    head = {k: body[k] for k in ("model", "tools", "system", "instructions") if k in body}
+    messages = body.get("messages")
+    if isinstance(messages, list):
+        items: List[Any] = messages
+    elif "prompt" in body:
+        items = [{"prompt": body["prompt"]}]
+    elif "input" in body:
+        items = [{"input": body["input"]}]
+    else:
+        return ""
+    parts = [json.dumps(head, sort_keys=True, ensure_ascii=False)]
+    n = len(parts[0])
+    for item in items:
+        if n >= limit:
+            break
+        parts.append(json.dumps(item, sort_keys=True, ensure_ascii=False))
+        n += len(parts[-1]) + 1
+    return "\n".join(parts)[:limit]
+
+
+def read_prompt(raw: bytes) -> Prompt:
+    """Digest a request body's prompt. Anything that is not a JSON object with a prompt gives an empty Prompt."""
+    if not raw:
+        return Prompt()
+    try:
+        body = json.loads(raw)
+        text = _text(body) if isinstance(body, dict) else ""
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return Prompt()
+    if not text:
+        return Prompt()
+    h = hashlib.blake2b(key=_KEY, digest_size=8)
+    blocks: List[bytes] = []
+    for i in range(len(text) // BLOCK_CHARS):
+        h.update(text[i * BLOCK_CHARS:(i + 1) * BLOCK_CHARS].encode("utf-8", "surrogatepass"))
+        blocks.append(h.digest())  # cumulative: block i's digest covers blocks 0..i
+    return Prompt(tuple(blocks), -(-len(text) // CHARS_PER_TOKEN))
+
+
+class PrefixDirectory:
+    """Per replica, the prompt blocks it answered recently (least recently used first). Thread-safe."""
+
+    def __init__(self, n: int, ttl_s: float = TTL_S, max_entries: int = MAX_ENTRIES,
+                 clock: Callable[[], float] = time.monotonic):
+        self._seen: List[OrderedDict[bytes, float]] = [OrderedDict() for _ in range(n)]
+        self.ttl_s = ttl_s
+        self.max_entries = max_entries
+        self._clock = clock
+        self._lock = threading.Lock()
+
+    def cached_tokens(self, prompt: Prompt) -> List[int]:
+        """Per replica, the prompt tokens it is expected to hold: its longest remembered prefix of this prompt."""
+        if not prompt.blocks:
+            return [0] * len(self._seen)
+        cutoff = self._clock() - self.ttl_s
+        out = []
+        with self._lock:
+            for seen in self._seen:
+                # Digests are cumulative, so block k remembered means the prefix up to k was computed there, even if
+                # a shorter block has since been dropped: look from the longest down.
+                n = next((k + 1 for k in range(len(prompt.blocks) - 1, -1, -1)
+                          if seen.get(prompt.blocks[k], cutoff - 1.0) >= cutoff), 0)
+                out.append(n * BLOCK_CHARS // CHARS_PER_TOKEN)
+        return out
+
+    def record(self, i: int, prompt: Prompt) -> None:
+        """Replica i has answered this prompt."""
+        if not prompt.blocks:
+            return
+        now = self._clock()
+        with self._lock:
+            seen = self._seen[i]
+            for b in prompt.blocks:
+                seen[b] = now
+                seen.move_to_end(b)
+            while len(seen) > self.max_entries:
+                seen.popitem(last=False)
+
+    def forget(self, i: int) -> None:
+        """Replica i restarted or could not be reached: whatever it held is gone."""
+        with self._lock:
+            self._seen[i].clear()
+
+    def sizes(self) -> List[int]:
+        """Per replica, the blocks it is still expected to hold."""
+        cutoff = self._clock() - self.ttl_s
+        with self._lock:
+            return [sum(1 for t in s.values() if t >= cutoff) for s in self._seen]
+
+
+class Balancer:
+    """Choose a replica for each request and keep the in-flight counts. Thread-safe.
+
+    `inflight` and `served` are plain lists that a caller may read (app.state.lb); only this class changes them.
+    """
+
+    def __init__(self, n: int, load_tokens: float = LOAD_TOKENS, directory: Optional[PrefixDirectory] = None,
+                 clock: Callable[[], float] = time.monotonic):
+        if n < 1:
+            raise ValueError("a balancer needs at least one replica")
+        self.inflight = [0] * n
+        self.served = [0] * n
+        self.cache_sent = [0] * n  # requests sent where the directory expected some of the prompt cached
+        self.load_tokens = float(load_tokens)
+        self.directory = directory or PrefixDirectory(n, clock=clock)
+        self._down_until = [0.0] * n
+        self._epoch = [0] * n  # bumped when a replica is marked down: an answer from before then is not remembered
+        self._clock = clock
+        self._rr = itertools.count()
+        self._lock = threading.Lock()
+
+    def max_ahead(self, pool: Sequence[int]) -> int:
+        """How many requests a replica may have beyond the least busy one in `pool`."""
+        mean = sum(self.inflight[i] for i in pool) / len(pool)
+        return max(AHEAD_MIN, math.ceil(AHEAD_SHARE * mean))
+
+    def choose(self, prompt: Prompt, exclude: Sequence[int] = ()) -> int:
+        """The cheapest replica not in `exclude` and not too far ahead of the least busy one, with a slot taken on
+        it; release it with release(). A replica that could not be reached lately is left out unless every one is."""
+        cached = self.directory.cached_tokens(prompt)
+        now = self._clock()
+        with self._lock:
+            pool = [i for i in range(len(self.inflight)) if i not in exclude]
+            if not pool:
+                raise ValueError("no replica to choose from")
+            pool = [i for i in pool if self._down_until[i] <= now] or pool
+            least = min(self.inflight[i] for i in pool)
+            ahead = self.max_ahead(pool)
+            pool = [i for i in pool if self.inflight[i] < least + ahead]  # the least busy always qualifies
+            costs = {i: max(0, prompt.tokens - cached[i]) + self.load_tokens * self.inflight[i] for i in pool}
+            low = min(costs.values())
+            tied = [i for i in pool if costs[i] == low]
+            i = tied[next(self._rr) % len(tied)]
+            self.inflight[i] += 1
+            self.served[i] += 1
+            if cached[i]:
+                self.cache_sent[i] += 1
+            return i
+
+    def release(self, i: int) -> None:
+        with self._lock:
+            self.inflight[i] = max(0, self.inflight[i] - 1)
+
+    def epoch(self, i: int) -> int:
+        """Take this when a request is sent to replica i, and give it to answered() when the request ends."""
+        with self._lock:
+            return self._epoch[i]
+
+    def answered(self, i: int, prompt: Prompt, epoch: int) -> None:
+        """Replica i answered this prompt (2xx): remember it, unless the replica was marked down since it was sent."""
+        with self._lock:  # held while recording, so a mark_down cannot slip in between (lock order: this, then the
+            if self._epoch[i] == epoch:  # directory's; nothing takes them the other way round)
+                self.directory.record(i, prompt)
+
+    def mark_down(self, i: int, for_s: float = DOWN_S) -> None:
+        """Replica i could not be reached: leave it out for a while, and forget what it held (a restart empties it)."""
+        with self._lock:
+            self._down_until[i] = self._clock() + for_s
+            self._epoch[i] += 1
+        self.directory.forget(i)
+
+    def snapshot(self) -> Dict[str, Any]:
+        sizes = self.directory.sizes()
+        now = self._clock()
+        with self._lock:
+            return {"replicas": [{"in_flight": self.inflight[i], "served": self.served[i],
+                                  "sent_where_prefix_expected_cached": self.cache_sent[i],
+                                  "prefix_blocks_remembered": sizes[i],
+                                  "unreachable": self._down_until[i] > now} for i in range(len(self.inflight))],
+                    "load_tokens": self.load_tokens}

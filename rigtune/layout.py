@@ -2,9 +2,10 @@
 
 With more than one GPU there are three ways to spend them, and which wins depends on the model:
 
-  * replicas - one full engine per GPU, requests spread by a least-outstanding load balancer.
-               No inter-GPU traffic at all, so for a model that fits on one card this is usually
-               the throughput winner; it does nothing for a single request's latency.
+  * replicas - one full engine per GPU behind a balancer that sends a request where its prompt prefix is
+               already cached unless that replica is busier (rigtune.serve.affinity). No inter-GPU traffic
+               at all, so for a model that fits on one card this is usually the throughput winner; it does
+               nothing for a single request's latency.
   * tp       - one engine sharded across the GPUs (tensor parallel). Every layer all-reduces
                between cards, which costs bandwidth, but it frees memory per card for more KV
                cache and cuts per-token latency on models that are bandwidth bound per GPU.
@@ -17,14 +18,13 @@ the best under the objective.
 from __future__ import annotations
 
 import dataclasses
-import itertools
 import logging
-import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+import anyio
 import httpx
 # Module level: with postponed annotations FastAPI resolves `request: Request` from module globals.
 from fastapi import FastAPI, Request, Response
@@ -37,12 +37,14 @@ from rigtune.calibrate.objectives import Constraints, capacity_level, pick, rank
 from rigtune.calibrate.workload import Workload, with_minimum_requests
 from rigtune.disagg import ProcessServer, _free_ports, nvidia_gpus
 from rigtune.models import Config, HardwareDescriptor, PreparedModel, Profile, TrialMetrics, TrialResult
+from rigtune.serve.affinity import Balancer, Prompt, read_prompt
 from rigtune.serve.proxy import HOP_BY_HOP, media_refusal, normalize_v1_path
 from rigtune.serve.streaming import ClosingStreamingResponse, ManagedResponse
 
 logger = logging.getLogger(__name__)
 
 LAYOUTS = ("single", "replicas", "tp", "auto")
+BIG_BODY = 256 * 1024  # bytes
 
 
 def _strip(cfg: Config) -> Config:
@@ -56,11 +58,12 @@ def _strip(cfg: Config) -> Config:
 def create_lb_app(upstreams: List[str], profile: Optional[Profile] = None,
                   status_fn: Optional[Callable[[], Dict[str, Any]]] = None,
                   request_timeout: Optional[float] = None) -> FastAPI:
-    """OpenAI-compatible front end over N identical engines: least outstanding requests wins."""
+    """OpenAI-compatible front end over N identical engines. Each request goes to the replica where it costs least:
+    the prompt tokens that replica would compute plus a fixed cost per request in flight there (Balancer)."""
     if not upstreams:
         raise ValueError("load balancer needs at least one upstream")
-    state: Dict[str, Any] = {"inflight": [0] * len(upstreams), "rr": itertools.count(), "served": [0] * len(upstreams)}
-    lock = threading.Lock()
+    bal = Balancer(len(upstreams))
+    state: Dict[str, Any] = {"inflight": bal.inflight, "served": bal.served, "balancer": bal}
 
     @asynccontextmanager
     async def lifespan(_: Any):
@@ -72,20 +75,6 @@ def create_lb_app(upstreams: List[str], profile: Optional[Profile] = None,
             await state["client"].aclose()
 
     app = FastAPI(title="rigtune (replicas)", lifespan=lifespan)
-
-    def _choose() -> int:
-        with lock:
-            low = min(state["inflight"])
-            tied = [i for i, n in enumerate(state["inflight"]) if n == low]
-            i = tied[next(state["rr"]) % len(tied)]
-            state["inflight"][i] += 1
-            state["served"][i] += 1
-            return i
-
-    def _release(i: int) -> None:
-        with lock:
-            state["inflight"][i] = max(0, state["inflight"][i] - 1)
-
     app.state.lb = state
 
     @app.get("/health")
@@ -107,6 +96,13 @@ def create_lb_app(upstreams: List[str], profile: Optional[Profile] = None,
             data["runtime"] = status_fn()
         return JSONResponse(data)
 
+    @app.get("/rigtune/cluster")
+    async def cluster() -> JSONResponse:
+        snap = bal.snapshot()
+        for url, rep in zip(upstreams, snap["replicas"]):
+            rep["url"] = url
+        return JSONResponse(snap)
+
     @app.api_route("/v1/{path:path}", methods=["GET", "POST"])
     async def forward(path: str, request: Request) -> Response:
         norm = normalize_v1_path(path)
@@ -118,22 +114,34 @@ def create_lb_app(upstreams: List[str], profile: Optional[Profile] = None,
         refused = media_refusal(profile, request.method, norm, body)  # a text-only pick's replicas take no media
         if refused is not None:
             return refused
-        i = _choose()
-        headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP}
-        req = client.build_request(request.method, f"{upstreams[i]}/v1/{norm}", content=body,
-                                   headers=headers, params=request.query_params)
+        prompt = Prompt()
+        if request.method == "POST":  # a large body (images) is digested off the event loop
+            prompt = read_prompt(body) if len(body) < BIG_BODY else await anyio.to_thread.run_sync(read_prompt, body)
+        i = bal.choose(prompt)
+        epoch = bal.epoch(i)
         try:
+            headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP}
+            req = client.build_request(request.method, f"{upstreams[i]}/v1/{norm}", content=body,
+                                       headers=headers, params=request.query_params)
             up = await client.send(req, stream=True)
         except httpx.HTTPError as exc:
-            _release(i)
+            bal.release(i)
+            if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):  # down or restarting: an empty cache
+                bal.mark_down(i)
             logger.warning("load balancer: replica %d unavailable: %s", i, exc)
             return JSONResponse({"error": {"message": f"replica {i} unavailable: {exc}", "type": "upstream_error"}},
                                 status_code=502)
-        except BaseException:  # cancelled while connecting: the replica's slot is still released
-            _release(i)
+        except BaseException:  # cancelled while connecting, or a request httpx cannot build: the slot is released
+            bal.release(i)
             raise
+
+        def done() -> None:
+            bal.release(i)
+            if 200 <= up.status_code < 300:  # the engine took the prompt, so its prefix is in that replica's cache
+                bal.answered(i, prompt, epoch)
+
         # Closed and released once, whether the stream ends, fails or is cancelled before its first chunk.
-        managed = ManagedResponse(up, on_close=lambda: _release(i))
+        managed = ManagedResponse(up, on_close=done)
         if "text/event-stream" in up.headers.get("content-type", ""):
             return ClosingStreamingResponse(managed.iter_bytes(), close=managed.close, status_code=up.status_code,
                                             media_type="text/event-stream", background=BackgroundTask(managed.close))

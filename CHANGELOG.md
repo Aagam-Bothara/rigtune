@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **The replicas balancer follows the prompt prefix:** each request goes to the replica where it costs least, the
+  prompt tokens that replica would compute (less the part it is expected to hold) plus 1,024 tokens for each request
+  already in flight there, instead of the least busy replica, and no replica is sent a request that would put it
+  more than two requests (or a quarter of the average load per replica, if that is more) ahead of the least busy one. A
+  returning conversation goes back to the engine that holds its history unless that engine is busier by more than
+  the history is worth; users who share a long system prompt still spread, since the bound sends the overflow of the
+  replica that holds it to the others. Requests without a prompt alternate as before. What a replica holds is a
+  guess: keyed digests (never the text) of the first ~32k tokens of each prompt it answered with a 2xx in the last
+  10 minutes. A replica that cannot be reached is left out for 5 s and its entries dropped. A request the front end
+  cannot forward no longer keeps its replica's slot. `GET /rigtune/cluster` shows each replica's requests in flight
+  and served. Calibration measures replicas through the same balancer. Not yet measured on GPUs.
 - **Hybrid spillover (`rigtune serve --spillover-endpoint URL[@MODEL]`):** a POST that finds every local slot taken
   goes to a second OpenAI-compatible API instead of queueing. The local limit is the busiest load the pick was
   measured to serve within its limits (`--spillover-max-local measured`, the default) or a number you give.
