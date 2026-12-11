@@ -129,7 +129,10 @@ def explain(profile: Profile) -> List[str]:
         each = "one per GPU" if profile.config.tp <= 1 else f"each on {profile.config.tp} GPUs (tensor parallel)"
         lines.append(f"served as {profile.replicas} replicas of the configuration below, {each}")
     if profile.disagg is not None:
-        lines.append("served as separate prefill and decode engines; the settings below are the decode engine's")
+        pools = (f" ({len(profile.disagg.prefill_pool)} prefill and {len(profile.disagg.decode_pool)} decode engines)"
+                 if len(profile.disagg.prefill_pool) + len(profile.disagg.decode_pool) > 2 else "")
+        lines.append(f"served as separate prefill and decode engines{pools}; the settings below are the decode "
+                     "engine's")
     if pick.backend != seed.backend:
         lines.append(f"the pick runs {pick.backend}, not the command's {seed.backend}: its settings are that engine's")
         return lines + tail

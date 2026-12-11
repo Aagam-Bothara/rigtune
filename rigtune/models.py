@@ -587,7 +587,8 @@ class TrialMetrics(BaseModel):
 
 
 class DisaggSpec(BaseModel):
-    """Disaggregated serving: one engine per phase, each on its own GPU, joined by KV-cache transfer."""
+    """Disaggregated serving: prefill engines and decode engines, each on its own GPU, joined by KV-cache transfer.
+    One of each (prefill_gpu, decode_gpu), or pools of them (prefill_gpus, decode_gpus: kP + mD)."""
 
     prefill: Config
     decode: Config
@@ -595,9 +596,34 @@ class DisaggSpec(BaseModel):
     decode_gpu: int = 1
     connector: str = "nixl"
     kv_transfer_config: Dict[str, Any] = Field(default_factory=dict)
+    # Pools (kP + mD): every engine's GPU, the first being prefill_gpu / decode_gpu. Empty: one engine per phase.
+    prefill_gpus: List[int] = Field(default_factory=list)
+    decode_gpus: List[int] = Field(default_factory=list)
+
+    @model_serializer(mode="wrap")
+    def _one_engine_per_phase_unsaid(self, handler: Any) -> Any:
+        """The pools are written only when set, so a one-engine-per-phase spec reads as it always did."""
+        data = handler(self)
+        if isinstance(data, dict):
+            for k in ("prefill_gpus", "decode_gpus"):
+                if not data.get(k):
+                    data.pop(k, None)
+        return data
+
+    @property
+    def prefill_pool(self) -> List[int]:
+        return list(self.prefill_gpus) or [self.prefill_gpu]
+
+    @property
+    def decode_pool(self) -> List[int]:
+        return list(self.decode_gpus) or [self.decode_gpu]
 
     def key(self) -> str:
-        return f"pd[gpu{self.prefill_gpu}:{self.prefill.key()} -> gpu{self.decode_gpu}:{self.decode.key()}]"
+        p, d = self.prefill_pool, self.decode_pool
+        if len(p) == 1 and len(d) == 1:
+            return f"pd[gpu{p[0]}:{self.prefill.key()} -> gpu{d[0]}:{self.decode.key()}]"
+        return (f"pd[gpus{','.join(map(str, p))}:{self.prefill.key()} -> "
+                f"gpus{','.join(map(str, d))}:{self.decode.key()}]")
 
 
 class MemoryObservation(BaseModel):

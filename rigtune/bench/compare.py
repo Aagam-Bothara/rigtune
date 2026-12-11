@@ -744,7 +744,8 @@ def _run_disagg_row(profile: Profile, backends: Dict[str, BaseBackend], models: 
     runner = disagg_runner or DisaggTrialRunner(backend, models[profile.backend], hw, workload, log_dir=log_dir,
                                                 power_for_gpu=power_for_gpu, **(more or {}))
     row = ComparisonRow(label="rigtune", runtime=f"{profile.backend}-disaggregated",
-                        runtime_version=backend.version(hw), config=spec.decode, config_key=spec.key(), gpus=2)
+                        runtime_version=backend.version(hw), config=spec.decode, config_key=spec.key(),
+                        gpus=len(spec.prefill_pool) + len(spec.decode_pool))
     if progress:
         progress("rigtune", None)
     tr = runner.run(spec, "compare:rigtune")  # type: ignore[attr-defined]

@@ -142,9 +142,10 @@ class Metric:
 
 
 def gpus_of(r: TrialResult) -> int:
-    """The GPUs a trial ran on: a disaggregated pair's two, else its replicas times each one's tensor-parallel size."""
+    """The GPUs a trial ran on: a disaggregated pair's or pools' engines, else its replicas times each one's
+    tensor-parallel size."""
     if r.disagg is not None:
-        return 2
+        return len(r.disagg.prefill_pool) + len(r.disagg.decode_pool)
     return max(1, r.replicas) * max(1, r.config.tp or 1)
 
 
@@ -497,7 +498,9 @@ def _variant_key(r: TrialResult) -> str:
     """What makes two trials 'the same configuration at different power': everything but power."""
     d = getattr(r, "disagg", None)
     reps = getattr(r, "replicas", 1)
-    return (r.config.base_key() + (f"|pd:{d.prefill.key()}" if d is not None else "")
+    pools = (f"|{len(d.prefill_pool)}P{len(d.decode_pool)}D"
+             if d is not None and len(d.prefill_pool) + len(d.decode_pool) > 2 else "")
+    return (r.config.base_key() + (f"|pd:{d.prefill.key()}" if d is not None else "") + pools
             + (f"|x{reps}" if reps > 1 else ""))
 
 

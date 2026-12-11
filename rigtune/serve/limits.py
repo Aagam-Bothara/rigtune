@@ -78,6 +78,8 @@ def measured_in_flight(profile: Any) -> int:
     request beyond that waits inside the engine anyway. Without a measured level, the batch capacity."""
     engines = max(1, int(getattr(profile, "replicas", 1) or 1))
     disagg = getattr(profile, "disagg", None)
+    if disagg is not None:  # the decode engines hold the requests in flight
+        engines = len(getattr(disagg, "decode_pool", None) or [getattr(disagg, "decode_gpu", 0)])
     batch = (disagg.decode.batch if disagg is not None else profile.config.batch) or 1
     capacity = batch * engines
     measured = getattr(profile, "served_concurrency", None)

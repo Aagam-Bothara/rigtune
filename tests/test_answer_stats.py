@@ -153,6 +153,7 @@ def test_a_disaggregated_runner_asks_for_answers_and_grades_through_its_router(m
 
     class Pair:
         prefill_url, decode_url = "http://p", "http://d"
+        prefill_urls, decode_urls = ["http://p"], ["http://d"]  # as PDProcesses gives them
 
         def stop(self):
             pass

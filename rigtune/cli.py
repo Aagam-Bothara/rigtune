@@ -95,9 +95,12 @@ def _print_profile(p: Profile) -> None:
     console.print(f"[bold]backend[/]: {p.backend} {p.backend_version or ''}" + (f"  [dim]({libs})[/]" if libs else ""))
     _print_field("config", p.config.key())
     if p.disagg is not None:
+        def _on(gpus: List[int]) -> str:
+            return f"GPU {gpus[0]}" if len(gpus) == 1 else f"GPUs {', '.join(map(str, gpus))}"
+
         console.print(f"[bold]phases[/]:  disaggregated over {p.disagg.connector}; "
-                      f"prefill GPU {p.disagg.prefill_gpu}: {p.disagg.prefill.key()}")
-        console.print(f"          decode GPU {p.disagg.decode_gpu}: {p.disagg.decode.key()}")
+                      f"prefill {_on(p.disagg.prefill_pool)}: {p.disagg.prefill.key()}")
+        console.print(f"          decode {_on(p.disagg.decode_pool)}: {p.disagg.decode.key()}")
     if p.replicas > 1:
         each = "one per GPU" if p.config.tp <= 1 else f"each a tensor-parallel engine on {p.config.tp} GPUs"
         console.print(f"[bold]layout[/]:  {p.replicas} replicas, {each}, behind a load balancer")
@@ -2022,11 +2025,11 @@ def serve(
 
         sup = DisaggSupervisor(be, profile.disagg, profile.prepared, log_dir=profile_cache.logs_dir() / spec.safe_id,
                                power=_power_controller(profile))
-        err.print(f"[dim]starting prefill engine on GPU {profile.disagg.prefill_gpu} and decode engine on GPU "
-                  f"{profile.disagg.decode_gpu} ...[/]")
+        err.print(f"[dim]starting prefill engines on GPUs {profile.disagg.prefill_pool} and decode engines on GPUs "
+                  f"{profile.disagg.decode_pool} ...[/]")
         sup.start()
-        app_ = create_pd_app(lambda: sup.prefill_url, lambda: sup.decode_url, profile=profile, status_fn=sup.status)
-        upstream = f"prefill {sup.prefill_url}, decode {sup.decode_url}"
+        app_ = create_pd_app(lambda: sup.prefill_urls, lambda: sup.decode_urls, profile=profile, status_fn=sup.status)
+        upstream = f"prefill {', '.join(sup.prefill_urls)}, decode {', '.join(sup.decode_urls)}"
     elif profile.replicas > 1:
         from rigtune.layout import ReplicaSupervisor, create_lb_app
 
