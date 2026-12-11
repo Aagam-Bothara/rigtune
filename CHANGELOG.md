@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **A level measured by several load-generator processes runs exactly its users:** replicas and disaggregated trials
+  split each level over several client processes (two per engine), and each took at least one user and a rounded-up
+  even share, so a level of 1 ran as 2 users through a prefill/decode pair and as 8 through four replicas, and 8
+  users over six processes as 12. Now there are never more processes than users, the users add up to the level (8
+  over 6 is 2, 2, 1, 1, 1, 1), and each process gets prompts or sessions, and its share of a session level's turns
+  and pool, in proportion to its users and adding up exactly, so every process runs about as many rounds. A session
+  level has no more users per process than it has sessions there, since a session never has two steps in flight.
+  Multi-engine levels below the process count, or not a multiple of it, measure differently than before (every
+  default level of a 6- or 12-process trial), and so do session levels whose turns or pool do not divide evenly over
+  the processes; single-engine trials are unchanged. A multi-GPU profile cached before this was measured the old way
+  and is reused as it is: recalibrate it to measure it again.
 - **Disaggregated pools (kP + mD) on 4+ GPUs:** after measuring prefill/decode pairs, `--phases` measures the best
   pair's settings as pools over every GPU (1P+3D, 2P+2D and 3P+1D on 4 GPUs; about a quarter, half and three
   quarters prefill on more), and serves the one that wins. The router sends each prompt to the prefill engine where

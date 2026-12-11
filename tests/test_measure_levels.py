@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import rigtune.calibrate.measure as M
+import pytest
+# Module level: with postponed annotations FastAPI resolves `req: Request` from module globals.
+from fastapi import FastAPI, Request
+from fastapi.responses import StreamingResponse
+
 from rigtune.backends.base import LlmtraceHooks
 from rigtune.calibrate.objectives import Constraints, enough_level
 from rigtune.calibrate.tokens import TokenCounter
@@ -100,3 +105,100 @@ def test_several_client_processes_share_one_level():
         outcomes, wall = M._drive_clients(s.url, LlmtraceHooks(), wl, 4, 30.0, clients=3)
     assert len(outcomes) == 6 and all(o.ok for o in outcomes) and wall > 0
     assert app.state.count == 6  # every prompt sent once, across the three processes
+
+
+@pytest.mark.parametrize("units,clients,level", [(16, 6, 8), (16, 3, 4), (40, 12, 32), (16, 6, 1), (64, 6, 64),
+                                                 (5, 6, 8)])
+def test_a_level_is_dealt_exactly_its_users_and_work_in_proportion(units, clients, level):
+    parts = M._split_level(list(range(units)), clients, level)
+    assert len(parts) <= min(clients, level)
+    assert sorted(u for p, _ in parts for u in p) == list(range(units))  # every unit once
+    if units >= level:
+        assert sum(n for _, n in parts) == level  # exactly the level's users
+        rounds = [-(-len(p) // n) for p, n in parts]  # rounds each process runs at its users
+        assert max(rounds) - min(rounds) <= 1, (rounds, [(len(p), n) for p, n in parts])
+    else:
+        assert all(p for p, _ in parts)  # no process left without work
+
+
+@pytest.mark.parametrize("total,weights", [(60, [2, 2, 1, 1, 1, 1]), (48, [2, 2, 1, 1, 1, 1]), (10, [2, 2, 1, 1, 1, 1]),
+                                           (96, [3] * 8 + [2] * 4), (7, [1, 1, 1]), (0, [1, 2]), (5, [0, 0])])
+def test_a_budget_is_apportioned_exactly_and_in_proportion(total, weights):
+    got = M._apportion(total, weights)
+    if sum(weights) and total:
+        assert sum(got) == total  # exact: no overshoot from rounding each share up
+        w = sum(weights)
+        assert all(abs(g - total * x / w) < 1 for g, x in zip(got, weights))
+    else:
+        assert got == [0] * len(weights)
+
+
+def test_a_process_never_has_more_users_than_sessions():
+    from tests.test_session_replay import _level
+
+    wl = _level(n=5, c=8, budget_per_slot=4)  # fewer sessions than users
+    parts = M._split_level(wl.session_list, 6, 8, sessions=True)
+    assert all(n <= len(p) for p, n in parts) and sum(len(p) for p, _ in parts) == 5
+    prompts = M._split_level(list(range(5)), 6, 8)  # prompts keep their users: they are independent requests
+    assert sum(n for _, n in prompts) > 5
+
+
+def test_a_process_takes_the_session_turns_and_pool_it_is_given():
+    from tests.test_session_replay import _level
+
+    wl = _level(n=8, c=8, budget_per_slot=4)
+    part = M._shard(wl, wl.session_list[:2], concurrency=8, turns=7, pool=3)
+    assert part.level_turns == 7 and part.session_pool == 3
+    even = M._shard(wl, wl.session_list[:2], 4, concurrency=8)  # no apportioned values: an even share, rounded up
+    assert even.level_turns == -(-wl.turn_budget(8) // 4)
+
+
+@pytest.mark.parametrize("level,clients", [(1, 6), (4, 3), (8, 6), (6, 2)])
+def test_a_level_driven_by_several_processes_runs_exactly_its_users(level, clients):
+    """No more users than the level (a level of 1 over six processes is one user, not six; 8 over 6 is 8, not 12),
+    and the level is reached: the engine holds the first requests until `level` of them are in at once."""
+    import asyncio as aio
+    import json
+    import time
+
+    from tests.test_measure_and_proxy import _Server
+
+    app = FastAPI()
+    app.state.now = app.state.peak = 0
+    app.state.reached = None
+
+    async def completions(req: Request):
+        body = await req.json()
+        app.state.now += 1
+        app.state.peak = max(app.state.peak, app.state.now)
+        deadline = time.monotonic() + 20
+        while app.state.reached is None and time.monotonic() < deadline:  # the first wave waits for the level
+            if app.state.now >= level:
+                app.state.reached = time.monotonic()
+            await aio.sleep(0.02)
+        if app.state.reached is None:
+            app.state.reached = False
+        elif app.state.reached:
+            # Held 3 s more once the level is in, so a user beyond it would overlap the wave and be counted: the
+            # processes' first requests arrive up to about 2 s apart on a loaded machine.
+            await aio.sleep(max(0.0, app.state.reached + 3.0 - time.monotonic()))
+
+        async def gen():
+            try:
+                yield "data: " + json.dumps({"choices": [{"text": "x"}]}) + "\n\n"
+                yield "data: [DONE]\n\n"
+            finally:
+                app.state.now -= 1
+
+        if body.get("stream"):
+            return StreamingResponse(gen(), media_type="text/event-stream")
+        app.state.now -= 1
+        return {"choices": [{"text": "x"}], "usage": {"completion_tokens": 1}}
+
+    app.add_api_route("/v1/completions", completions, methods=["POST"])
+    wl = Workload(n_prompts=4 * level + 6, prefill_tokens=16, decode_tokens=2, concurrencies=(level,))
+    with _Server(app) as s:
+        outcomes, _ = M._drive_clients(s.url, LlmtraceHooks(), wl, level, 60.0, clients=clients)
+    assert all(o.ok for o in outcomes), [o.error for o in outcomes if not o.ok][:3]
+    assert app.state.reached not in (None, False)  # the level's users were all in flight at once
+    assert app.state.peak <= level, (app.state.peak, level)  # and never more

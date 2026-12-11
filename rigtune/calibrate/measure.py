@@ -1363,18 +1363,27 @@ def _drive_clients(base_url: str, hooks: LlmtraceHooks, workload: Workload, conc
     One Python client tops out near 3000 streamed tokens/s (through the replica balancer on two A40s:
     2954 tok/s from one client, 3541 from four). The clock starts once every process is up, so
     process start-up is not measured. A process that dies counts its requests as failed.
+
+    The level is split by _split_level: exactly its users, and each process's work in proportion to its users.
     """
     import multiprocessing as mp
 
     units = workload.session_list if workload.sessions else workload.prompts  # a session is never split
-    shards = [s for s in (units[i::clients] for i in range(clients)) if s]
-    per = max(1, -(-concurrency // len(shards)))
+    parts = _split_level(units, clients, concurrency, sessions=bool(workload.sessions))
+    shards = [s for s, _ in parts]
+    weights = [u for _, u in parts]
+    # A session level's turns and pool, dealt in proportion to the users and adding up exactly.
+    turns = _apportion(workload.turn_budget(concurrency), weights) if workload.sessions else [0] * len(parts)
+    pools = (_apportion(workload.session_pool, weights) if workload.sessions and workload.session_pool
+             else [0] * len(parts))
+    sharded = [_shard(workload, s, concurrency=concurrency, turns=turns[i], pool=pools[i])
+               for i, (s, _) in enumerate(parts)]
     ctx = mp.get_context("spawn")
     ready, out, go = ctx.Queue(), ctx.Queue(), ctx.Event()
     procs = [ctx.Process(target=_client_main, daemon=True,
-                         args=(i, base_url, hooks, _shard(workload, s, len(shards), concurrency), per, timeout,
-                               ready, go, out, *([True] if keep_text else [])))
-             for i, s in enumerate(shards)]
+                         args=(i, base_url, hooks, sharded[i], u, timeout, ready, go, out,
+                               *([True] if keep_text else [])))
+             for i, (s, u) in enumerate(parts)]
     for p in procs:
         p.start()
     started, deadline = 0, time.monotonic() + 180
@@ -1401,21 +1410,58 @@ def _drive_clients(base_url: str, hooks: LlmtraceHooks, workload: Workload, conc
     merged: List[RequestOutcome] = []
     for i, s in enumerate(shards):
         died = RequestOutcome(ok=False, error="load-generator process died")
-        shard_budget = _shard(workload, s, len(shards), concurrency).level_turns if workload.sessions else 0
+        shard_budget = sharded[i].level_turns if workload.sessions else 0
         merged += results.get(i) or [died] * (len(s) if not workload.sessions else
                                               min(sum(x.turns for x in s), shard_budget))
     return merged, wall
 
 
-def _shard(workload: Workload, units: list, shards: int, concurrency: int = 1) -> Workload:
+def _apportion(total: int, weights: List[int]) -> List[int]:
+    """`total` split in proportion to `weights` into whole numbers that add up to it exactly: each its floor, then
+    the remainder one apiece to the largest fractions (the earliest on a tie)."""
+    w = sum(weights)
+    if w <= 0 or total <= 0:
+        return [0] * len(weights)
+    exact = [total * x / w for x in weights]
+    out = [int(e) for e in exact]
+    for i in sorted(range(len(weights)), key=lambda i: (-(exact[i] - out[i]), i))[:total - sum(out)]:
+        out[i] += 1
+    return out
+
+
+def _split_level(units: list, clients: int, concurrency: int, sessions: bool = False) -> List[Tuple[list, int]]:
+    """A level's units (prompts or whole sessions) and users dealt to its load-generator processes, as
+    (units, users) per process: never more processes than users, the users adding up to the level (8 over 6 is
+    2, 2, 1, 1, 1, 1), and the units dealt one per user slot in turn, so a process with two users gets twice the work
+    of one with one and every process runs about as many rounds. An even share of the units with uneven users left
+    the one-user processes running alone at the end, below the level. A process left without units is dropped, its
+    users with it (a level larger than its units cannot reach its users anyway). With `sessions`, a process has no
+    more users than sessions: a session never has two steps in flight, so a user beyond them would only lengthen
+    its share of the turns without adding load."""
+    n = max(1, min(clients, concurrency))
+    users = [concurrency // n + (1 if i < concurrency % n else 0) for i in range(n)]
+    # User slots in rounds: every process's first user, then every second user, and so on.
+    slots = [i for r in range(max(users)) for i in range(n) if users[i] > r]
+    dealt: List[list] = [[] for _ in range(n)]
+    for j, unit in enumerate(units):
+        dealt[slots[j % len(slots)]].append(unit)
+    return [(dealt[i], min(users[i], len(dealt[i])) if sessions else users[i]) for i in range(n) if dealt[i]]
+
+
+def _shard(workload: Workload, units: list, shards: int = 1, concurrency: int = 1,
+           turns: Optional[int] = None, pool: Optional[int] = None) -> Workload:
     """One load-generator process's part of a level: some of its prompts, or some of its whole sessions with its
-    share of the pool and of the level's turn budget. The share is of the level's total, floor included: each process
-    applying the floor of 8 to its own share would inflate a small level several times over."""
+    share of the pool and of the level's turn budget (`turns` and `pool` as _drive_clients apportions them; else
+    1/shards of each, rounded up). The share is of the level's total, floor included: each process applying the
+    floor of 8 to its own share would inflate a small level several times over."""
     if not workload.sessions:
         return replace(workload, prompts=units, n_prompts=len(units), fitted=True)
+    if pool is None:
+        pool = -(-workload.session_pool // shards) if workload.session_pool else 0
+    if turns is None:
+        turns = -(-workload.turn_budget(concurrency) // shards)
     return replace(workload, session_list=units, prompts=[s.first_turn for s in units], n_prompts=len(units),
-                   fitted=True, session_pool=-(-workload.session_pool // shards) if workload.session_pool else 0,
-                   level_turns=-(-workload.turn_budget(concurrency) // shards))
+                   fitted=True, session_pool=pool, level_turns=max(1, turns))
 
 
 def run_trial(
