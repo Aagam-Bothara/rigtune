@@ -721,6 +721,32 @@ def test_serve_spills_past_the_limit_over_all_replicas(monkeypatch, hw_a100, spe
         assert (client.get("/rigtune/cluster").status_code == 200) == (replicas > 1)
 
 
+def test_serve_takes_a_gpu_price_for_the_hybrid_report_alone(monkeypatch, hw_a100, spec, prepared_vllm):
+    """With --spillover-endpoint, --gpu-hourly-usd prices the report without a cost goal; without it, a price that
+    prices nothing is still refused."""
+    from fastapi.testclient import TestClient
+
+    from tests.test_cache_and_pipeline import _profile
+
+    profile = _profile(hw_a100, spec, prepared_vllm)
+    profile.replicas = 2
+    r, app = _serve_with(monkeypatch, profile, ["--spillover-endpoint", "https://api.example.com/v1@m",
+                                                "--gpu-hourly-usd", "2.0"])
+    assert r.exit_code == 0, r.output
+    with TestClient(app) as client:
+        assert client.get("/rigtune/hybrid").json()["cost_usd"]["local_gpus_hourly_usd"] == 4.0
+    r, app = _serve_with(monkeypatch, profile, ["--gpu-hourly-usd", "2.0"])
+    assert r.exit_code == 2 and "price cost_per_mtok" in r.output and app is None
+    for bad in ("-2", "0", "nan", "inf"):  # refused before anything starts, not by the report after it
+        r, app = _serve_with(monkeypatch, profile, ["--spillover-endpoint", "https://api.example.com/v1@m",
+                                                    "--gpu-hourly-usd", bad])
+        assert r.exit_code == 2 and "price above 0" in r.output and app is None, bad
+    for named in (["--optimise", "COST_PER_MTOK"], ["--limit", "Cost_per_mtok<=5"]):  # the metric in any case
+        r, app = _serve_with(monkeypatch, profile, ["--spillover-endpoint", "https://api.example.com/v1@m",
+                                                    "--gpu-hourly-usd", "2.0", *named])
+        assert r.exit_code == 0, (named, r.output)
+
+
 def test_serve_refuses_spillover_for_a_disaggregated_profile(monkeypatch, hw_a100, spec, prepared_vllm):
     from rigtune.models import DisaggSpec
     from tests.test_cache_and_pipeline import _profile

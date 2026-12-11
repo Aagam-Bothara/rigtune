@@ -717,8 +717,9 @@ OPTIMISE_OPT = typer.Option(
          "tpot_ms, request_latency_ms, joules_per_token, cost_per_mtok), within every --limit. A goal a preset expresses is that "
          "preset, with its cached profile; the workload's TPOT ceiling still applies")
 GPU_PRICE_OPT = typer.Option(None, "--gpu-hourly-usd",
-                             help="What the GPU costs per hour, in US dollars: prices cost_per_mtok (dollars per "
-                                  "million output tokens) for --optimise or --limit")
+                             help="What one GPU costs per hour, in US dollars: prices cost_per_mtok (dollars per "
+                                  "million output tokens) for --optimise or --limit, a trial on several GPUs paying "
+                                  "for each; with serve --spillover-endpoint, also the hybrid report's local cost")
 ENERGY_PRICE_OPT = typer.Option(None, "--kwh-usd",
                                 help="With --gpu-hourly-usd: electricity per kWh, so cost_per_mtok counts the "
                                      "power measured too (needs NVML power readings)")
@@ -1952,9 +1953,17 @@ def serve(
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from None
     wl = _workload(workload, workload_file, sessions, session_pool, session_turns, history, session_system)
+    # With --spillover-endpoint the GPU's price also prices the hybrid report, so it may be given for that alone;
+    # calibration's goal sees it only when it names cost_per_mtok.
+    names_cost = (optimise or "").strip().lower() == "cost_per_mtok" or any(
+        "cost_per_mtok" in x.lower() for x in (limit or []))
+    if spillover_endpoint is not None and gpu_hourly_usd is not None and not names_cost and not (
+            math.isfinite(gpu_hourly_usd) and gpu_hourly_usd > 0):
+        raise typer.BadParameter("--gpu-hourly-usd is a price above 0", param_hint="--gpu-hourly-usd")
     objective, cons, ttft_percentile, max_accuracy_loss = _goal(
         objective, optimise, limit, ttft_ceiling, ttft_percentile, tok_s_floor, tpot_ceiling, wl, arrival_rate,
-        strict_constraints, eval_set, max_accuracy_loss, gpu_hourly_usd, kwh_usd)
+        strict_constraints, eval_set, max_accuracy_loss,
+        gpu_hourly_usd if names_cost or spillover_endpoint is None else None, kwh_usd)
     _check_rate(objective, arrival_rate)
     _check_kv_tier(kv_tier, wl)
     _check_min_requests(min_requests, wl)

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **cost_per_mtok pays for every GPU a trial runs on:** `--gpu-hourly-usd` is one GPU's price, and a replicas,
+  tensor-parallel or disaggregated trial now pays it for each of its GPUs wherever trials are ranked by cost. A
+  cost goal is still calibrated on one GPU only (a custom goal is refused with a multi-GPU layout), so what this
+  changes today is `rigtune tradeoffs` re-scoring a layout or disaggregated profile under a cost goal or with
+  prices (the recorded 2xA100 layout calibration, re-scored at an hourly price, now picks one GPU over two-way
+  tensor parallelism, which made 1.7x the tokens on twice the GPUs), and `compare` rows, which carry their GPU
+  count. `rigtune serve --spillover-endpoint` takes `--gpu-hourly-usd` for the hybrid report without a cost goal,
+  and refuses a price that is not above 0 before starting anything.
 - **The replicas balancer follows the prompt prefix:** each request goes to the replica where it costs least, the
   prompt tokens that replica would compute (less the part it is expected to hold) plus 1,024 tokens for each request
   already in flight there, instead of the least busy replica, and no replica is sent a request that would put it more

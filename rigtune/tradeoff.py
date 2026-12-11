@@ -62,6 +62,7 @@ class TradeOffs:
 
 
 def _point(r: TrialResult, m: TrialMetrics, goal: Goal, bounds: Sequence[float], priced: Goal) -> Point:
+    goal, priced = goal.for_trial(r), priced.for_trial(r)  # a trial on several GPUs pays for each
     values = {name: priced.reader(name)(m) for name, _, _ in COLUMNS}
     misses = [limit_text(lim) for lim, b in zip(goal.limits, bounds) if lim.excess(m, b, goal.reader(lim.metric)) > 0]
     return Point(r, m, values, goal.score(m), misses)
@@ -160,8 +161,8 @@ def _close(a: float, b: float, tol: float) -> bool:
 
 def _gain(goal: Goal, pick: Point, best: Point) -> str:
     """How much better the optimised metric is than the pick's, as `: +12.0%` (blank when not comparable)."""
-    a = goal.reader(goal.optimise)(pick.metrics)
-    b = goal.reader(goal.optimise)(best.metrics)
+    a = goal.for_trial(pick.result).reader(goal.optimise)(pick.metrics)
+    b = goal.for_trial(best.result).reader(goal.optimise)(best.metrics)
     if a is None or b is None or not a:
         return ""
     change = (b - a) / abs(a) if METRICS[goal.optimise].sense == "max" else (a - b) / abs(a)

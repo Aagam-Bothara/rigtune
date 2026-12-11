@@ -58,12 +58,28 @@ def test_a_price_that_prices_nothing_or_a_cost_without_one_is_refused(text, mess
 
 
 def test_at_an_hourly_price_alone_cost_picks_what_throughput_picks_on_every_recorded_table():
+    """On one GPU, the cost of a token at a fixed hourly price only falls as throughput rises. A table with
+    multi-GPU trials (the 2xA100 layout calibration) prices each at its own GPUs, so there cost picks the most
+    throughput per GPU instead."""
+    from rigtune.calibrate.objectives import gpus_of
+
     cons = Constraints(tpot_ceiling_ms=100.0)
     priced = dataclasses.replace(cons, goal="min cost_per_mtok; gpu_hourly_usd=2")
+    multi = 0
     for table in _recorded_tables().values():
-        assert pick(table, CUSTOM, priced)[0] is pick(table, "throughput", cons)[0]
-        mine = [(x.result, x.metrics) for x in rank(table, CUSTOM, priced)][:1]
-        assert mine == [(x.result, x.metrics) for x in rank(table, "throughput", cons)][:1]
+        one_gpu = [t for t in table if gpus_of(t) == 1]
+        multi += len(table) - len(one_gpu)
+        assert pick(one_gpu, CUSTOM, priced)[0] is pick(one_gpu, "throughput", cons)[0]
+        mine = [(x.result, x.metrics) for x in rank(one_gpu, CUSTOM, priced)][:1]
+        assert mine == [(x.result, x.metrics) for x in rank(one_gpu, "throughput", cons)][:1]
+        best = rank(table, CUSTOM, priced)[0]
+        if best.feasible:  # nothing feasible makes more tokens per GPU, beyond what ranking calls a tie
+            tie = max(priced.noise_tolerance, priced.power_max_loss)
+            per_gpu = best.metrics.tok_s / gpus_of(best.result)
+            for x in rank(table, CUSTOM, priced):
+                if x.feasible:
+                    assert x.metrics.tok_s / gpus_of(x.result) <= per_gpu / (1 - tie) + 1e-9
+    assert multi == 3
     assert enough_level(CUSTOM, priced) is not None
     # An energy price makes power count, which load does not order: every level is measured.
     assert enough_level(CUSTOM, dataclasses.replace(cons, goal="min cost_per_mtok; gpu_hourly_usd=2; kwh_usd=0.1")) \
@@ -127,3 +143,60 @@ def test_only_an_energy_price_makes_a_cost_goal_read_power(hw_a100):
     energy = Constraints(goal="min cost_per_mtok; gpu_hourly_usd=2; kwh_usd=0.1")
     with pytest.raises(OptionRefused, match=r"reads the GPU's power \(cost_per_mtok\)"):
         check_goal_measurable(CUSTOM, energy, SearchOptions(), hw_a100, power_probe=no_power)
+
+
+def test_a_trial_on_several_gpus_pays_for_each():
+    """--gpu-hourly-usd is one GPU's price: two replicas at 1.8x one GPU's throughput cost more per token, so cost
+    picks the one GPU where throughput picks the replicas; tensor parallelism and a disaggregated pair pay too."""
+    from rigtune.calibrate.objectives import gpus_of
+    from rigtune.models import DisaggSpec
+
+    one = _trial(64, [(8, 1000.0, 100.0, 0.3, 300.0)])
+    replicas = _trial(64, [(8, 1800.0, 100.0, 0.3, 600.0)]).model_copy(update={"replicas": 2})
+    tp2 = one.model_copy(update={"config": one.config.model_copy(update={"tp": 2})})
+    pair = one.model_copy(update={"disagg": DisaggSpec(prefill=one.config, decode=one.config)})
+    assert [gpus_of(t) for t in (one, replicas, tp2, pair)] == [1, 2, 2, 2]
+    cost = Constraints(goal="min cost_per_mtok; gpu_hourly_usd=3.6")
+    assert rank([one, replicas], CUSTOM, cost)[0].result is one
+    assert rank([one, replicas], "throughput", Constraints())[0].result is replicas
+    by_cost = {id(x.result): x.score for x in rank([one, replicas], CUSTOM, cost)}
+    assert by_cost[id(one)] == pytest.approx(1.0)  # $3.6/h over 1000 tok/s: $1 per million
+    assert by_cost[id(replicas)] == pytest.approx(7.2 / 1800 / 3600 * 1e6)
+    limited = Constraints(goal="max tok_s; cost_per_mtok<=1.05; gpu_hourly_usd=3.6")
+    best = rank([one, replicas], CUSTOM, limited)[0]
+    assert best.result is one and best.feasible  # the replicas pass a one-GPU price, not their own
+
+
+def test_compare_and_the_trade_off_table_price_a_multi_gpu_row_at_its_gpus():
+    from rigtune.bench.compare import ComparisonRow, _score_row
+    from rigtune.tradeoff import tradeoffs
+
+    one = _trial(64, [(8, 1000.0, 100.0, 0.3, 300.0)])
+    cost = Constraints(goal="min cost_per_mtok; gpu_hourly_usd=3.6")
+    stock = ComparisonRow(label="vllm-default", runtime="vllm", config=one.config, config_key="k", ok=True,
+                          metrics=one.metrics)
+    rig = stock.model_copy(update={"label": "rigtune", "gpus": 2})
+    tp2 = stock.model_copy(update={"label": "rigtune", "config": one.config.model_copy(update={"tp": 2})})
+    for row in (stock, rig, tp2):
+        _score_row(row, CUSTOM, cost)
+    assert stock.scored_objective == pytest.approx(1.0)
+    assert rig.scored_objective == pytest.approx(2.0) and tp2.scored_objective == pytest.approx(2.0)
+
+    replicas = _trial(64, [(8, 1800.0, 100.0, 0.3, 600.0)]).model_copy(update={"replicas": 2})
+    table = tradeoffs([one, replicas], CUSTOM, cost)
+    costs = {id(row.point.result): row.point.values["cost_per_mtok"] for row in table.rows}
+    assert costs[id(one)] == pytest.approx(1.0)  # the pick: the cheaper per token
+    assert costs[id(replicas)] == pytest.approx(7.2 / 1800 / 3600 * 1e6)  # the faster, at two GPUs' price
+
+
+def test_a_compare_row_writes_its_gpus_only_when_several_and_reads_them_back():
+    import json
+
+    from rigtune.bench.compare import ComparisonRow
+
+    one = _trial(64, [(8, 1000.0, 100.0, 0.3, 300.0)])
+    row = ComparisonRow(label="vllm-default", runtime="vllm", config=one.config, config_key="k", metrics=one.metrics)
+    assert "gpus" not in json.loads(row.model_dump_json())  # a one-GPU row reads as it always did
+    two = row.model_copy(update={"label": "rigtune", "gpus": 2})
+    assert json.loads(two.model_dump_json())["gpus"] == 2
+    assert ComparisonRow.model_validate_json(two.model_dump_json()).gpus == 2
