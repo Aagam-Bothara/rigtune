@@ -393,7 +393,8 @@ def test_an_unreachable_replica_is_forgotten_and_traffic_moves_to_the_live_one()
     a, b = _engine("a"), _engine("b")
     with _Server(a) as sa:
         sb = _Server(b).__enter__()
-        app = create_lb_app([sb.url, sa.url])  # b first: the first request goes to it
+        app = create_lb_app([sb.url, sa.url], poll_s=None)  # b first: the first request goes to it; no poll,
+        # so the request is what finds b gone
         with TestClient(app) as client:
             context = "f" * 8000
             assert _who(client.post("/v1/chat/completions", content=_chat(context))) == "b"
@@ -458,7 +459,7 @@ def test_when_no_replica_can_be_reached_each_is_tried_once_then_502():
     from rigtune.layout import create_lb_app
 
     dead = [f"http://127.0.0.1:{_Server(_engine('x')).port}" for _ in range(3)]  # ports bound once, never served
-    app = create_lb_app(dead)
+    app = create_lb_app(dead, poll_s=None)  # no poll: the request tries each
     bal = app.state.lb["balancer"]
     for i in range(3):
         bal.mark_down(i)  # all already known down: the down filter keeps every one, so only exclusion stops repeats
@@ -518,12 +519,20 @@ def test_a_request_whose_connection_dropped_after_the_engine_read_it_is_never_se
                 return
             data = b""
             while b"\r\n\r\n" not in data:
-                data += conn.recv(65536)
+                chunk = conn.recv(65536)
+                if not chunk:  # closed before its headers (a poll cancelled at shutdown)
+                    break
+                data += chunk
+            if b"\r\n\r\n" not in data:
+                conn.close()
+                continue
             head, _, rest = data.partition(b"\r\n\r\n")
-            length = int(next(ln.split(b":")[1] for ln in head.split(b"\r\n") if ln.lower().startswith(b"content-length")))
+            length = int(next((ln.split(b":")[1] for ln in head.split(b"\r\n")
+                               if ln.lower().startswith(b"content-length")), b"0"))
             while len(rest) < length:
                 rest += conn.recv(65536)
-            seen.append(len(rest))
+            if head.startswith(b"POST"):  # not the front end's GET /metrics polls
+                seen.append(len(rest))
             conn.close()  # read it all, then hang up without a reply
 
     threading.Thread(target=dropper, daemon=True).start()
@@ -580,7 +589,7 @@ def test_a_connection_that_times_out_while_connecting_goes_to_another_replica(mo
             return await original(self, req, **kw)
 
         monkeypatch.setattr(httpx.AsyncClient, "send", send)
-        app = create_lb_app([slow, sa.url])
+        app = create_lb_app([slow, sa.url], poll_s=None)  # the request, not a poll, meets the timeout
         with TestClient(app) as client:
             assert _who(client.post("/v1/chat/completions", content=_chat("x"))) == "a"
             snap = client.get("/rigtune/cluster").json()["replicas"]
@@ -748,7 +757,7 @@ def test_the_hybrid_limit_shrinks_to_the_replicas_that_can_be_reached():
     eng.add_api_route("/v1/chat/completions", chat, methods=["POST"])
     dead = f"http://127.0.0.1:{_Server(_engine('x')).port}"
     with _Server(eng) as sa, _Server(cloud) as sc:
-        app = create_app(sa.url, replicas=[sa.url, dead], spillover=parse_spillover(f"{sc.url}@m"),
+        app = create_app(sa.url, replicas=[sa.url, dead], spillover=parse_spillover(f"{sc.url}@m"), poll_s=None,
                          max_local_in_flight=4)
         bal = app.state.lb["balancer"]
         with _Server(app) as front, httpx.Client(timeout=30) as client:
@@ -791,3 +800,147 @@ def test_a_request_httpx_cannot_build_does_not_leak_a_slot():
             r = client.post("/v1/chat/completions", content=_chat("x"), headers={"x-note": b"caf\xe9"})
             assert r.status_code in (200, 500)
             assert app.state.lb["inflight"] == [0]
+
+
+# --------------------------------------------------------------------------- engine readings (/metrics)
+
+
+VLLM_METRICS = """# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="0",model_name="m"} 7.0
+vllm:num_requests_running{engine="1",model_name="m"} 1.0
+vllm:num_requests_waiting{engine="0",model_name="m"} 3.0
+vllm:kv_cache_usage_perc{engine="0",model_name="m"} 0.91
+vllm:num_requests_running_total 99
+vllm:prompt_tokens_total{model_name="m"} 12345.0
+"""
+SGLANG_METRICS = """sglang:num_running_reqs{model_name="m"} 4
+sglang:num_queue_reqs{model_name="m"} 2
+sglang:token_usage{model_name="m"} 0.5
+"""
+
+
+def test_engine_metrics_are_read_from_vllm_and_sglang_and_nothing_else():
+    from rigtune.serve.affinity import EngineReading, read_engine_metrics
+
+    assert read_engine_metrics(VLLM_METRICS) == EngineReading(running=8, waiting=3, kv_usage=0.91)
+    assert read_engine_metrics(SGLANG_METRICS) == EngineReading(running=4, waiting=2, kv_usage=0.5)
+    for junk in ("", "not prometheus", "vllm:kv_cache_usage_perc 0.5\n", "vllm:num_requests_waiting NaN\n",
+                 'vllm:num_requests_running{engine="0"} 1e308\nvllm:num_requests_running{engine="1"} 1e308\n'):
+        assert read_engine_metrics(junk) is None
+
+
+def test_a_queue_the_engine_reports_steers_requests_away_until_the_reading_is_stale():
+    from rigtune.serve.affinity import READING_FRESH_S, EngineReading
+
+    now = [0.0]
+    bal = Balancer(2, clock=lambda: now[0])
+    bal.observe(0, EngineReading(running=4, waiting=3))
+    picks = []
+    for _ in range(4):
+        i = bal.choose(Prompt())
+        picks.append(i)
+        bal.release(i)
+    assert picks == [1, 1, 1, 1]  # replica 0's engine has a queue the front end cannot see
+    assert bal.snapshot()["replicas"][0]["engine"] == {"running": 4, "waiting": 3, "kv_usage": None, "age_s": 0.0}
+    now[0] += READING_FRESH_S + 0.1  # it stopped reporting: the queue it last reported no longer counts
+    picks = []
+    for _ in range(4):
+        i = bal.choose(Prompt())
+        picks.append(i)
+        bal.release(i)
+    assert sorted(picks) == [0, 0, 1, 1]
+
+
+def _metrics_engine(name: str, metrics: str) -> FastAPI:
+    app = _engine(name)
+    app.add_api_route("/metrics", lambda: __import__("fastapi").Response(metrics, media_type="text/plain"),
+                      methods=["GET"])
+    return app
+
+
+def test_the_front_end_polls_each_engine_and_avoids_the_one_with_a_queue():
+    import time
+
+    from rigtune.layout import create_lb_app
+
+    queued = _metrics_engine("queued", "vllm:num_requests_running 8\nvllm:num_requests_waiting 6\n")
+    idle = _metrics_engine("idle", "vllm:num_requests_running 0\nvllm:num_requests_waiting 0\n")
+    with _Server(queued) as sq, _Server(idle) as si:
+        with TestClient(create_lb_app([sq.url, si.url], poll_s=0.05)) as client:
+            for _ in range(100):
+                engines = [r["engine"] for r in client.get("/rigtune/cluster").json()["replicas"]]
+                if all(engines):
+                    break
+                time.sleep(0.02)
+            assert engines[0]["waiting"] == 6 and engines[1]["waiting"] == 0
+            whos = [_who(client.post("/v1/chat/completions", content=_chat(f"q{k}"))) for k in range(4)]
+            assert whos == ["idle"] * 4
+
+
+def test_the_poll_finds_a_dead_replica_before_a_request_does_and_sees_it_come_back():
+    import time
+
+    from rigtune.layout import create_lb_app
+
+    a, b = _engine("a"), _engine("b")
+    with _Server(a) as sa:
+        dead_port = _Server(b)  # its port, not yet served
+        app = create_lb_app([sa.url, f"http://127.0.0.1:{dead_port.port}"], poll_s=0.05)
+        with TestClient(app) as client:
+            snap = lambda: client.get("/rigtune/cluster").json()["replicas"]  # noqa: E731
+            for _ in range(200):
+                if snap()[1]["unreachable"]:
+                    break
+                time.sleep(0.02)
+            assert snap()[1]["unreachable"] and snap()[1]["could_not_connect"] == 0  # the poll found it, no request
+            assert [_who(client.post("/v1/chat/completions", content=_chat(f"q{k}"))) for k in range(3)] == ["a"] * 3
+            with dead_port:  # it comes up
+                for _ in range(300):
+                    if not snap()[1]["unreachable"]:
+                        break
+                    time.sleep(0.02)
+                assert not snap()[1]["unreachable"] and snap()[1]["left_out_for_s"] == 0  # back, and chosen at once
+                whos = [_who(client.post("/v1/chat/completions", content=_chat(f"r{k}", system="")))
+                        for k in range(4)]  # no shared prefix that would keep them on a, which holds it
+                assert sorted(whos) == ["a", "a", "b", "b"]
+
+
+def test_the_poll_survives_a_bad_reading_and_a_busy_engine_is_not_marked_gone(monkeypatch):
+    """An exception inside one reading is logged and the polling goes on; a connection the engine does not accept in
+    time (busy, not gone) only misses a reading."""
+    import time
+
+    import httpx
+
+    import rigtune.serve.proxy as proxy
+    from rigtune.layout import create_lb_app
+
+    calls = {"n": 0}
+    real = proxy.read_engine_metrics
+
+    def flaky(text):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OverflowError("a reading it cannot take")
+        return real(text)
+
+    monkeypatch.setattr(proxy, "read_engine_metrics", flaky)
+    busy = _metrics_engine("busy", "vllm:num_requests_running 1\nvllm:num_requests_waiting 0\n")
+    a = _metrics_engine("a", "vllm:num_requests_running 2\nvllm:num_requests_waiting 1\n")
+    original = httpx.AsyncClient.send
+    with _Server(a) as sa, _Server(busy) as sb:
+        async def send(self, req, **kw):
+            if str(req.url).startswith(sb.url) and req.url.path == "/metrics":
+                raise httpx.ConnectTimeout("not accepted in time", request=req)
+            return await original(self, req, **kw)
+
+        monkeypatch.setattr(httpx.AsyncClient, "send", send)
+        with TestClient(create_lb_app([sa.url, sb.url], poll_s=0.05)) as client:
+            for _ in range(200):
+                reps = client.get("/rigtune/cluster").json()["replicas"]
+                if reps[0]["engine"]:
+                    break
+                time.sleep(0.02)
+            assert calls["n"] >= 2 and reps[0]["engine"]["waiting"] == 1  # it read again after the failure
+            assert not reps[1]["unreachable"] and reps[1]["engine"] is None  # busy: no reading, not gone

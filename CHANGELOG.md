@@ -4,18 +4,27 @@
 
 - **The replicas balancer follows the prompt prefix:** each request goes to the replica where it costs least, the
   prompt tokens that replica would compute (less the part it is expected to hold) plus 1,024 tokens for each request
-  already in flight there, instead of the least busy replica, and no replica is sent a request that would put it
-  more than two requests (or a quarter of the average load per replica, if that is more) ahead of the least busy one. A
-  returning conversation goes back to the engine that holds its history unless that engine is busier by more than
-  the history is worth; users who share a long system prompt still spread, since the bound sends the overflow of the
-  replica that holds it to the others. Requests without a prompt alternate as before. What a replica holds is a
-  guess: keyed digests (never the text) of the first ~32k tokens of each prompt it answered with a 2xx in the last
-  10 minutes. A replica that cannot be reached is left out for 5 s and its entries dropped, and a request whose
-  connection to it failed or timed out while connecting goes to another replica (each replica is tried once); a
-  request that reached its engine (a read timeout, a dropped connection, a broken reply) is never sent twice. A request
-  the front end
-  cannot forward no longer keeps its replica's slot. `GET /rigtune/cluster` shows each replica's requests in flight,
-  the requests sent to it and the connections to it that failed. Calibration measures replicas through the same balancer. Not yet measured on GPUs.
+  already in flight there, instead of the least busy replica, and no replica is sent a request that would put it more
+  than two requests (or a quarter of the average load per replica, if that is more) ahead of the least busy one. A
+  returning conversation goes back to the engine that holds its history unless that engine is busier by more than the
+  history is worth; users who share a long system prompt still spread, since the bound sends the overflow of the
+  replica that holds it to the others. Requests without a prompt alternate as before. What a replica holds is a guess:
+  keyed digests (never the text) of the first ~32k tokens of each prompt it answered with a 2xx in the last 10
+  minutes. A replica that cannot be reached is left out and its entries dropped (see below for how long), and a
+  request whose connection to it failed or timed out while connecting goes to another replica (each replica is tried
+  once); a request that reached its engine (a read timeout, a dropped connection, a broken reply) is never sent twice.
+  A request the front end cannot forward no longer keeps its replica's slot. `GET /rigtune/cluster` shows each
+  replica's requests in flight, the requests sent to it and the connections to it that failed. Calibration measures
+  replicas through the same balancer. Not yet measured on GPUs.
+- **The replicas front end reads each engine's /metrics** (every second, each replica on its own): a request
+  queued inside an engine counts twice in that replica's cost, since the front end's own count cannot tell it
+  from a running one, and a reading older than 3 s is ignored. The readings never decide whether a request
+  spills. vLLM serves the gauges (not with `--disable-log-stats`); SGLang serves /metrics only with
+  `--enable-metrics`, which rigtune does not pass, so SGLang replicas get no readings. A refused connection to
+  /metrics marks the replica gone before a request finds out, and an answer brings it back at once; a slow or
+  unaccepted one only misses a reading. Each read costs vLLM's API server several milliseconds (not measured on a
+  GPU yet). `/rigtune/cluster` shows each engine's last reading. Calibration measures replicas through the same
+  front end, so it polls too.
 - **Replicas are served by the same front end as one engine** (`create_app(..., replicas=[...])`; `create_lb_app`
   is now a thin wrapper): the balancer above picks the replica, and everything else behaves as for one engine. The
   engine's response headers pass through, an upstream timeout answers 504 instead of 502, `DELETE` and `OPTIONS`
@@ -24,38 +33,36 @@
 - **Hybrid spillover (`rigtune serve --spillover-endpoint URL[@MODEL]`):** a POST that finds every local slot taken
   goes to a second OpenAI-compatible API instead of queueing. The local limit is the busiest load the pick was
   measured to serve within its limits (`--spillover-max-local measured`, the default) or a number you give.
-  `X-Rigtune-Policy: local-only` keeps a request on the local engine whatever the load (and counts it in the load);
-  a spilled request carries only its body, content type, accepted types and the remote key
-  (`--spillover-key-env`), never the client's credentials, cookies or other headers. Replies say where they were
-  served (`X-Rigtune-Route: local | spillover`). A spilled request the remote API turns down before replying
-  (unreachable, 429, 5xx, 401/403/404 from a wrong key, URL or model, or 400/413/422 for a request it will not
-  take, such as a sampling temperature newer Claude models refuse) is served locally instead of failing, past the
-  limit. After a refusal of the remote's own the overflow stays local for a while instead of asking again (60 s after
-  a 401 or 403; after a 404, 60 s for that path only; a 429's Retry-After; 5 s otherwise), with one warning in the
-  log per pause; a request it will not take pauses nothing, so one client's requests never stop the others spilling
-  (`spillover_rejected_requests`, a warning at most once a minute per path). Warnings give the remote's reason
-  from its JSON error with the key and URL secrets taken out, cut where it starts quoting a structure (a best
-  effort to keep the request's own text out of the log); an error body is read for at most 2 s.
-  `/rigtune/hybrid` counts local and spilled requests, refusals, the requests served locally instead of spilling,
-  their tokens and, with `--spillover-price`, what the spilled ones cost. The URL may carry a path and its own query
-  (`https://host/api/v1?api-version=...`, sent with every spilled request in place of the client's); the remote's
-  connection must open within 10 s, after which a spilled request waits as long as a local one. Single-engine and
-  replicas profiles. A request admitted under the limit that no local engine could be reached for (its connection,
-  to the one engine or to every replica, was refused or timed out while connecting, so no engine got it) spills
-  instead of failing, unless spilling is paused after a refusal; a local-only one still fails, and so does one the
-  remote then refuses, with the local error as before (502, or 504 for a connection that timed out). With
-  replicas the local limit counts the requests in flight on all of them, and while some
-  cannot be reached it shrinks to the share of those that can (a replica whose connection failed counts as gone
-  until a request reaches it again; with none reachable, one request at a time tries and the rest spill, unless
-  spilling is paused after a refusal). Only a failed connection tells it a replica is gone, so the requests already
-  admitted when one goes down stay where they are. Its measured default is the busiest load the replicas layout met
-  its limits at (without one, the engines' batch capacity), and calibration runs replicas at the same user levels as
-  one GPU, so a measured default is never above the workload's top level: give `--spillover-max-local`, or calibrate
-  on a workload with more users (`high-concurrency`), for more. `--gpu-hourly-usd` is one GPU's price, and the report prices every
-  GPU the profile runs on (`cost_usd.local_gpus_hourly_usd`). Not for disaggregated profiles (refused before
-  calibrating with `--phases disaggregated`, and after it when `--phases auto` picks them), and not with
-  `--max-in-flight`, which would hold requests back before they could spill. Overflow from replicas has not been
-  measured on GPUs.
+  `X-Rigtune-Policy: local-only` keeps a request on the local engine whatever the load (and counts it in the load); a
+  spilled request carries only its body, content type, accepted types and the remote key (`--spillover-key-env`),
+  never the client's credentials, cookies or other headers. Replies say where they were served (`X-Rigtune-Route:
+  local | spillover`). A spilled request the remote API turns down before replying (unreachable, 429, 5xx, 401/403/404
+  from a wrong key, URL or model, or 400/413/422 for a request it will not take, such as a sampling temperature newer
+  Claude models refuse) is served locally instead of failing, past the limit. After a refusal of the remote's own the
+  overflow stays local for a while instead of asking again (60 s after a 401 or 403; after a 404, 60 s for that path
+  only; a 429's Retry-After; 5 s otherwise), with one warning in the log per pause; a request it will not take pauses
+  nothing, so one client's requests never stop the others spilling (`spillover_rejected_requests`, a warning at most
+  once a minute per path). Warnings give the remote's reason from its JSON error with the key and URL secrets taken
+  out, cut where it starts quoting a structure (a best effort to keep the request's own text out of the log); an error
+  body is read for at most 2 s. `/rigtune/hybrid` counts local and spilled requests, refusals, the requests served
+  locally instead of spilling, their tokens and, with `--spillover-price`, what the spilled ones cost. The URL may
+  carry a path and its own query (`https://host/api/v1?api-version=...`, sent with every spilled request in place of
+  the client's); the remote's connection must open within 10 s, after which a spilled request waits as long as a local
+  one. Single-engine and replicas profiles. A request admitted under the limit that no local engine could be reached
+  for (its connection, to the one engine or to every replica, was refused or timed out while connecting, so no engine
+  got it) spills instead of failing, unless spilling is paused after a refusal; a local-only one still fails, and so
+  does one the remote then refuses, with the local error as before (502, or 504 for a connection that timed out). With
+  replicas the local limit counts the requests in flight on all of them, and while some cannot be reached it shrinks
+  to the share of those that can (a replica whose connection failed counts as gone until a request reaches it again;
+  with none reachable, one request at a time tries and the rest spill, unless spilling is paused after a refusal).
+  Only a failed connection tells it a replica is gone, so the requests already admitted when one goes down stay where
+  they are. Its measured default is the busiest load the replicas layout met its limits at (without one, the engines'
+  batch capacity), and calibration runs replicas at the same user levels as one GPU, so a measured default is never
+  above the workload's top level: give `--spillover-max-local`, or calibrate on a workload with more users
+  (`high-concurrency`), for more. `--gpu-hourly-usd` is one GPU's price, and the report prices every GPU the profile
+  runs on (`cost_usd.local_gpus_hourly_usd`). Not for disaggregated profiles (refused before calibrating with
+  `--phases disaggregated`, and after it when `--phases auto` picks them), and not with `--max-in-flight`, which would
+  hold requests back before they could spill. Overflow from replicas has not been measured on GPUs.
 - **Spilled-request edits (`rigtune serve --spillover-omit FIELD,... --spillover-set FIELD=JSON`):** for a remote
   API that refuses what the local engine takes, a spilled request's top-level fields can be left out or set, e.g.
   `--spillover-omit temperature` for Claude models that take only the default sampling temperature behind

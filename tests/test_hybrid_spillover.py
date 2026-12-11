@@ -1090,7 +1090,7 @@ async def test_a_request_no_local_engine_could_be_reached_for_spills(replicas, s
     cloud_app = _make_fake_backend("cloud")
     with _Server(cloud_app) as cloud_srv:
         dead = [_dead_url(), _dead_url()]
-        proxy_app = create_app(dead[0], replicas=dead if replicas else None,
+        proxy_app = create_app(dead[0], replicas=dead if replicas else None, poll_s=None,  # the request finds out
                                spillover=parse_spillover(f"{cloud_srv.url}@cloud-70b"), max_local_in_flight=4)
         async with proxy_app.router.lifespan_context(proxy_app):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(proxy_app), base_url="http://proxy") as c:
@@ -1136,7 +1136,7 @@ async def test_a_local_only_request_or_one_while_spilling_is_paused_still_fails_
         assert snap["spilled_requests"] == 0 and snap["spillover_refusals"] == 1 and snap["local_in_flight"] == 0
 
         dead = [_dead_url(), _dead_url()]  # replicas, all gone, and a remote that will not take the request
-        proxy_app = create_app(dead[0], replicas=dead, spillover=parse_spillover(f"{refusing_srv.url}/v2@m"),
+        proxy_app = create_app(dead[0], replicas=dead, poll_s=None, spillover=parse_spillover(f"{refusing_srv.url}/v2@m"),
                                max_local_in_flight=4)
         async with proxy_app.router.lifespan_context(proxy_app):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(proxy_app), base_url="http://proxy") as c:

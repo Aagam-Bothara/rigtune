@@ -8,6 +8,7 @@ In front of replicas (`replicas=`) each local request goes to the replica a Bala
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -21,7 +22,7 @@ from fastapi.responses import JSONResponse
 from starlette.background import BackgroundTask
 
 from rigtune.models import Profile
-from rigtune.serve.affinity import BIG_BODY, Balancer, Prompt, read_prompt
+from rigtune.serve.affinity import BIG_BODY, POLL_S, Balancer, Prompt, read_engine_metrics, read_prompt
 from rigtune.serve.hybrid import (
     PRIVACY_HEADER,
     REQUEST_REJECTIONS,
@@ -175,6 +176,7 @@ def create_app(
     max_local_in_flight: Optional[int] = None,
     gpu_hourly_usd: Optional[float] = None,
     replicas: Optional[Sequence[str]] = None,
+    poll_s: Optional[float] = POLL_S,
 ) -> FastAPI:
     """The proxy in front of the local engine. With `spillover` and `max_local_in_flight`, a POST that finds every
     local slot taken goes to `spillover` instead (hybrid.py), unless it is marked local-only; without them the
@@ -182,8 +184,10 @@ def create_app(
     replicas of one engine instead of `upstream_base_url`: a Balancer picks the replica for each local request, a
     request whose connection to its replica fails goes to another (each tried once), and `max_local_in_flight`
     counts the requests in flight over all of them, scaled down while some cannot be reached (a replica whose
-    connection failed counts as gone until a request reaches it again; with none reachable, one request at a time
-    tries). `gpu_hourly_usd` is what all the local GPUs cost per hour together."""
+    connection failed counts as gone until it answers again, a request or the poll below; while none answers, every
+    request that may spill does). `gpu_hourly_usd` is what all the local GPUs cost per hour together. Every `poll_s` (None: never) it reads
+    each replica's /metrics: the engine's queue steers the balancer (vLLM's; SGLang's only with --enable-metrics), a
+    refused connection marks the replica gone before a request finds out, and an answer marks it reachable again."""
     if (spillover is None) != (max_local_in_flight is None):
         raise ValueError("spillover and max_local_in_flight go together")
     if replicas is not None and not replicas:
@@ -196,6 +200,40 @@ def create_app(
     )
     state: Dict[str, Any] = {"client": None, "spillover_client": None, "unreached_warned_at": -60.0}
 
+    async def poll_replicas() -> None:
+        """Read each replica's /metrics every poll_s, each on its own (a slow one delays no other), until cancelled."""
+        assert bal is not None and poll_s is not None
+        # A connect timeout of 3 s, so a refusal (2 s on Windows) is seen as one; uncompressed, which costs the engine
+        # less to send.
+        async with httpx.AsyncClient(timeout=httpx.Timeout(2.0, connect=3.0),
+                                     headers={"Accept-Encoding": "identity"}) as poller:
+            async def read(i: int, url: str) -> None:
+                try:
+                    resp = await poller.get(f"{url}/metrics")
+                except httpx.ConnectError:
+                    bal.mark_down(i, request=False)  # refused, so gone: a request need not find out
+                    return
+                except httpx.HTTPError:
+                    return  # slow, or a connection not accepted in time (busy): a reading is missed, nothing more
+                bal.reached(i)  # it answers; vLLM and SGLang listen only once they can serve
+                reading = read_engine_metrics(resp.text) if resp.status_code == 200 else None
+                if reading is not None:
+                    bal.observe(i, reading)
+
+            async def keep_reading(i: int, url: str) -> None:
+                failing = False
+                while True:
+                    try:
+                        await read(i, url)
+                        failing = False
+                    except Exception:  # never let one bad reading end the polling
+                        if not failing:
+                            logger.exception("reading replica %d's /metrics failed", i)
+                        failing = True
+                    await anyio.sleep(poll_s)
+
+            await asyncio.gather(*(keep_reading(i, url) for i, url in enumerate(urls)))
+
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         limits = httpx.Limits(max_connections=1024, max_keepalive_connections=128)
@@ -204,9 +242,16 @@ def create_app(
             state["spillover_client"] = httpx.AsyncClient(
                 base_url=spillover.origin, timeout=httpx.Timeout(None, connect=spillover.connect_timeout_s),
                 limits=limits)
+        poller = asyncio.create_task(poll_replicas()) if bal is not None and poll_s else None
         try:
             yield
         finally:
+            if poller is not None:
+                poller.cancel()
+                try:
+                    await poller
+                except (asyncio.CancelledError, Exception):  # it is stopping; the clients below must still close
+                    pass
             try:
                 await state["client"].aclose()
             finally:
