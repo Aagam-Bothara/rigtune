@@ -23,11 +23,13 @@
   pair's settings as pools over every GPU (1P+3D, 2P+2D and 3P+1D on 4 GPUs; about a quarter, half and three
   quarters prefill on more), and serves the one that wins. The router sends each prompt to the prefill engine where
   it costs least (scored as the replicas balancer scores replicas: its prefix cache counts) and each decode to the
-  decode engine with the fewest in flight, without retrying another engine on a refused connection; the engines
-  of a pool start, are watched and restart together. `/rigtune/cluster` shows both pools. `--max-in-flight
-  measured` and cost count every decode engine and every GPU. The unified reference is one GPU, so `--phases auto`
-  on 4+ GPUs compares pools with one GPU. The decode-GPU power stage runs only when the best has one decode engine,
-  and a connector config naming an `engine_id` measures no pools. Not yet measured on GPUs.
+  decode engine with the fewest in flight. An engine whose connection is refused (so it never saw the request) is
+  left out for a while and the request sent to another of its pool, each tried once; a decode engine found gone
+  after the prefill answered costs no second prefill, and while every decode engine has refused lately nothing is
+  prefilled. The engines of a pool start, are watched and restart together. `/rigtune/cluster` shows both pools.
+  `--max-in-flight measured` and cost count every decode engine and every GPU. The unified reference is one GPU, so
+  `--phases auto` on 4+ GPUs compares pools with one GPU. The decode-GPU power stage runs only when the best has one
+  decode engine, and a connector config naming an `engine_id` measures no pools. Not yet measured on GPUs.
 - **`--layout auto` measures replicas of tensor-parallel engines on 4+ GPUs (TP x DP):** as many tp=2 replicas as
   the GPUs hold (2 on 4 GPUs, 3 on 6, 4 on 8), and tp=4 from 8 GPUs, each sharded at the single-GPU winner's
   batch and with the freed memory spent on batch, as plain tensor parallelism is: 2 more trials on 4 GPUs, 4 on

@@ -16,7 +16,7 @@ import logging
 import time
 import uuid
 from contextlib import asynccontextmanager
-from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple, cast
 
 import anyio
 import httpx
@@ -212,13 +212,15 @@ def create_app(
     each replica's /metrics: the engine's queue steers the balancer (vLLM's; SGLang's only with --enable-metrics), a
     refused connection marks the replica gone before a request finds out, and an answer marks it reachable again.
 
-    With `prefills` and `decodes` (each a URL, a list of them, or a zero-arg callable returning either, so supervisor
-    restarts update the routes) it stands in front of disaggregated engines instead: a completion goes to the prefill
-    engine a Balancer picks for its prompt (its prefix cache counts, as for replicas), which computes the KV cache
-    and one token, then to the decode engine with the fewest requests in flight, which streams the reply. GET
-    /v1/models is the first decode engine's; any other path is refused (404), never spilled. A request whose
-    connection to the prefill engine fails, or to the decode engine after the prefill answered (so no engine has begun
-    the reply), may spill with `spillover`, as one no engine could be reached for does."""
+    With `prefills` and `decodes` (each a URL, a list of them, or a zero-arg callable returning either, so
+    supervisor restarts update the routes) it stands in front of disaggregated engines instead: a completion goes to
+    the prefill engine a Balancer picks for its prompt (its prefix cache counts, as for replicas), which computes
+    the KV cache and one token, then to the decode engine with the fewest requests in flight, which streams the
+    reply. GET /v1/models is answered by the first decode engine that can be reached; any other path is refused
+    (404), never spilled. A request whose connection to an engine fails (so that engine never saw it) goes to
+    another of the same pool, each tried once; one that no prefill engine, or after the prefill answered no decode
+    engine, could be reached for (so no engine has begun the reply) may spill with `spillover`, as one no engine
+    could be reached for does. While every decode engine has refused lately, a completion is not prefilled at all."""
     if (spillover is None) != (max_local_in_flight is None):
         raise ValueError("spillover and max_local_in_flight go together")
     if replicas is not None and not replicas:
@@ -329,6 +331,9 @@ def create_app(
             cached."""
             out: Dict[str, Any] = {}
             for phase, pool in (("prefill", _pd_urls(prefills)), ("decode", _pd_urls(decodes))):
+                if not pool:  # a supervisor's pool, between its engines
+                    out[phase] = []
+                    continue
                 snap = pd_balancer(phase, len(pool)).snapshot()
                 for url, rep in zip(pool, snap["replicas"]):
                     rep["url"] = url
@@ -490,33 +495,74 @@ def create_app(
                 return state["client"].build_request(request.method, f"/v1/{norm}", content=body,
                                                      headers=local_headers(), params=request.query_params)
 
+            async def on_pool(phase: str, pool_urls: List[str], about: Prompt,
+                              send: Callable[[str], Awaitable[httpx.Response]]) -> Tuple[Balancer, int, int, httpx.Response]:
+                """`send` to the engine of the pool its balancer picks: (the balancer, the engine, its epoch when sent,
+                the response), with a slot taken on that engine for the caller to release. An engine whose connection
+                fails (so it never saw the request) is marked down and the next one tried; when every one has failed,
+                the last failure is raised."""
+                pool = pd_balancer(phase, len(pool_urls))
+                refused: List[int] = []
+                while True:
+                    i = pool.choose(about, exclude=refused)
+                    epoch = pool.epoch(i)
+                    try:
+                        resp = await send(pool_urls[i])
+                    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                        pool.release(i)
+                        pool.mark_down(i)
+                        refused.append(i)
+                        if len(refused) == len(pool_urls):
+                            raise
+                        logger.warning("%s engine %d unreachable (%s); sending the request to another", phase, i, exc)
+                        continue
+                    except BaseException:
+                        pool.release(i)
+                        raise
+                    pool.reached(i)
+                    return pool, i, epoch, resp
+
             async def send_pd(local: httpx.AsyncClient) -> httpx.Response:
                 """The request split over the disaggregated engines: the prefill engine's KV cache, then the decode
-                engine's reply (or the prefill engine's, if it refused). GET /v1/models goes to a decode engine."""
+                engine's reply (or the prefill engine's, if it refused). In each pool an engine that cannot be reached
+                is left out, as a replica is. GET /v1/models goes to the first decode engine that can be reached."""
                 nonlocal pd_phase, pd_decode
                 pre_urls, dec_urls = _pd_urls(prefills), _pd_urls(decodes)
                 if parsed is None:
                     pd_phase = "decode"
-                    return await local.send(local.build_request(request.method, f"{dec_urls[0]}/v1/{norm}",
-                                                                headers=local_headers(),
-                                                                params=request.query_params), stream=True)
+                    failure: Exception = httpx.ConnectError("no decode engine is running")
+                    for url in dec_urls:
+                        try:
+                            return await local.send(local.build_request(request.method, f"{url}/v1/{norm}",
+                                                                        headers=local_headers(),
+                                                                        params=request.query_params), stream=True)
+                        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                            failure = exc
+                    raise failure
+                request_body: Dict[str, Any] = parsed  # for the senders below
+                for phase, pool_urls in (("prefill", pre_urls), ("decode", dec_urls)):
+                    if not pool_urls:  # a supervisor's pool, between its engines: none can be reached
+                        pd_phase = phase
+                        raise httpx.ConnectError(f"no {phase} engine is running")
+                if pd_balancer("decode", len(dec_urls)).share_up(1) == 0:
+                    # Every decode engine refused its last connection, lately: a prefill now would only leave its KV
+                    # cache on the prefill engine until the transfer times out. One is tried again once left out long
+                    # enough (DOWN_S).
+                    pd_phase = "decode"
+                    raise httpx.ConnectError("no decode engine can be reached")
                 # One request id for both halves; only the client's credentials besides.
                 headers = {"X-Request-Id": request.headers.get("x-request-id") or uuid.uuid4().hex}
                 if request.headers.get("authorization"):
                     headers["Authorization"] = request.headers["authorization"]
-                pre_bal = pd_balancer("prefill", len(pre_urls))
                 cached = Prompt()
                 if len(pre_urls) > 1:  # its prefix decides only among several; a large body is digested off the loop
                     cached = (read_prompt(body) if len(body) < BIG_BODY
                               else await anyio.to_thread.run_sync(read_prompt, body))
-                p = pre_bal.choose(cached)
-                epoch = pre_bal.epoch(p)
                 pd_phase = "prefill"
-                try:
-                    pre = await local.post(f"{pre_urls[p]}/v1/{norm}", json=prefill_request_body(parsed),
-                                           headers=headers)
-                finally:
-                    pre_bal.release(p)
+                pre_bal, p, epoch, pre = await on_pool(
+                    "prefill", pre_urls, cached,
+                    lambda url: local.post(f"{url}/v1/{norm}", json=prefill_request_body(request_body), headers=headers))
+                pre_bal.release(p)  # read whole: its slot ends here
                 if pre.status_code != 200:
                     logger.warning("prefill engine returned HTTP %d: %s", pre.status_code, pre.text[:300])
                     return pre
@@ -530,16 +576,12 @@ def create_app(
                     return httpx.Response(502, json={"error": {"message": f"prefill engine returned {problem}",
                                                                "type": "upstream_error"}})
                 pre_bal.answered(p, cached, epoch)  # that engine now holds the prompt's prefix
-                dec_bal = pd_balancer("decode", len(dec_urls))
-                d = dec_bal.choose(Prompt())
-                pd_phase = "decode"
-                try:
-                    resp = await local.send(local.build_request(
-                        "POST", f"{dec_urls[d]}/v1/{norm}", json=decode_request_body(parsed, handed),
-                        headers=headers), stream=True)
-                except BaseException:
-                    dec_bal.release(d)
-                    raise
+                pd_phase = "decode"  # any decode engine can pull the KV cache: the handle names the prefill engine
+                dec_bal, d, _, resp = await on_pool(
+                    "decode", dec_urls, Prompt(),
+                    lambda url: local.send(local.build_request("POST", f"{url}/v1/{norm}",
+                                                               json=decode_request_body(request_body, handed),
+                                                               headers=headers), stream=True))
                 pd_decode = (dec_bal, d)
                 return resp
 

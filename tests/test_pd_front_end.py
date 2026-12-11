@@ -131,3 +131,46 @@ def test_a_streamed_reply_holds_its_decode_engine_until_it_ends():
         while decode_in_flight(c) != [0, 0] and time.monotonic() < deadline:
             time.sleep(0.02)
         assert decode_in_flight(c) == [0, 0]
+
+
+# A refused engine in a pool
+
+
+@pytest.mark.parametrize("dead", ["prefill", "decode"])
+def test_a_refused_engine_in_a_pool_is_left_out_and_the_request_sent_to_another(dead):
+    """Its connection refused, an engine never saw the request: another of its pool gets it, and a decode engine
+    found gone after the prefill answered does not cost a second prefill."""
+    pre, dec = _prefill_engine(), _decode_engine()
+    gone = "http://127.0.0.1:9"
+    with _Server(pre) as p, _Server(dec) as d:
+        prefills = [gone, p.url] if dead == "prefill" else [p.url]
+        decodes = [gone, d.url] if dead == "decode" else [d.url]
+        with TestClient(D.create_pd_app(prefills, decodes)) as client:
+            codes = [client.post("/v1/completions", json={"prompt": f"q{k}", "max_tokens": 2}).status_code
+                     for k in range(6)]
+            assert client.get("/v1/models").status_code == 200
+            pool = client.get("/rigtune/cluster").json()[dead]
+    assert codes == [200] * 6
+    assert len(pre.state.seen) == 6 and len(dec.state.seen) == 6  # each request prefilled once and decoded once
+    assert pool[0]["could_not_connect"] >= 1 and pool[0]["unreachable"] and pool[1]["could_not_connect"] == 0
+    assert all(x["in_flight"] == 0 for x in pool)
+
+
+def test_a_pool_with_no_engine_running_fails_its_requests_by_name():
+    pre = _prefill_engine()
+    with _Server(pre) as p, TestClient(D.create_pd_app(lambda: [p.url], lambda: [])) as client:
+        r = client.post("/v1/completions", json={"prompt": "hi"})
+        assert r.status_code == 502 and r.json()["error"]["message"] == "decode engine unavailable: no decode engine is running"
+        assert client.get("/v1/models").status_code == 502
+        assert client.get("/rigtune/cluster").json()["decode"] == []
+    assert pre.state.seen == []  # nothing prefilled for a reply no engine could give
+
+
+def test_no_prefill_is_spent_while_no_decode_engine_can_be_reached():
+    pre = _prefill_engine()
+    with _Server(pre) as p, TestClient(D.create_pd_app([p.url], ["http://127.0.0.1:9"])) as client:
+        first = client.post("/v1/completions", json={"prompt": "hi"})
+        second = client.post("/v1/completions", json={"prompt": "hi"})
+    assert first.status_code == second.status_code == 502
+    assert second.json()["error"]["message"] == "decode engine unavailable: no decode engine can be reached"
+    assert len(pre.state.seen) == 1  # the first found the decode engine gone; the second was not prefilled
