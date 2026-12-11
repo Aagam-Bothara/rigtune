@@ -22,7 +22,7 @@ jobs:
       - run: pip install -c constraints/core.txt -e ".[dev]"
       - run: ruff check rigtune tests benchmarks
       # Type-checked: the serving modules added since the opt-in limits, not the codebase as a whole.
-      - run: python -m mypy --follow-imports=skip --ignore-missing-imports rigtune/serve/limits.py rigtune/serve/streaming.py rigtune/serve/affinity.py
+      - run: python -m mypy --follow-imports=skip --ignore-missing-imports rigtune/serve/limits.py rigtune/serve/streaming.py rigtune/serve/affinity.py rigtune/serve/proxy.py
       - run: pytest
 
   # The same suite on the newest releases the pyproject bounds allow, so a dependency release that breaks rigtune

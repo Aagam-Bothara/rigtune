@@ -36,6 +36,7 @@ LOAD_TOKENS = 1024
 TTL_S = 600.0
 MAX_ENTRIES = 16384  # per replica: about 1M tokens of distinct prefixes
 DOWN_S = 5.0  # a replica that could not be reached is left out for this long
+BIG_BODY = 256 * 1024  # bytes: a request body this large is digested in a worker thread
 AHEAD_MIN = 2  # a replica may run this many requests ahead of the least busy one,
 AHEAD_SHARE = 0.25  # or this share of the average load per replica, if that is more
 

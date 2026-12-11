@@ -20,16 +20,10 @@ from __future__ import annotations
 import dataclasses
 import logging
 import time
-from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-import anyio
-import httpx
-# Module level: with postponed annotations FastAPI resolves `request: Request` from module globals.
-from fastapi import FastAPI, Request, Response
-from fastapi.responses import JSONResponse
-from starlette.background import BackgroundTask
+from fastapi import FastAPI
 
 from rigtune.backends.base import BaseBackend, Process
 from rigtune.calibrate.measure import run_trial
@@ -37,14 +31,11 @@ from rigtune.calibrate.objectives import Constraints, capacity_level, pick, rank
 from rigtune.calibrate.workload import Workload, with_minimum_requests
 from rigtune.disagg import ProcessServer, _free_ports, nvidia_gpus
 from rigtune.models import Config, HardwareDescriptor, PreparedModel, Profile, TrialMetrics, TrialResult
-from rigtune.serve.affinity import Balancer, Prompt, read_prompt
-from rigtune.serve.proxy import HOP_BY_HOP, media_refusal, normalize_v1_path
-from rigtune.serve.streaming import ClosingStreamingResponse, ManagedResponse
+from rigtune.serve.proxy import create_app
 
 logger = logging.getLogger(__name__)
 
 LAYOUTS = ("single", "replicas", "tp", "auto")
-BIG_BODY = 256 * 1024  # bytes
 
 
 def _strip(cfg: Config) -> Config:
@@ -58,113 +49,12 @@ def _strip(cfg: Config) -> Config:
 def create_lb_app(upstreams: List[str], profile: Optional[Profile] = None,
                   status_fn: Optional[Callable[[], Dict[str, Any]]] = None,
                   request_timeout: Optional[float] = None) -> FastAPI:
-    """OpenAI-compatible front end over N identical engines. Each request goes to the replica where it costs least:
-    the prompt tokens that replica would compute plus a fixed cost per request in flight there (Balancer)."""
+    """OpenAI-compatible front end over N identical engines: the single-engine proxy with `replicas`, which sends
+    each request to the replica where it costs least (rigtune.serve.affinity.Balancer)."""
     if not upstreams:
         raise ValueError("load balancer needs at least one upstream")
-    bal = Balancer(len(upstreams))
-    state: Dict[str, Any] = {"inflight": bal.inflight, "chosen": bal.chosen, "balancer": bal}
-
-    @asynccontextmanager
-    async def lifespan(_: Any):
-        limits = httpx.Limits(max_connections=1024, max_keepalive_connections=128)
-        state["client"] = httpx.AsyncClient(timeout=request_timeout, limits=limits)
-        try:
-            yield
-        finally:
-            await state["client"].aclose()
-
-    app = FastAPI(title="rigtune (replicas)", lifespan=lifespan)
-    app.state.lb = state
-
-    @app.get("/health")
-    async def health() -> JSONResponse:
-        body: Dict[str, Any] = {"status": "ok", "replicas": upstreams}
-        if status_fn is not None:
-            body["backend"] = status_fn()
-            if not body["backend"].get("ready", body["backend"].get("alive", True)):
-                body["status"] = "degraded"
-        return JSONResponse(body, status_code=200 if body["status"] == "ok" else 503)
-
-    @app.get("/rigtune/profile")
-    async def get_profile() -> JSONResponse:
-        if profile is None:
-            return JSONResponse({"error": "no profile"}, status_code=404)
-        data = profile.model_dump(mode="json", exclude={"calibration_table", "hardware", "prepared", "prepared_all"})
-        data["calibration_trials"] = len(profile.calibration_table)
-        if status_fn is not None:
-            data["runtime"] = status_fn()
-        return JSONResponse(data)
-
-    @app.get("/rigtune/cluster")
-    async def cluster() -> JSONResponse:
-        snap = bal.snapshot()
-        for url, rep in zip(upstreams, snap["replicas"]):
-            rep["url"] = url
-        return JSONResponse(snap)
-
-    @app.api_route("/v1/{path:path}", methods=["GET", "POST"])
-    async def forward(path: str, request: Request) -> Response:
-        norm = normalize_v1_path(path)
-        if norm is None:
-            return JSONResponse({"error": {"message": "invalid request path", "type": "invalid_request_error"}},
-                                status_code=400)
-        client: httpx.AsyncClient = state["client"]
-        body = await request.body()
-        refused = media_refusal(profile, request.method, norm, body)  # a text-only pick's replicas take no media
-        if refused is not None:
-            return refused
-        prompt = Prompt()
-        if request.method == "POST":  # a large body (images) is digested off the event loop
-            prompt = read_prompt(body) if len(body) < BIG_BODY else await anyio.to_thread.run_sync(read_prompt, body)
-        headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP}
-        tried: List[int] = []
-        while True:
-            i = bal.choose(prompt, exclude=tried)
-            epoch = bal.epoch(i)
-            try:
-                req = client.build_request(request.method, f"{upstreams[i]}/v1/{norm}", content=body,
-                                           headers=headers, params=request.query_params)
-                up = await client.send(req, stream=True)
-                break
-            except httpx.HTTPError as exc:
-                bal.release(i)
-                if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
-                    # Down or restarting: its cache is empty, and the request never reached it, so another replica
-                    # can take it. A request that did reach its engine (a timeout, a dropped stream) is never resent.
-                    bal.mark_down(i)
-                    tried.append(i)
-                    if len(tried) < len(upstreams):
-                        logger.warning("load balancer: replica %d unreachable (%s); sending the request to another",
-                                       i, exc)
-                        continue
-                logger.warning("load balancer: replica %d unavailable: %s", i, exc)
-                return JSONResponse({"error": {"message": f"replica {i} unavailable: {exc}",
-                                               "type": "upstream_error"}}, status_code=502)
-            except BaseException:  # cancelled while connecting, or a request httpx cannot build: the slot is released
-                bal.release(i)
-                raise
-
-        def done() -> None:
-            bal.release(i)
-            if 200 <= up.status_code < 300:  # the engine took the prompt, so its prefix is in that replica's cache
-                bal.answered(i, prompt, epoch)
-
-        # Closed and released once, whether the stream ends, fails or is cancelled before its first chunk.
-        managed = ManagedResponse(up, on_close=done)
-        if "text/event-stream" in up.headers.get("content-type", ""):
-            return ClosingStreamingResponse(managed.iter_bytes(), close=managed.close, status_code=up.status_code,
-                                            media_type="text/event-stream", background=BackgroundTask(managed.close))
-        try:
-            content = await managed.read()
-        except httpx.HTTPError as exc:
-            logger.warning("load balancer: replica %d failed mid-response: %s", i, exc)
-            status = 504 if isinstance(exc, httpx.TimeoutException) else 502
-            return JSONResponse({"error": {"message": f"replica {i} unavailable: {exc}", "type": "upstream_error"}},
-                                status_code=status)
-        return Response(content=content, status_code=up.status_code, media_type=up.headers.get("content-type"))
-
-    return app
+    return create_app(upstreams[0], profile=profile, status_fn=status_fn, request_timeout=request_timeout,
+                      replicas=upstreams)
 
 
 # --------------------------------------------------------------------------- replicas

@@ -16,6 +16,11 @@
   the front end
   cannot forward no longer keeps its replica's slot. `GET /rigtune/cluster` shows each replica's requests in flight,
   the requests sent to it and the connections to it that failed. Calibration measures replicas through the same balancer. Not yet measured on GPUs.
+- **Replicas are served by the same front end as one engine** (`create_app(..., replicas=[...])`; `create_lb_app`
+  is now a thin wrapper): the balancer above picks the replica, and everything else behaves as for one engine. The
+  engine's response headers pass through, an upstream timeout answers 504 instead of 502, `DELETE` and `OPTIONS`
+  on `/v1/*` are forwarded, and `/rigtune/profile` gives the same summary. For one engine and for replicas, the
+  engine's own `Date` and `Server` headers are no longer sent next to the front end's.
 - **Hybrid spillover (`rigtune serve --spillover-endpoint URL[@MODEL]`):** a POST that finds every local slot taken
   goes to a second OpenAI-compatible API instead of queueing. The local limit is the busiest load the pick was
   measured to serve within its limits (`--spillover-max-local measured`, the default) or a number you give.

@@ -373,15 +373,16 @@ def test_the_front_end_sends_a_returning_conversation_back_to_its_replica(stream
             assert sorted([a.state.count, b.state.count]) == [0, 6]
 
 
-def test_a_prompt_the_engine_refused_is_not_remembered():
+@pytest.mark.parametrize("status", [400, 500])
+def test_a_prompt_the_engine_refused_is_not_remembered(status):
     from rigtune.layout import create_lb_app
 
-    bad = _engine("bad", status=500)
+    bad = _engine("bad", status=status)
     with _Server(bad) as sbad:
         app = create_lb_app([sbad.url, sbad.url])
         with TestClient(app) as client:
             for _ in range(3):
-                assert client.post("/v1/chat/completions", content=_chat("e" * 8000)).status_code == 500
+                assert client.post("/v1/chat/completions", content=_chat("e" * 8000)).status_code == status
             assert app.state.lb["balancer"].directory.sizes() == [0, 0]
             assert app.state.lb["inflight"] == [0, 0]
 
@@ -464,7 +465,9 @@ def test_when_no_replica_can_be_reached_each_is_tried_once_then_502():
     bal.inflight[1] = bal.inflight[2] = 1  # replica 0 is the cheapest every time, unless it is excluded
     with TestClient(app) as client:
         r = client.post("/v1/chat/completions", content=_chat("x"))
-        assert r.status_code == 502 and "unavailable" in r.json()["error"]["message"]
+        message = r.json()["error"]["message"]
+        assert r.status_code == 502 and "unavailable" in message
+        assert "replica 0 " not in message and ("replica 1 " in message or "replica 2 " in message)  # the last tried
         assert app.state.lb["chosen"] == [1, 1, 1] and app.state.lb["inflight"] == [0, 1, 1]
 
 
@@ -490,7 +493,7 @@ def test_a_request_that_reached_its_engine_is_never_sent_again():
         with TestClient(app) as client:
             t = time.monotonic()
             r = client.post("/v1/chat/completions", content=_chat("x"))  # the first request goes to replica 0, slow
-            assert r.status_code == 502 and time.monotonic() - t < 2.5
+            assert r.status_code == 504 and time.monotonic() - t < 2.5  # a timeout, as from one engine
             assert slow.state.count == 1 and fast.state.count == 0
             assert not client.get("/rigtune/cluster").json()["replicas"][0]["unreachable"]  # slow is not down
 
@@ -536,6 +539,165 @@ def test_a_request_whose_connection_dropped_after_the_engine_read_it_is_never_se
                 assert not snap[0]["unreachable"] and snap[0]["could_not_connect"] == 0
     finally:
         srv.close()
+
+
+def test_replicas_are_served_like_one_engine():
+    """The replicas front end is the single-engine proxy: the engine's headers pass through, /health lists the
+    replicas, and the single-engine app still reports its one upstream."""
+    from rigtune.layout import create_lb_app
+    from rigtune.serve.proxy import create_app
+
+    eng = FastAPI()
+
+    async def chat(req: Request):
+        await req.json()
+        return JSONResponse({"choices": [{"message": {"content": "x"}}]}, headers={"x-engine-note": "kept"})
+
+    eng.add_api_route("/v1/chat/completions", chat, methods=["POST"])
+    with _Server(eng) as s1, _Server(_engine("b")) as s2:
+        with TestClient(create_lb_app([s1.url, s2.url])) as client:
+            r = client.post("/v1/chat/completions", content=_chat("x"))
+            assert r.status_code == 200 and r.headers.get("x-engine-note") == "kept"
+            assert client.get("/health").json()["replicas"] == [s1.url, s2.url]
+        with TestClient(create_app(s1.url)) as client:
+            assert client.get("/health").json()["upstream"] == s1.url
+            assert client.get("/rigtune/cluster").status_code == 404
+
+
+def test_a_connection_that_times_out_while_connecting_goes_to_another_replica(monkeypatch):
+    import httpx
+
+    from rigtune.layout import create_lb_app
+
+    a = _engine("a")
+    with _Server(a) as sa:
+        slow = "http://127.0.0.1:9"  # never connected to: the send below times out for it
+        original = httpx.AsyncClient.send
+
+        async def send(self, req, **kw):
+            if str(req.url).startswith(slow):
+                raise httpx.ConnectTimeout("timed out connecting", request=req)
+            return await original(self, req, **kw)
+
+        monkeypatch.setattr(httpx.AsyncClient, "send", send)
+        app = create_lb_app([slow, sa.url])
+        with TestClient(app) as client:
+            assert _who(client.post("/v1/chat/completions", content=_chat("x"))) == "a"
+            snap = client.get("/rigtune/cluster").json()["replicas"]
+            assert snap[0]["could_not_connect"] == 1 and app.state.lb["inflight"] == [0, 0]
+
+
+def test_a_large_body_is_digested_in_a_worker_thread(monkeypatch):
+    import anyio.to_thread
+
+    from rigtune.layout import create_lb_app
+    from rigtune.serve.affinity import BIG_BODY
+
+    ran: list = []
+    original = anyio.to_thread.run_sync
+
+    async def run_sync(fn, *args, **kw):
+        ran.append(getattr(fn, "__name__", ""))
+        return await original(fn, *args, **kw)
+
+    monkeypatch.setattr(anyio.to_thread, "run_sync", run_sync)
+    a = _engine("a")
+    with _Server(a) as sa:
+        with TestClient(create_lb_app([sa.url])) as client:
+            assert client.post("/v1/chat/completions", content=_chat("s" * 1000)).status_code == 200
+            assert "read_prompt" not in ran
+            assert client.post("/v1/chat/completions", content=_chat("b" * BIG_BODY)).status_code == 200
+            assert "read_prompt" in ran
+
+
+def test_hybrid_with_replicas_spills_past_the_limit_and_never_forwards_the_privacy_header():
+    """The single-engine hybrid rules over replicas: past `max_local_in_flight` (all replicas together) a request
+    spills; a local-only one stays; the X-Rigtune-Policy header never reaches a replica."""
+    import threading
+    import time
+
+    import anyio
+    import httpx
+
+    from rigtune.serve.hybrid import parse_spillover
+    from rigtune.serve.proxy import create_app
+
+    def recording(name):
+        app = FastAPI()
+        app.state.headers, app.state.gate = [], threading.Event()
+        app.state.gate.set()
+
+        async def chat(req: Request):
+            await req.json()
+            app.state.headers.append({k.lower() for k in req.headers})
+            while not app.state.gate.is_set():
+                await anyio.sleep(0.02)
+            return {"choices": [{"message": {"content": name}}], "usage": {"prompt_tokens": 3, "completion_tokens": 1}}
+
+        app.add_api_route("/v1/chat/completions", chat, methods=["POST"])
+        return app
+
+    a, b, cloud = recording("a"), recording("b"), recording("cloud")
+    with _Server(a) as sa, _Server(b) as sb, _Server(cloud) as sc:
+        app = create_app(sa.url, replicas=[sa.url, sb.url], spillover=parse_spillover(f"{sc.url}@m"),
+                         max_local_in_flight=1)
+        with _Server(app) as front, httpx.Client(timeout=30) as client:
+            url = front.url + "/v1/chat/completions"
+            a.state.gate.clear()
+            b.state.gate.clear()
+            held = threading.Thread(target=lambda: client.post(url, content=_chat("first")))
+            held.start()  # takes the one local slot and waits
+            for _ in range(200):
+                if a.state.headers or b.state.headers:
+                    break
+                time.sleep(0.02)
+            spilled = client.post(url, content=_chat("second"))
+            assert spilled.headers["x-rigtune-route"] == "spillover" and _who(spilled) == "cloud"
+            pinned = threading.Thread(target=lambda: client.post(url, content=_chat("third"),
+                                                                headers={"X-Rigtune-Policy": "local-only"}))
+            pinned.start()  # stays local past the limit
+            for _ in range(200):
+                if len(a.state.headers) + len(b.state.headers) == 2:
+                    break
+                time.sleep(0.02)
+            a.state.gate.set()
+            b.state.gate.set()
+            held.join()
+            pinned.join()
+            seen = a.state.headers + b.state.headers
+            assert len(seen) == 2 and not any("x-rigtune-policy" in h for h in seen)
+            assert app.state.lb["inflight"] == [0, 0]
+            snap = client.get(front.url + "/rigtune/hybrid").json()
+            assert snap["local_requests"] == 2 and snap["spilled_requests"] == 1, snap
+
+
+def test_one_engine_still_does_not_count_a_request_it_cannot_build_in_the_drift_watch():
+    from rigtune.serve.proxy import create_app
+
+    from types import SimpleNamespace
+
+    counts = {"began": 0, "ended": 0}
+    watch = SimpleNamespace(began=lambda: counts.update(began=counts["began"] + 1),
+                            ended=lambda: counts.update(ended=counts["ended"] + 1), should_warn=lambda: False)
+    a = _engine("a")
+    with _Server(a) as sa:
+        with TestClient(create_app(sa.url, watch=watch), raise_server_exceptions=False) as client:
+            r = client.post("/v1/chat/completions", content=_chat("x"), headers={"x-note": b"caf\xe9"})
+            assert r.status_code == 500 and counts == {"began": 0, "ended": 0}
+
+
+@pytest.mark.parametrize("replicas", [False, True])
+def test_the_engines_date_and_server_headers_are_not_sent_twice(replicas):
+    import httpx
+
+    from rigtune.serve.proxy import create_app
+
+    with _Server(_engine("a")) as sa:
+        app = create_app(sa.url, replicas=[sa.url] if replicas else None)
+        with _Server(app) as front, httpx.Client(timeout=30) as client:  # a real server sets its own Date and Server
+            r = client.post(front.url + "/v1/chat/completions", content=_chat("x"))
+            assert r.status_code == 200
+            assert len(r.headers.get_list("date")) == 1 and len(r.headers.get_list("server")) == 1
 
 
 def test_a_request_httpx_cannot_build_does_not_leak_a_slot():
