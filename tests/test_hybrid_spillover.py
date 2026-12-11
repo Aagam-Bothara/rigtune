@@ -649,9 +649,6 @@ def test_the_cli_refuses_spillover_options_it_cannot_honour():
     assert r.exit_code == 2 and "spillover-max-local" in r.output
     r = runner.invoke(cli.app, ["serve", "org/m", "--spillover-endpoint", "ftp://nope"])
     assert r.exit_code == 2
-    r = runner.invoke(cli.app, ["serve", "org/m", "--spillover-endpoint", "https://api.example.com/v1@m",
-                                "--phases", "disaggregated"], env={"COLUMNS": "250"})  # refused before calibrating
-    assert r.exit_code == 2 and "not disaggregated" in r.output
 
 
 def _serve_with(monkeypatch, profile, args):
@@ -748,14 +745,46 @@ def test_serve_takes_a_gpu_price_for_the_hybrid_report_alone(monkeypatch, hw_a10
         assert r.exit_code == 0, (named, r.output)
 
 
-def test_serve_refuses_spillover_for_a_disaggregated_profile(monkeypatch, hw_a100, spec, prepared_vllm):
+@pytest.mark.parametrize("decodes,over", [([1], ""), ([1, 2, 3], " over 3 decode engines")])
+def test_serve_spills_from_disaggregated_engines(monkeypatch, hw_a100, spec, prepared_vllm, decodes, over):
+    """A disaggregated profile is served with the hybrid front end: the local limit is its measured level, capped by
+    what its decode engines batch, and the report prices every GPU of both pools."""
+    from fastapi.testclient import TestClient
+
+    import rigtune.disagg
     from rigtune.models import DisaggSpec
     from tests.test_cache_and_pipeline import _profile
 
+    class FakePD:
+        def __init__(self, *a, **kw):
+            self.prefill_urls = ["http://127.0.0.1:9"]
+            self.decode_urls = [f"http://127.0.0.1:{10 + i}" for i in range(len(decodes))]
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def status(self):
+            return {"alive": True, "ready": True}
+
+    monkeypatch.setattr(rigtune.disagg, "DisaggSupervisor", FakePD)
     profile = _profile(hw_a100, spec, prepared_vllm)
-    profile.disagg = DisaggSpec(prefill=profile.config, decode=profile.config)
-    r, app = _serve_with(monkeypatch, profile, ["--spillover-endpoint", "https://api.example.com/v1@m"])
-    assert r.exit_code == 2 and "disaggregated" in r.output and app is None
+    profile.disagg = DisaggSpec(prefill=profile.config, decode=profile.config.model_copy(update={"batch": 4}),
+                                prefill_gpus=[0], decode_gpus=decodes)
+    profile.served_concurrency = 6
+    r, app = _serve_with(monkeypatch, profile, ["--spillover-endpoint", "https://api.example.com/v1@m",
+                                                "--gpu-hourly-usd", "2.5"])
+    assert r.exit_code == 0, r.output
+    expected = min(6, 4 * len(decodes))
+    assert f"up to {expected} requests in flight locally{over}, the rest to" in r.output
+    with TestClient(app) as client:
+        snap = client.get("/rigtune/hybrid").json()
+        assert snap["enabled"] and snap["max_local_in_flight"] == expected
+        assert snap["cost_usd"]["local_gpus_hourly_usd"] == 2.5 * (1 + len(decodes))
+        cluster = client.get("/rigtune/cluster").json()
+        assert len(cluster["decode"]) == len(decodes) and cluster["max_local_in_flight_now"] == expected
 
 
 async def test_a_spillover_url_with_a_path_and_query_is_used_as_given():

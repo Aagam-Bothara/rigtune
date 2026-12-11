@@ -33,11 +33,11 @@ import math
 import re
 import statistics
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from rigtune.calibrate.rate import Composition, compose, lowest_level
 from rigtune.calibrate.tail import quantile_interval
-from rigtune.models import OBJECTIVES, TrialMetrics, TrialResult
+from rigtune.models import OBJECTIVES, Profile, TrialMetrics, TrialResult
 
 
 @dataclass
@@ -141,9 +141,9 @@ class Metric:
     optimisable: bool = True  # False: a limit only
 
 
-def gpus_of(r: TrialResult) -> int:
-    """The GPUs a trial ran on: a disaggregated pair's or pools' engines, else its replicas times each one's
-    tensor-parallel size."""
+def gpus_of(r: Union[TrialResult, Profile]) -> int:
+    """The GPUs a trial, or the profile serving its pick, runs on: a disaggregated pair's or pools' engines, else its
+    replicas times each one's tensor-parallel size."""
     if r.disagg is not None:
         return len(r.disagg.prefill_pool) + len(r.disagg.decode_pool)
     return max(1, r.replicas) * max(1, r.config.tp or 1)

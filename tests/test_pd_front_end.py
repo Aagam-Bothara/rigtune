@@ -174,3 +174,178 @@ def test_no_prefill_is_spent_while_no_decode_engine_can_be_reached():
     assert first.status_code == second.status_code == 502
     assert second.json()["error"]["message"] == "decode engine unavailable: no decode engine can be reached"
     assert len(pre.state.seen) == 1  # the first found the decode engine gone; the second was not prefilled
+
+
+# Overflow: the hybrid front end's spillover, in front of disaggregated engines
+
+
+async def test_a_disaggregated_request_past_the_limit_spills():
+    """The decode engine holds the one local slot: the next request goes to the remote API as the client sent it,
+    and never reaches the prefill engine."""
+    from rigtune.serve.hybrid import parse_spillover
+    from tests.test_hybrid_spillover import _hold_local, _make_fake_backend
+
+    pre, dec, cloud = _prefill_engine(), _make_fake_backend("local"), _make_fake_backend("cloud")
+    with _Server(pre) as p, _Server(dec) as d, _Server(cloud) as cl:
+        app = D.create_pd_app(p.url, d.url, spillover=parse_spillover(f"{cl.url}@cloud-70b"), max_local_in_flight=1)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://proxy") as c:
+                held = await _hold_local(c, dec)
+                r = await c.post("/v1/chat/completions", json={"model": "local-7b", "messages": [], "max_tokens": 7})
+                dec.state.release.set()
+                first = await held
+                report = (await c.get("/rigtune/hybrid")).json()
+    assert first.status_code == 200 and first.headers["x-rigtune-route"] == "local"
+    assert "kv_transfer_params" in dec.state.requests[0]  # the local one was split
+    assert r.status_code == 200 and r.headers["x-rigtune-route"] == "spillover" and r.json()["id"] == "chatcmpl-cloud"
+    spilled = cloud.state.requests[-1]
+    assert spilled["max_tokens"] == 7 and "kv_transfer_params" not in spilled and spilled["model"] == "cloud-70b"
+    assert len(pre.state.seen) == 1
+    assert report["local_requests"] == 1 and report["spilled_requests"] == 1 and report["local_in_flight"] == 0
+
+
+@pytest.mark.parametrize("dead", ["prefill", "decode"])
+async def test_a_request_no_disaggregated_engine_answers_spills(dead):
+    """A refused connection to the prefill engine, or to the decode engine after the prefill answered, means no
+    engine has started the reply: it spills, and no slot stays taken."""
+    from rigtune.serve.hybrid import parse_spillover
+    from tests.test_hybrid_spillover import _make_fake_backend
+
+    pre, dec, cloud = _prefill_engine(), _decode_engine(), _make_fake_backend("cloud")
+    gone = "http://127.0.0.1:9"
+    with _Server(pre) as p, _Server(dec) as d, _Server(cloud) as cl:
+        app = D.create_pd_app([gone if dead == "prefill" else p.url], [gone if dead == "decode" else d.url],
+                              spillover=parse_spillover(f"{cl.url}@cloud-70b"), max_local_in_flight=4)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://proxy") as c:
+                r = await c.post("/v1/chat/completions",
+                                 json={"model": "m", "messages": [{"role": "user", "content": "q"}]})
+                snap = (await c.get("/rigtune/cluster")).json()
+                report = (await c.get("/rigtune/hybrid")).json()
+    assert r.status_code == 200 and r.headers["x-rigtune-route"] == "spillover"
+    assert all(x["in_flight"] == 0 for x in (*snap["prefill"], *snap["decode"]))
+    assert len(pre.state.seen) == (1 if dead == "decode" else 0) and dec.state.seen == []
+    assert report["local_in_flight"] == 0 and report["spilled_requests"] == 1
+
+
+async def test_with_overflow_on_a_streamed_replys_tokens_are_counted_from_the_decode_engine():
+    """The hybrid report counts a streamed reply's tokens from its usage chunk, which only the engine that streams it
+    can send: the decode engine is asked for it, the prefill engine (which answers whole) is not."""
+    from rigtune.serve.hybrid import parse_spillover
+    from tests.test_hybrid_spillover import _make_fake_backend
+
+    pre, dec, cloud = _prefill_engine(), _make_fake_backend("local"), _make_fake_backend("cloud")
+    with _Server(pre) as p, _Server(dec) as d, _Server(cloud) as cl:
+        app = D.create_pd_app(p.url, d.url, spillover=parse_spillover(f"{cl.url}@cloud-70b"), max_local_in_flight=4)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://proxy") as c:
+                r = await c.post("/v1/chat/completions", json={"model": "m", "messages": [], "stream": True})
+                report = (await c.get("/rigtune/hybrid")).json()
+    assert r.status_code == 200 and r.headers["x-rigtune-route"] == "local"
+    assert dec.state.requests[-1]["stream_options"] == {"include_usage": True}
+    assert "stream_options" not in pre.state.seen[-1] and pre.state.seen[-1]["stream"] is False
+    assert report["tokens"]["local_input"] == 100 and report["tokens"]["local_output"] == 50
+
+
+@pytest.mark.parametrize("dead", ["prefill", "decode"])
+async def test_the_local_limit_shrinks_to_the_pool_with_the_smaller_share_reached(dead):
+    from rigtune.serve.hybrid import parse_spillover
+    from tests.test_hybrid_spillover import _make_fake_backend
+
+    pre, dec, cloud = _prefill_engine(), _decode_engine(), _make_fake_backend("cloud")
+    gone = "http://127.0.0.1:9"
+    with _Server(pre) as p, _Server(dec) as d, _Server(cloud) as cl:
+        prefills = [gone, p.url] if dead == "prefill" else [p.url]
+        decodes = [gone, d.url] if dead == "decode" else [d.url]
+        app = D.create_pd_app(prefills, decodes, spillover=parse_spillover(f"{cl.url}@cloud-70b"),
+                              max_local_in_flight=4)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://proxy") as c:
+                assert (await c.get("/rigtune/cluster")).json()["max_local_in_flight_now"] == 4
+                for k in range(2):  # the first finds the engine gone and is sent to the other of its pool
+                    r = await c.post("/v1/completions", json={"model": "m", "prompt": f"q{k}", "max_tokens": 2})
+                    assert r.status_code == 200 and r.headers["x-rigtune-route"] == "local"
+                assert (await c.get("/rigtune/cluster")).json()["max_local_in_flight_now"] == 2
+
+
+async def test_while_no_prefill_engine_can_be_reached_requests_spill_without_trying_it():
+    """The limit follows the prefill pool too: once its one engine has refused, the next requests spill at once
+    instead of each trying it first."""
+    from rigtune.serve.hybrid import parse_spillover
+    from tests.test_hybrid_spillover import _make_fake_backend
+
+    dec, cloud = _decode_engine(), _make_fake_backend("cloud")
+    with _Server(dec) as d, _Server(cloud) as cl:
+        app = D.create_pd_app(["http://127.0.0.1:9"], [d.url], spillover=parse_spillover(f"{cl.url}@cloud-70b"),
+                              max_local_in_flight=4)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://proxy") as c:
+                routes = [(await c.post("/v1/chat/completions", json={"model": "m", "messages": []}))
+                          .headers["x-rigtune-route"] for _ in range(3)]
+                cluster = (await c.get("/rigtune/cluster")).json()
+    assert routes == ["spillover"] * 3 and dec.state.seen == []
+    assert cluster["prefill"][0]["could_not_connect"] == 1 and cluster["max_local_in_flight_now"] == 0
+
+
+async def test_a_request_past_the_shrunk_limit_spills():
+    """With one of two decode engines gone, a limit of 2 is 1: one request held on the other, the next spills."""
+    from rigtune.serve.hybrid import parse_spillover
+    from tests.test_hybrid_spillover import _hold_local, _make_fake_backend
+
+    pre, dec, cloud = _prefill_engine(), _make_fake_backend("local"), _make_fake_backend("cloud")
+    with _Server(pre) as p, _Server(dec) as d, _Server(cloud) as cl:
+        app = D.create_pd_app([p.url], ["http://127.0.0.1:9", d.url],
+                              spillover=parse_spillover(f"{cl.url}@cloud-70b"), max_local_in_flight=2)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://proxy") as c:
+                held = await _hold_local(c, dec)  # found the first decode engine gone; held on the other
+                try:
+                    r = await asyncio.wait_for(c.post("/v1/chat/completions", json={"model": "m", "messages": []}), 20)
+                finally:
+                    dec.state.release.set()
+                first = await held
+    assert first.headers["x-rigtune-route"] == "local"
+    assert r.status_code == 200 and r.headers["x-rigtune-route"] == "spillover" and len(pre.state.seen) == 1
+
+
+async def test_while_no_decode_engine_can_be_reached_requests_spill_unprefilled_until_one_is_back():
+    from rigtune.serve.affinity import DOWN_S
+    from rigtune.serve.hybrid import parse_spillover
+    from tests.test_hybrid_spillover import _make_fake_backend
+
+    pre, dec, cloud = _prefill_engine(), _decode_engine(), _make_fake_backend("cloud")
+    late = _Server(dec)  # its port is known before it is up
+    body = {"model": "m", "messages": [{"role": "user", "content": "q"}]}
+    with _Server(pre) as p, _Server(cloud) as cl:
+        app = D.create_pd_app([p.url], [late.url], spillover=parse_spillover(f"{cl.url}@cloud-70b"),
+                              max_local_in_flight=4)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://proxy") as c:
+                routes = [(await c.post("/v1/chat/completions", json=body)).headers["x-rigtune-route"]
+                          for _ in range(3)]
+                assert routes == ["spillover"] * 3
+                assert len(pre.state.seen) == 1  # only the first, which found the decode engine gone, was prefilled
+                assert (await c.get("/rigtune/cluster")).json()["max_local_in_flight_now"] == 0
+                with late:
+                    await asyncio.sleep(DOWN_S + 0.2)  # left out that long, then tried again
+                    r = await c.post("/v1/chat/completions", json=body)
+                    assert r.headers["x-rigtune-route"] == "local" and len(dec.state.seen) == 1
+                    assert (await c.get("/rigtune/cluster")).json()["max_local_in_flight_now"] == 4
+
+
+@pytest.mark.parametrize("empty", ["prefill", "decode"])
+async def test_a_pool_with_no_engine_running_spills_unprefilled(empty):
+    from rigtune.serve.hybrid import parse_spillover
+    from tests.test_hybrid_spillover import _make_fake_backend
+
+    pre, cloud = _prefill_engine(), _make_fake_backend("cloud")
+    with _Server(pre) as p, _Server(cloud) as cl:
+        prefills = (lambda: []) if empty == "prefill" else (lambda: [p.url])
+        decodes = (lambda: []) if empty == "decode" else (lambda: ["http://127.0.0.1:9"])
+        app = D.create_pd_app(prefills, decodes, spillover=parse_spillover(f"{cl.url}@cloud-70b"),
+                              max_local_in_flight=4)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://proxy") as c:
+                r = await c.post("/v1/chat/completions", json={"model": "m", "messages": []})
+                assert (await c.get("/rigtune/cluster")).json()["max_local_in_flight_now"] == 0
+    assert r.status_code == 200 and r.headers["x-rigtune-route"] == "spillover" and pre.state.seen == []

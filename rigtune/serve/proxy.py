@@ -220,7 +220,10 @@ def create_app(
     (404), never spilled. A request whose connection to an engine fails (so that engine never saw it) goes to
     another of the same pool, each tried once; one that no prefill engine, or after the prefill answered no decode
     engine, could be reached for (so no engine has begun the reply) may spill with `spillover`, as one no engine
-    could be reached for does. While every decode engine has refused lately, a completion is not prefilled at all."""
+    could be reached for does. While every decode engine has refused lately, a completion is not prefilled at all.
+    `max_local_in_flight` then counts the requests in flight over every engine, scaled to the smaller share of either
+    pool that can be reached (an engine counts as gone once a request's connection to it fails, and back once one
+    reaches it: nothing polls these engines)."""
     if (spillover is None) != (max_local_in_flight is None):
         raise ValueError("spillover and max_local_in_flight go together")
     if replicas is not None and not replicas:
@@ -242,6 +245,19 @@ def create_app(
     )
     state: Dict[str, Any] = {"client": None, "spillover_client": None, "unreached_warned_at": -60.0,
                              "pd_balancers": {}}
+
+    def local_limit_now() -> Optional[int]:
+        """The hybrid limit scaled to the engines that can be reached: the replicas, or for disaggregated engines the
+        smaller of the two pools' shares (a request needs one of each; 0 while a pool has no engine running). None
+        for one engine: the limit as it is."""
+        assert tracker is not None
+        if bal is not None:
+            return bal.share_up(tracker.max_local_in_flight)
+        if pd:
+            pools = (("prefill", _pd_urls(prefills)), ("decode", _pd_urls(decodes)))
+            return min(pd_balancer(phase, len(urls_)).share_up(tracker.max_local_in_flight) if urls_ else 0
+                       for phase, urls_ in pools)
+        return None
 
     def pd_balancer(phase: str, n: int) -> Balancer:
         """The prefill or decode pool's balancer, new when the pool changed size."""
@@ -338,6 +354,8 @@ def create_app(
                 for url, rep in zip(pool, snap["replicas"]):
                     rep["url"] = url
                 out[phase] = snap["replicas"]
+            if tracker is not None:  # the hybrid limit, scaled to the engines that can be reached
+                out["max_local_in_flight_now"] = local_limit_now()
             return JSONResponse(out)
 
     @app.get("/health")
@@ -431,7 +449,7 @@ def create_app(
             if wants_local_only(request.headers):
                 tracker.acquire_local_pinned()
                 route, acquired_local = "local", True
-            elif tracker.try_acquire_local(None if bal is None else bal.share_up(tracker.max_local_in_flight)):
+            elif tracker.try_acquire_local(local_limit_now()):
                 route, acquired_local, may_spill = "local", True, True
             elif tracker.spilling_paused(norm):  # the remote refused lately: overflow waits for the engine
                 tracker.acquire_local_fallback()

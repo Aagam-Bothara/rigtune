@@ -41,6 +41,7 @@ from rigtune.calibrate.objectives import Constraints, capacity_level, pick, rank
 from rigtune.calibrate.workload import Workload, with_minimum_requests
 from rigtune.models import Config, DisaggSpec, GPUInfo, HardwareDescriptor, PreparedModel, Profile, TrialMetrics, TrialResult
 from rigtune.power import PowerSetting, setting_of, with_power
+from rigtune.serve.hybrid import SpilloverTarget
 from rigtune.serve.supervisor import MISSES_TOLERATED
 
 logger = logging.getLogger(__name__)
@@ -208,17 +209,20 @@ def decode_request_body(body: Dict[str, Any], prefill_response: Dict[str, Any]) 
 
 def create_pd_app(prefill_url: Any, decode_url: Any, profile: Optional[Profile] = None,
                   status_fn: Optional[Callable[[], Dict[str, Any]]] = None,
-                  request_timeout: Optional[float] = None) -> FastAPI:
+                  request_timeout: Optional[float] = None, spillover: Optional[SpilloverTarget] = None,
+                  max_local_in_flight: Optional[int] = None, gpu_hourly_usd: Optional[float] = None) -> FastAPI:
     """OpenAI-compatible front end that splits every completion across a prefill engine and a decode engine: the
     proxy's (rigtune.serve.proxy.create_app) with `prefills` and `decodes`, so what serves replicas and one engine
     serves these too. `prefill_url` and `decode_url` may be a URL or a list of them (pools: kP + mD), or zero-arg
     callables returning either (so supervisor restarts update routes). With pools, the prefill engine is the one a
     Balancer picks for the prompt (its prefix cache counts, as for replicas), and the decode engine the one with the
-    fewest in flight."""
+    fewest in flight. With `spillover`, the requests past `max_local_in_flight` over all the engines go to it, as
+    for one engine; `gpu_hourly_usd` is what all the pools' GPUs cost per hour together."""
     from rigtune.serve.proxy import create_app
 
     return create_app("", profile=profile, status_fn=status_fn, request_timeout=request_timeout,
-                      prefills=prefill_url, decodes=decode_url)
+                      prefills=prefill_url, decodes=decode_url, spillover=spillover,
+                      max_local_in_flight=max_local_in_flight, gpu_hourly_usd=gpu_hourly_usd)
 
 
 class ProcessServer:
