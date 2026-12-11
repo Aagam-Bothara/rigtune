@@ -181,7 +181,9 @@ def create_app(
     proxy is exactly the plain pass-through it always was. With `replicas` (base URLs) it stands in front of
     replicas of one engine instead of `upstream_base_url`: a Balancer picks the replica for each local request, a
     request whose connection to its replica fails goes to another (each tried once), and `max_local_in_flight`
-    counts the requests in flight over all of them."""
+    counts the requests in flight over all of them, scaled down while some cannot be reached (a replica whose
+    connection failed counts as gone until a request reaches it again; with none reachable, one request at a time
+    tries). `gpu_hourly_usd` is what all the local GPUs cost per hour together."""
     if (spillover is None) != (max_local_in_flight is None):
         raise ValueError("spillover and max_local_in_flight go together")
     if replicas is not None and not replicas:
@@ -223,6 +225,8 @@ def create_app(
             snap = bal.snapshot()
             for url, rep in zip(urls, snap["replicas"]):
                 rep["url"] = url
+            if tracker is not None:  # the hybrid limit, scaled to the replicas that can be reached
+                snap["max_local_in_flight_now"] = bal.share_up(tracker.max_local_in_flight)
             return JSONResponse(snap)
 
     @app.get("/health")
@@ -293,7 +297,7 @@ def create_app(
             if wants_local_only(request.headers):
                 tracker.acquire_local_pinned()
                 route, acquired_local = "local", True
-            elif tracker.try_acquire_local():
+            elif tracker.try_acquire_local(None if bal is None else bal.share_up(tracker.max_local_in_flight)):
                 route, acquired_local = "local", True
             elif tracker.spilling_paused(norm):  # the remote refused lately: overflow waits for the engine
                 tracker.acquire_local_fallback()
@@ -436,6 +440,8 @@ def create_app(
                     route, acquired_local = "local", True
             if upstream is None:
                 upstream = await send_local(engine_req)
+                if replica is not None and bal is not None:
+                    bal.reached(replica)
                 replica_answered = replica is not None and 200 <= upstream.status_code < 300
             media = upstream.headers.get("content-type", "")
             req_ok = 200 <= upstream.status_code < 400

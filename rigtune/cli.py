@@ -1876,7 +1876,8 @@ def serve(
         None, "--spillover-endpoint",
         help="Send the POST /v1/* requests that find every local slot taken to this OpenAI-compatible API instead "
              "of queueing them: URL or URL@MODEL (the model name the remote API serves). A request with the header "
-             "X-Rigtune-Policy: local-only is never sent there. Single-engine profiles only"),
+             "X-Rigtune-Policy: local-only is never sent there. Single-engine and replicas profiles (with replicas, "
+             "the local limit counts the requests on all of them), not disaggregated ones"),
     spillover_key_env: Optional[str] = typer.Option(
         None, "--spillover-key-env",
         help="Environment variable holding the remote API's bearer key (never taken on the command line)"),
@@ -1928,10 +1929,9 @@ def serve(
             raise typer.BadParameter("--max-in-flight holds requests back before they reach the proxy, so none would "
                                      "spill; with --spillover-endpoint the local limit is --spillover-max-local",
                                      param_hint="--max-in-flight")
-        if phases == "disaggregated" or layout == "replicas":  # `auto` is checked once the pick is known
-            raise typer.BadParameter("--spillover-endpoint serves one local engine, not "
-                                     + ("disaggregated prefill and decode" if phases == "disaggregated"
-                                        else "replicas"), param_hint="--spillover-endpoint")
+        if phases == "disaggregated":  # `auto` is checked once the pick is known
+            raise typer.BadParameter("--spillover-endpoint serves one engine or replicas of it, not disaggregated "
+                                     "prefill and decode", param_hint="--spillover-endpoint")
     elif (spillover_key_env is not None or spillover_price is not None or spillover_max_local is not None
           or spillover_omit is not None or spillover_set):
         raise typer.BadParameter("--spillover-key-env, --spillover-price, --spillover-omit, --spillover-set and "
@@ -1987,10 +1987,25 @@ def serve(
     be = get_backend(profile.backend, report_reuse=bool(profile.workload_spec.get("sessions"))
                      or profile.options.get("reuse") == "on")
     be.materialize(profile.prepared, [profile.config.quant])  # no-op if already on disk
-    if spillover_target is not None and (profile.disagg is not None or profile.replicas > 1):
-        err.print("[red]--spillover-endpoint serves one local engine; this profile runs "
-                  f"{'disaggregated prefill and decode' if profile.disagg is not None else 'replicas'}[/]")
+    if spillover_target is not None and profile.disagg is not None:
+        err.print("[red]--spillover-endpoint serves one engine or replicas of it; this profile runs disaggregated "
+                  "prefill and decode[/]")
         raise typer.Exit(2)
+    max_local: Optional[int] = None
+    # --gpu-hourly-usd is one GPU's price: the hybrid report prices every GPU the profile runs on.
+    local_gpus_hourly_usd = (None if gpu_hourly_usd is None
+                             else gpu_hourly_usd * max(1, profile.replicas) * max(1, profile.config.tp or 1))
+    if spillover_target is not None:
+        max_local = (measured_in_flight(profile) if spillover_max_local in (None, "measured")
+                     else int(spillover_max_local))
+        err.print(f"[dim]hybrid spillover: up to {max_local} requests in flight locally"
+                  + (f" over {profile.replicas} replicas" if profile.replicas > 1 else "")
+                  + f", the rest to {spillover_target.safe_url}"
+                  + ("" if spillover_target.model_name else " (with the model name the client sends)")
+                  + (f"; spilled requests leave out {', '.join(spillover_target.omit_fields)}"
+                     if spillover_target.omit_fields else "")
+                  + (f"; spilled requests set {', '.join(n for n, _ in spillover_target.set_fields)}"
+                     if spillover_target.set_fields else "") + "[/]")
     if profile.disagg is not None:
         from rigtune.disagg import DisaggSupervisor, create_pd_app
 
@@ -2008,7 +2023,8 @@ def serve(
         sup = ReplicaSupervisor(be, profile.config, profile.prepared, gpus, log_dir=profile_cache.logs_dir() / spec.safe_id)
         err.print(f"[dim]starting {len(gpus)} {profile.backend} replicas on GPUs {gpus} ...[/]")
         sup.start()
-        app_ = create_lb_app(sup.urls, profile=profile, status_fn=sup.status)
+        app_ = create_lb_app(sup.urls, profile=profile, status_fn=sup.status, spillover=spillover_target,
+                             max_local_in_flight=max_local, gpu_hourly_usd=local_gpus_hourly_usd)
         upstream = ", ".join(sup.urls)
     else:
         sup = Supervisor(be, profile.config, profile.prepared,
@@ -2018,20 +2034,10 @@ def serve(
         sup.start()
         from rigtune.drift import TrafficWatch
 
-        max_local = None
-        if spillover_target is not None:
-            max_local = (measured_in_flight(profile) if spillover_max_local in (None, "measured")
-                         else int(spillover_max_local))
-            err.print(f"[dim]hybrid spillover: up to {max_local} requests in flight locally, the rest to "
-                      f"{spillover_target.safe_url}"
-                      + ("" if spillover_target.model_name else " (with the model name the client sends)")
-                      + (f"; spilled requests leave out {', '.join(spillover_target.omit_fields)}"
-                         if spillover_target.omit_fields else "")
-                      + (f"; spilled requests set {', '.join(n for n, _ in spillover_target.set_fields)}"
-                         if spillover_target.set_fields else "") + "[/]")
         app_ = create_app(sup.base_url, profile=profile, status_fn=sup.status,
                           watch=TrafficWatch(profile.workload_spec),
-                          spillover=spillover_target, max_local_in_flight=max_local, gpu_hourly_usd=gpu_hourly_usd)
+                          spillover=spillover_target, max_local_in_flight=max_local,
+                          gpu_hourly_usd=local_gpus_hourly_usd)
         upstream = sup.base_url
 
     if max_in_flight == "measured":

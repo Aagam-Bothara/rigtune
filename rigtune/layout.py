@@ -31,6 +31,7 @@ from rigtune.calibrate.objectives import Constraints, capacity_level, pick, rank
 from rigtune.calibrate.workload import Workload, with_minimum_requests
 from rigtune.disagg import ProcessServer, _free_ports, nvidia_gpus
 from rigtune.models import Config, HardwareDescriptor, PreparedModel, Profile, TrialMetrics, TrialResult
+from rigtune.serve.hybrid import SpilloverTarget
 from rigtune.serve.proxy import create_app
 
 logger = logging.getLogger(__name__)
@@ -48,13 +49,16 @@ def _strip(cfg: Config) -> Config:
 
 def create_lb_app(upstreams: List[str], profile: Optional[Profile] = None,
                   status_fn: Optional[Callable[[], Dict[str, Any]]] = None,
-                  request_timeout: Optional[float] = None) -> FastAPI:
+                  request_timeout: Optional[float] = None, spillover: Optional[SpilloverTarget] = None,
+                  max_local_in_flight: Optional[int] = None, gpu_hourly_usd: Optional[float] = None) -> FastAPI:
     """OpenAI-compatible front end over N identical engines: the single-engine proxy with `replicas`, which sends
-    each request to the replica where it costs least (rigtune.serve.affinity.Balancer)."""
+    each request to the replica where it costs least (rigtune.serve.affinity.Balancer). With `spillover`, the
+    requests past `max_local_in_flight` over all the replicas go to it, as for one engine."""
     if not upstreams:
         raise ValueError("load balancer needs at least one upstream")
     return create_app(upstreams[0], profile=profile, status_fn=status_fn, request_timeout=request_timeout,
-                      replicas=upstreams)
+                      replicas=upstreams, spillover=spillover, max_local_in_flight=max_local_in_flight,
+                      gpu_hourly_usd=gpu_hourly_usd)
 
 
 # --------------------------------------------------------------------------- replicas

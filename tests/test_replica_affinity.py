@@ -700,6 +700,87 @@ def test_the_engines_date_and_server_headers_are_not_sent_twice(replicas):
             assert len(r.headers.get_list("date")) == 1 and len(r.headers.get_list("server")) == 1
 
 
+def test_a_replica_counts_as_gone_until_a_request_reaches_it_again():
+    """Being left out of choose() lasts DOWN_S; being out of the hybrid limit lasts until the replica answers, so a
+    replica still down after DOWN_S does not hand its share back to the others."""
+    now = [0.0]
+    bal = Balancer(2, clock=lambda: now[0])
+    assert bal.share_up(8) == 8
+    bal.mark_down(1)
+    assert bal.share_up(8) == 4
+    now[0] += 6  # left out no longer, but nothing has reached it
+    assert bal.share_up(8) == 4 and bal.choose(Prompt(), exclude=[0]) == 1
+    bal.release(1)
+    bal.reached(1)  # a request got through
+    assert bal.share_up(8) == 8
+    bal.mark_down(0)
+    bal.mark_down(1)
+    assert bal.share_up(8) == 0  # none reachable, none may be tried yet: every request that may spill does
+    now[0] += 6
+    assert bal.share_up(8) == 1  # one at a time finds out whether one is back
+    bal.reached(0)
+    assert bal.share_up(8) == 4
+    assert [r["unreachable"] for r in bal.snapshot()["replicas"]] == [False, True]
+
+
+def test_the_hybrid_limit_shrinks_to_the_replicas_that_can_be_reached():
+    """With one of two replicas down the live one must not take the whole limit: past its share requests spill."""
+    import threading
+    import time
+
+    import anyio
+    import httpx
+
+    from rigtune.serve.hybrid import parse_spillover
+    from rigtune.serve.proxy import create_app
+
+    gate = threading.Event()
+    eng, cloud = FastAPI(), _engine("cloud")
+    eng.state.count = 0
+
+    async def chat(req: Request):
+        await req.json()
+        eng.state.count += 1
+        while not gate.is_set():
+            await anyio.sleep(0.02)
+        return {"choices": [{"message": {"content": "a"}}]}
+
+    eng.add_api_route("/v1/chat/completions", chat, methods=["POST"])
+    dead = f"http://127.0.0.1:{_Server(_engine('x')).port}"
+    with _Server(eng) as sa, _Server(cloud) as sc:
+        app = create_app(sa.url, replicas=[sa.url, dead], spillover=parse_spillover(f"{sc.url}@m"),
+                         max_local_in_flight=4)
+        bal = app.state.lb["balancer"]
+        with _Server(app) as front, httpx.Client(timeout=30) as client:
+            url = front.url + "/v1/chat/completions"
+            assert client.get(front.url + "/rigtune/cluster").json()["max_local_in_flight_now"] == 4
+            bal.mark_down(1, for_s=60)  # found unreachable (left out long enough for the test, however slow)
+            assert client.get(front.url + "/rigtune/cluster").json()["max_local_in_flight_now"] == 2
+            bal.mark_down(0, for_s=0.0)  # taken for gone too, but it may be tried at once: one request finds out
+            assert client.get(front.url + "/rigtune/cluster").json()["max_local_in_flight_now"] == 1
+            gate.set()
+            probe = client.post(url, content=_chat("probe"))
+            assert probe.headers["x-rigtune-route"] == "local" and _who(probe) == "a"
+            assert client.get(front.url + "/rigtune/cluster").json()["max_local_in_flight_now"] == 2  # it answered
+            gate.clear()
+            eng.state.count = 0
+            held = [threading.Thread(target=lambda: client.post(url, content=_chat("h"))) for _ in range(2)]
+            for t in held:
+                t.start()
+            for _ in range(200):
+                if eng.state.count == 2:
+                    break
+                time.sleep(0.02)
+            third = client.post(url, content=_chat("third"))  # the live replica has its share: this one spills
+            assert third.headers["x-rigtune-route"] == "spillover" and _who(third) == "cloud"
+            gate.set()
+            for t in held:
+                t.join()
+            bal.mark_down(0, for_s=60)  # none reachable: everything that may spill does
+            assert client.get(front.url + "/rigtune/cluster").json()["max_local_in_flight_now"] == 0
+            assert client.post(url, content=_chat("fourth")).headers["x-rigtune-route"] == "spillover"
+
+
 def test_a_request_httpx_cannot_build_does_not_leak_a_slot():
     from rigtune.layout import create_lb_app
 

@@ -158,7 +158,8 @@ class Balancer:
         self.inflight = [0] * n
         self.chosen = [0] * n
         self.chosen_cached = [0] * n  # chosen where the directory expected some of the prompt cached
-        self.unreachable = [0] * n  # attempts whose connection failed (mark_down)
+        self.connect_failures = [0] * n  # attempts whose connection failed (mark_down)
+        self._cut_off = [False] * n  # its last attempt failed to connect, and none has reached it since
         self.load_tokens = float(load_tokens)
         self.directory = directory or PrefixDirectory(n, clock=clock)
         self._down_until = [0.0] * n
@@ -215,8 +216,25 @@ class Balancer:
         with self._lock:
             self._down_until[i] = self._clock() + for_s
             self._epoch[i] += 1
-            self.unreachable[i] += 1
+            self.connect_failures[i] += 1
+            self._cut_off[i] = True
         self.directory.forget(i)
+
+    def reached(self, i: int) -> None:
+        """A request reached replica i (it answered, whatever the status): it can be reached again."""
+        with self._lock:
+            self._cut_off[i] = False
+
+    def share_up(self, total: int) -> int:
+        """`total` scaled to the replicas that can be reached: a replica whose last connection failed counts as gone
+        until a request reaches it again, not just for the DOWN_S it is left out of choose(). With none reachable,
+        1 once one may be tried again (a request at a time finds out whether it is back), else 0."""
+        now = self._clock()
+        with self._lock:
+            up = self._cut_off.count(False)
+            if up == 0:
+                return 1 if any(t <= now for t in self._down_until) else 0
+            return math.ceil(total * up / len(self._cut_off))
 
     def snapshot(self) -> Dict[str, Any]:
         sizes = self.directory.sizes()
@@ -224,7 +242,9 @@ class Balancer:
         with self._lock:
             return {"replicas": [{"in_flight": self.inflight[i], "chosen": self.chosen[i],
                                   "chosen_where_prefix_expected_cached": self.chosen_cached[i],
-                                  "could_not_connect": self.unreachable[i],
+                                  "could_not_connect": self.connect_failures[i],
                                   "prefix_blocks_remembered": sizes[i],
-                                  "unreachable": self._down_until[i] > now} for i in range(len(self.inflight))],
+                                  "unreachable": self._cut_off[i],
+                                  "left_out_for_s": round(max(0.0, self._down_until[i] - now), 1)}
+                                 for i in range(len(self.inflight))],
                     "load_tokens": self.load_tokens}

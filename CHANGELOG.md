@@ -39,9 +39,19 @@
   `/rigtune/hybrid` counts local and spilled requests, refusals, the requests served locally instead of spilling,
   their tokens and, with `--spillover-price`, what the spilled ones cost. The URL may carry a path and its own query
   (`https://host/api/v1?api-version=...`, sent with every spilled request in place of the client's); the remote's
-  connection must open within 10 s, after which a spilled request waits as long as a local one. Single-engine
-  profiles only (refused before calibrating), and not with `--max-in-flight`, which would hold requests back before
-  they could spill.
+  connection must open within 10 s, after which a spilled request waits as long as a local one. Single-engine and
+  replicas profiles. With replicas the local limit counts the requests in flight on all of them, and while some
+  cannot be reached it shrinks to the share of those that can (a replica whose connection failed counts as gone
+  until a request reaches it again; with none reachable, one request at a time tries and the rest spill, unless
+  spilling is paused after a refusal). Only a failed connection tells it a replica is gone, so the requests already
+  admitted when one goes down stay where they are. Its measured default is the busiest load the replicas layout met
+  its limits at (without one, the engines' batch capacity), and calibration runs replicas at the same user levels as
+  one GPU, so a measured default is never above the workload's top level: give `--spillover-max-local`, or calibrate
+  on a workload with more users (`high-concurrency`), for more. `--gpu-hourly-usd` is one GPU's price, and the report prices every
+  GPU the profile runs on (`cost_usd.local_gpus_hourly_usd`). Not for disaggregated profiles (refused before
+  calibrating with `--phases disaggregated`, and after it when `--phases auto` picks them), and not with
+  `--max-in-flight`, which would hold requests back before they could spill. Overflow from replicas has not been
+  measured on GPUs.
 - **Spilled-request edits (`rigtune serve --spillover-omit FIELD,... --spillover-set FIELD=JSON`):** for a remote
   API that refuses what the local engine takes, a spilled request's top-level fields can be left out or set, e.g.
   `--spillover-omit temperature` for Claude models that take only the default sampling temperature behind

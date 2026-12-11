@@ -649,10 +649,86 @@ def test_the_cli_refuses_spillover_options_it_cannot_honour():
     assert r.exit_code == 2 and "spillover-max-local" in r.output
     r = runner.invoke(cli.app, ["serve", "org/m", "--spillover-endpoint", "ftp://nope"])
     assert r.exit_code == 2
-    for layout in (["--phases", "disaggregated"], ["--layout", "replicas"]):  # refused before any calibration
-        r = runner.invoke(cli.app, ["serve", "org/m", "--spillover-endpoint", "https://api.example.com/v1@m", *layout],
-                          env={"COLUMNS": "250"})
-        assert r.exit_code == 2 and "one local engine" in r.output, layout
+    r = runner.invoke(cli.app, ["serve", "org/m", "--spillover-endpoint", "https://api.example.com/v1@m",
+                                "--phases", "disaggregated"], env={"COLUMNS": "250"})  # refused before calibrating
+    assert r.exit_code == 2 and "not disaggregated" in r.output
+
+
+def _serve_with(monkeypatch, profile, args):
+    """Run `rigtune serve m ARGS` up to uvicorn.run with `profile` and fake engines; return (result, app or None)."""
+    import uvicorn
+    from typer.testing import CliRunner
+
+    import rigtune.backends
+    import rigtune.layout
+    import rigtune.pipeline as pipeline
+    import rigtune.serve
+    from rigtune import cli
+
+    class FakeSupervisor:
+        def __init__(self, *a, **kw):
+            self.urls = ["http://127.0.0.1:9", "http://127.0.0.1:10"]
+            self.base_url = self.urls[0]
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def status(self):
+            return {"alive": True, "ready": True}
+
+    captured = {}
+    monkeypatch.delenv("RIGTUNE_API_KEY", raising=False)
+    monkeypatch.setattr(pipeline, "resolve_profile", lambda *a, **kw: profile)
+    monkeypatch.setattr(rigtune.backends, "get_backend",
+                        lambda *a, **kw: type("B", (), {"materialize": lambda self, *x: None})())
+    monkeypatch.setattr(rigtune.serve, "Supervisor", FakeSupervisor)
+    monkeypatch.setattr(rigtune.layout, "ReplicaSupervisor", FakeSupervisor)
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: captured.setdefault("app", app))
+    monkeypatch.setattr(cli.signal, "signal", lambda *a: None)
+    r = CliRunner().invoke(cli.app, ["serve", "m", *args], env={"COLUMNS": "250"})
+    return r, captured.get("app")
+
+
+@pytest.mark.parametrize("replicas,tp,extra,expected", [
+    (2, 1, [], 6), (2, 1, ["--spillover-max-local", "3"], 3), (2, 1, ["--layout", "replicas"], 6), (1, 1, [], 6),
+    (1, 2, [], 6),
+])
+def test_serve_spills_past_the_limit_over_all_replicas(monkeypatch, hw_a100, spec, prepared_vllm,
+                                                       replicas, tp, extra, expected):
+    """A replicas profile is served with the hybrid front end: the local limit is the profile's measured level (the
+    replicas layout's own measurement) or the one given, counted over all the replicas; the GPU price is one GPU's,
+    and the report prices every GPU the profile runs on."""
+    from fastapi.testclient import TestClient
+
+    from tests.test_cache_and_pipeline import _profile
+
+    profile = _profile(hw_a100, spec, prepared_vllm)
+    profile.replicas = replicas
+    profile.config = profile.config.model_copy(update={"batch": 64, "tp": tp})
+    profile.served_concurrency = 6
+    r, app = _serve_with(monkeypatch, profile, ["--spillover-endpoint", "https://api.example.com/v1@m",
+                                                "--gpu-hourly-usd", "2.5", "--optimise", "cost_per_mtok", *extra])
+    assert r.exit_code == 0, r.output
+    assert f"up to {expected} requests in flight locally" in r.output
+    assert (f"over {replicas} replicas" in r.output) == (replicas > 1)
+    with TestClient(app) as client:
+        snap = client.get("/rigtune/hybrid").json()
+        assert snap["enabled"] and snap["max_local_in_flight"] == expected
+        assert snap["cost_usd"]["local_gpus_hourly_usd"] == 2.5 * replicas * tp
+        assert (client.get("/rigtune/cluster").status_code == 200) == (replicas > 1)
+
+
+def test_serve_refuses_spillover_for_a_disaggregated_profile(monkeypatch, hw_a100, spec, prepared_vllm):
+    from rigtune.models import DisaggSpec
+    from tests.test_cache_and_pipeline import _profile
+
+    profile = _profile(hw_a100, spec, prepared_vllm)
+    profile.disagg = DisaggSpec(prefill=profile.config, decode=profile.config)
+    r, app = _serve_with(monkeypatch, profile, ["--spillover-endpoint", "https://api.example.com/v1@m"])
+    assert r.exit_code == 2 and "disaggregated" in r.output and app is None
 
 
 async def test_a_spillover_url_with_a_path_and_query_is_used_as_given():
