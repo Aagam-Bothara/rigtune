@@ -194,7 +194,7 @@ def create_app(
         HybridTracker(max_local_in_flight=max_local_in_flight, gpu_hourly_usd=gpu_hourly_usd)
         if spillover is not None and max_local_in_flight is not None else None
     )
-    state: Dict[str, Any] = {"client": None, "spillover_client": None}
+    state: Dict[str, Any] = {"client": None, "spillover_client": None, "unreached_warned_at": -60.0}
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -293,12 +293,13 @@ def create_app(
         # whatever the load. Anything else (GET /v1/models, say) is served locally, uncounted.
         route: Optional[str] = None
         acquired_local = False
+        may_spill = False  # admitted under the limit: it could spill if no engine can be reached
         if tracker is not None and request.method == "POST":
             if wants_local_only(request.headers):
                 tracker.acquire_local_pinned()
                 route, acquired_local = "local", True
             elif tracker.try_acquire_local(None if bal is None else bal.share_up(tracker.max_local_in_flight)):
-                route, acquired_local = "local", True
+                route, acquired_local, may_spill = "local", True, True
             elif tracker.spilling_paused(norm):  # the remote refused lately: overflow waits for the engine
                 tracker.acquire_local_fallback()
                 route, acquired_local = "local", True
@@ -402,23 +403,27 @@ def create_app(
             if watch is not None:
                 watch.began()
                 watch_began = True
-            if route == "spillover" and tracker is not None:
+            async def try_spill(spill: httpx.Request, local_after: bool = True) -> Optional[httpx.Response]:
+                """Send the request to the spillover API: its response, or None when it refused it before replying
+                (counted, logged, and the overflow paused as due), for the caller to serve it locally, or with
+                `local_after` false (no local engine could be reached for it) to fail it."""
+                assert spillover is not None and tracker is not None
                 refusal: Optional[str] = None
                 rejected = False  # the remote would not take this one request: nothing pauses
                 pause_s = refusal_pause_s(None)
                 pause_path: Optional[str] = None  # a 404 pauses only its own path
+                resp: Optional[httpx.Response] = None
                 try:
-                    assert spill_req is not None
-                    upstream = await state["spillover_client"].send(spill_req, stream=True)
-                    status = upstream.status_code
+                    resp = await state["spillover_client"].send(spill, stream=True)
+                    status = resp.status_code
                     if refused_by_remote(status):
-                        hint = error_hint(await _read_head(upstream), spillover)
+                        hint = error_hint(await _read_head(resp), spillover)
                         refusal = f"HTTP {status}" + (f": {hint}" if hint else "")
                         rejected = status in REQUEST_REJECTIONS
-                        pause_s = refusal_pause_s(status, upstream.headers.get("retry-after"))
+                        pause_s = refusal_pause_s(status, resp.headers.get("retry-after"))
                         pause_path = norm if status == 404 else None
-                        await upstream.aclose()
-                        upstream = None
+                        await resp.aclose()
+                        resp = None
                 except httpx.HTTPError as exc:
                     refusal = scrub_secret(str(exc) or type(exc).__name__, spillover)
                 if refusal is not None:
@@ -427,22 +432,46 @@ def create_app(
                     # instead of asking again.
                     if rejected:
                         if tracker.rejected(norm):
-                            logger.warning("the spillover API would not take a request to /v1/%s (%s); it was served "
-                                           "locally, as any other it will not take will be, while the rest still "
-                                           "spill (said at most once a minute; a field the remote refuses can be "
-                                           "left out of spilled requests with --spillover-omit, or set with "
-                                           "--spillover-set)", norm, refusal)
+                            logger.warning("the spillover API would not take a request to /v1/%s (%s); %s, as any "
+                                           "other it will not take will be, while the rest still spill (said at most "
+                                           "once a minute; a field the remote refuses can be left out of spilled "
+                                           "requests with --spillover-omit, or set with --spillover-set)", norm,
+                                           refusal, "it was served locally" if local_after
+                                           else "no local engine could be reached for it either, so it failed")
                     elif tracker.refused(pause_s, pause_path):
                         logger.warning("the spillover API refused a request to /v1/%s (%s); %s overflow is served "
                                        "locally for the next %.0f s", norm, refusal,
                                        f"/v1/{norm}" if pause_path else "all", pause_s)
+                return resp
+
+            if route == "spillover" and tracker is not None:
+                assert spill_req is not None
+                upstream = await try_spill(spill_req)
+                if upstream is None:
                     tracker.acquire_local_fallback()
                     route, acquired_local = "local", True
             if upstream is None:
-                upstream = await send_local(engine_req)
-                if replica is not None and bal is not None:
-                    bal.reached(replica)
-                replica_answered = replica is not None and 200 <= upstream.status_code < 300
+                try:
+                    upstream = await send_local(engine_req)
+                except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                    # No engine could be reached, so none got it: a request admitted under the limit may spill, as one
+                    # past it would. Otherwise (local-only, or the remote refused lately) it fails as it always did.
+                    if not (may_spill and tracker is not None and not tracker.spilling_paused(norm)):
+                        raise
+                    tracker.release_local()
+                    acquired_local, route = False, "spillover"
+                    if time.monotonic() - state["unreached_warned_at"] >= 60.0:
+                        state["unreached_warned_at"] = time.monotonic()
+                        logger.warning("no local engine could be reached for /v1/%s (%s); such requests spill "
+                                       "(said at most once a minute)", norm, scrub_secret(str(exc), None))
+                    upstream = await try_spill(build_spill(), local_after=False)
+                    if upstream is None:  # refused too: the local failure is the answer
+                        route = "local"
+                        raise exc
+                else:
+                    if replica is not None and bal is not None:
+                        bal.reached(replica)
+                    replica_answered = replica is not None and 200 <= upstream.status_code < 300
             media = upstream.headers.get("content-type", "")
             req_ok = 200 <= upstream.status_code < 400
             if "text/event-stream" in media:

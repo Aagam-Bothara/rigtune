@@ -40,7 +40,11 @@
   their tokens and, with `--spillover-price`, what the spilled ones cost. The URL may carry a path and its own query
   (`https://host/api/v1?api-version=...`, sent with every spilled request in place of the client's); the remote's
   connection must open within 10 s, after which a spilled request waits as long as a local one. Single-engine and
-  replicas profiles. With replicas the local limit counts the requests in flight on all of them, and while some
+  replicas profiles. A request admitted under the limit that no local engine could be reached for (its connection,
+  to the one engine or to every replica, was refused or timed out while connecting, so no engine got it) spills
+  instead of failing, unless spilling is paused after a refusal; a local-only one still fails, and so does one the
+  remote then refuses, with the local error as before (502, or 504 for a connection that timed out). With
+  replicas the local limit counts the requests in flight on all of them, and while some
   cannot be reached it shrinks to the share of those that can (a replica whose connection failed counts as gone
   until a request reaches it again; with none reachable, one request at a time tries and the rest spill, unless
   spilling is paused after a refusal). Only a failed connection tells it a replica is gone, so the requests already

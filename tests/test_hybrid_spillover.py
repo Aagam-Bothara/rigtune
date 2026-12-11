@@ -1073,3 +1073,80 @@ async def test_a_404_pauses_spilling_only_for_its_own_path():
                 await embeddings
     assert snap["spillover_paused_for_s"] == 0.0 and list(snap["spillover_paused_paths"]) == ["embeddings"]
     assert chat.headers["x-rigtune-route"] == "spillover" and chat.json()["id"] == "chatcmpl-cloud"
+
+
+# --------------------------------------------------------------------------- no local engine reachable
+
+
+def _dead_url() -> str:
+    with socket.socket() as s:  # a port bound once and released: nothing listens there
+        s.bind(("127.0.0.1", 0))
+        return f"http://127.0.0.1:{s.getsockname()[1]}"
+
+
+@pytest.mark.parametrize("replicas,stream", [(False, False), (True, False), (True, True)])
+async def test_a_request_no_local_engine_could_be_reached_for_spills(replicas, stream):
+    """The connection to every engine failed, so none got the request: under the limit it spills instead of a 502."""
+    cloud_app = _make_fake_backend("cloud")
+    with _Server(cloud_app) as cloud_srv:
+        dead = [_dead_url(), _dead_url()]
+        proxy_app = create_app(dead[0], replicas=dead if replicas else None,
+                               spillover=parse_spillover(f"{cloud_srv.url}@cloud-70b"), max_local_in_flight=4)
+        async with proxy_app.router.lifespan_context(proxy_app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(proxy_app), base_url="http://proxy") as c:
+                r = await c.post("/v1/chat/completions", json={"model": "local", "messages": [], "stream": stream})
+                snap = (await c.get("/rigtune/hybrid")).json()
+    assert r.status_code == 200 and r.headers["x-rigtune-route"] == "spillover"
+    assert ("data: [DONE]" in r.text) if stream else r.json()["id"] == "chatcmpl-cloud"
+    assert snap["spilled_requests"] == 1 and snap["local_requests"] == 0 and snap["local_in_flight"] == 0
+    assert snap["tokens"]["spilled_output"] == 50 and len(cloud_app.state.requests) == 1
+
+
+async def test_a_local_only_request_or_one_while_spilling_is_paused_still_fails_when_no_engine_is_reachable(caplog):
+    cloud_app = _make_fake_backend("cloud")
+    refusing = FastAPI()
+    refusing.state.calls = 0
+
+    @refusing.post("/v1/chat/completions")
+    async def busy(req: Request):
+        refusing.state.calls += 1
+        return JSONResponse({"error": {"message": "overloaded"}}, status_code=503)
+
+    @refusing.post("/v2/v1/chat/completions")  # under another path: a request the remote will not take
+    async def rejects(req: Request):
+        refusing.state.calls += 1
+        return JSONResponse({"error": {"message": "temperature is deprecated"}}, status_code=400)
+
+    with _Server(cloud_app) as cloud_srv, _Server(refusing) as refusing_srv:
+        body = {"model": "local", "messages": []}
+        proxy_app = create_app(_dead_url(), spillover=parse_spillover(f"{cloud_srv.url}@m"), max_local_in_flight=4)
+        async with proxy_app.router.lifespan_context(proxy_app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(proxy_app), base_url="http://proxy") as c:
+                pinned = await c.post("/v1/chat/completions", json=body, headers={"X-Rigtune-Policy": "local-only"})
+        assert pinned.status_code == 502 and not cloud_app.state.requests  # local-only never leaves
+
+        proxy_app = create_app(_dead_url(), spillover=parse_spillover(f"{refusing_srv.url}@m"), max_local_in_flight=4)
+        async with proxy_app.router.lifespan_context(proxy_app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(proxy_app), base_url="http://proxy") as c:
+                first = await c.post("/v1/chat/completions", json=body)  # the remote refuses it too: a 502
+                second = await c.post("/v1/chat/completions", json=body)  # spilling is paused: not asked again
+                snap = (await c.get("/rigtune/hybrid")).json()
+        assert first.status_code == 502 and second.status_code == 502 and refusing.state.calls == 1
+        assert "backend unavailable" in first.json()["error"]["message"]
+        assert snap["spilled_requests"] == 0 and snap["spillover_refusals"] == 1 and snap["local_in_flight"] == 0
+
+        dead = [_dead_url(), _dead_url()]  # replicas, all gone, and a remote that will not take the request
+        proxy_app = create_app(dead[0], replicas=dead, spillover=parse_spillover(f"{refusing_srv.url}/v2@m"),
+                               max_local_in_flight=4)
+        async with proxy_app.router.lifespan_context(proxy_app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(proxy_app), base_url="http://proxy") as c:
+                with caplog.at_level("WARNING", logger="rigtune.serve.proxy"):
+                    third = await c.post("/v1/chat/completions", json=body)
+                snap = (await c.get("/rigtune/hybrid")).json()
+                cluster = (await c.get("/rigtune/cluster")).json()
+        assert third.status_code == 502 and third.headers["x-rigtune-route"] == "local"
+        assert "replica" in third.json()["error"]["message"]
+        assert snap["spilled_requests"] == 0 and snap["spillover_rejected_requests"] == 1 and snap["local_in_flight"] == 0
+        assert [r["in_flight"] for r in cluster["replicas"]] == [0, 0]
+        rejected = [r.getMessage() for r in caplog.records if "would not take" in r.getMessage()]
+        assert rejected and "served locally" not in rejected[0] and "could be reached" in rejected[0]
