@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Disaggregated engines are served through the same front end as one engine and replicas:** the prefill/decode
+  split is now how that front end sends a local request, so what it does in front of one engine and replicas applies
+  in front of disaggregated engines too, such as a 400 for a chat request with images to a model served text-only.
+  Both halves of a request still get one request id and only the client's credentials besides. Paths other than
+  completions, chat/completions and models now get a JSON 404, a prefill reply that is not a JSON object a 502
+  instead of an internal error, and replies carry the decode engine's headers.
 - **A level measured by several load-generator processes runs exactly its users:** replicas and disaggregated trials
   split each level over several client processes (two per engine), and each took at least one user and a rounded-up
   even share, so a level of 1 ran as 2 users through a prefill/decode pair and as 8 through four replicas, and 8

@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import dataclasses
 import importlib.util
-import json
 import logging
 import socket
 import subprocess
@@ -30,17 +29,11 @@ import sys
 import tempfile
 import threading
 import time
-import uuid
-from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import httpx
-# Module level on purpose: with postponed annotations FastAPI resolves `request: Request` from the
-# module's globals, so a function-local import leaves it unresolved and every call returns 422.
-from fastapi import FastAPI, Request, Response
-from fastapi.responses import JSONResponse
-from starlette.background import BackgroundTask
+from fastapi import FastAPI
 
 from rigtune.backends.base import BaseBackend, Process
 from rigtune.calibrate.measure import run_trial
@@ -48,8 +41,6 @@ from rigtune.calibrate.objectives import Constraints, capacity_level, pick, rank
 from rigtune.calibrate.workload import Workload, with_minimum_requests
 from rigtune.models import Config, DisaggSpec, GPUInfo, HardwareDescriptor, PreparedModel, Profile, TrialMetrics, TrialResult
 from rigtune.power import PowerSetting, setting_of, with_power
-from rigtune.serve.affinity import Balancer, Prompt, read_prompt
-from rigtune.serve.streaming import ClosingStreamingResponse, ManagedResponse
 from rigtune.serve.supervisor import MISSES_TOLERATED
 
 logger = logging.getLogger(__name__)
@@ -215,158 +206,19 @@ def decode_request_body(body: Dict[str, Any], prefill_response: Dict[str, Any]) 
     return dec
 
 
-def _urls(value: Any) -> List[str]:
-    """A URL, a list of them, or a zero-arg callable returning either: as a list."""
-    got = value() if callable(value) else value
-    return [got] if isinstance(got, str) else list(got)
-
-
 def create_pd_app(prefill_url: Any, decode_url: Any, profile: Optional[Profile] = None,
                   status_fn: Optional[Callable[[], Dict[str, Any]]] = None,
-                  request_timeout: Optional[float] = None):
-    """OpenAI-compatible front end that splits every completion across a prefill engine and a decode engine.
-    `prefill_url` and `decode_url` may be a URL or a list of them (pools: kP + mD), or zero-arg callables returning
-    either (so supervisor restarts update routes). With pools, the prefill engine is the one a Balancer picks for the
-    prompt (its prefix cache counts, as for replicas), and the decode engine the one with the fewest in flight."""
-    state: Dict[str, Any] = {"balancers": {}}
+                  request_timeout: Optional[float] = None) -> FastAPI:
+    """OpenAI-compatible front end that splits every completion across a prefill engine and a decode engine: the
+    proxy's (rigtune.serve.proxy.create_app) with `prefills` and `decodes`, so what serves replicas and one engine
+    serves these too. `prefill_url` and `decode_url` may be a URL or a list of them (pools: kP + mD), or zero-arg
+    callables returning either (so supervisor restarts update routes). With pools, the prefill engine is the one a
+    Balancer picks for the prompt (its prefix cache counts, as for replicas), and the decode engine the one with the
+    fewest in flight."""
+    from rigtune.serve.proxy import create_app
 
-    def _prefill_url() -> str:
-        return _urls(prefill_url)[0]
-
-    def _decode_url() -> str:
-        return _urls(decode_url)[0]
-
-    def _balancer(phase: str, n: int) -> Balancer:
-        """The phase's balancer, new when its pool changed size."""
-        bal = state["balancers"].get(phase)
-        if bal is None or len(bal.inflight) != n:
-            bal = state["balancers"][phase] = Balancer(n)
-        return bal
-
-    @asynccontextmanager
-    async def lifespan(_: Any):
-        limits = httpx.Limits(max_connections=1024, max_keepalive_connections=128)
-        state["client"] = httpx.AsyncClient(timeout=request_timeout, limits=limits)
-        try:
-            yield
-        finally:
-            await state["client"].aclose()
-
-    app = FastAPI(title="rigtune (disaggregated prefill/decode)", lifespan=lifespan)
-
-    def _err(msg: str, code: int = 502) -> JSONResponse:
-        logger.warning("prefill/decode router: %s", msg)
-        return JSONResponse({"error": {"message": msg, "type": "upstream_error"}}, status_code=code)
-
-    @app.get("/health")
-    async def health() -> JSONResponse:
-        pre_urls, dec_urls = _urls(prefill_url), _urls(decode_url)
-        body: Dict[str, Any] = {"status": "ok", "prefill": pre_urls[0] if len(pre_urls) == 1 else pre_urls,
-                                "decode": dec_urls[0] if len(dec_urls) == 1 else dec_urls}
-        if status_fn is not None:
-            body["backend"] = status_fn()
-            if not body["backend"].get("ready", body["backend"].get("alive", True)):
-                body["status"] = "degraded"
-        return JSONResponse(body, status_code=200 if body["status"] == "ok" else 503)
-
-    @app.get("/rigtune/profile")
-    async def get_profile() -> JSONResponse:
-        if profile is None:
-            return JSONResponse({"error": "no profile"}, status_code=404)
-        data = profile.model_dump(mode="json", exclude={"calibration_table", "hardware", "prepared", "prepared_all"})
-        data["calibration_trials"] = len(profile.calibration_table)
-        if status_fn is not None:
-            data["runtime"] = status_fn()
-        return JSONResponse(data)
-
-    @app.get("/rigtune/cluster")
-    async def cluster() -> JSONResponse:
-        """Each pool's engines: requests in flight, chosen, and (prefill) sent where the prefix was expected cached."""
-        out: Dict[str, Any] = {}
-        for phase, urls in (("prefill", _urls(prefill_url)), ("decode", _urls(decode_url))):
-            snap = _balancer(phase, len(urls)).snapshot()
-            for url, rep in zip(urls, snap["replicas"]):
-                rep["url"] = url
-            out[phase] = snap["replicas"]
-        return JSONResponse(out)
-
-    @app.get("/v1/models")
-    async def models() -> Response:
-        try:
-            r = await state["client"].get(_decode_url() + "/v1/models")
-        except httpx.HTTPError as exc:
-            return _err(f"decode engine unavailable: {exc}")
-        return Response(content=r.content, status_code=r.status_code, media_type=r.headers.get("content-type"))
-
-    async def _split(path: str, request: Request) -> Response:
-        client: httpx.AsyncClient = state["client"]
-        raw = await request.body()
-        try:
-            body = json.loads(raw)
-        except (ValueError, UnicodeDecodeError):
-            return JSONResponse({"error": {"message": "request body must be valid JSON",
-                                           "type": "invalid_request_error"}}, status_code=400)
-        if not isinstance(body, dict):
-            return JSONResponse({"error": {"message": "request body must be a JSON object",
-                                           "type": "invalid_request_error"}}, status_code=400)
-        headers = {"X-Request-Id": request.headers.get("x-request-id") or uuid.uuid4().hex}
-        if request.headers.get("authorization"):
-            headers["Authorization"] = request.headers["authorization"]
-        pre_urls, dec_urls = _urls(prefill_url), _urls(decode_url)
-        pre_bal = _balancer("prefill", len(pre_urls))
-        prompt = read_prompt(raw) if len(pre_urls) > 1 else Prompt()  # its prefix decides only among several
-        p = pre_bal.choose(prompt)
-        epoch = pre_bal.epoch(p)
-        try:
-            pre = await client.post(pre_urls[p] + path, json=prefill_request_body(body), headers=headers)
-        except httpx.HTTPError as exc:
-            return _err(f"prefill engine unavailable: {exc}",
-                        504 if isinstance(exc, httpx.TimeoutException) else 502)
-        finally:
-            pre_bal.release(p)
-        if pre.status_code != 200:
-            logger.warning("prefill engine returned HTTP %d: %s", pre.status_code, pre.text[:300])
-            return Response(content=pre.content, status_code=pre.status_code,
-                            media_type=pre.headers.get("content-type"))
-        try:
-            pre_json = pre.json()
-        except ValueError:
-            return _err("prefill engine returned a non-JSON response")
-        pre_bal.answered(p, prompt, epoch)  # that engine now holds the prompt's prefix
-        dec_bal = _balancer("decode", len(dec_urls))
-        d = dec_bal.choose(Prompt())
-        try:
-            req = client.build_request("POST", dec_urls[d] + path, json=decode_request_body(body, pre_json),
-                                       headers=headers)
-            up = await client.send(req, stream=True)
-        except httpx.HTTPError as exc:
-            dec_bal.release(d)
-            return _err(f"decode engine unavailable: {exc}",
-                        504 if isinstance(exc, httpx.TimeoutException) else 502)
-        except BaseException:
-            dec_bal.release(d)
-            raise
-        # Closed once, whether the stream ends, fails or is cancelled early; the decode slot with it.
-        managed = ManagedResponse(up, on_close=lambda: dec_bal.release(d))
-        if "text/event-stream" in up.headers.get("content-type", ""):
-            return ClosingStreamingResponse(managed.iter_bytes(), close=managed.close, status_code=up.status_code,
-                                            media_type="text/event-stream", background=BackgroundTask(managed.close))
-        try:
-            content = await managed.read()
-        except httpx.HTTPError as exc:
-            return _err(f"decode engine unavailable: {exc}",
-                        504 if isinstance(exc, httpx.TimeoutException) else 502)
-        return Response(content=content, status_code=up.status_code, media_type=up.headers.get("content-type"))
-
-    @app.post("/v1/completions")
-    async def completions(request: Request) -> Response:
-        return await _split("/v1/completions", request)
-
-    @app.post("/v1/chat/completions")
-    async def chat(request: Request) -> Response:
-        return await _split("/v1/chat/completions", request)
-
-    return app
+    return create_app("", profile=profile, status_fn=status_fn, request_timeout=request_timeout,
+                      prefills=prefill_url, decodes=decode_url)
 
 
 class ProcessServer:

@@ -8,10 +8,8 @@ from __future__ import annotations
 import json
 import re
 import time
-from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional
 
-import anyio
-import httpx
 from starlette.responses import StreamingResponse
 from starlette.types import Receive, Scope, Send
 
@@ -154,38 +152,3 @@ class ClosingStreamingResponse(StreamingResponse):
             await super().__call__(scope, receive, send)
         finally:
             await self.close_upstream()
-
-
-class ManagedResponse:
-    """An upstream response that is closed exactly once, and whose slot is released, when it is read, when its
-    stream ends or fails, or when ASGI cancels the request."""
-
-    def __init__(self, response: httpx.Response, on_close: Optional[Callable[[], None]] = None):
-        self.response = response
-        self.on_close = on_close
-        self.closed = False
-
-    async def close(self) -> None:
-        if self.closed:
-            return
-        self.closed = True
-        try:
-            with anyio.CancelScope(shield=True):  # cleanup must survive the cancellation that triggered it
-                await self.response.aclose()
-        finally:
-            if self.on_close is not None:
-                self.on_close()
-
-    async def iter_bytes(self) -> AsyncIterator[bytes]:
-        try:
-            # Decoded: the proxies drop Content-Encoding from what they forward.
-            async for chunk in self.response.aiter_bytes():
-                yield chunk
-        finally:
-            await self.close()
-
-    async def read(self) -> bytes:
-        try:
-            return await self.response.aread()
-        finally:
-            await self.close()

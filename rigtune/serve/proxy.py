@@ -1,9 +1,11 @@
-"""Thin OpenAI-compatible proxy in front of the supervised backend: one engine, or replicas of it.
+"""Thin OpenAI-compatible proxy in front of the supervised backend: one engine, replicas of it, or disaggregated
+prefill and decode engines.
 
 Exposes /v1/chat/completions, /v1/completions, /v1/models (and any other /v1/* the backend
 serves), plus /rigtune/profile and /health. Streaming responses are passed through byte-for-byte.
 In front of replicas (`replicas=`) each local request goes to the replica a Balancer chooses
-(rigtune.serve.affinity), and /rigtune/cluster reports them.
+(rigtune.serve.affinity), and /rigtune/cluster reports them. In front of disaggregated engines (`prefills=` and
+`decodes=`) each completion is split: a prefill engine computes its KV cache, then a decode engine generates from it.
 """
 
 from __future__ import annotations
@@ -12,8 +14,9 @@ import asyncio
 import json
 import logging
 import time
+import uuid
 from contextlib import asynccontextmanager
-from typing import Any, Dict, List, Optional, Sequence, cast
+from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 
 import anyio
 import httpx
@@ -56,6 +59,17 @@ def _filtered(headers: httpx.Headers) -> Dict[str, str]:
     return {k: v for k, v in headers.items() if k.lower() not in HOP_BY_HOP and k.lower() not in SERVER_SET}
 
 
+def _with_usage(body: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """A streaming request with `stream_options: {"include_usage": true}` added, or None when it needs no change (not
+    streamed, or include_usage already set)."""
+    if not body.get("stream"):
+        return None
+    options = body.get("stream_options")
+    if isinstance(options, dict) and "include_usage" in options:
+        return None
+    return {**body, "stream_options": {**(options if isinstance(options, dict) else {}), "include_usage": True}}
+
+
 def _ask_for_usage(raw: bytes) -> bytes:
     """Add `stream_options: {"include_usage": true}` to a streaming request, leaving everything else alone.
 
@@ -69,16 +83,23 @@ def _ask_for_usage(raw: bytes) -> bytes:
         body = json.loads(raw)
     except (ValueError, UnicodeDecodeError):
         return raw
-    if not isinstance(body, dict) or not body.get("stream"):
+    asked = _with_usage(body) if isinstance(body, dict) else None
+    if asked is None:
         return raw
-    options = body.get("stream_options")
-    if isinstance(options, dict) and "include_usage" in options:
-        return raw
-    body["stream_options"] = {**(options if isinstance(options, dict) else {}), "include_usage": True}
     try:
-        return json.dumps(body).encode()
+        return json.dumps(asked).encode()
     except (TypeError, ValueError):
         return raw
+
+
+# The paths a disaggregated front end splits over a prefill and a decode engine.
+PD_SPLIT = frozenset({"completions", "chat/completions"})
+
+
+def _pd_urls(value: Any) -> List[str]:
+    """A URL, a list of them, or a zero-arg callable returning either (a supervisor's, which follows restarts)."""
+    got = value() if callable(value) else value
+    return [got.rstrip("/")] if isinstance(got, str) else [u.rstrip("/") for u in got]
 
 
 # Chat content parts that carry an image, audio or video (OpenAI's, and vLLM's own extensions).
@@ -177,6 +198,8 @@ def create_app(
     gpu_hourly_usd: Optional[float] = None,
     replicas: Optional[Sequence[str]] = None,
     poll_s: Optional[float] = POLL_S,
+    prefills: Any = None,
+    decodes: Any = None,
 ) -> FastAPI:
     """The proxy in front of the local engine. With `spillover` and `max_local_in_flight`, a POST that finds every
     local slot taken goes to `spillover` instead (hybrid.py), unless it is marked local-only; without them the
@@ -187,18 +210,43 @@ def create_app(
     connection failed counts as gone until it answers again, a request or the poll below; while none answers, every
     request that may spill does). `gpu_hourly_usd` is what all the local GPUs cost per hour together. Every `poll_s` (None: never) it reads
     each replica's /metrics: the engine's queue steers the balancer (vLLM's; SGLang's only with --enable-metrics), a
-    refused connection marks the replica gone before a request finds out, and an answer marks it reachable again."""
+    refused connection marks the replica gone before a request finds out, and an answer marks it reachable again.
+
+    With `prefills` and `decodes` (each a URL, a list of them, or a zero-arg callable returning either, so supervisor
+    restarts update the routes) it stands in front of disaggregated engines instead: a completion goes to the prefill
+    engine a Balancer picks for its prompt (its prefix cache counts, as for replicas), which computes the KV cache
+    and one token, then to the decode engine with the fewest requests in flight, which streams the reply. GET
+    /v1/models is the first decode engine's; any other path is refused (404), never spilled. A request whose
+    connection to the prefill engine fails, or to the decode engine after the prefill answered (so no engine has begun
+    the reply), may spill with `spillover`, as one no engine could be reached for does."""
     if (spillover is None) != (max_local_in_flight is None):
         raise ValueError("spillover and max_local_in_flight go together")
     if replicas is not None and not replicas:
         raise ValueError("load balancer needs at least one upstream")
+    if (prefills is None) != (decodes is None):
+        raise ValueError("prefills and decodes go together")
+    pd = prefills is not None
+    if pd and replicas is not None:
+        raise ValueError("replicas, or prefills and decodes, not both")
+    if pd and any(not callable(v) and not _pd_urls(v) for v in (prefills, decodes)):
+        raise ValueError("a disaggregated front end needs at least one prefill and one decode engine")
+    if pd:  # here, not at the top: rigtune.disagg imports the calibration code, which a plain proxy never needs
+        from rigtune.disagg import decode_request_body, prefill_request_body
     urls: List[str] = [u.rstrip("/") for u in replicas] if replicas is not None else []
     bal: Optional[Balancer] = Balancer(len(urls)) if urls else None
     tracker: Optional[HybridTracker] = (
         HybridTracker(max_local_in_flight=max_local_in_flight, gpu_hourly_usd=gpu_hourly_usd)
         if spillover is not None and max_local_in_flight is not None else None
     )
-    state: Dict[str, Any] = {"client": None, "spillover_client": None, "unreached_warned_at": -60.0}
+    state: Dict[str, Any] = {"client": None, "spillover_client": None, "unreached_warned_at": -60.0,
+                             "pd_balancers": {}}
+
+    def pd_balancer(phase: str, n: int) -> Balancer:
+        """The prefill or decode pool's balancer, new when the pool changed size."""
+        pool = state["pd_balancers"].get(phase)
+        if pool is None or len(pool.inflight) != n:
+            pool = state["pd_balancers"][phase] = Balancer(n)
+        return pool
 
     async def poll_replicas() -> None:
         """Read each replica's /metrics every poll_s, each on its own (a slow one delays no other), until cancelled."""
@@ -258,8 +306,8 @@ def create_app(
                 if state["spillover_client"] is not None:
                     await state["spillover_client"].aclose()
 
-    app = FastAPI(title="rigtune (replicas)" if bal is not None else "rigtune",
-                  version=profile.rigtune_version if profile else "dev", lifespan=lifespan)
+    title = "rigtune (replicas)" if bal is not None else "rigtune (disaggregated prefill/decode)" if pd else "rigtune"
+    app = FastAPI(title=title, version=profile.rigtune_version if profile else "dev", lifespan=lifespan)
     if bal is not None:
         app.state.lb = {"inflight": bal.inflight, "chosen": bal.chosen, "balancer": bal}
 
@@ -274,10 +322,29 @@ def create_app(
                 snap["max_local_in_flight_now"] = bal.share_up(tracker.max_local_in_flight)
             return JSONResponse(snap)
 
+    if pd:
+        @app.get("/rigtune/cluster")
+        async def pd_cluster() -> JSONResponse:
+            """Each pool's engines: requests in flight, chosen, and (prefill) sent where the prefix was expected
+            cached."""
+            out: Dict[str, Any] = {}
+            for phase, pool in (("prefill", _pd_urls(prefills)), ("decode", _pd_urls(decodes))):
+                snap = pd_balancer(phase, len(pool)).snapshot()
+                for url, rep in zip(pool, snap["replicas"]):
+                    rep["url"] = url
+                out[phase] = snap["replicas"]
+            return JSONResponse(out)
+
     @app.get("/health")
     async def health() -> JSONResponse:
-        body: Dict[str, Any] = ({"status": "ok", "replicas": urls} if bal is not None
-                                else {"status": "ok", "upstream": upstream_base_url})
+        body: Dict[str, Any]
+        if pd:  # a pair's engines as URLs, a pool's as lists
+            pre_urls, dec_urls = _pd_urls(prefills), _pd_urls(decodes)
+            body = {"status": "ok", "prefill": pre_urls[0] if len(pre_urls) == 1 else pre_urls,
+                    "decode": dec_urls[0] if len(dec_urls) == 1 else dec_urls}
+        else:
+            body = ({"status": "ok", "replicas": urls} if bal is not None
+                    else {"status": "ok", "upstream": upstream_base_url})
         if status_fn is not None:
             body["backend"] = status_fn()
             if not body["backend"].get("ready", body["backend"].get("alive", True)):
@@ -333,6 +400,22 @@ def create_app(
         refused = media_refusal(profile, request.method, norm, body)
         if refused is not None:
             return refused
+        parsed: Optional[Dict[str, Any]] = None  # a disaggregated completion's body, for its two engines
+        if pd:
+            if request.method == "POST" and norm in PD_SPLIT:
+                try:
+                    loaded = json.loads(body)
+                except (ValueError, UnicodeDecodeError):
+                    return JSONResponse({"error": {"message": "request body must be valid JSON",
+                                                   "type": "invalid_request_error"}}, status_code=400)
+                if not isinstance(loaded, dict):
+                    return JSONResponse({"error": {"message": "request body must be a JSON object",
+                                                   "type": "invalid_request_error"}}, status_code=400)
+                parsed = loaded
+            elif not (request.method == "GET" and norm == "models"):
+                return JSONResponse({"error": {"message": f"/v1/{norm} is not served in front of disaggregated "
+                                               "engines: only completions, chat/completions and models are",
+                                               "type": "invalid_request_error"}}, status_code=404)
 
         # Hybrid: a POST takes a local slot, or spills when they are all taken; a local-only one takes a slot
         # whatever the load. Anything else (GET /v1/models, say) is served locally, uncounted.
@@ -362,6 +445,8 @@ def create_app(
         replica_answered = False  # it answered 2xx: its engine has the prompt's prefix
         tried: List[int] = []
         prompt = Prompt()
+        pd_phase: Optional[str] = None  # the disaggregated engine a request was last sent to: prefill or decode
+        pd_decode: Optional[Tuple[Balancer, int]] = None  # the decode slot it holds until it ends
 
         async def finish() -> None:
             """Close the upstream and end the request's accounting, once, however the request ends."""
@@ -374,6 +459,8 @@ def create_app(
                     if upstream is not None:
                         await upstream.aclose()
             finally:
+                if pd_decode is not None:
+                    pd_decode[0].release(pd_decode[1])
                 if replica is not None and bal is not None:
                     bal.release(replica)
                     if replica_answered:
@@ -390,7 +477,9 @@ def create_app(
 
         try:
             if watch is not None or route is not None:
-                body = _ask_for_usage(body)
+                body = _ask_for_usage(body)  # a spilled request is sent as these bytes
+                if parsed is not None:
+                    parsed = _with_usage(parsed) or parsed
 
             def local_headers() -> Dict[str, str]:
                 drop = HOP_BY_HOP | ({PRIVACY_HEADER} if tracker is not None else set())
@@ -401,12 +490,67 @@ def create_app(
                 return state["client"].build_request(request.method, f"/v1/{norm}", content=body,
                                                      headers=local_headers(), params=request.query_params)
 
+            async def send_pd(local: httpx.AsyncClient) -> httpx.Response:
+                """The request split over the disaggregated engines: the prefill engine's KV cache, then the decode
+                engine's reply (or the prefill engine's, if it refused). GET /v1/models goes to a decode engine."""
+                nonlocal pd_phase, pd_decode
+                pre_urls, dec_urls = _pd_urls(prefills), _pd_urls(decodes)
+                if parsed is None:
+                    pd_phase = "decode"
+                    return await local.send(local.build_request(request.method, f"{dec_urls[0]}/v1/{norm}",
+                                                                headers=local_headers(),
+                                                                params=request.query_params), stream=True)
+                # One request id for both halves; only the client's credentials besides.
+                headers = {"X-Request-Id": request.headers.get("x-request-id") or uuid.uuid4().hex}
+                if request.headers.get("authorization"):
+                    headers["Authorization"] = request.headers["authorization"]
+                pre_bal = pd_balancer("prefill", len(pre_urls))
+                cached = Prompt()
+                if len(pre_urls) > 1:  # its prefix decides only among several; a large body is digested off the loop
+                    cached = (read_prompt(body) if len(body) < BIG_BODY
+                              else await anyio.to_thread.run_sync(read_prompt, body))
+                p = pre_bal.choose(cached)
+                epoch = pre_bal.epoch(p)
+                pd_phase = "prefill"
+                try:
+                    pre = await local.post(f"{pre_urls[p]}/v1/{norm}", json=prefill_request_body(parsed),
+                                           headers=headers)
+                finally:
+                    pre_bal.release(p)
+                if pre.status_code != 200:
+                    logger.warning("prefill engine returned HTTP %d: %s", pre.status_code, pre.text[:300])
+                    return pre
+                try:
+                    handed: Any = pre.json()
+                    problem = "JSON that is not an object"
+                except ValueError:
+                    handed, problem = None, "a non-JSON response"
+                if not isinstance(handed, dict):  # no KV handle to give the decode engine
+                    logger.warning("prefill/decode front end: prefill engine returned %s", problem)
+                    return httpx.Response(502, json={"error": {"message": f"prefill engine returned {problem}",
+                                                               "type": "upstream_error"}})
+                pre_bal.answered(p, cached, epoch)  # that engine now holds the prompt's prefix
+                dec_bal = pd_balancer("decode", len(dec_urls))
+                d = dec_bal.choose(Prompt())
+                pd_phase = "decode"
+                try:
+                    resp = await local.send(local.build_request(
+                        "POST", f"{dec_urls[d]}/v1/{norm}", json=decode_request_body(parsed, handed),
+                        headers=headers), stream=True)
+                except BaseException:
+                    dec_bal.release(d)
+                    raise
+                pd_decode = (dec_bal, d)
+                return resp
+
             async def send_local(built: Optional[httpx.Request]) -> httpx.Response:
-                """Send the request to the engine (`built`, if it was built already), or to the replica the balancer
-                picks; a replica whose connection fails (so its engine never saw the request) is marked down and the
-                next one tried."""
+                """Send the request to the engine (`built`, if it was built already), to the replica the balancer
+                picks (a replica whose connection fails, so its engine never saw the request, is marked down and the
+                next one tried), or over the disaggregated engines."""
                 nonlocal replica, replica_epoch, prompt
                 local: httpx.AsyncClient = state["client"]
+                if pd:
+                    return await send_pd(local)
                 if bal is None:
                     return await local.send(built if built is not None else build_engine(), stream=True)
                 headers = local_headers()
@@ -443,7 +587,7 @@ def create_app(
 
             # Built before the watch counts the request, so one that cannot be built (a 500) is not counted.
             spill_req = build_spill() if route == "spillover" and spillover is not None else None
-            engine_req = build_engine() if bal is None and spill_req is None else None
+            engine_req = build_engine() if bal is None and not pd and spill_req is None else None
             started = time.perf_counter()
             if watch is not None:
                 watch.began()
@@ -579,7 +723,7 @@ def create_app(
             detail = scrub_secret(str(exc), spillover if route == "spillover" else None)
             failed = replica if replica is not None else (tried[-1] if tried else None)
             where = f"replica {failed}" if bal is not None and route != "spillover" and failed is not None \
-                else "backend"
+                else f"{pd_phase} engine" if pd_phase is not None and route != "spillover" else "backend"
             logger.warning("upstream error (%s): %s", where, detail)
             status = 504 if isinstance(exc, httpx.TimeoutException) else 502
             return JSONResponse({"error": {"message": f"{where} unavailable: {detail}", "type": "upstream_error"}},
