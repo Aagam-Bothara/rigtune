@@ -26,10 +26,13 @@
   decode engine with the fewest in flight. An engine whose connection is refused (so it never saw the request) is
   left out for a while and the request sent to another of its pool, each tried once; a decode engine found gone
   after the prefill answered costs no second prefill, and while every decode engine has refused lately nothing is
-  prefilled. The engines of a pool start, are watched and restart together. `/rigtune/cluster` shows both pools.
-  `--max-in-flight measured` and cost count every decode engine and every GPU. The unified reference is one GPU, so
-  `--phases auto` on 4+ GPUs compares pools with one GPU. The decode-GPU power stage runs only when the best has one
-  decode engine, and a connector config naming an `engine_id` measures no pools. Not yet measured on GPUs.
+  prefilled. Every engine's /metrics is read every second, each on its own, as replicas' are: an engine's queue
+  steers the choice in its pool, and an engine is found gone, or back, before a request does; after a restart a
+  pool's engines are balanced afresh. The engines of a pool start, are watched and restart together.
+  `/rigtune/cluster` shows both pools. `--max-in-flight measured` and cost count every decode engine and every GPU.
+  The unified reference is one GPU, so `--phases auto` on 4+ GPUs compares pools with one GPU. The decode-GPU power
+  stage runs only when the best has one decode engine, and a connector config naming an `engine_id` measures no
+  pools. Not yet measured on GPUs.
 - **`--layout auto` measures replicas of tensor-parallel engines on 4+ GPUs (TP x DP):** as many tp=2 replicas as
   the GPUs hold (2 on 4 GPUs, 3 on 6, 4 on 8), and tp=4 from 8 GPUs, each sharded at the single-GPU winner's
   batch and with the freed memory spent on batch, as plain tensor parallelism is: 2 more trials on 4 GPUs, 4 on
@@ -105,21 +108,22 @@
   failing, unless spilling is paused after a refusal; a local-only one still fails, and so does one the remote then
   refuses, with the local error as before (502, or 504 for a connection that timed out). With replicas the local
   limit counts the requests in flight on all of them, and while some cannot be reached it shrinks to the share of
-  those that can (a replica whose connection failed counts as gone until a request reaches it again; with none
-  reachable, one request at a time tries and the rest spill, unless spilling is paused after a refusal). Only a
-  failed connection tells it a replica is gone, so the requests already admitted when one goes down stay where they
-  are. Its measured default is the busiest load the replicas layout met its limits at (without one, the engines'
-  batch capacity), and calibration runs replicas at the same user levels as one GPU, so a measured default is never
-  above the workload's top level: give `--spillover-max-local`, or calibrate on a workload with more users
-  (`high-concurrency`), for more. `--gpu-hourly-usd` is one GPU's price, and the report prices every GPU the profile
-  runs on (`cost_usd.local_gpus_hourly_usd`), both pools' for a disaggregated profile. With disaggregated engines
-  the limit counts the requests in flight on every engine and shrinks to the smaller share of the prefill or decode
-  engines that can be reached (with none reachable in a pool, one request at a time tries again every 5 s and the
-  rest spill; 0 while a supervisor's pool has no engine running); nothing polls these engines yet, so one counts as
-  gone once a request's connection to it fails and back once one reaches it. Its measured default is the
-  disaggregated pick's own measured level, capped by what its decode engines batch (without one, that batch
-  capacity). Not with `--max-in-flight`, which would hold requests back before they could spill. Overflow from
-  replicas or disaggregated engines has not been measured on GPUs.
+  those that can (a replica whose connection failed, a request's or the /metrics poll's, counts as gone until it
+  answers again; with none reachable none is admitted, and every request spills, until the poll finds one back,
+  unless spilling is paused after a refusal). Only a failed connection tells it a replica is gone, so the requests
+  already admitted when one goes down stay where they are. Its measured default is the busiest load the replicas
+  layout met its limits at (without one, the engines' batch capacity), and calibration runs replicas at the same
+  user levels as one GPU, so a measured default is never above the workload's top level: give
+  `--spillover-max-local`, or calibrate on a workload with more users (`high-concurrency`), for more.
+  `--gpu-hourly-usd` is one GPU's price, and the report prices every GPU the profile runs on
+  (`cost_usd.local_gpus_hourly_usd`), both pools' for a disaggregated profile. With disaggregated engines the limit
+  counts the requests in flight on every engine and shrinks to the smaller share of the prefill or decode engines
+  that can be reached (0 while no engine of a pool can be reached, until the poll finds one back, and while a
+  supervisor's pool has no engine running); an engine counts as gone once its connection fails, a request's or the
+  /metrics poll's, and back once it answers. Its measured default is the disaggregated pick's own measured level,
+  capped by what its decode engines batch (without one, that batch capacity). Not with `--max-in-flight`, which
+  would hold requests back before they could spill. Overflow from replicas or disaggregated engines has not been
+  measured on GPUs.
 - **Spilled-request edits (`rigtune serve --spillover-omit FIELD,... --spillover-set FIELD=JSON`):** for a remote
   API that refuses what the local engine takes, a spilled request's top-level fields can be left out or set, e.g.
   `--spillover-omit temperature` for Claude models that take only the default sampling temperature behind

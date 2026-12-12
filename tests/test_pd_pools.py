@@ -177,7 +177,7 @@ def test_the_router_frees_every_slot_whatever_goes_wrong():
                 ([bad.url, bad.url], [dec.url, dec.url], 500, False),  # the prefill refuses
                 ([dead, dead], [dec.url, dec.url], 502, False),  # no prefill engine
                 ([pre.url, pre.url], [dead, dead], 502, True)):  # no decode engine, after a good prefill
-            app = D.create_pd_app(prefills, decodes)
+            app = D.create_pd_app(prefills, decodes, poll_s=None)  # what requests find, not a poll
             with TestClient(app) as client:
                 assert client.post("/v1/completions", json={"prompt": "p" * 3000, "max_tokens": 2}).status_code == code
                 snap = client.get("/rigtune/cluster").json()

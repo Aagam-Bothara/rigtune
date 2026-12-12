@@ -139,7 +139,9 @@ def test_distributed_stream_errors_close_upstreams_and_release_slots(kind, monke
 
     original = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(respond), **kw))
-    app = create_lb_app(["http://decode"]) if kind == "replicas" else create_pd_app("http://prefill", "http://decode")
+    # No /metrics poll: its reads of the broken stream would close one too.
+    app = (create_lb_app(["http://decode"], poll_s=None) if kind == "replicas"
+           else create_pd_app("http://prefill", "http://decode", poll_s=None))
     with TestClient(app, raise_server_exceptions=False) as client:
         client.post("/v1/completions", json={"prompt": "hi", "stream": True})
         assert closed
@@ -167,8 +169,8 @@ async def test_cancellation_before_the_first_stream_chunk_still_closes_the_respo
 
     original = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(respond), **kw))
-    app = (create_lb_app(["http://decode"]) if kind == "replicas" else
-           create_pd_app("http://prefill", "http://decode") if kind == "disaggregated" else
+    app = (create_lb_app(["http://decode"], poll_s=None) if kind == "replicas" else
+           create_pd_app("http://prefill", "http://decode", poll_s=None) if kind == "disaggregated" else
            create_app("http://decode"))
     scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}, "http_version": "1.1",
              "method": "POST", "scheme": "http", "path": "/v1/completions", "query_string": b"",

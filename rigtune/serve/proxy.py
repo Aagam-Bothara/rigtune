@@ -202,28 +202,29 @@ def create_app(
     decodes: Any = None,
 ) -> FastAPI:
     """The proxy in front of the local engine. With `spillover` and `max_local_in_flight`, a POST that finds every
-    local slot taken goes to `spillover` instead (hybrid.py), unless it is marked local-only; without them the
-    proxy is exactly the plain pass-through it always was. With `replicas` (base URLs) it stands in front of
-    replicas of one engine instead of `upstream_base_url`: a Balancer picks the replica for each local request, a
-    request whose connection to its replica fails goes to another (each tried once), and `max_local_in_flight`
-    counts the requests in flight over all of them, scaled down while some cannot be reached (a replica whose
-    connection failed counts as gone until it answers again, a request or the poll below; while none answers, every
-    request that may spill does). `gpu_hourly_usd` is what all the local GPUs cost per hour together. Every `poll_s` (None: never) it reads
+    local slot taken goes to `spillover` instead (hybrid.py), unless it is marked local-only; without them the proxy
+    is exactly the plain pass-through it always was. With `replicas` (base URLs) it stands in front of replicas of
+    one engine instead of `upstream_base_url`: a Balancer picks the replica for each local request, a request whose
+    connection to its replica fails goes to another (each tried once), and `max_local_in_flight` counts the requests
+    in flight over all of them, scaled down while some cannot be reached (a replica whose connection failed counts
+    as gone until it answers again, a request or the poll below; while none answers, every request that may spill
+    does). `gpu_hourly_usd` is what all the local GPUs cost per hour together. Every `poll_s` (None: never) it reads
     each replica's /metrics: the engine's queue steers the balancer (vLLM's; SGLang's only with --enable-metrics), a
     refused connection marks the replica gone before a request finds out, and an answer marks it reachable again.
 
     With `prefills` and `decodes` (each a URL, a list of them, or a zero-arg callable returning either, so
     supervisor restarts update the routes) it stands in front of disaggregated engines instead: a completion goes to
     the prefill engine a Balancer picks for its prompt (its prefix cache counts, as for replicas), which computes
-    the KV cache and one token, then to the decode engine with the fewest requests in flight, which streams the
-    reply. GET /v1/models is answered by the first decode engine that can be reached; any other path is refused
-    (404), never spilled. A request whose connection to an engine fails (so that engine never saw it) goes to
-    another of the same pool, each tried once; one that no prefill engine, or after the prefill answered no decode
-    engine, could be reached for (so no engine has begun the reply) may spill with `spillover`, as one no engine
-    could be reached for does. While every decode engine has refused lately, a completion is not prefilled at all.
-    `max_local_in_flight` then counts the requests in flight over every engine, scaled to the smaller share of either
-    pool that can be reached (an engine counts as gone once a request's connection to it fails, and back once one
-    reaches it: nothing polls these engines)."""
+    the KV cache and one token, then to the decode engine with the fewest requests in flight (its queue counting, as
+    a replica's), which streams the reply. Every `poll_s` it reads every engine's /metrics in both pools, as it
+    reads replicas'. GET /v1/models is answered by the first decode engine that can be reached; any other path is
+    refused (404), never spilled. A request whose connection to an engine fails (so that engine never saw it) goes
+    to another of the same pool, each tried once; one that no prefill engine, or after the prefill answered no
+    decode engine, could be reached for (so no engine has begun the reply) may spill with `spillover`, as one no
+    engine could be reached for does. While every decode engine has refused lately, a completion is not prefilled at
+    all. `max_local_in_flight` then counts the requests in flight over every engine, scaled to the smaller share of
+    either pool that can be reached (an engine counts as gone once its connection fails, a request's or the poll's,
+    and back once it answers)."""
     if (spillover is None) != (max_local_in_flight is None):
         raise ValueError("spillover and max_local_in_flight go together")
     if replicas is not None and not replicas:
@@ -255,42 +256,94 @@ def create_app(
             return bal.share_up(tracker.max_local_in_flight)
         if pd:
             pools = (("prefill", _pd_urls(prefills)), ("decode", _pd_urls(decodes)))
-            return min(pd_balancer(phase, len(urls_)).share_up(tracker.max_local_in_flight) if urls_ else 0
+            return min(pd_balancer(phase, urls_).share_up(tracker.max_local_in_flight) if urls_ else 0
                        for phase, urls_ in pools)
         return None
 
-    def pd_balancer(phase: str, n: int) -> Balancer:
-        """The prefill or decode pool's balancer, new when the pool changed size."""
-        pool = state["pd_balancers"].get(phase)
-        if pool is None or len(pool.inflight) != n:
-            pool = state["pd_balancers"][phase] = Balancer(n)
-        return pool
+    def pd_balancer(phase: str, pool_urls: Sequence[str]) -> Balancer:
+        """The prefill or decode pool's balancer, new when the pool's engines changed (a supervisor's restart): what
+        the old one knew was about engines that are gone."""
+        known = state["pd_balancers"].get(phase)
+        if known is None or known[0] != tuple(pool_urls):
+            known = state["pd_balancers"][phase] = (tuple(pool_urls), Balancer(len(pool_urls)))
+        return known[1]
+
+    def engine_poller() -> httpx.AsyncClient:
+        """The client the polls read /metrics with: a connect timeout of 3 s, so a refusal (2 s on Windows) is seen
+        as one; uncompressed, which costs the engine less to send."""
+        return httpx.AsyncClient(timeout=httpx.Timeout(2.0, connect=3.0), headers={"Accept-Encoding": "identity"})
+
+    async def read_engine(poller: httpx.AsyncClient, pool: Balancer, i: int, url: str) -> None:
+        """Read engine i's /metrics into its balancer: gone if it refuses, reachable again if it answers, and its
+        queue if it reports one."""
+        try:
+            resp = await poller.get(f"{url}/metrics")
+        except httpx.ConnectError:
+            pool.mark_down(i, request=False)  # refused, so gone: a request need not find out
+            return
+        except httpx.HTTPError:
+            return  # slow, or a connection not accepted in time (busy): a reading is missed, nothing more
+        pool.reached(i)  # it answers; vLLM and SGLang listen only once they can serve
+        reading = read_engine_metrics(resp.text) if resp.status_code == 200 else None
+        if reading is not None:
+            pool.observe(i, reading)
+
+    async def poll_pools() -> None:
+        """Read every engine's /metrics in both disaggregated pools every poll_s, each on its own (a slow or hung one
+        delays no other: its next read starts once its last has ended), the pools' engines read afresh each round (a
+        supervisor's restart changes them), until cancelled."""
+        assert poll_s is not None
+        reading: Dict[Tuple[str, str], "asyncio.Task[None]"] = {}
+        failing_round = False
+        failing: set = set()  # the engines whose last reading failed: each is logged once, not every second
+
+        async def read_one(poller: httpx.AsyncClient, pool: Balancer, i: int, url: str, key: Tuple[str, str]) -> None:
+            try:
+                await read_engine(poller, pool, i, url)
+                failing.discard(key)
+            except Exception:  # never let one bad reading end the polling
+                if key not in failing:
+                    logger.exception("reading a disaggregated engine's /metrics (%s) failed", url)
+                failing.add(key)
+
+        async with engine_poller() as poller:
+            try:
+                while True:
+                    try:
+                        current = set()
+                        for phase, value in (("prefill", prefills), ("decode", decodes)):
+                            pool_urls = _pd_urls(value)
+                            if not pool_urls:
+                                continue
+                            pool = pd_balancer(phase, pool_urls)
+                            for i, url in enumerate(pool_urls):
+                                current.add((phase, url))
+                                last = reading.get((phase, url))
+                                if last is None or last.done():
+                                    reading[(phase, url)] = asyncio.create_task(
+                                        read_one(poller, pool, i, url, (phase, url)))
+                        for key in [k for k, t in reading.items() if k not in current and t.done()]:
+                            del reading[key]  # an engine no longer in its pool
+                        failing_round = False
+                    except Exception:  # never let one bad round end the polling
+                        if not failing_round:
+                            logger.exception("reading the disaggregated engines' /metrics failed")
+                        failing_round = True
+                    await anyio.sleep(poll_s)
+            finally:
+                for task in reading.values():
+                    task.cancel()
+                await asyncio.gather(*reading.values(), return_exceptions=True)
 
     async def poll_replicas() -> None:
         """Read each replica's /metrics every poll_s, each on its own (a slow one delays no other), until cancelled."""
         assert bal is not None and poll_s is not None
-        # A connect timeout of 3 s, so a refusal (2 s on Windows) is seen as one; uncompressed, which costs the engine
-        # less to send.
-        async with httpx.AsyncClient(timeout=httpx.Timeout(2.0, connect=3.0),
-                                     headers={"Accept-Encoding": "identity"}) as poller:
-            async def read(i: int, url: str) -> None:
-                try:
-                    resp = await poller.get(f"{url}/metrics")
-                except httpx.ConnectError:
-                    bal.mark_down(i, request=False)  # refused, so gone: a request need not find out
-                    return
-                except httpx.HTTPError:
-                    return  # slow, or a connection not accepted in time (busy): a reading is missed, nothing more
-                bal.reached(i)  # it answers; vLLM and SGLang listen only once they can serve
-                reading = read_engine_metrics(resp.text) if resp.status_code == 200 else None
-                if reading is not None:
-                    bal.observe(i, reading)
-
+        async with engine_poller() as poller:
             async def keep_reading(i: int, url: str) -> None:
                 failing = False
                 while True:
                     try:
-                        await read(i, url)
+                        await read_engine(poller, bal, i, url)
                         failing = False
                     except Exception:  # never let one bad reading end the polling
                         if not failing:
@@ -308,7 +361,8 @@ def create_app(
             state["spillover_client"] = httpx.AsyncClient(
                 base_url=spillover.origin, timeout=httpx.Timeout(None, connect=spillover.connect_timeout_s),
                 limits=limits)
-        poller = asyncio.create_task(poll_replicas()) if bal is not None and poll_s else None
+        poller = (asyncio.create_task(poll_replicas() if bal is not None else poll_pools())
+                  if (bal is not None or pd) and poll_s else None)
         try:
             yield
         finally:
@@ -350,7 +404,7 @@ def create_app(
                 if not pool:  # a supervisor's pool, between its engines
                     out[phase] = []
                     continue
-                snap = pd_balancer(phase, len(pool)).snapshot()
+                snap = pd_balancer(phase, pool).snapshot()
                 for url, rep in zip(pool, snap["replicas"]):
                     rep["url"] = url
                 out[phase] = snap["replicas"]
@@ -514,12 +568,13 @@ def create_app(
                                                      headers=local_headers(), params=request.query_params)
 
             async def on_pool(phase: str, pool_urls: List[str], about: Prompt,
-                              send: Callable[[str], Awaitable[httpx.Response]]) -> Tuple[Balancer, int, int, httpx.Response]:
+                              send: Callable[[str], Awaitable[httpx.Response]]
+                              ) -> Tuple[Balancer, int, int, httpx.Response]:
                 """`send` to the engine of the pool its balancer picks: (the balancer, the engine, its epoch when sent,
                 the response), with a slot taken on that engine for the caller to release. An engine whose connection
                 fails (so it never saw the request) is marked down and the next one tried; when every one has failed,
                 the last failure is raised."""
-                pool = pd_balancer(phase, len(pool_urls))
+                pool = pd_balancer(phase, pool_urls)
                 refused: List[int] = []
                 while True:
                     i = pool.choose(about, exclude=refused)
@@ -562,7 +617,7 @@ def create_app(
                     if not pool_urls:  # a supervisor's pool, between its engines: none can be reached
                         pd_phase = phase
                         raise httpx.ConnectError(f"no {phase} engine is running")
-                if pd_balancer("decode", len(dec_urls)).share_up(1) == 0:
+                if pd_balancer("decode", dec_urls).share_up(1) == 0:
                     # Every decode engine refused its last connection, lately: a prefill now would only leave its KV
                     # cache on the prefill engine until the transfer times out. One is tried again once left out long
                     # enough (DOWN_S).
@@ -579,7 +634,8 @@ def create_app(
                 pd_phase = "prefill"
                 pre_bal, p, epoch, pre = await on_pool(
                     "prefill", pre_urls, cached,
-                    lambda url: local.post(f"{url}/v1/{norm}", json=prefill_request_body(request_body), headers=headers))
+                    lambda url: local.post(f"{url}/v1/{norm}", json=prefill_request_body(request_body),
+                                           headers=headers))
                 pre_bal.release(p)  # read whole: its slot ends here
                 if pre.status_code != 200:
                     logger.warning("prefill engine returned HTTP %d: %s", pre.status_code, pre.text[:300])
