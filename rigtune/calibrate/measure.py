@@ -56,6 +56,8 @@ class TelemetrySummary:
     hw_slowdown_share: Optional[float] = None
     sw_thermal_share: Optional[float] = None
     slowdown: Optional[str] = None
+    # How many samples read each averaged field: what a level's windows are weighted by when merged (_merged).
+    read: Dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -88,6 +90,9 @@ def _summarize(samples: List[_Sample], source: str, extra_energy: Optional[float
         s.energy_j = energy if len(powers) > 1 else None
     if extra_energy is not None:
         s.energy_j = extra_energy
+    s.read = {"gpu_util_pct": len(utils), "power_w": len(powers), "sm_clock_mhz": len(clocks),
+              "hw_slowdown_share": sum(1 for x in samples if x.reasons is not None)}
+    s.read["sw_thermal_share"] = s.read["hw_slowdown_share"]
     reasons = [x.reasons for x in samples]
     s.hw_slowdown_share, s.sw_thermal_share = doctor.shares(reasons)
     s.slowdown = doctor.slowdown_suspect(reasons)
@@ -1559,8 +1564,8 @@ def _shard(workload: Workload, units: list, shards: int = 1, concurrency: int = 
 
 @dataclass
 class _Level:
-    """One level as measured: its metrics, its telemetry window's summary, the idle tail if it closed the trial, and
-    every request it sent (its close call's too)."""
+    """One level as measured: its metrics, its telemetry (its runs' windows together), the idle tail if it closed the
+    trial, and every request it sent (its close call's too)."""
 
     m: TrialMetrics
     summary: TelemetrySummary
@@ -1580,9 +1585,12 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
         level = level.head(n)
     host_start: List[Optional[doctor.HostCounters]] = [None]
 
-    def started() -> None:  # the host's counters as the level's first requests go out
+    def started() -> None:  # as a run's requests go out: the host's counters (the first run's), a telemetry window
         if host_start[0] is None:
             host_start[0] = doctor.read_host()
+        tel = Telemetry(hooks, pid=pid)
+        tel.__enter__()
+        windows.append(tel)
 
     load = doctor.ClientLoad()  # what the level's load generators measured of themselves
 
@@ -1601,18 +1609,22 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
     resampled = False
     tailed = False
     counters = _prefix_counters(base_url, hooks) if workload.sessions else None  # outside the measured window
-    with Telemetry(hooks, pid=pid) as tel:
+    windows: List[Any] = []  # one telemetry window per run of requests, each opened as its requests go out
+    closed: List[Any] = []
+    try:
         outcomes, wall = drive(level)
         own = outcomes  # the level's own prompts, the same for every configuration
         if close_call is not None and close_call(_metrics_from(outcomes, wall, c, hooks.tier_report)):
             # Too close to the ceiling to call from these requests: as many again, on prompts of their own.
+            _close(windows, closed)  # preparing them, and any client processes starting: not the level's
             extra = _level_workload(workload, k + len(workload.concurrencies), counter)
             if n < len(extra.prompts):
                 extra = extra.head(n)
             more, more_wall = drive(extra)
             outcomes, wall, resampled = outcomes + more, wall + more_wall, True
         host_after = doctor.read_host()  # the level's requests, not the idle tail after them
-        if tail(_metrics_from(outcomes, wall, c, hooks.tier_report)):
+        if windows and tail(_metrics_from(outcomes, wall, c, hooks.tier_report)):
+            tel = windows[-1]
             tel.mark()
             if idle_tail_s > IDLE_WINDOW_S:  # the final second, read on its own, is the idle power
                 sleep(idle_tail_s - IDLE_WINDOW_S)
@@ -1621,6 +1633,8 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
             else:
                 sleep(idle_tail_s)
             tailed = True
+    finally:
+        _close(windows, closed)
     m = _metrics_from(outcomes, wall, c, hooks.tier_report)
     if answers:
         m.answers = answer_stats(own)
@@ -1630,7 +1644,7 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
         if hooks.tier_report:
             _engine_sources(m, counters, after)
     m.resampled = resampled
-    s = tel.summary
+    s = _merged([w.summary for w in windows])
     m.telemetry_source = s.source
     m.prompt_tokens = prompt_tokens
     m.peak_mem_mb = s.peak_mem_mb
@@ -1647,7 +1661,43 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
     m.suspect = [f"at {c} users, {x}" for x in ([s.slowdown] if s.slowdown else []) + why]
     if s.energy_j is not None and m.output_tokens:
         m.joules_per_token = s.energy_j / m.output_tokens
-    return _Level(m=m, summary=s, idle=tel.idle if tailed else None, outcomes=outcomes)
+    return _Level(m=m, summary=s, idle=windows[-1].idle if tailed else None, outcomes=outcomes)
+
+
+def _close(windows: List[Any], closed: List[Any]) -> None:
+    """Close every telemetry window still open (each once)."""
+    for w in windows:
+        if not any(w is x for x in closed):
+            closed.append(w)  # first: a window whose stop raised is not stopped again over its error
+            w.__exit__(None, None, None)
+
+
+def _merged(summaries: List[TelemetrySummary]) -> TelemetrySummary:
+    """A level's telemetry over its runs' windows (a close call adds a second): energy summed, peak memory the
+    highest, the rest averaged over their samples. One window is itself; none, nothing read."""
+    if not summaries:
+        return TelemetrySummary()
+    if len(summaries) == 1:
+        return summaries[0]
+
+    def mean(name: str) -> Optional[float]:  # over the samples that read it, as each window's own mean is
+        read = [(getattr(x, name), x.read.get(name, x.samples)) for x in summaries if getattr(x, name) is not None]
+        weight = sum(n for _, n in read)
+        if not read:
+            return None
+        return sum(v * n for v, n in read) / weight if weight else statistics.fmean(v for v, _ in read)
+
+    def total(name: str) -> Optional[float]:
+        values = [getattr(x, name) for x in summaries]
+        return None if any(v is None for v in values) else sum(values)  # type: ignore[arg-type]
+
+    mems = [x.peak_mem_mb for x in summaries if x.peak_mem_mb is not None]
+    return TelemetrySummary(
+        source=next((x.source for x in summaries if x.source != "none"), "none"),
+        peak_mem_mb=max(mems) if mems else None, gpu_util_pct=mean("gpu_util_pct"), power_w=mean("power_w"),
+        sm_clock_mhz=mean("sm_clock_mhz"), energy_j=total("energy_j"), samples=sum(x.samples for x in summaries),
+        counter_energy_j=total("counter_energy_j"), hw_slowdown_share=mean("hw_slowdown_share"),
+        sw_thermal_share=mean("sw_thermal_share"), slowdown=next((x.slowdown for x in summaries if x.slowdown), None))
 
 
 def _healthier(first: _Level, again: _Level) -> _Level:
@@ -1721,8 +1771,8 @@ def run_trial(
     an A40 kept every score and every pick. A level keeps its own prompts whatever the order.
 
     `close_call` (see objectives.close_call_level) flags a level whose tail is too close to its ceiling to call
-    from its requests; that level is measured again with as many requests on fresh prompts, inside the same
-    telemetry window, and judged on both runs together.
+    from its requests; that level is measured again with as many requests on fresh prompts, in a telemetry window of
+    its own (opened as those requests go out), and judged on both runs together.
 
     `redo` (doctor.Redos, shared by a calibration's trials) lets a level the doctor puts in doubt (TrialMetrics.suspect)
     be measured once more on the same engine, on prompts of its own, once the GPU's slowdown has passed

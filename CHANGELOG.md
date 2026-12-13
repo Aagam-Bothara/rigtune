@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Fixed: a level driven from client processes counted their start-up in its energy.** Its telemetry window opened
+  before the processes started, so a multi-GPU layout's (two client processes per replica) and a phases pair's
+  energy, power and utilisation took in seconds of an idle GPU. Each run of a level's requests now has its own
+  window, opened as the requests go out; a close call's re-measure, which prepares its prompts and starts its
+  processes again, is a second window, and the level's figures are both together (energy summed, peak memory the
+  highest, the rest averaged over the samples that read them). The 13 Dec 4x A100 J/token table, measured from 8
+  client processes for every contender (stock TP and DP too), carries this bias: about the same seconds per level
+  for each, so the gap between them roughly holds, and the 8-user levels, the shortest, are hit hardest.
 - **Each measured level says whether the GPU slowed itself down:** NVML's clock-event reasons, which llmtrace already
   read on every telemetry tick (and the pynvml fallback now reads too), are carried to each level of a trial. A level
   in which the hardware slowed the GPU down (HW slowdown, HW thermal slowdown, HW power brake) in 3 ticks in a row is

@@ -847,3 +847,145 @@ def test_without_fresh_prompts_to_spare_a_doubtful_level_is_kept_as_it_is(monkey
     redo = doctor.Redos()
     m, seen, _ = _trial(monkeypatch, hot=[True], redo=redo, levels=(4,))
     assert len(seen) == 1 and m.by_concurrency["4"].suspect and redo.left == doctor.REDOS and seen_room == [4]
+
+
+# ---------------------------------------------------------------------------------------------- telemetry windows
+class _Logged:
+    """Telemetry inside run_trial that logs when each window opens and closes, with energy 600 J each."""
+
+    log: list = []
+
+    def __init__(self, hooks, pid=None, interval_ms=100):
+        self.summary = M.TelemetrySummary(source="pynvml", power_w=300.0, energy_j=600.0, samples=10,
+                                          counter_energy_j=630.0, peak_mem_mb=1000.0 + len(type(self).log))
+        self.idle = M.IdleSummary(idle_power_w=50.0 + len(type(self).log), tail_s=0.5)  # which window: by the log
+
+    def __enter__(self):
+        type(self).log.append("window opened")
+        return self
+
+    def __exit__(self, *exc):
+        type(self).log.append("window closed")
+
+    def mark(self):
+        type(self).log.append("tail")
+
+    def mark_idle(self):
+        pass
+
+
+def _client_processes(log):
+    def drive(base_url, hooks, workload, concurrency, timeout, n, keep_text=False, on_go=None, load=None):
+        log.append("processes up")
+        on_go()
+        log.append("requests")
+        return [M.RequestOutcome(ok=True, ttft_s=0.05, duration_s=1.0, tokens=100, token_source="usage")] * 4, 1.0
+    return drive
+
+
+def test_a_window_opens_once_the_client_processes_are_up(monkeypatch):
+    _Logged.log = []
+    monkeypatch.setattr(M, "Telemetry", _Logged)
+    monkeypatch.setattr(M, "_drive_clients", _client_processes(_Logged.log))
+    wl = Workload(n_prompts=4, prefill_tokens=16, decode_tokens=4, concurrencies=(4,))
+    m = M.run_trial("http://x", LlmtraceHooks(gpu_ids=[0]), wl, warmup=False, counter=TokenCounter(), clients=2)
+    assert _Logged.log == ["processes up", "window opened", "requests", "window closed"]
+    assert m.by_concurrency["4"].joules_per_token == 600.0 / 400
+
+
+def test_a_close_call_from_client_processes_gets_a_window_of_its_own_and_the_tail_is_the_last(monkeypatch):
+    _Logged.log = []
+    monkeypatch.setattr(M, "Telemetry", _Logged)
+    monkeypatch.setattr(M, "_drive_clients", _client_processes(_Logged.log))
+    wl = Workload(n_prompts=4, prefill_tokens=16, decode_tokens=4, concurrencies=(4,))
+    m = M.run_trial("http://x", LlmtraceHooks(gpu_ids=[0]), wl, warmup=False, counter=TokenCounter(), clients=2,
+                    close_call=lambda metrics: True, idle_tail_s=0.5, sleep=lambda s: None)
+    assert _Logged.log == ["processes up", "window opened", "requests", "window closed",  # the first run's
+                           "processes up", "window opened", "requests", "tail", "window closed"]
+    four = m.by_concurrency["4"]
+    assert four.resampled and four.joules_per_token == 1200.0 / 800 and four.counter_energy_j == 1260.0
+    assert m.idle_power_w == 55.0  # the second window's (made after 5 log lines; the first's would be 51): the tail's
+
+
+def test_windows_merge_into_one_level():
+    a = M.TelemetrySummary(source="pynvml", peak_mem_mb=100.0, gpu_util_pct=80.0, power_w=300.0, sm_clock_mhz=1400.0,
+                           energy_j=600.0, samples=30, counter_energy_j=630.0, hw_slowdown_share=0.0,
+                           sw_thermal_share=0.5, slowdown=None)
+    b = M.TelemetrySummary(source="pynvml", peak_mem_mb=120.0, gpu_util_pct=40.0, power_w=200.0, sm_clock_mhz=1200.0,
+                           energy_j=200.0, samples=10, counter_energy_j=None, hw_slowdown_share=1.0,
+                           sw_thermal_share=None, slowdown="slowed")
+    s = M._merged([a, b])
+    assert (s.energy_j, s.counter_energy_j, s.peak_mem_mb, s.samples) == (800.0, None, 120.0, 40)
+    assert s.power_w == 275.0 and s.gpu_util_pct == 70.0 and s.hw_slowdown_share == 0.25
+    assert s.sw_thermal_share == 0.5 and s.slowdown == "slowed" and s.source == "pynvml"
+    assert M._merged([a]) is a and M._merged([]).source == "none"
+
+
+def test_windows_are_merged_over_the_samples_that_read_each_field():
+    a = M.TelemetrySummary(power_w=300.0, samples=30, read={"power_w": 10})  # 30 ticks, 10 read power
+    b = M.TelemetrySummary(power_w=200.0, samples=10, read={"power_w": 10})
+    assert M._merged([a, b]).power_w == 250.0  # as one window over all 20 readings would have it
+
+
+def test_summarize_counts_the_samples_that_read_each_field():
+    samples = [M._Sample(t=0.0, power_w=300.0), M._Sample(t=0.1), M._Sample(t=0.2, power_w=310.0, util=50.0,
+                                                                            reasons=frozenset())]
+    s = M._summarize(samples, "pynvml")
+    assert s.read == {"gpu_util_pct": 1, "power_w": 2, "sm_clock_mhz": 0, "hw_slowdown_share": 1,
+                      "sw_thermal_share": 1}
+
+
+def test_an_in_process_close_call_closes_its_first_window_before_preparing_its_prompts(monkeypatch):
+    _Logged.log = []
+    monkeypatch.setattr(M, "Telemetry", _Logged)
+    real = M._level_workload
+
+    def prepare(workload, k, counter):
+        if k:
+            _Logged.log.append("prepare")
+        return real(workload, k, counter)
+
+    def drive(base_url, hooks, workload, concurrency, timeout, counter=None, **kw):
+        async def run():
+            _Logged.log.append("requests")
+            return [M.RequestOutcome(ok=True, ttft_s=0.05, duration_s=1.0, tokens=100, token_source="usage")] * 4
+        return run()
+
+    monkeypatch.setattr(M, "_level_workload", prepare)
+    monkeypatch.setattr(M, "_drive", drive)
+    wl = Workload(n_prompts=4, prefill_tokens=16, decode_tokens=4, concurrencies=(4,))
+    M.run_trial("http://x", LlmtraceHooks(gpu_ids=[0]), wl, warmup=False, counter=TokenCounter(),
+                close_call=lambda metrics: True)
+    assert _Logged.log == ["window opened", "requests", "window closed", "prepare",
+                           "window opened", "requests", "window closed"]
+
+
+def test_a_run_that_fails_leaves_no_window_open(monkeypatch):
+    _Logged.log = []
+    monkeypatch.setattr(M, "Telemetry", _Logged)
+
+    def drive(base_url, hooks, workload, concurrency, timeout, counter=None, **kw):
+        async def run():
+            raise RuntimeError("engine gone")
+        return run()
+
+    monkeypatch.setattr(M, "_drive", drive)
+    wl = Workload(n_prompts=4, prefill_tokens=16, decode_tokens=4, concurrencies=(4,))
+    with pytest.raises(RuntimeError, match="engine gone"):
+        M.run_trial("http://x", LlmtraceHooks(gpu_ids=[0]), wl, warmup=False, counter=TokenCounter())
+    assert _Logged.log == ["window opened", "window closed"]
+
+
+def test_a_window_whose_stop_fails_is_not_stopped_again():
+    stops = []
+
+    class Broken:
+        def __exit__(self, *exc):
+            stops.append(1)
+            raise OSError("sampler gone")
+
+    windows, closed = [Broken()], []
+    with pytest.raises(OSError):
+        M._close(windows, closed)
+    M._close(windows, closed)  # the finally that follows
+    assert stops == [1]
