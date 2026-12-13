@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **A tensor-parallel engine's NVLink is judged on the GPUs it runs on:** one tensor-parallel engine (a `tp` pick,
+  not a replica) was judged by NVML's GPUs 0..tp-1, so under `CUDA_VISIBLE_DEVICES` rigtune could turn NCCL
+  peer-to-peer off between NVLinked GPUs, which is slower, or leave it on across PCIe, where it can hang at start-up
+  in a container. It now judges the first tp GPUs the variable names, in its order: by UUID, or by index where CUDA
+  numbers the GPUs as NVML does (`CUDA_DEVICE_ORDER=PCI_BUS_ID`, or GPUs NVML names alike). Where the engine's GPUs
+  cannot be told (a MIG instance, a GPU named twice, fewer than tp entries, differently named GPUs numbered fastest
+  first, NVML failing), a machine with no NVLink on any GPU still turns peer-to-peer off, as they meet over PCIe
+  whichever they are; otherwise they are not judged, as when NVML cannot tell.
 - **A multi-GPU trial's power and energy count every GPU:** with llmtrace installed, its sampler's readings (one per
   GPU each tick) were averaged together, so a tensor-parallel, replicas or disaggregated trial read about 1/N of its
   power, of its peak memory and of its closed-loop J/token (taken from the sampled power), and `cost_per_mtok` with
