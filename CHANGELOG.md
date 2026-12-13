@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **A multi-GPU trial's power and energy count every GPU:** with llmtrace installed, its sampler's readings (one per
+  GPU each tick) were averaged together, so a tensor-parallel, replicas or disaggregated trial read about 1/N of its
+  power, of its peak memory and of its closed-loop J/token (taken from the sampled power), and `cost_per_mtok` with
+  an energy price read low with it: `--objective efficiency`, which `--layout auto` allows, favoured multi-GPU
+  layouts about N times over. Each tick is now one reading over all the trial's GPUs, as without llmtrace: power and
+  memory summed, utilisation and SM clock averaged, each left out of a tick where a GPU did not report it.
+  `--arrival-rate` runs took their energy from the NVML energy counter, which sums the GPUs, where the driver
+  reports it. A multi-GPU profile calibrated with llmtrace installed before this read low: recalibrate it.
 - **Disaggregated engines are served through the same front end as one engine and replicas:** the prefill/decode
   split is now how that front end sends a local request, so what it does in front of one engine and replicas applies
   in front of disaggregated engines too, such as a 400 for a chat request with images to a model served text-only.

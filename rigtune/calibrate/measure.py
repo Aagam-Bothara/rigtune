@@ -21,7 +21,7 @@ import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import httpx
 
@@ -82,6 +82,48 @@ def _summarize(samples: List[_Sample], source: str, extra_energy: Optional[float
     if extra_energy is not None:
         s.energy_j = extra_energy
     return s
+
+
+def _per_tick(raw: Sequence[Any], gpu_ids: Sequence[int]) -> List[_Sample]:
+    """llmtrace's samples, one per GPU each tick, as one sample per tick over all of the engine's GPUs, the way the
+    pynvml sampler takes them: power and memory summed, utilisation and SM clock averaged, each None in a tick where
+    a GPU did not report it (llmtrace leaves a GPU whose read failed out of that tick). Averaging the per-GPU samples
+    instead read a multi-GPU engine's power at about 1/N of its draw. llmtrace reads the GPUs in `gpu_ids` order, so
+    a tick ends where that order starts again or a GPU comes round again. Not by time: one GPU's read is several NVML
+    calls, which a busy driver or the load generator holding the GIL stretches to tens of milliseconds, and a
+    sampler that fell behind runs ticks back to back. Two ticks that each lost a different GPU may read as one."""
+
+    def stamp(x: Any) -> float:
+        return x.monotonic if x.monotonic is not None else x.timestamp
+
+    order = {g: i for i, g in enumerate(gpu_ids)}
+    ticks: List[List[Any]] = []
+    for x in raw:
+        pos = order.get(x.gpu_id)
+        if pos is None:  # not one of the engine's GPUs: never counted in its totals
+            continue
+        last = ticks[-1] if ticks else None
+        if last is None or pos <= max(order[y.gpu_id] for y in last):  # the order starts again, or a GPU repeats
+            ticks.append([])
+        ticks[-1].append(x)
+    every = max(1, len(gpu_ids))
+
+    def reported(tick: List[Any], name: str) -> Optional[List[float]]:
+        values = [getattr(y, name) for y in tick]
+        if len(tick) < every or any(v is None for v in values):
+            return None
+        return [float(v) for v in values]
+
+    out: List[_Sample] = []
+    for tick in ticks:
+        power, mem = reported(tick, "power_draw_watts"), reported(tick, "memory_used_mb")
+        util, clock = reported(tick, "gpu_utilization_pct"), reported(tick, "sm_clock_mhz")
+        out.append(_Sample(t=stamp(tick[0]),
+                           mem_mb=sum(mem) if mem is not None else None,
+                           util=statistics.fmean(util) if util is not None else None,
+                           power_w=sum(power) if power is not None else None,
+                           clock_mhz=statistics.fmean(clock) if clock is not None else None))
+    return out
 
 
 @dataclass
@@ -256,17 +298,7 @@ class Telemetry:
             samp = self._llmtrace_sampler
             samp.stop()
             raw = samp.drain()
-            samples = [
-                _Sample(
-                    t=(x.monotonic if x.monotonic is not None else x.timestamp),
-                    mem_mb=x.memory_used_mb,
-                    util=x.gpu_utilization_pct,
-                    power_w=x.power_draw_watts,
-                    clock_mhz=x.sm_clock_mhz,
-                )
-                for x in raw
-            ]
-            return samples, any(x.monotonic is None for x in raw)
+            return _per_tick(raw, list(self.hooks.gpu_ids)), any(x.monotonic is None for x in raw)
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=5)
