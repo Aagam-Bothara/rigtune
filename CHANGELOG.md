@@ -25,16 +25,17 @@
   completions, chat/completions and models now get a JSON 404, a prefill reply that is not a JSON object a 502
   instead of an internal error, and replies carry the decode engine's headers.
 - **A level measured by several load-generator processes runs exactly its users:** replicas and disaggregated trials
-  split each level over several client processes (two per engine), and each took at least one user and a rounded-up
-  even share, so a level of 1 ran as 2 users through a prefill/decode pair and as 8 through four replicas, and 8
-  users over six processes as 12. Now there are never more processes than users, the users add up to the level (8
-  over 6 is 2, 2, 1, 1, 1, 1), and each process gets prompts or sessions, and its share of a session level's turns
-  and pool, in proportion to its users and adding up exactly, so every process runs about as many rounds. A session
-  level has no more users per process than it has sessions there, since a session never has two steps in flight.
-  Multi-engine levels below the process count, or not a multiple of it, measure differently than before (every
-  default level of a 6- or 12-process trial), and so do session levels whose turns or pool do not divide evenly over
-  the processes; single-engine trials are unchanged. A multi-GPU profile cached before this was measured the old way
-  and is reused as it is: recalibrate it to measure it again.
+  split each level over several client processes (two per engine; for disaggregated pools, two per engine of the
+  larger pool), and each took at least one user and a rounded-up even share, so a level of 1 ran as 2 users through
+  a prefill/decode pair and as 8 through four replicas, and 8 users over six processes as 12. Now there are never
+  more processes than users, the users add up to the level (8 over 6 is 2, 2, 1, 1, 1, 1), and each process gets
+  prompts or sessions, and its share of a session level's turns and pool, in proportion to its users and adding up
+  exactly, so every process runs about as many rounds. A session level has no more users per process than it has
+  sessions there, since a session never has two steps in flight. Multi-engine levels below the process count, or not
+  a multiple of it, measure differently than before (every default level of a 6- or 12-process trial), and so do
+  session levels whose turns or pool do not divide evenly over the processes; single-engine trials are unchanged. A
+  multi-GPU profile cached before this was measured the old way and is reused as it is: recalibrate it to measure it
+  again.
 - **Disaggregated pools (kP + mD) on 4+ GPUs:** after measuring prefill/decode pairs, `--phases` measures the best
   pair's settings as pools over every GPU (1P+3D, 2P+2D and 3P+1D on 4 GPUs; about a quarter, half and three
   quarters prefill on more), and serves the one that wins. The router sends each prompt to the prefill engine where
@@ -60,8 +61,8 @@
   peer-to-peer NVLink status, which an NVSwitch machine reports for every pair, rather than each GPU having some
   link (eight cards bridged in pairs have one each, and four of them cross PCIe). Where NVML cannot say for a pair,
   each GPU is judged alone, as before. A replica's engine judges the GPUs of its own group (a replica on GPUs 2 and
-  3); an engine over the whole machine, and the profile's recorded launch arguments, still judge NVML's GPUs
-  0..tp-1, which are not the engine's when rigtune runs under CUDA_VISIBLE_DEVICES. A seed command's own
+  3); an engine over the whole machine, and the profile's recorded launch arguments, judge the GPUs the engine would
+  see (see "A tensor-parallel engine's NVLink is judged on the GPUs it runs on"). A seed command's own
   `--disable-custom-all-reduce` is no longer repeated.
 - **cost_per_mtok pays for every GPU a trial runs on:** `--gpu-hourly-usd` is one GPU's price, and a replicas,
   tensor-parallel or disaggregated trial now pays it for each of its GPUs wherever trials are ranked by cost. A
