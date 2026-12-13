@@ -511,11 +511,10 @@ async def _hold_local(c: httpx.AsyncClient, local_app: FastAPI) -> "asyncio.Task
     local_app.state.release.clear()
     local_app.state.entered.clear()
     held = asyncio.create_task(c.post("/v1/chat/completions", json={"model": "local-7b", "messages": []}))
-    for _ in range(500):
-        if local_app.state.entered.is_set():
-            break
+    deadline = time.monotonic() + 30  # generous: on a loaded machine the request can take seconds to arrive
+    while not local_app.state.entered.is_set() and time.monotonic() < deadline:
         await asyncio.sleep(0.01)
-    assert local_app.state.entered.is_set()
+    assert local_app.state.entered.is_set(), "the held request never reached the local engine"
     return held
 
 

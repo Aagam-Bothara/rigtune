@@ -656,18 +656,17 @@ def test_hybrid_with_replicas_spills_past_the_limit_and_never_forwards_the_priva
             b.state.gate.clear()
             held = threading.Thread(target=lambda: client.post(url, content=_chat("first")))
             held.start()  # takes the one local slot and waits
-            for _ in range(200):
-                if a.state.headers or b.state.headers:
-                    break
+            deadline = time.monotonic() + 30  # generous: a loaded machine can take seconds to start the thread
+            while not (a.state.headers or b.state.headers) and time.monotonic() < deadline:
                 time.sleep(0.02)
+            assert a.state.headers or b.state.headers, "the first request never reached a replica"
             spilled = client.post(url, content=_chat("second"))
             assert spilled.headers["x-rigtune-route"] == "spillover" and _who(spilled) == "cloud"
             pinned = threading.Thread(target=lambda: client.post(url, content=_chat("third"),
                                                                 headers={"X-Rigtune-Policy": "local-only"}))
             pinned.start()  # stays local past the limit
-            for _ in range(200):
-                if len(a.state.headers) + len(b.state.headers) == 2:
-                    break
+            deadline = time.monotonic() + 30
+            while len(a.state.headers) + len(b.state.headers) < 2 and time.monotonic() < deadline:
                 time.sleep(0.02)
             a.state.gate.set()
             b.state.gate.set()
