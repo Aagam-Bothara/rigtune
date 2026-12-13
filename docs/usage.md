@@ -423,7 +423,7 @@ rigtune serve <model> [--objective X | --optimise METRIC] [--limit "METRIC<=N"].
                 [--eval-set gsm8k|FILE] [--max-accuracy-loss POINTS] [--eval-items N] [--eval-attempts N] [--report-reuse] [--kv-tier off|auto]
                 [--sessions] [--session-pool N] [--session-turns N] [--history generated|recorded] [--session-system FILE]
 rigtune version               # print the rigtune version
-rigtune explain <model|file>  # show what a drop-in or --seed calibration changed, kept and skipped
+rigtune explain <model|file>  # what a drop-in or --seed calibration changed; each --layout at each load
 rigtune probe                 # print HardwareDescriptor
 rigtune probe --engines       # also ask vLLM and SGLang, in their own Python, what they offer (--reprobe: ask again)
 rigtune workloads             # list workload presets

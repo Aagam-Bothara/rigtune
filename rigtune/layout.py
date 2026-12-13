@@ -20,15 +20,17 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import math
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from fastapi import FastAPI
 
 from rigtune.backends.base import BaseBackend, Process
 from rigtune.calibrate.measure import run_trial
-from rigtune.calibrate.objectives import Constraints, capacity_level, pick, ranked_level, strict_refusal
+from rigtune.calibrate.objectives import (METRICS, Constraints, Ranked, capacity_level, pick, rank_by_level,
+                                          ranked_level, resolve_goal, strict_refusal)
 from rigtune.calibrate.workload import Workload, with_minimum_requests
 from rigtune.disagg import ProcessServer, _free_ports, nvidia_gpus
 from rigtune.models import Config, HardwareDescriptor, PreparedModel, Profile, TrialMetrics, TrialResult
@@ -262,7 +264,9 @@ def tp_replica_candidates(cfg: Config, n: int) -> List[Config]:
 
 
 def _shape(r: TrialResult) -> str:
-    """How a multi-GPU trial is laid out, in words."""
+    """How a trial is laid out, in words."""
+    if r.replicas <= 1 and (r.config.tp or 1) <= 1:
+        return "one GPU"
     if r.replicas > 1 and r.config.tp > 1:
         return f"{r.replicas} replicas of tp={r.config.tp}"
     return f"{r.replicas} replicas" if r.replicas > 1 else f"tp={r.config.tp}"
@@ -278,11 +282,107 @@ def _fallback(base: Profile, layout: str, reason: str) -> Profile:
     return out
 
 
-def _single_reference(profile: Profile) -> Optional[TrialResult]:
-    key = profile.config.key()
+def _single_reference(profile: Profile, key: Optional[str] = None) -> Optional[TrialResult]:
+    """The single-GPU trial of `key` (the profile's own configuration by default) at its best."""
+    key = key or profile.config.key()
     matches = [r for r in profile.calibration_table  # not the open-loop rate check, which shares the key
-               if r.ok and r.config.key() == key and r.disagg is None and r.replicas == 1 and not r.metrics.open_loop]
+               if r.ok and r.config.key() == key and r.disagg is None and r.replicas == 1 and not r.metrics.open_loop
+               and r.stage != "layout"]  # nor a one-engine tensor-parallel layout of a seed's own tp
     return max(matches, key=lambda r: r.metrics.tok_s) if matches else None
+
+
+def layout_trials(profile: Profile) -> List[TrialResult]:
+    """What --layout measured against what: the single-GPU pick the layouts were compared with (when the profile
+    recorded which it was), then each multi-GPU trial that ran. Empty for a profile that measured no layout."""
+    measured = [r for r in profile.calibration_table if r.ok and r.stage == "layout"]
+    if not measured:
+        return []
+    ref = _single_reference(profile, profile.layout_reference) if profile.layout_reference else None
+    return ([ref] if ref is not None else []) + measured
+
+
+# Settings that tell apart two trials of one shape (the batch tp_candidates doubles, or what tuning changed).
+_LABEL_FIELDS = (("batch", "batch"), ("kv_dtype", "KV"), ("prefill_budget", "token budget"), ("kernels", "kernels"),
+                 ("gpu_memory_utilization", "memory"), ("spec_decode", "drafting"))
+
+
+def layout_label(r: TrialResult, rows: Sequence[TrialResult]) -> str:
+    """How a trial is laid out, told apart from the trials of `rows` with the same shape by the settings in which
+    they differ."""
+    shape = _shape(r)
+    twins = [x for x in rows if _shape(x) == shape]
+    parts = [shape]
+    for field, words in _LABEL_FIELDS:
+        if len({repr(getattr(x.config, field)) for x in twins}) > 1:
+            v = getattr(r.config, field)
+            parts.append(f"{words} " + ("default" if v is None else f"{v:.2f}" if isinstance(v, float) else str(v)))
+    return ", ".join(parts)
+
+
+# Another layout is named at a level only where it beats the pick there by this much under the goal: closer than
+# that, the measurements cannot tell them apart well enough to act on.
+LEVEL_MARGIN = 0.10
+
+
+def _level_notes(chosen: TrialResult, pool: Sequence[TrialResult], objective: str,
+                 cons: Optional[Constraints]) -> List[str]:
+    """Where, judged one level of users at a time, another measured layout beat the pick, and by how much. A level
+    counts as compared only where another layout was measured with a number to set against the pick's."""
+    by_level = rank_by_level(pool, objective, cons)
+    goal = resolve_goal(objective, cons or Constraints())
+
+    def label(x: Ranked) -> str:
+        return layout_label(x.result, pool)
+
+    def tok(x: Ranked, mine: Ranked) -> str:
+        return f"{x.metrics.tok_s:.0f} tok/s against the pick's {mine.metrics.tok_s:.0f}"
+
+    def gain(x: Ranked, mine: Ranked) -> Tuple[Optional[float], str]:
+        """How much better x is than the pick at this level, on the goal's metric, or on tok/s where the goal
+        orders two levels that both lack energy readings by tok/s; (None, ...) when they cannot be set side by side
+        (one with a reading and one without is ordered by the reading alone, not by an amount)."""
+        theirs = goal.for_trial(x.result).reader(goal.optimise)(x.metrics)
+        ours = goal.for_trial(chosen).reader(goal.optimise)(mine.metrics)
+        on = goal.optimise
+        if theirs is None and ours is None and goal.energy_fallback:
+            theirs, ours, on = x.metrics.tok_s, mine.metrics.tok_s, "tok_s"
+        if theirs is None or ours is None or not (math.isfinite(theirs) and math.isfinite(ours)) or ours <= 0:
+            return None, on
+        return (theirs / ours - 1 if METRICS[on].sense == "max" else 1 - theirs / ours), on
+
+    notes: List[str] = []
+    compared: List[int] = []
+    for level, ranked in by_level.items():
+        mine: Optional[Ranked] = next((x for x in ranked if x.result is chosen), None)
+        others = [x for x in ranked if x.result is not chosen and x.feasible]
+        if mine is None or not others:  # nothing measured here to set against the pick, or nothing within limits
+            continue
+        if not mine.feasible:
+            compared.append(level)
+            notes.append(f"layout at {level} users: {label(others[0])} met the {objective} limits there and the "
+                         f"pick did not ({tok(others[0], mine)})")
+            continue
+        scored = [(g, on, x) for x in others for g, on in [gain(x, mine)] if g is not None]
+        if not scored:
+            continue
+        compared.append(level)
+        g, on, best = max(scored, key=lambda t: t[0])
+        if g < LEVEL_MARGIN:
+            continue
+        if on == "tok_s":
+            what = tok(best, mine) + ("" if goal.optimise == "tok_s" else "; no energy reading: compared on tok/s")
+        else:
+            theirs = goal.for_trial(best.result).reader(on)(best.metrics)
+            ours = goal.for_trial(chosen).reader(on)(mine.metrics)
+            what = f"{on} {theirs:,.4g} against {ours:,.4g}; {tok(best, mine)}"
+        notes.append(f"layout at {level} users: {label(best)} beat the pick by {g:.0%} under {objective} ({what})")
+    if compared and not notes:
+        notes.append(f"layout by load: no other layout beat the pick by {LEVEL_MARGIN:.0%} or more at any level "
+                     f"compared ({', '.join(str(c) for c in compared)} users)")
+    if compared and objective == "efficiency" and cons is not None and cons.arrival_rate is not None:
+        notes.append(f"layout by load: each level is judged as measured, closed loop; the pick was made on joules per "
+                     f"request at {cons.arrival_rate:g} req/s")
+    return notes
 
 
 def calibrate_layout(
@@ -406,6 +506,9 @@ def calibrate_layout(
                                                                                                objective, constraints)
     else:
         notes.append("auto: serving on one GPU, which measured better")
+    if chosen is not None:  # against everything measured, one GPU too, whichever layout was asked for
+        notes += _level_notes(chosen, ([ref] if ref is not None else []) + ok, objective, constraints)
+    out.layout_reference = ref.config.key() if ref is not None else None
     if chosen is not ref and chosen is not None and constraints is not None and constraints.arrival_rate is not None:
         notes.append(f"the rate check measured the single-GPU pick at {constraints.arrival_rate:g} req/s; the "
                      f"{'replicas' if chosen.replicas > 1 else 'tensor-parallel'} layout served was not re-measured "

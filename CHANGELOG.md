@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Layouts judged one level of users at a time:** `--layout` profiles now note where, at one measured level of
+  users, another measured layout (one GPU included, whichever layout was asked for) beat the pick by 10% or more
+  under the objective, or met its limits where the pick did not ("layout at 8 users: tp=4 beat the pick by 29% under
+  throughput"), and `rigtune explain` prints a profile's layouts with their tok/s at each level, the single-GPU pick
+  beside them and the served one marked; two trials of one shape are told apart by the settings they differ in. On 4x A100 the
+  pick lost at 8 users to one tensor-parallel engine; a profile now says so. The profile records which single-GPU
+  configuration its layouts were compared with (`layout_reference`, left out of the file when unset).
+
 ## 0.5.0 (2026-12-13)
 
 The release behind the multi-GPU and overflow results. On several GPUs: a prefix-aware balancer for replicas,

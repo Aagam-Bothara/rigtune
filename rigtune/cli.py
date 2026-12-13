@@ -1726,25 +1726,36 @@ def explain(
     which: str = typer.Argument(..., help="A profile JSON, or part of a cached profile's model id"),
 ) -> None:
     """Say again what a calibration did with the command it started from (`rigtune vllm serve ...`, or --seed): the
-    pick against the command, each setting changed, what was kept and what was never tuned. Launches nothing."""
+    pick against the command, each setting changed, what was kept and what was never tuned. For a --layout
+    calibration, also each layout's tok/s at each level of users and where another beat the pick. Launches nothing."""
     from rigtune.explain import explain as explain_lines
+    from rigtune.explain import explain_layout
 
     from rigtune import cache as profile_cache
 
     if Path(which).is_file():
-        found = [_find_profile(which)]
-    else:  # a model may have several cached profiles: the one calibrated from a command is the one meant
-        found = [pr for _, pr in profile_cache.list_profiles() if which.lower() in pr.model_id.lower()]
+        found = [(Path(which), _find_profile(which))]
+    else:  # a model may have several cached profiles: one calibrated from a command, then one with layouts
+        found = [(path, pr) for path, pr in profile_cache.list_profiles() if which.lower() in pr.model_id.lower()]
         if not found:
             err.print(f"no cached profile matching {which}", style="red", markup=False)
             raise typer.Exit(2)
-    p, lines = next(((pr, told) for pr in found if (told := explain_lines(pr))), (found[0], []))
-    if not lines:
-        err.print("[yellow]that profile was not calibrated from a command (rigtune vllm serve ..., or --seed)[/]")
+    told = [(path, pr, explain_lines(pr), explain_layout(pr)) for path, pr in found]
+    path, p, lines, layouts = next((t for t in told if t[2]), None) or next((t for t in told if t[3]), told[0])
+    others = [str(t[0]) for t in told if t[3] and t[1] is not p and t[1].model_id == p.model_id]
+    if not layouts and others:  # the command's profile is the one meant; say where its layouts were measured
+        import shlex
+
+        layouts = [f"layouts were measured in another cached profile: rigtune explain {shlex.quote(others[0])}"]
+    if not lines and not layouts:
+        err.print("[yellow]that profile was not calibrated from a command (rigtune vllm serve ..., or --seed) and "
+                  "measured no multi-GPU layout (--layout)[/]")
         raise typer.Exit(2)
-    _print_field("pick", p.config.key())
+    _print_field("pick", p.config.key() + (f" x{p.replicas}" if p.replicas > 1 else ""))
     _print_field("launch", " ".join(p.launch_args))
     _print_explanation(lines)
+    for line in layouts:
+        console.print(line, markup=False, highlight=False, soft_wrap=True)
 
 
 @app.command()

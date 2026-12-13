@@ -153,3 +153,31 @@ def explain(profile: Profile) -> List[str]:
     if kept and changed:
         lines.append("kept as your command has it: " + ", ".join(kept))
     return lines + tail
+
+
+def explain_layout(profile: Profile) -> List[str]:
+    """What a --layout calibration measured: each layout's tok/s at each level of users beside the single-GPU pick
+    it was compared with, the one served marked, then where another beat it by a level's own measurement (the notes
+    calibrate_layout wrote). Empty for a profile that measured no layout."""
+    from rigtune.calibrate.objectives import _levels
+    from rigtune.layout import layout_label, layout_trials
+
+    rows = layout_trials(profile)
+    if not rows:
+        return []
+    served = next((r for r in rows if r.config.key() == profile.config.key() and r.replicas == profile.replicas),
+                  None)
+    levels = sorted({m.concurrency for r in rows for m in _levels(r) if m.concurrency})
+    labels = [layout_label(r, rows) + ("  <- served" if r is served else "") for r in rows]
+    width = max(len(x) for x in labels + ["users"])
+    lines = ["layouts measured, tok/s at each level of users:",
+             "  " + "users".ljust(width) + "".join(f"{c:>8}" for c in levels)]
+    for r, label in zip(rows, labels):
+        at = {m.concurrency: m.tok_s for m in _levels(r)}
+        lines.append("  " + label.ljust(width) + "".join(f"{at[c]:>8.0f}" if c in at else f"{'-':>8}"
+                                                          for c in levels))
+    if not any(r.stage != "layout" for r in rows):
+        lines.append("  (the single-GPU pick they were compared with is not recorded in this profile)")
+    lines += [n for n in profile.notes if n.startswith(("best multi-GPU layout", "layout at ", "layout by load",
+                                                         "auto: serving on one GPU"))]
+    return lines

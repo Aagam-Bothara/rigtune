@@ -791,10 +791,14 @@ class Profile(BaseModel):
     # recorded. Left out of the file when unset, so a profile calibrated without the ledger, and every profile
     # written before it, is written exactly as before.
     calibration_id: Optional[str] = None
+    # --layout: the key of the single-GPU pick its layouts were measured against (layout.calibrate_layout), so
+    # `rigtune explain` can set it beside them. Left out of the file when unset, as calibration_id is.
+    layout_reference: Optional[str] = None
 
     @model_serializer(mode="wrap")
-    def _omit_unset_calibration_id(self, handler) -> Dict[str, Any]:
+    def _omit_unset_fields(self, handler) -> Dict[str, Any]:
         data = handler(self)
-        if data.get("calibration_id") is None:
-            data.pop("calibration_id", None)
+        for name in ("calibration_id", "layout_reference"):
+            if data.get(name) is None:
+                data.pop(name, None)
         return data

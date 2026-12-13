@@ -696,6 +696,26 @@ def rank(results: Sequence[TrialResult], objective: str, cons: Optional[Constrai
     return _break_ties(ranked, cons, prefer)
 
 
+def rank_by_level(results: Sequence[TrialResult], objective: str,
+                  cons: Optional[Constraints] = None) -> Dict[int, List[Ranked]]:
+    """At each concurrency level any of `results` measured, those that measured it ranked best first, each judged at
+    that level alone: which one to serve while that many requests are in flight. A limit relative to the best is
+    relative to the trials at that level. Closed-loop levels only, so an arrival rate in `cons` is not applied."""
+    if cons is not None and cons.arrival_rate is not None:
+        cons = dataclasses.replace(cons, arrival_rate=None)
+    ok = _ok_results(results)
+    out: Dict[int, List[Ranked]] = {}
+    for level in sorted({m.concurrency for r in ok for m in _levels(r) if m.concurrency}):
+        copies, cut_from = [], {}  # each trial cut down to this level; the copy's id -> the trial it was cut from
+        for r in ok:
+            m = next((x for x in _levels(r) if x.concurrency == level), None)
+            if m is not None:
+                copies.append(r.model_copy(update={"metrics": m.model_copy(update={"by_concurrency": {}})}))
+                cut_from[id(copies[-1])] = r
+        out[level] = [dataclasses.replace(x, result=cut_from[id(x.result)]) for x in rank(copies, objective, cons)]
+    return out
+
+
 def capacity_level(result: Optional[TrialResult], objective: str, cons: Optional[Constraints]) -> Optional[int]:
     """The busiest concurrency level measured for `result` at which it met the constraints, each level judged on
     its own; None when no measured level met them."""
