@@ -49,7 +49,7 @@ Run on its own, `rigtune serve MODEL --speculative all` also chooses the engine 
 
 ## When your GPU is full: overflow to a cloud API
 
-*New since 0.4.0: on `main` now (`pip install git+https://github.com/Aagam-Bothara/rigtune`), and in the next release.*
+*New in 0.5.0.*
 
 `rigtune serve` can keep your GPU at the load it handles within its latency limits and send the requests past that to any OpenAI-compatible API instead of queueing them. A request marked `X-Rigtune-Policy: local-only` never leaves your machine, and a request the remote refuses is served locally instead of failing.
 
@@ -71,7 +71,7 @@ It buys a latency bound at peaks without a second GPU. It doesn't save money: at
 
 ## Several GPUs: replicas that keep each conversation's cache
 
-*New since 0.4.0, in the next release.*
+*New in 0.5.0.*
 
 With `--layout auto` on two or more GPUs, rigtune also measures one engine per GPU, replicas of tensor-parallel engines (on 4+) and tensor parallelism across all of them, and serves the fastest. Replicas sit behind a balancer that sends each request where its prompt's prefix is already cached, so a conversation's history isn't recomputed on another GPU.
 
@@ -88,7 +88,7 @@ At 64 users it also had a 29% faster median first token and used 14% less energy
 ## Quickstart
 
 ```bash
-pip install rigtune            # 0.4: the prefix form and the Hub drafter search
+pip install rigtune            # 0.5: adds multi-GPU layouts and overflow to a cloud API
 pip install "vllm==0.33.0"     # ran on driver 595; 0.29.0 needs 580+; older drivers: "vllm==0.11.0" "transformers>=4.56,<5"
 rigtune vllm serve Qwen/Qwen2.5-3B-Instruct        # or on its own: rigtune serve Qwen/Qwen2.5-3B-Instruct --speculative all
 curl localhost:8000/v1/chat/completions -H 'content-type: application/json' \
