@@ -57,9 +57,16 @@ def _safe_token(text: str) -> str:
 
 
 def _ensure_under(root: Path, target: Path) -> Path:
-    resolved_root = root.resolve()
-    resolved_target = target.resolve()
-    if resolved_root not in resolved_target.parents:
+    """`target`, refused unless it lies inside `root`. Compared as normalised absolute paths (`..` folded in), not
+    through the filesystem: resolving a directory another process is creating at that moment can give another form
+    of the same path on Windows, which made a profile inside the cache look outside it."""
+    base = os.path.normcase(os.path.abspath(root))
+    full = os.path.normcase(os.path.abspath(target))
+    try:
+        inside = full != base and os.path.commonpath([base, full]) == base
+    except ValueError:  # on another drive
+        inside = False
+    if not inside:
         raise ValueError(f"path {target} escapes {root}")
     return target
 
