@@ -560,13 +560,21 @@ class TrialMetrics(BaseModel):
     # Speculative decoding's acceptance over the trial, for a trial that drafted and whose engine logged it. Left out
     # of the file when unset, like answers, so every other trial is written exactly as before.
     spec_acceptance: Optional[SpecAcceptance] = None
+    # The doctor (calibrate/doctor.py): why this level's (or, on a trial, any level's) numbers are in doubt, and the
+    # share of telemetry ticks in which the GPU was slowed down by its hardware, or by SW thermal slowdown. Left out
+    # of the file when unread or empty, so a trial measured without them is written exactly as before.
+    suspect: List[str] = Field(default_factory=list)
+    hw_slowdown_share: Optional[float] = None
+    sw_thermal_share: Optional[float] = None
 
     @model_serializer(mode="wrap")
     def _omit_unset_answers(self, handler) -> Dict[str, Any]:
         data = handler(self)
-        for name in ("answers", "spec_acceptance"):
+        for name in ("answers", "spec_acceptance", "hw_slowdown_share", "sw_thermal_share"):
             if data.get(name) is None:
                 data.pop(name, None)
+        if not data.get("suspect"):
+            data.pop("suspect", None)
         return data
 
     # A trial is not invalidated by a couple of degenerate requests. Small models sometimes emit

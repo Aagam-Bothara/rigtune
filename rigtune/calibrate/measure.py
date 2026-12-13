@@ -21,11 +21,12 @@ import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import httpx
 
 from rigtune.backends.base import LlmtraceHooks
+from rigtune.calibrate import doctor
 from rigtune.calibrate.datasets import CHARS_PER_TOKEN, Session, Step
 from rigtune.calibrate.tokens import TokenCounter, worst_source
 from rigtune.calibrate.workload import TURN_OVERHEAD, Workload
@@ -50,6 +51,11 @@ class TelemetrySummary:
     # or None. Sampled power on an A100 is a ~1 s board average read every 100 ms: its
     # integral is right over a long window and smears anything shorter, which the counter does not.
     counter_energy_j: Optional[float] = None
+    # NVML's clock-event reasons over the window (calibrate/doctor.py): the share of ticks that read them with a
+    # hardware slowdown, and with SW thermal slowdown; and why the window is in doubt, if it is.
+    hw_slowdown_share: Optional[float] = None
+    sw_thermal_share: Optional[float] = None
+    slowdown: Optional[str] = None
 
 
 @dataclass
@@ -59,6 +65,7 @@ class _Sample:
     util: Optional[float] = None
     power_w: Optional[float] = None
     clock_mhz: Optional[float] = None
+    reasons: Optional[frozenset] = None  # NVML clock-event reasons by name (doctor.py); None where not read
 
 
 def _summarize(samples: List[_Sample], source: str, extra_energy: Optional[float] = None) -> TelemetrySummary:
@@ -81,6 +88,9 @@ def _summarize(samples: List[_Sample], source: str, extra_energy: Optional[float
         s.energy_j = energy if len(powers) > 1 else None
     if extra_energy is not None:
         s.energy_j = extra_energy
+    reasons = [x.reasons for x in samples]
+    s.hw_slowdown_share, s.sw_thermal_share = doctor.shares(reasons)
+    s.slowdown = doctor.slowdown_suspect(reasons)
     return s
 
 
@@ -118,11 +128,14 @@ def _per_tick(raw: Sequence[Any], gpu_ids: Sequence[int]) -> List[_Sample]:
     for tick in ticks:
         power, mem = reported(tick, "power_draw_watts"), reported(tick, "memory_used_mb")
         util, clock = reported(tick, "gpu_utilization_pct"), reported(tick, "sm_clock_mhz")
+        reasons = (doctor.union([doctor.reasons_from_llmtrace(getattr(y, "throttle_reasons", None)) for y in tick])
+                   if len(tick) >= every else None)
         out.append(_Sample(t=stamp(tick[0]),
                            mem_mb=sum(mem) if mem is not None else None,
                            util=statistics.fmean(util) if util is not None else None,
                            power_w=sum(power) if power is not None else None,
-                           clock_mhz=statistics.fmean(clock) if clock is not None else None))
+                           clock_mhz=statistics.fmean(clock) if clock is not None else None,
+                           reasons=reasons))
     return out
 
 
@@ -348,7 +361,23 @@ class Telemetry:
             power = reading(lambda: sum(pynvml.nvmlDeviceGetPowerUsage(h) for h in handles) / 1000.0)
             clock = reading(lambda: statistics.fmean(pynvml.nvmlDeviceGetClockInfo(h, pynvml.NVML_CLOCK_SM)
                                                      for h in handles))
-            return _Sample(t=self._clock(), mem_mb=mem, util=util, power_w=power, clock_mhz=clock)
+            per_gpu = [doctor.reasons_from_bits(clock_events(h)) for h in handles]
+            return _Sample(t=self._clock(), mem_mb=mem, util=util, power_w=power, clock_mhz=clock,
+                           reasons=doctor.union(per_gpu))
+
+        # nvidia-ml-py names the call ...ClocksEventReasons from 12.535 on, and an older driver may not have it
+        # behind that name: the first that answers is kept, ...ThrottleReasons (llmtrace's) the other.
+        asks = [getattr(pynvml, n) for n in ("nvmlDeviceGetCurrentClocksEventReasons",
+                                              "nvmlDeviceGetCurrentClocksThrottleReasons") if hasattr(pynvml, n)]
+
+        def clock_events(h: Any) -> Optional[int]:
+            for ask in list(asks):
+                try:
+                    return ask(h)
+                except Exception:
+                    if len(asks) > 1:
+                        asks.remove(ask)
+            return None
 
         self._source = "pynvml"
         self._run_thread(read, on_stop=lambda: pynvml.nvmlShutdown())
@@ -1645,6 +1674,8 @@ def run_trial(
         m.power_w = s.power_w
         m.sm_clock_mhz = s.sm_clock_mhz
         m.counter_energy_j = s.counter_energy_j
+        m.hw_slowdown_share, m.sw_thermal_share = s.hw_slowdown_share, s.sw_thermal_share
+        m.suspect = [f"at {c} users, {s.slowdown}"] if s.slowdown else []
         if s.sm_clock_mhz is not None:
             clocks.append(s.sm_clock_mhz)
         if s.energy_j is not None and m.output_tokens:
@@ -1685,6 +1716,10 @@ def run_trial(
         token_count_source=worst_source(x.token_count_source for x in per_level.values()),
         prompt_tokens=prompt_tokens,
         by_concurrency=per_level,
+        # The doctor's doubts about any level, the level the summary reports first; the worst share of any level.
+        suspect=doctor.merge_suspects([best.suspect] + [x.suspect for x in per_level.values()]),
+        hw_slowdown_share=_worst(x.hw_slowdown_share for x in per_level.values()),
+        sw_thermal_share=_worst(x.sw_thermal_share for x in per_level.values()),
     )
     if workload.sessions or best.reuse_source != "none":  # the reuse of the level the summary reports, like its speed
         summary = summary.model_copy(update={f: getattr(best, f) for f in _REUSE_FIELDS})
@@ -1703,6 +1738,11 @@ def run_trial(
     return summary
 
 
+def _worst(values: Iterable[Optional[float]]) -> Optional[float]:
+    read = [v for v in values if v is not None]
+    return max(read) if read else None
+
+
 def _open_loop(base_url: str, hooks: LlmtraceHooks, workload: Workload, rate: float, seed: int, pid: Optional[int],
                timeout: float, counter: TokenCounter, prompt_tokens: int) -> TrialMetrics:
     """One open-loop run at `rate` requests per second (see run_trial)."""
@@ -1718,6 +1758,8 @@ def _open_loop(base_url: str, hooks: LlmtraceHooks, workload: Workload, rate: fl
     m.telemetry_source, m.prompt_tokens = s.source, prompt_tokens
     m.peak_mem_mb, m.gpu_util_pct, m.power_w, m.sm_clock_mhz = s.peak_mem_mb, s.gpu_util_pct, s.power_w, s.sm_clock_mhz
     m.counter_energy_j = s.counter_energy_j
+    m.hw_slowdown_share, m.sw_thermal_share = s.hw_slowdown_share, s.sw_thermal_share
+    m.suspect = [f"at {rate:g} requests a second, {s.slowdown}"] if s.slowdown else []
     if energy is not None and served > 0:
         m.joules_per_request = energy / served
         m.joules_per_token = energy / m.output_tokens if m.output_tokens else None

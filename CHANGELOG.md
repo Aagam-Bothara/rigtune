@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Each measured level says whether the GPU slowed itself down:** NVML's clock-event reasons, which llmtrace already
+  read on every telemetry tick (and the pynvml fallback now reads too), are carried to each level of a trial. A level
+  in which the hardware slowed the GPU down (HW slowdown, HW thermal slowdown, HW power brake) in 3 or more ticks is
+  marked as in doubt (`suspect`); the shares of ticks with a hardware slowdown and with SW thermal slowdown are
+  recorded. SW thermal slowdown (the steady state of passively cooled cards) and the power cap (a card at its limit
+  under load) do not count. Recorded only, for now; left out of the file when unread.
 - **Each multi-GPU layout tuned for itself:** `--layout` measured every layout at the single-GPU pick's settings; on
   4x A100 one tensor-parallel engine at them (batch 64, an fp8 KV cache through FlashInfer) took 912 ms to a first
   token at 64 users where stock vLLM took 244. Each layout best at some level of users is now tuned from its best
