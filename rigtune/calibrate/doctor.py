@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -258,3 +258,44 @@ def host_pressure(before: HostCounters, after: HostCounters) -> Tuple[Dict[str, 
     if out.get("cpu_full_share", 0) > CPU_STALL_SHARE:
         why.append(f"every task in {where} waited for a CPU {out['cpu_full_share']:.0%} of the time")
     return out, why
+
+
+# ---------------------------------------------------------------------------------------------- the load generator
+# Every load generator (the in-process one, each client process, the open-loop driver) measures itself while it sends
+# a level's requests: how busy its event loop's thread was (CPU seconds over wall seconds), and how late a task beside
+# the requests woke from LAG_PERIOD_S sleeps. One Python client tops out near 3000 streamed tokens/s; a client at its
+# ceiling spends nearly all its time on the CPU, which its thread's CPU time shows directly, whatever the platform's
+# timer does (Windows wakes a sleeping task 12-25 ms late on an idle loop). Such a level is client-bound: its tok/s is
+# a floor set by the client, not the engine. Never measured again for it, which would hit the same ceiling: more
+# client processes are the remedy. The lag is recorded beside it, not judged on.
+LAG_PERIOD_S = 0.05
+CLIENT_BUSY_SHARE = 0.9  # a generator's loop on the CPU this share of the level: at its ceiling
+LAG_P99_SAMPLES = 100  # fewer wake-ups than this make a p99 the max: not read
+
+
+@dataclass
+class ClientLoad:
+    """What a level's load generators measured of themselves: every late wake-up, in ms, and each generator's busy
+    share (its loop thread's CPU seconds over the wall seconds it drove requests)."""
+
+    lags_ms: List[float] = field(default_factory=list)
+    busy_shares: List[float] = field(default_factory=list)
+
+
+def lag_stats(samples_ms: Sequence[float]) -> Tuple[Optional[float], Optional[float]]:
+    """(p99, max) of how late the generators' tasks woke, in ms; the p99 only from LAG_P99_SAMPLES or more."""
+    if not samples_ms:
+        return None, None
+    ordered = sorted(samples_ms)
+    p99 = (round(ordered[min(len(ordered) - 1, int(0.99 * len(ordered)))], 1)
+           if len(ordered) >= LAG_P99_SAMPLES else None)
+    return p99, round(ordered[-1], 1)
+
+
+def busiest(load: ClientLoad) -> Optional[float]:
+    """The busiest generator's share: the level is as client-bound as its most loaded client."""
+    return round(max(load.busy_shares), 3) if load.busy_shares else None
+
+
+def client_bound(busy_share: Optional[float]) -> bool:
+    return busy_share is not None and busy_share >= CLIENT_BUSY_SHARE

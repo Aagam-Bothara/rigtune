@@ -1408,18 +1408,44 @@ def _session_warmup(workload: Workload, synthetic: Workload) -> Workload:
                    turns_per_slot=max(1, -(-len(warm) // top)), fitted=True)
 
 
+async def _watched(work: Any) -> Tuple[Any, List[float], float]:
+    """Await `work` beside a task that sleeps doctor.LAG_PERIOD_S and records how many ms late it woke each time:
+    (work's result, those lags, the loop thread's CPU seconds over the wall seconds it took)."""
+    lags: List[float] = []
+    cpu0, wall0 = time.thread_time(), time.perf_counter()
+
+    async def watch() -> None:
+        while True:
+            t0 = time.perf_counter()
+            await asyncio.sleep(doctor.LAG_PERIOD_S)
+            lags.append(max(0.0, (time.perf_counter() - t0 - doctor.LAG_PERIOD_S) * 1000))
+
+    task = asyncio.ensure_future(watch())
+    try:
+        result = await work
+        busy = (time.thread_time() - cpu0) / max(time.perf_counter() - wall0, 1e-9)
+        return result, lags, busy
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
 def _client_main(index: int, base_url: str, hooks: LlmtraceHooks, workload: Workload, concurrency: int,
                  timeout: float, ready: Any, go: Any, out: Any, keep_text: bool = False) -> None:
     """One load-generator process (see _drive_clients). Module level so it pickles under spawn."""
     ready.put(index)
     go.wait()
     texts = {"keep_text": True} if keep_text else {}  # the call is unchanged unless answers are kept
-    out.put((index, asyncio.run(_drive(base_url, hooks, workload, concurrency, timeout, **texts))))
+    outcomes, lags, busy = asyncio.run(_watched(_drive(base_url, hooks, workload, concurrency, timeout, **texts)))
+    out.put((index, outcomes, lags, busy))
 
 
 def _drive_clients(base_url: str, hooks: LlmtraceHooks, workload: Workload, concurrency: int, timeout: float,
-                   clients: int, keep_text: bool = False,
-                   on_go: Optional[Callable[[], None]] = None) -> Tuple[List[RequestOutcome], float]:
+                   clients: int, keep_text: bool = False, on_go: Optional[Callable[[], None]] = None,
+                   load: Optional[doctor.ClientLoad] = None) -> Tuple[List[RequestOutcome], float]:
     """Drive one level from several processes, with the prompts and the concurrency split between them.
 
     One Python client tops out near 3000 streamed tokens/s (through the replica balancer on two A40s:
@@ -1463,8 +1489,11 @@ def _drive_clients(base_url: str, hooks: LlmtraceHooks, workload: Workload, conc
     results: Dict[int, List[RequestOutcome]] = {}
     while len(results) < len(procs):
         try:
-            i, outcomes = out.get(timeout=5)
+            i, outcomes, late, busy = out.get(timeout=5)
             results[i] = outcomes
+            if load is not None:  # what every process measured of itself
+                load.lags_ms.extend(late)
+                load.busy_shares.append(busy)
         except queue.Empty:
             if not any(p.is_alive() for p in procs) and out.empty():
                 break
@@ -1631,13 +1660,18 @@ def run_trial(
             if host_start[0] is None:
                 host_start[0] = doctor.read_host()
 
+        load = doctor.ClientLoad()  # what the level's load generators measured of themselves
+
         def drive(lw: Workload) -> Tuple[List[RequestOutcome], float]:
             texts = {"keep_text": True} if answers else {}  # the call is unchanged unless answers are kept
             if clients > 1:
-                return _drive_clients(base_url, hooks, lw, c, request_timeout, clients, **texts, on_go=started)
+                return _drive_clients(base_url, hooks, lw, c, request_timeout, clients, **texts, on_go=started,
+                                      load=load)
             started()
             t0 = time.perf_counter()
-            got = asyncio.run(_drive(base_url, hooks, lw, c, request_timeout, counter, **texts))
+            got, late, busy = asyncio.run(_watched(_drive(base_url, hooks, lw, c, request_timeout, counter, **texts)))
+            load.lags_ms.extend(late)
+            load.busy_shares.append(busy)
             return got, time.perf_counter() - t0
 
         resampled = False
@@ -1687,6 +1721,9 @@ def run_trial(
         m.counter_energy_j = s.counter_energy_j
         m.hw_slowdown_share, m.sw_thermal_share = s.hw_slowdown_share, s.sw_thermal_share
         host, why = doctor.host_pressure(host_start[0] or host_after, host_after)
+        m.client_lag_p99_ms, m.client_lag_max_ms = doctor.lag_stats(load.lags_ms)
+        m.client_busy_share = doctor.busiest(load)
+        m.client_bound = doctor.client_bound(m.client_busy_share)
         m.host = HostPressure(**host) if host else None
         m.suspect = [f"at {c} users, {x}" for x in ([s.slowdown] if s.slowdown else []) + why]
         if s.sm_clock_mhz is not None:
@@ -1732,6 +1769,9 @@ def run_trial(
         # The doctor's doubts about any level, the level the summary reports first; the worst share of any level.
         suspect=doctor.merge_suspects([best.suspect] + [x.suspect for x in per_level.values()]),
         host=_worst_host(x.host for x in per_level.values()),
+        # The generators of the level the trial reports, whose tok/s is the trial's: a floor when they were bound.
+        client_lag_p99_ms=best.client_lag_p99_ms, client_lag_max_ms=best.client_lag_max_ms,
+        client_busy_share=best.client_busy_share, client_bound=best.client_bound,
         hw_slowdown_share=_worst(x.hw_slowdown_share for x in per_level.values()),
         sw_thermal_share=_worst(x.sw_thermal_share for x in per_level.values()),
     )
@@ -1774,7 +1814,8 @@ def _open_loop(base_url: str, hooks: LlmtraceHooks, workload: Workload, rate: fl
     lw = replace(workload, prompts=_open_loop_prompts(workload, len(times), counter), n_prompts=len(times))
     host_before = doctor.read_host()
     with Telemetry(hooks, pid=pid) as tel:
-        outcomes, wall, peak = asyncio.run(_drive_open(base_url, hooks, lw, times, window, timeout, counter))
+        (outcomes, wall, peak), lags, busy = asyncio.run(_watched(_drive_open(base_url, hooks, lw, times, window,
+                                                                               timeout, counter)))
         host, why = doctor.host_pressure(host_before, doctor.read_host())
     m = _metrics_from(outcomes, wall, max(1, peak))
     s = tel.summary
@@ -1787,6 +1828,9 @@ def _open_loop(base_url: str, hooks: LlmtraceHooks, workload: Workload, rate: fl
     m.hw_slowdown_share, m.sw_thermal_share = s.hw_slowdown_share, s.sw_thermal_share
     m.host = HostPressure(**host) if host else None
     m.suspect = [f"at {rate:g} requests a second, {x}" for x in ([s.slowdown] if s.slowdown else []) + why]
+    m.client_lag_p99_ms, m.client_lag_max_ms = doctor.lag_stats(lags)
+    m.client_busy_share = round(busy, 3)
+    m.client_bound = doctor.client_bound(m.client_busy_share)
     if energy is not None and served > 0:
         m.joules_per_request = energy / served
         m.joules_per_token = energy / m.output_tokens if m.output_tokens else None

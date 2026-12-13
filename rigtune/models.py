@@ -584,13 +584,24 @@ class TrialMetrics(BaseModel):
     hw_slowdown_share: Optional[float] = None
     sw_thermal_share: Optional[float] = None
     host: Optional[HostPressure] = None  # what the host went through, where it was read
+    # What the load generators measured of themselves (calibrate/doctor.py): the busiest one's loop on the CPU over
+    # the level's wall time, and whether that is its ceiling (client_bound: the level's tok/s is a floor set by the
+    # client, not the engine); how late they woke, p99 (from 100 wake-ups up) and max in ms, recorded only. On a
+    # trial, the reported level's.
+    client_busy_share: Optional[float] = None
+    client_lag_p99_ms: Optional[float] = None
+    client_lag_max_ms: Optional[float] = None
+    client_bound: bool = False
 
     @model_serializer(mode="wrap")
     def _omit_unset_answers(self, handler) -> Dict[str, Any]:
         data = handler(self)
-        for name in ("answers", "spec_acceptance", "hw_slowdown_share", "sw_thermal_share", "host"):
+        for name in ("answers", "spec_acceptance", "hw_slowdown_share", "sw_thermal_share", "host",
+                     "client_lag_p99_ms", "client_lag_max_ms", "client_busy_share"):
             if data.get(name) is None:
                 data.pop(name, None)
+        if not data.get("client_bound"):
+            data.pop("client_bound", None)
         if not data.get("suspect"):
             data.pop("suspect", None)
         return data

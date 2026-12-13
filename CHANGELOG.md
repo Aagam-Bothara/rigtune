@@ -16,6 +16,12 @@
   stalled on memory more than 5% of the time, the machine swapped in more than 64 MB, or (a container's own reading)
   every task waited for a CPU more than 10% of the time. A container's CPU quota throttling it is recorded and not
   counted: a busy-polling engine on a small quota is throttled in most periods. Not read on Windows.
+- **And whether the load generator kept up:** every load generator (in-process, each client process, the open-loop
+  driver) measures itself while it sends a level's requests: how busy its event loop's thread was (CPU seconds over
+  wall seconds), and how late a task beside the requests woke (p99 from 100 wake-ups up, and max; recorded only, as
+  Windows wakes a task 12-25 ms late even on an idle loop). A level whose busiest generator was on the CPU 90% of the
+  time or more is `client_bound`: its tok/s is a floor set by the client (one Python client tops out near 3000
+  tok/s), not the engine. Not a reason to measure again, which would hit the same ceiling: more client processes are.
 
 ## 0.5.0 (2026-12-13)
 

@@ -3,12 +3,14 @@ reasons the telemetry already reads; SW thermal slowdown and the power cap, the 
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from enum import Enum
 from types import SimpleNamespace
 
 import pytest
+from fastapi import Request  # module level: FastAPI reads the route's annotation from the module's globals
 
 from rigtune.backends.base import LlmtraceHooks
 from rigtune.calibrate import doctor
@@ -325,7 +327,7 @@ def test_with_client_processes_the_level_starts_once_they_are_up(monkeypatch):
     monkeypatch.setattr(M, "Telemetry", _HotSecondLevel)
     monkeypatch.setattr(doctor, "read_host", lambda *a, **k: events.append("read") or doctor.HostCounters(t=0.0))
 
-    def clients(base_url, hooks, workload, concurrency, timeout, n, keep_text=False, on_go=None):
+    def clients(base_url, hooks, workload, concurrency, timeout, n, keep_text=False, on_go=None, load=None):
         events.append("processes up")
         on_go()
         events.append("requests")
@@ -403,3 +405,143 @@ def test_a_trials_host_is_its_worst_levels_not_only_the_one_it_reports(monkeypat
     m = M.run_trial("http://x", LlmtraceHooks(gpu_ids=[0]), wl, warmup=False, counter=TokenCounter())
     assert m.concurrency == 4 and m.host.memory_stall_share == 0.2
     assert m.suspect == ["at 1 users, every task in the machine stalled on memory 20% of the time"]
+
+
+# ---------------------------------------------------------------------------------------------- the load generator
+def test_lag_is_read_as_its_p99_and_max_and_a_p99_needs_a_hundred_wake_ups():
+    assert doctor.lag_stats([]) == (None, None)
+    assert doctor.lag_stats([float(x) for x in range(1, 101)]) == (100.0, 100.0)
+    assert doctor.lag_stats([1.0] * 199 + [50.0]) == (1.0, 50.0)  # one late wake-up in 200 is not the p99
+    assert doctor.lag_stats([1.0] * 98 + [50.0]) == (None, 50.0)  # 99 wake-ups: a p99 would be the max
+
+
+def test_a_client_is_bound_when_its_loop_is_on_the_cpu_nearly_all_the_time():
+    assert not doctor.client_bound(None) and not doctor.client_bound(0.89) and doctor.client_bound(0.9)
+    assert doctor.busiest(doctor.ClientLoad(busy_shares=[0.2, 0.95, 0.5])) == 0.95
+    assert doctor.busiest(doctor.ClientLoad()) is None
+
+
+def _blocking(seconds):
+    """A load generator whose loop is held without using the CPU (e.g. a starved process): late, not busy."""
+    async def run():
+        await asyncio.sleep(0)
+        time.sleep(seconds)
+        await asyncio.sleep(0.06)
+        return "done"
+    return run()
+
+
+def _spinning(seconds):
+    """A load generator at its ceiling: its loop on the CPU the whole time."""
+    async def run():
+        end = time.perf_counter() + seconds
+        while time.perf_counter() < end:
+            sum(range(1000))
+        await asyncio.sleep(0)
+        return "done"
+    return run()
+
+
+def test_the_watcher_tells_a_late_loop_from_a_busy_one():
+    # Real clocks: a busy CI machine may not schedule the spinning thread all the time, so only the order is held to.
+    result, lags, late_busy = asyncio.run(M._watched(_blocking(0.2)))
+    assert result == "done" and max(lags) >= 100 and late_busy < 0.5
+    result, lags, spin_busy = asyncio.run(M._watched(_spinning(0.8)))
+    assert result == "done" and spin_busy > 0.6 and spin_busy > late_busy + 0.3
+
+
+def _fixed_watch(busy_for):
+    """M._watched reporting busy_for(result) as the busy share, and 150 wake-ups 5 ms late."""
+    async def watched(work):
+        result = await work
+        return result, [5.0] * 150, busy_for(result)
+    return watched
+
+
+def test_a_level_whose_generator_was_at_its_ceiling_is_client_bound_and_not_in_doubt(monkeypatch):
+    def drive(base_url, hooks, workload, concurrency, timeout, counter=None, **kw):
+        async def run():  # 4 users: the client at its ceiling, serving far more (the level reported)
+            return [M.RequestOutcome(ok=True, ttft_s=0.05, duration_s=1.0, tokens=100 * 1000 ** (concurrency > 1),
+                                     token_source="usage")] * 4
+        return run()
+
+    _HotSecondLevel.windows = 10
+    monkeypatch.setattr(M, "Telemetry", _HotSecondLevel)
+    monkeypatch.setattr(M, "_drive", drive)
+    monkeypatch.setattr(M, "_watched", _fixed_watch(lambda result: 0.95 if result[0].tokens > 1000 else 0.2))
+    wl = Workload(n_prompts=4, prefill_tokens=16, decode_tokens=4, concurrencies=(1, 4))
+    m = M.run_trial("http://x", LlmtraceHooks(gpu_ids=[0]), wl, warmup=False, counter=TokenCounter())
+    calm, bound = m.by_concurrency["1"], m.by_concurrency["4"]
+    assert not calm.client_bound and calm.client_busy_share == 0.2
+    assert bound.client_bound and bound.client_busy_share == 0.95 and bound.suspect == []
+    assert (bound.client_lag_p99_ms, bound.client_lag_max_ms) == (5.0, 5.0)
+    assert m.concurrency == 4 and m.client_bound and m.client_busy_share == 0.95
+
+
+def test_a_client_process_sends_what_it_measured_of_itself_with_its_answers(monkeypatch):
+    import queue
+    import threading
+
+    def drive(base_url, hooks, workload, concurrency, timeout, **kw):
+        async def run():
+            return ["answer"]
+        return run()
+
+    monkeypatch.setattr(M, "_drive", drive)
+    monkeypatch.setattr(M, "_watched", _fixed_watch(lambda result: 0.97))
+    ready, out, go = queue.Queue(), queue.Queue(), threading.Event()
+    go.set()
+    M._client_main(3, "http://x", LlmtraceHooks(), Workload(n_prompts=1), 1, 5.0, ready, go, out)
+    assert out.get_nowait() == (3, ["answer"], [5.0] * 150, 0.97)
+
+
+def _slow_engine():
+    from fastapi import FastAPI
+    from fastapi.responses import StreamingResponse
+
+    app = FastAPI()
+
+    async def completions(req: Request):
+        await req.json()
+
+        async def gen():
+            await asyncio.sleep(0.3)  # long enough for every client's watcher to wake a few times
+            yield 'data: {"choices": [{"text": "x"}]}\n\n'
+            yield "data: [DONE]\n\n"
+
+        return StreamingResponse(gen(), media_type="text/event-stream")
+
+    app.add_api_route("/v1/completions", completions, methods=["POST"])
+    return app
+
+
+def test_every_client_process_measures_itself_for_the_level():
+    from tests.test_measure_and_proxy import _Server
+
+    load = doctor.ClientLoad()
+    wl = Workload(n_prompts=4, prefill_tokens=16, decode_tokens=2, concurrencies=(2,))
+    with _Server(_slow_engine()) as s:
+        outcomes, _ = M._drive_clients(s.url, LlmtraceHooks(), wl, 2, 30.0, clients=2, load=load)
+    assert all(o.ok for o in outcomes)
+    assert len(load.busy_shares) == 2 and all(0.0 <= b < 0.9 for b in load.busy_shares)  # both waited on the engine
+    assert len(load.lags_ms) >= 8  # 0.6 s of requests each: both processes woke several times
+
+
+def test_the_rate_check_records_its_generators_lag(monkeypatch):
+    _HotSecondLevel.windows = 10
+    monkeypatch.setattr(M, "Telemetry", _HotSecondLevel)
+
+    async def drive_open(base_url, hooks, workload, times, window, timeout, counter):
+        return [M.RequestOutcome(ok=True, ttft_s=0.05, duration_s=1.0, tokens=100, token_source="usage")] * 4, 10.0, 2
+
+    monkeypatch.setattr(M, "_drive_open", drive_open)
+    monkeypatch.setattr(M, "_watched", _fixed_watch(lambda result: 0.93))
+    wl = Workload(n_prompts=4, prefill_tokens=16, decode_tokens=4, concurrencies=(1,))
+    m = M.run_trial("http://x", LlmtraceHooks(gpu_ids=[0]), wl, warmup=False, counter=TokenCounter(),
+                    arrival_rate=1.0)
+    assert m.client_bound and m.client_busy_share == 0.93 and m.client_lag_max_ms == 5.0
+
+
+def test_a_generator_that_kept_up_is_written_as_before():
+    data = json.loads(TrialMetrics(tok_s=1.0).model_dump_json())
+    assert not {"client_lag_p99_ms", "client_lag_max_ms", "client_busy_share", "client_bound"} & set(data)
