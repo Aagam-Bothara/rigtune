@@ -1747,14 +1747,17 @@ def explain(
         import shlex
 
         layouts = [f"layouts were measured in another cached profile: rigtune explain {shlex.quote(others[0])}"]
-    if not lines and not layouts:
-        err.print("[yellow]that profile was not calibrated from a command (rigtune vllm serve ..., or --seed) and "
-                  "measured no multi-GPU layout (--layout)[/]")
+    doctors = [n for n in p.notes if n.startswith(("doctor: ", "doctor ("))]  # what the machine did to its measurements
+    if not lines and not layouts and not doctors:
+        err.print("[yellow]that profile was not calibrated from a command (rigtune vllm serve ..., or --seed), "
+                  "measured no multi-GPU layout (--layout), and the doctor found nothing[/]")
         raise typer.Exit(2)
     _print_field("pick", p.config.key() + (f" x{p.replicas}" if p.replicas > 1 else ""))
     _print_field("launch", " ".join(p.launch_args))
     _print_explanation(lines)
     for line in layouts:
+        console.print(line, markup=False, highlight=False, soft_wrap=True)
+    for line in doctors:
         console.print(line, markup=False, highlight=False, soft_wrap=True)
 
 

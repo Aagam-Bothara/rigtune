@@ -350,3 +350,31 @@ def test_a_tuning_does_not_drift_below_where_it_started(four_gpus):
     p = calibrate_layout(hw, "throughput", base, reg, "tp", replica_runner=runner, tp_runner=runner)
     assert "the unquantized KV cache kept; the next batch not kept" in _tuning(p)[0]
     assert (p.config.kv_dtype, p.config.batch) == ("auto", 128)
+
+
+def test_a_layout_stage_says_what_the_doctor_found_over_its_own_trials(four_gpus, monkeypatch):
+    from rigtune.calibrate import doctor
+
+    seen = []
+    monkeypatch.setattr(doctor, "findings", lambda trials, where=None: seen.append((len(trials), where)) or ["found"])
+    p = _calibrate(four_gpus, _TunedRunner())
+    layout_trials = sum(1 for r in p.calibration_table if r.stage == "layout")
+    assert p.notes[-1] == "found" and seen == [(layout_trials, "layout stage")]
+
+
+def test_explain_says_what_the_doctor_found(four_gpus, tmp_path, monkeypatch):
+    import io
+
+    from rich.console import Console
+    from typer.testing import CliRunner
+
+    from rigtune import cli
+
+    p = _calibrate(four_gpus, _TunedRunner())
+    p.notes.append("doctor: 1 level(s) paced by the load generator rather than the engine (at 64 users)")
+    path = tmp_path / "profile.json"
+    path.write_text(p.model_dump_json(), encoding="utf-8")
+    out = io.StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=out, width=100_000))
+    assert CliRunner().invoke(cli.app, ["explain", str(path)]).exit_code == 0
+    assert "doctor: 1 level(s) paced by the load generator rather than the engine (at 64 users)" in out.getvalue()

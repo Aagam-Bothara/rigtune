@@ -819,5 +819,5 @@ def calibrate_disaggregated(
     if chosen.disagg is not None and constraints is not None and constraints.arrival_rate is not None:
         notes.append(f"the rate check measured the unified pick at {constraints.arrival_rate:g} req/s; the "
                      f"disaggregated engines served were not re-measured at that rate, and record no idle tail")
-    out.notes = list(base.notes) + notes
+    out.notes = list(base.notes) + notes + doctor.findings([r.metrics for r in results], "phases stage")
     return out

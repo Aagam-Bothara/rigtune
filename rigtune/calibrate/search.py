@@ -688,6 +688,12 @@ class SubprocessTrialRunner:
         """Launch cfg and send it Poisson arrivals at `rate` requests per second (run_trial's open-loop run)."""
         return self.run(cfg, stage, arrival_rate=rate)
 
+    def renew_allowance(self) -> None:
+        """A fresh doctor allowance (doctor.Redos), as each confirm run has; nothing for a runner that never measures
+        again. A method, not an attribute set from outside: a wrapping runner (ledger.LedgerRunner) forwards calls."""
+        if self.redos is not None:
+            self.redos = doctor.Redos()
+
     def run(self, cfg: Config, stage: str, arrival_rate: Optional[float] = None) -> TrialResult:
         from rigtune.pairing import redact_trial
         self._stamps = None
@@ -2040,12 +2046,12 @@ class StagedSearch:
         if self.gate is not None and shortlist:
             self.gate.final_target = shortlist[0].base_key()  # grade the likely pick's own configuration on its run
         runs: Dict[str, List[TrialResult]] = {c.key(): [] for c in shortlist}
-        remeasures = getattr(self.runner, "redos", None) is not None
+        renew = getattr(self.runner, "renew_allowance", None)
         stopped = False
         for _ in range(max(1, self.confirm_rounds)):
             for cfg in shortlist:
-                if remeasures:  # each run its own allowance, so every configuration compared is treated alike
-                    self.runner.redos = doctor.Redos()
+                if renew is not None:  # each run its own allowance, so every configuration compared is treated alike
+                    renew()
                 res = self._remeasure(cfg)
                 if res is None:
                     stopped = True

@@ -702,5 +702,5 @@ def calibrate_layout(
         notes.append(f"the rate check measured the single-GPU pick at {constraints.arrival_rate:g} req/s; the "
                      f"{'replicas' if chosen.replicas > 1 else 'tensor-parallel'} layout served was not re-measured "
                      f"at that rate, and records no idle tail")
-    out.notes = list(base.notes) + tier_note + notes
+    out.notes = list(base.notes) + tier_note + notes + doctor.findings([r.metrics for r in results], "layout stage")
     return out

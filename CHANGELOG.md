@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **The doctor says what it found:** a calibration's profile notes (and a layout or phases stage's, over its own
+  trials, labelled `doctor (layout stage):` or `doctor (phases stage):`) gain up to three `doctor:` lines, only when
+  there is something to say: how many levels were measured again and which run each kept, how many were left in doubt
+  (their numbers possibly low), and at which numbers of users the load generator, not the engine, set the pace.
+  `rigtune explain` prints them for any profile that has them; `compare` says them for each row over all its runs,
+  not only the median run the row keeps. Fixed: the confirm stage's own allowance for each run was set on the trial
+  ledger's wrapper, not the runner, so confirm runs shared what the search had left; it is renewed through the runner
+  now. The usage docs describe the doctor.
 - **Fixed: a level driven from client processes counted their start-up in its energy.** Its telemetry window opened
   before the processes started, so a multi-GPU layout's (two client processes per replica) and a phases pair's
   energy, power and utilisation took in seconds of an idle GPU. Each run of a level's requests now has its own

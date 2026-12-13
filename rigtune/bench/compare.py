@@ -24,6 +24,7 @@ from pydantic import AfterValidator, AliasChoices, BaseModel, Field, model_seria
 
 from rigtune import __version__, paths
 from rigtune.backends.base import BaseBackend
+from rigtune.calibrate import doctor
 from rigtune.bench.references import OllamaReference, ollama_tag_for, reference_configs
 from rigtune.bench.rows import ExtraRow
 from rigtune.calibrate.objectives import CUSTOM, Constraints, parse_goal, resolve_goal
@@ -1165,6 +1166,9 @@ def compare(
         result.rows.append(combine_runs(runs[label]))
         result.rows[-1].run_records = records[label]
         result.rows[-1].answer_check = checks.get(label)
+        # Over every repeat, not only the median run the row keeps: a doubtful repeat is still said.
+        result.notes += doctor.findings([r.metrics for r in runs[label]],
+                                        f"{label}, over {len(runs[label])} run(s)")
     ps = result.rigtune_row
     ps.calibration_seconds = profile.calibration_seconds
     ps.calibration_trials = profile.calibration_trials

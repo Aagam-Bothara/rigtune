@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from rigtune import __version__, engines, selfcheck
 from rigtune import cache as profile_cache
 from rigtune.backends import BaseBackend, registry as backend_registry
+from rigtune.calibrate import doctor
 from rigtune.calibrate.objectives import (
     CUSTOM,
     Constraints,
@@ -1460,6 +1461,7 @@ def calibrate(
     if winner.config.text_only:
         notes.append(TEXT_ONLY_NOTE)
     trials =sum(1 for r in search.results if not r.metrics.open_loop)  # the rate check is a check, not a trial
+    notes += doctor.findings([r.metrics for r in search.results])
     notes.append(f"calibration took {elapsed:.0f}s over {trials} trials")
     notes.append(f"workload: {workload.describe()}")
     backend = reg[winner.config.backend]

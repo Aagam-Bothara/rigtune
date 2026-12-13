@@ -369,3 +369,35 @@ def settle(gpu_ids: Sequence[int], gpu_slowed: bool, sleep: Callable[[float], No
         calm = calm + 1 if not now else 0
         sleep(CALM_PERIOD_S)
         waited += CALM_PERIOD_S
+
+
+# ---------------------------------------------------------------------------------------------- what it found
+def findings(trials: Sequence[Any], where: Optional[str] = None) -> List[str]:
+    """What the doctor found over a calibration's (or a stage's, or a comparison row's: `where`, said in each line)
+    measured trials (their TrialMetrics), for the notes: levels measured again, levels still in doubt, levels whose
+    load generator set the pace. Nothing when it found nothing. An open-loop rate check is a check, not a trial: not
+    counted."""
+    remeasured, doubtful, bound = [], [], []
+    for m in trials:
+        if m.open_loop:
+            continue
+        for level in (list(m.by_concurrency.values()) or [m]):
+            if level.remeasured is not None:
+                remeasured.append(level.remeasured)
+            if level.suspect:
+                doubtful.append(level.suspect[0])
+            if level.client_bound:
+                bound.append(level.concurrency)
+    head = f"doctor ({where}):" if where else "doctor:"
+    notes = []
+    if remeasured:
+        again = sum(1 for x in remeasured if x.kept == "again")
+        notes.append(f"{head} {len(remeasured)} level(s) measured again on the same engine, {again} of them keeping "
+                     f"the second run; for one, {remeasured[0].because[0]}")
+    if doubtful:
+        notes.append(f"{head} {len(doubtful)} level(s) left in doubt, their numbers possibly low; for one, "
+                     f"{doubtful[0]}")
+    if bound:
+        notes.append(f"{head} {len(bound)} level(s) paced by the load generator rather than the engine (at "
+                     f"{', '.join(str(c) for c in sorted(set(bound)))} users): their tok/s is a floor")
+    return notes
