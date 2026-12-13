@@ -1,0 +1,167 @@
+{
+  "name": "mgpu-qwen3-8b-a100x4",
+  "model": "Qwen/Qwen3-8B",
+  "gpus": 4,
+  "workload": "long-concurrent",
+  "levels": "8,32,64",
+  "sessions_per_trace": 480,
+  "budget": "30m",
+  "repeats": 3,
+  "codes": {
+    "calibrate": 0,
+    "stock-tp": 0,
+    "stock-dp": 0,
+    "rigtune": 0
+  },
+  "rigtune_pick": {
+    "profile": "/vol/runs/mgpu-qwen3-8b-a100x4/rigtune-home/profiles/58b63286688e66a6/Qwen__Qwen3-8B/balanced-file-agent-s0-da939b15-sessions-explicit-budget-1800s-layout-auto-ttft-p95.json",
+    "layout": "auto",
+    "replicas": 2,
+    "tp": 2,
+    "batch": 128,
+    "disagg": false,
+    "served_concurrency": 64,
+    "notes": [
+      "calibration budget of 1800s reached after 7 trials; skipped 7: spec vllm/bf16/ctx16384/b64/gmu0.95/kvfp8_e5m2/sd=draft:Qwen/Qwen3-0.6B:4; prefill vllm/bf16/ctx16384/b64/gmu0.95/pb2048/kvfp8_e5m2; prefill vllm/bf16/ctx16384/b64/gmu0.95/pb8192/kvfp8_e5m2; prefill vllm/bf16/ctx16384/b64/gmu0.95/pb16384/kvfp8_e5m2; prefill vllm/bf16/ctx16384/b64/gmu0.95/pb2048/kvfp8_e5m2/sd=ngram_gpu:4; and 2 more",
+      "winner scored at concurrency 64: 1205.2 tok/s, TTFT 531 ms (p95 1701), 0.313 J/tok",
+      "vllm: suffix decoding not tried: arctic-inference is not installed in vLLM's Python; see docs/usage.md#suffix-decoding, then run `rigtune recalibrate`",
+      "calibration took 1541s over 7 trials",
+      "workload: file-agent-s0-da939b15-sessions-explicit: 7 turns per slot from agent-s0.jsonl sessions of up to 6 requests given whole, prompts up to 6912 tokens, answers up to 512 tokens (natural stop), one session per slot, concurrency 8/32/64, TTFT ceiling 20000 ms, TPOT ceiling 150 ms",
+      "best multi-GPU layout 2 replicas of tp=2: 2823 tok/s (+133.6% vs one GPU 1208); 2 replicas of tp=2 wins under balanced"
+    ]
+  },
+  "per_level_median": {
+    "stock-tp": {
+      "8": {
+        "tok_s": 965.5142722668814,
+        "ttft_ms": 115.50741399969411,
+        "ttft_p95_ms": 265.5671640000037,
+        "mean_in_flight": 7.0,
+        "prefix_reuse": 0.7981,
+        "prefix_reuse_later": 0.8002,
+        "reuse_source": [
+          "usage"
+        ],
+        "joules_per_token": 1.2470945876241728,
+        "failed": 0,
+        "requests": 188
+      },
+      "32": {
+        "tok_s": 2035.0803787132493,
+        "ttft_ms": 188.0140079999819,
+        "ttft_p95_ms": 513.0005099999835,
+        "mean_in_flight": 26.13,
+        "prefix_reuse": 0.8012,
+        "prefix_reuse_later": 0.8044,
+        "reuse_source": [
+          "usage"
+        ],
+        "joules_per_token": 0.6473554638013952,
+        "failed": 0,
+        "requests": 726
+      },
+      "64": {
+        "tok_s": 2678.6019364409335,
+        "ttft_ms": 244.17935800011037,
+        "ttft_p95_ms": 543.0392180001036,
+        "mean_in_flight": 54.35,
+        "prefix_reuse": 0.8309,
+        "prefix_reuse_later": 0.834,
+        "reuse_source": [
+          "usage"
+        ],
+        "joules_per_token": 0.5425406545722186,
+        "failed": 0,
+        "requests": 1500
+      }
+    },
+    "stock-dp": {
+      "8": {
+        "tok_s": 492.9243206222651,
+        "ttft_ms": 222.08606700002065,
+        "ttft_p95_ms": 488.8932150000187,
+        "mean_in_flight": 7.08,
+        "prefix_reuse": 0.4627,
+        "prefix_reuse_later": 0.4606,
+        "reuse_source": [
+          "usage"
+        ],
+        "joules_per_token": 2.3164845215514225,
+        "failed": 0,
+        "requests": 188
+      },
+      "32": {
+        "tok_s": 1380.5854158068346,
+        "ttft_ms": 203.68289900000036,
+        "ttft_p95_ms": 629.4073239999989,
+        "mean_in_flight": 24.42,
+        "prefix_reuse": 0.5678,
+        "prefix_reuse_later": 0.5667,
+        "reuse_source": [
+          "usage"
+        ],
+        "joules_per_token": 0.9767546316455553,
+        "failed": 0,
+        "requests": 726
+      },
+      "64": {
+        "tok_s": 2039.2464581647314,
+        "ttft_ms": 277.24232699998197,
+        "ttft_p95_ms": 929.8548399999902,
+        "mean_in_flight": 50.66,
+        "prefix_reuse": 0.6044,
+        "prefix_reuse_later": 0.604,
+        "reuse_source": [
+          "usage"
+        ],
+        "joules_per_token": 0.7404498261090214,
+        "failed": 0,
+        "requests": 1494
+      }
+    },
+    "rigtune": {
+      "8": {
+        "tok_s": 788.56743951591,
+        "ttft_ms": 80.7628149999573,
+        "ttft_p95_ms": 263.94838299995627,
+        "mean_in_flight": 7.08,
+        "prefix_reuse": 0.7981,
+        "prefix_reuse_later": 0.8002,
+        "reuse_source": [
+          "usage"
+        ],
+        "joules_per_token": 1.5569113515284183,
+        "failed": 0,
+        "requests": 188
+      },
+      "32": {
+        "tok_s": 2051.9164769348627,
+        "ttft_ms": 190.96025800001826,
+        "ttft_p95_ms": 571.8346859999883,
+        "mean_in_flight": 25.02,
+        "prefix_reuse": 0.7959,
+        "prefix_reuse_later": 0.7989,
+        "reuse_source": [
+          "usage"
+        ],
+        "joules_per_token": 0.6311237083301845,
+        "failed": 0,
+        "requests": 726
+      },
+      "64": {
+        "tok_s": 3039.2736108511613,
+        "ttft_ms": 172.7515960000119,
+        "ttft_p95_ms": 571.7450859999644,
+        "mean_in_flight": 51.86,
+        "prefix_reuse": 0.8194,
+        "prefix_reuse_later": 0.822,
+        "reuse_source": [
+          "usage"
+        ],
+        "joules_per_token": 0.465661910245158,
+        "failed": 0,
+        "requests": 1500
+      }
+    }
+  }
+}

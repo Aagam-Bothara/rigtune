@@ -1,0 +1,1 @@
+{"model": "Qwen/Qwen3-8B", "gpus": 4, "workload": "long-concurrent", "budget": "30m", "repeats": 3}
