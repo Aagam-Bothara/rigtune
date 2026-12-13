@@ -125,7 +125,8 @@ def test_two_gpus_measure_no_tp_x_dp(no_network, spec):
     base = calibrate(hw, spec, "throughput", prepare_and_plan(hw, spec, candidates, reg), reg, runner=FakeRunner())
     ref = _single_reference(base).metrics.tok_s
     runner = _GroupRunner({1: ref * 1.8, 2: ref * 9.0})
-    calibrate_layout(hw, "throughput", base, reg, "auto", replica_runner=runner, tp_runner=_TPRunner(ref * 1.2))
+    calibrate_layout(hw, "throughput", base, reg, "auto", replica_runner=runner, tp_runner=_TPRunner(ref * 1.2),
+                     tune_trials=0)  # the layouts measured, before any is tuned
     assert [c[0] for c in runner.calls] == [1]
 
 
@@ -225,7 +226,7 @@ def test_layout_replicas_stays_one_engine_per_gpu_when_the_pick_carries_a_tp(fou
     ref = _single_reference(base).metrics.tok_s
     base = base.model_copy(update={"config": base.config.model_copy(update={"tp": 2})})
     runner = _GroupRunner({1: ref * 3.0, 2: ref * 3.6})
-    p = calibrate_layout(hw, "throughput", base, reg, "replicas", replica_runner=runner)
+    p = calibrate_layout(hw, "throughput", base, reg, "replicas", replica_runner=runner, tune_trials=0)
     assert runner.calls == [(1, base.config.batch, 4)] and p.replicas == 4 and p.config.tp == 1
 
 

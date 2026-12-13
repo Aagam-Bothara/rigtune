@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Each multi-GPU layout tuned for itself:** `--layout` measured every layout at the single-GPU pick's settings; on
+  4x A100 one tensor-parallel engine at them (batch 64, an fp8 KV cache through FlashInfer) took 912 ms to a first
+  token at 64 users where stock vLLM took 244. Each layout best at some level of users is now tuned from its best
+  trial, one setting at a time (the unquantized KV cache, the engine's own kernels, the next batch, a larger token
+  budget per step), within 4 more trials in all (about 16 minutes on 4 GPUs). The layout the pick would serve is
+  judged as the pick is, any other at the levels it is best at; a change is kept only where it measurably helps, or
+  ties and is the simpler (the unquantized cache, the engine's own kernels), and a tuned layout can become the pick.
+  The notes say what each tuning kept. Tested on simulated trials only.
 - **Layouts judged one level of users at a time:** `--layout` profiles now note where, at one measured level of
   users, another measured layout (one GPU included, whichever layout was asked for) beat the pick by 10% or more
   under the objective, or met its limits where the pick did not ("layout at 8 users: tp=4 beat the pick by 29% under

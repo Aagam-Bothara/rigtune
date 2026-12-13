@@ -696,11 +696,12 @@ def rank(results: Sequence[TrialResult], objective: str, cons: Optional[Constrai
     return _break_ties(ranked, cons, prefer)
 
 
-def rank_by_level(results: Sequence[TrialResult], objective: str,
-                  cons: Optional[Constraints] = None) -> Dict[int, List[Ranked]]:
+def rank_by_level(results: Sequence[TrialResult], objective: str, cons: Optional[Constraints] = None,
+                  prefer: Optional[str] = None) -> Dict[int, List[Ranked]]:
     """At each concurrency level any of `results` measured, those that measured it ranked best first, each judged at
     that level alone: which one to serve while that many requests are in flight. A limit relative to the best is
-    relative to the trials at that level. Closed-loop levels only, so an arrival rate in `cons` is not applied."""
+    relative to the trials at that level. Closed-loop levels only, so an arrival rate in `cons` is not applied.
+    `prefer` (a variant_key) wins ties, as in rank."""
     if cons is not None and cons.arrival_rate is not None:
         cons = dataclasses.replace(cons, arrival_rate=None)
     ok = _ok_results(results)
@@ -712,7 +713,8 @@ def rank_by_level(results: Sequence[TrialResult], objective: str,
             if m is not None:
                 copies.append(r.model_copy(update={"metrics": m.model_copy(update={"by_concurrency": {}})}))
                 cut_from[id(copies[-1])] = r
-        out[level] = [dataclasses.replace(x, result=cut_from[id(x.result)]) for x in rank(copies, objective, cons)]
+        out[level] = [dataclasses.replace(x, result=cut_from[id(x.result)])
+                      for x in rank(copies, objective, cons, prefer)]
     return out
 
 

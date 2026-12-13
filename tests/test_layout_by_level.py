@@ -95,13 +95,16 @@ class _LevelRunner:
         return TrialResult(config=cfg, stage=stage, metrics=self._metrics((cfg.tp, 1)))
 
 
-def _calibrated(four_gpus, by_shape, ref_levels=None, objective="throughput", ttft_by_shape=None, layout="auto"):
+def _calibrated(four_gpus, by_shape, ref_levels=None, objective="throughput", ttft_by_shape=None, layout="auto",
+                tune_trials=0):
+    """--layout over a fake 4-GPU machine; untuned by default, as these tests judge the layouts as first measured."""
     from rigtune.layout import calibrate_layout
 
     hw, reg, base = four_gpus
     base = _with_reference(base, ref_levels or {8: 400, 64: 900})
     runner = _LevelRunner(by_shape, ttft_by_shape)
-    return calibrate_layout(hw, objective, base, reg, layout, replica_runner=runner, tp_runner=runner)
+    return calibrate_layout(hw, objective, base, reg, layout, replica_runner=runner, tp_runner=runner,
+                            tune_trials=tune_trials)
 
 
 # The 4x A100 run of 13 Dec 2026 in miniature: two replicas of tp=2 best at 64 users, tp=4 best at 8.
