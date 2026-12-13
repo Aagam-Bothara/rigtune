@@ -397,6 +397,8 @@ class DisaggTrialRunner:
         self.on_level = on_level  # given each level's requests as measured (compare --verdict)
         # Levels the doctor may still measure again over the pairs' trials; None (compare): never.
         self.redos: Optional[doctor.Redos] = doctor.Redos() if remeasure else None
+        self.memory_floor = doctor.shared_floor()  # each GPU's lowest memory in use: a launch waits for it
+        self.sleep: Callable[[float], None] = time.sleep
         self.model = model
         self.hw = hw
         self.workload = workload
@@ -419,6 +421,7 @@ class DisaggTrialRunner:
               progress: Optional[Callable] = None) -> List[TrialResult]:
         """Launch the pair once and measure it under each power setting of the decode GPU."""
         base = spec.model_copy(update={"decode": _strip_power(spec.decode), "prefill": _strip_power(spec.prefill)})
+        self.memory_floor.wait([*spec.prefill_pool, *spec.decode_pool], self.sleep)  # the last pair gone first
         pair, err = launch_pair(self.backend, base, self.model, self.log_dir, self.startup_timeout)
         if err:
             return [TrialResult(config=with_decode_power(base, s).decode, stage=stage, metrics=TrialMetrics(),

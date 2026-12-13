@@ -139,9 +139,16 @@ STARTUP_CAUSES = (MM_PROFILING_FAILED, LOAD_FAILED, SUFFIX_FAILED, ARCTIC_PLUGIN
 #   quant_refused      the engine's own check refused the checkpoint's quantization on this GPU (QUANT_REFUSED)
 #   drafter_refused    the engine refused an EAGLE3 head or a DFlash or DSpark drafter at start-up, or the method for
 #                      the model (DRAFTER_REFUSED, METHOD_REFUSED: drafter_startup_refusal)
+#   env_killed         the kernel killed a process for memory while the engine started (an oom_kill read across the
+#                      launch): the machine, not the configuration (ENV_KILLED); blocks, persists and retries nothing
 FAILURE_KINDS = ("oom_startup", "mm_profiling", "load_failure", "suffix_unusable", "arctic_plugin", "startup_other",
                  "power_unavailable", "request_failures", "crashed", "skipped_budget", "skipped_blocked",
-                 "draft_refused", "draft_unavailable", "kernel_refused", "quant_refused", "drafter_refused")
+                 "draft_refused", "draft_unavailable", "kernel_refused", "quant_refused", "drafter_refused",
+                 "env_killed")
+# The start of an env_killed trial's error. Its text names no cause the search acts on (no "out of memory", no "failed
+# to start"), so no rule that blames a configuration for its failure can read it as one.
+ENV_KILLED = "killed by the machine"
+ENV_SETTLE_S = 10.0  # what a launch the machine killed waits before it runs again
 _CAUSE_KINDS = {MM_PROFILING_FAILED: "mm_profiling", LOAD_FAILED: "load_failure", SUFFIX_FAILED: "suffix_unusable",
                 ARCTIC_PLUGIN_FAILED: "arctic_plugin", SUFFIX_TRIAL_ERROR: "startup_other",
                 QUANT_REFUSED: "quant_refused"}
@@ -378,6 +385,8 @@ def failure_kind(res: TrialResult) -> Optional[str]:
     if res.ok:
         return None
     error = res.error or ""
+    if error.startswith(ENV_KILLED):
+        return "env_killed"
     if error.startswith("out of memory at start-up"):
         return "oom_startup"
     if error.startswith(KERNEL_REFUSED):
@@ -630,6 +639,8 @@ class SubprocessTrialRunner:
         # Levels the doctor may still measure again over this calibration's trials; None (compare): never, so every
         # row of a comparison is measured alike.
         self.redos: Optional[doctor.Redos] = doctor.Redos() if remeasure else None
+        self.memory_floor = doctor.shared_floor()  # each GPU's lowest memory in use: a launch waits for it (doctor.py)
+        self.sleep: Callable[[float], None] = time.sleep
         self._drafters_started: set = set()  # (engine, spec kind, repo) of drafters that started in this calibration
 
     @staticmethod
@@ -722,7 +733,11 @@ class SubprocessTrialRunner:
             hooks = dataclasses.replace(hooks, tier_report=True,
                                         tier_details_field=backend.tier_details_field())
         observation = MemoryObservation(predicted=self._predict(cfg, backend, model))
+        waited = self.memory_floor.wait(hooks.gpu_ids, self.sleep)  # the last engine's processes gone first
+        if waited:
+            logger.info("waited %.0f s for the GPUs' memory to come back down before launching %s", waited, cfg.key())
         baseline_mb = device_used_mb(hooks.gpu_ids)
+        host_before = doctor.read_host()  # what the kernel killed for memory while this engine started
         proc = None
         try:
             if cfg.kv_tier is not None:
@@ -733,6 +748,13 @@ class SubprocessTrialRunner:
             if not proc.wait_ready(timeout=self.startup_timeout):
                 tail, log = proc.tail_log(20), proc.tail_log(400)
                 observation.measured = parse_log(cfg.backend, log)
+                kills = 0 if doctor.holds_host_memory(cfg) else doctor.oom_kills_between(host_before, doctor.read_host())
+                if kills:  # the machine ran out: nothing in the log, its refusals included, is the configuration's
+                    return TrialResult(
+                        config=cfg, stage=stage, metrics=TrialMetrics(), launched=False, memory=observation,
+                        error=f"{ENV_KILLED}: the kernel killed {kills} process(es) for memory while the engine "
+                              f"started (rc={proc.returncode()})\n{tail}",
+                        failure_kind="env_killed")
                 # vLLM prints its engine's out-of-memory error well above the 20-line tail: say so in
                 # the error, so the memory report counts it as the planner failure it is.
                 pair_failure = draft_startup_failure(cfg, log)
@@ -867,6 +889,7 @@ class SubprocessTrialRunner:
                 kvtier.clear(port)
                 if base.tier_gib[1]:
                     kvtier.prepare(port)
+            self.memory_floor.wait(hooks.gpu_ids, self.sleep)  # the last engine's processes gone first
             proc = backend.launch(base.model_copy(update={"power_limit_w": None, "sm_clock_mhz": None}), model,
                                   port, log_path=log_path)
             if not proc.wait_ready(timeout=self.startup_timeout):
@@ -1113,6 +1136,7 @@ class StagedSearch:
     _head_started: set = field(default_factory=set)
     _head_noted: set = field(default_factory=set)
     _headroom_retried: set = field(default_factory=set)  # config keys launched again with less memory reserved
+    sleep: Callable[[float], None] = time.sleep  # waits the search makes itself (injectable for tests)
     # (engine, precision) whose quantization the engine refused on this GPU (quant_refused) in a trial without a
     # second model: its check is the method's and the card's, so every other config of the precision would fail too.
     _quant_blocked: set = field(default_factory=set)
@@ -1281,10 +1305,15 @@ class StagedSearch:
         if self._started is None:
             self._started = t0
         graded = self._grading_seconds()
-        res = self.runner.run(cfg, stage)
+        res = self._once_more(cfg, stage, self.runner.run(cfg, stage))
         # Grading runs inside a trial but only once per precision, so --budget's typical trial leaves it out.
         self._trial_seconds.append(self.clock() - t0 - (self._grading_seconds() - graded))
         self._done[key] = res
+        if failure_kind(res) == "env_killed":  # the machine's, twice: on record, and nothing is learned from it
+            self.results.append(res)
+            if self.progress:
+                self.progress(stage, cfg, res)
+            return res
         if pair_key is not None and res.launched:
             self._pair_started.add(pair_key)
         if drafter_key is not None and res.launched:
@@ -1995,6 +2024,19 @@ class StagedSearch:
         self.notes.append(f"explored {n} random configurations of {lc.backend} {lc.quant} after the stages"
                           + (f"; one took the lead: {best.config.key()}" if found else "; none took the lead"))
 
+    def _once_more(self, cfg: Config, stage: str, res: TrialResult) -> TrialResult:
+        """A launch the machine killed (env_killed), run once more after ENV_SETTLE_S, unless the budget is spent;
+        the first stays on record, as a failed launch does. Whatever the second gives is the result."""
+        if failure_kind(res) != "env_killed" or self._over_budget():
+            return res
+        self.notes.append(f"{cfg.key()}: the kernel killed a process for memory while the engine started; run again")
+        self.results.append(res)
+        if self.progress:
+            self.progress(stage, cfg, res)
+            self.progress(stage, cfg, None)
+        self.sleep(ENV_SETTLE_S)
+        return self.runner.run(cfg, stage)
+
     def _remeasure(self, cfg: Config) -> Optional[TrialResult]:
         """A fresh trial of a config already measured, bypassing the cache; None once the budget is spent."""
         if self._over_budget():
@@ -2004,7 +2046,7 @@ class StagedSearch:
         if self.progress:
             self.progress("confirm", cfg, None)
         t0, graded = self.clock(), self._grading_seconds()
-        res = self.runner.run(cfg, "confirm")
+        res = self._once_more(cfg, "confirm", self.runner.run(cfg, "confirm"))
         self._trial_seconds.append(self.clock() - t0 - (self._grading_seconds() - graded))
         self.results.append(res)
         if self.progress:

@@ -201,6 +201,15 @@ def _quiet_host(request, monkeypatch):
     from rigtune.calibrate import doctor
 
     monkeypatch.setattr(doctor, "read_host", lambda *a, **k: doctor.HostCounters(t=0.0))
+    monkeypatch.setattr(doctor, "per_gpu_used_mb", lambda gpu_ids: None)  # a launch never waits on a real GPU
+
+
+@pytest.fixture(autouse=True)
+def _fresh_memory_floor(monkeypatch):
+    """The process's one memory floor (doctor.shared_floor), fresh for every test: no test inherits another's."""
+    from rigtune.calibrate import doctor
+
+    monkeypatch.setattr(doctor, "_SHARED_FLOOR", doctor.MemoryFloor())
 
 
 @pytest.fixture(autouse=True)

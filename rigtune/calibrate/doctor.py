@@ -14,11 +14,14 @@ load is how it normally runs, and the power stage sets caps and clocks on purpos
 
 from __future__ import annotations
 
+import logging
 import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+
+logger = logging.getLogger(__name__)
 
 # NVML's clock-event reason bits (nvmlClocksEventReason*, formerly nvmlClocksThrottleReason*), as nvidia-ml-py has them.
 HW_SLOWDOWN_BIT = 0x8
@@ -401,3 +404,90 @@ def findings(trials: Sequence[Any], where: Optional[str] = None) -> List[str]:
         notes.append(f"{head} {len(bound)} level(s) paced by the load generator rather than the engine (at "
                      f"{', '.join(str(c) for c in sorted(set(bound)))} users): their tok/s is a floor")
     return notes
+
+
+# ---------------------------------------------------------------------------------------------- before a launch
+# An engine launched while the previous one's processes still hold the GPU (its EngineCore exits after the API server
+# that rigtune stops) starts short of memory and fails, and the search would learn the wrong lesson (less memory
+# reserved for that configuration). Before each launch the GPUs' memory is read and the launch waits, a second at a
+# time and at most MEMORY_WAIT_S, until each GPU is back within MEMORY_SLACK_MB of the lowest it has read in the
+# calibration: the desktop and the driver's reservation are part of that floor, so they never hold a launch back.
+MEMORY_SLACK_MB = 512.0
+MEMORY_WAIT_S = 60.0
+
+
+def per_gpu_used_mb(gpu_ids: Sequence[int]) -> Optional[Dict[int, float]]:
+    """Each GPU's memory in use now, in MiB; None where NVML cannot say."""
+    if not gpu_ids:
+        return None
+    try:
+        import pynvml  # type: ignore
+
+        pynvml.nvmlInit()
+    except Exception:
+        return None
+    try:
+        return {i: pynvml.nvmlDeviceGetMemoryInfo(pynvml.nvmlDeviceGetHandleByIndex(i)).used / 2**20 for i in gpu_ids}
+    except Exception:
+        return None
+    finally:
+        try:
+            pynvml.nvmlShutdown()
+        except Exception:
+            pass
+
+
+@dataclass
+class MemoryFloor:
+    """The lowest memory in use each GPU has read in a calibration, and the wait for it before a launch. One for the
+    whole process (shared_floor): a stage's new runner launching right after another's engine must wait for it too."""
+
+    floors: Dict[int, float] = field(default_factory=dict)
+
+    def wait(self, gpu_ids: Sequence[int], sleep: Callable[[float], None],
+             read: Optional[Callable[[Sequence[int]], Optional[Dict[int, float]]]] = None) -> float:
+        """Wait until every GPU is back near its floor; the seconds waited (0 where NVML cannot say)."""
+        ask = read or per_gpu_used_mb
+        waited = 0.0
+        while True:
+            now = ask(gpu_ids)
+            if not now:
+                return waited
+            for g, mb in now.items():
+                self.floors[g] = min(self.floors.get(g, mb), mb)
+            if all(mb <= self.floors[g] + MEMORY_SLACK_MB for g, mb in now.items()):
+                return waited
+            if waited >= MEMORY_WAIT_S:
+                # Held for good (another tenant, a desktop app, an orphaned engine): the new floor, so one lasting
+                # rise costs one wait, not one on every launch after it.
+                logger.warning("GPU memory stayed above its floor for %.0f s; launching anyway, and taking %s MiB "
+                               "as the floor from here", waited, {g: round(mb) for g, mb in now.items()})
+                self.floors.update(now)
+                return waited
+            sleep(1.0)
+            waited += 1.0
+
+
+_SHARED_FLOOR = MemoryFloor()
+
+
+def shared_floor() -> MemoryFloor:
+    """The process's one MemoryFloor, shared by every runner it builds."""
+    return _SHARED_FLOOR
+
+
+# Settings with which an engine holds host memory of its own beyond loading its weights: an out-of-memory kill during
+# such a start-up may be the configuration's doing (a host tier over the container's limit), so it is never put on
+# the machine.
+OWN_HOST_MEMORY = ("cpu_offload_gb", "swap_space")
+
+
+def holds_host_memory(cfg: Any) -> bool:
+    return cfg.kv_tier is not None or any(k in cfg.extra for k in OWN_HOST_MEMORY)
+
+
+def oom_kills_between(before: HostCounters, after: HostCounters) -> int:
+    """Processes the kernel killed for memory between two readings (0 where not read alike)."""
+    if before.source is None or before.source != after.source or before.oom_kills is None or after.oom_kills is None:
+        return 0
+    return max(0, after.oom_kills - before.oom_kills)

@@ -39,7 +39,8 @@ def seed_trial(profile: Profile) -> Optional[TrialResult]:
     if seeded:
         return next((r for r in seeded if r.ok), seeded[0])
     key = next((n[len("seed measured as "):] for n in profile.notes if n.startswith("seed measured as ")), None)
-    return next((r for r in profile.calibration_table if key is not None and r.config.key() == key), None)
+    named = [r for r in profile.calibration_table if key is not None and r.config.key() == key]
+    return next((r for r in named if r.ok), named[0] if named else None)  # a launch the machine killed, run again
 
 
 def _value(v: Any) -> str:

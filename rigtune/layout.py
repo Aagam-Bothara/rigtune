@@ -149,12 +149,15 @@ class LayoutTrialRunner:
         self.on_level = on_level  # given each level's requests as measured (compare --verdict)
         # Levels the doctor may still measure again over the layout stage's trials; None (compare): never.
         self.redos: Optional[doctor.Redos] = doctor.Redos() if remeasure else None
+        self.memory_floor = doctor.shared_floor()  # each GPU's lowest memory in use: a launch waits for it
+        self.sleep: Callable[[float], None] = time.sleep
 
     def run_replicas(self, cfg: Config, gpus: List[int], stage: str) -> TrialResult:
         """Replicas of `cfg` on `gpus`: one per GPU, or one per group of cfg.tp GPUs (TP x DP)."""
         cfg = _replica_cfg(cfg)
         groups = gpu_groups(gpus, cfg.tp)
         used = [g for group in groups for g in group]
+        self.memory_floor.wait(used, self.sleep)  # the last layout's engines gone from every GPU first
         rs, err = launch_replicas(self.backend, cfg, self.model, used, self.log_dir, self.startup_timeout)
         if err:
             return TrialResult(config=cfg, stage=stage, metrics=TrialMetrics(), launched=False, error=err,

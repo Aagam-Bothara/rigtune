@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **A launch waits for the last engine to let go, and a start-up the machine killed is not blamed on the
+  configuration:** before every launch (one engine, a power sweep, a layout's replicas, a phases pair) each GPU's
+  memory is read and the launch waits, a second at a time and at most 60 s, until every GPU is back within 512 MiB of
+  the lowest it has read; one floor for the whole process, so a stage's new runner waits for the last stage's engine
+  too, and a rise that lasts the full 60 s becomes the new floor (one wait, not one per launch). An engine whose
+  worker was still exiting used to make the next one fail short of memory, and the search then reserved less memory
+  for that configuration. And where the kernel's out-of-memory kill counter (the container's own, or the machine's
+  outside one) rose while an engine started, its failure is the machine's (`env_killed`), unless the configuration
+  holds host memory of its own (a KV-cache tier, CPU offload, swap space): nothing in its log is read as the
+  configuration's (no drafter refusal recorded, no memory plan counted wrong, no pair or setting blocked, no retry
+  with less memory), and the search, the confirm stage included, runs it once more after 10 s while the budget
+  allows.
 - **The doctor says what it found:** a calibration's profile notes (and a layout or phases stage's, over its own
   trials, labelled `doctor (layout stage):` or `doctor (phases stage):`) gain up to three `doctor:` lines, only when
   there is something to say: how many levels were measured again and which run each kept, how many were left in doubt
