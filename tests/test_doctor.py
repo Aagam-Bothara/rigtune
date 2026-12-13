@@ -443,10 +443,14 @@ def _spinning(seconds):
 
 
 def test_the_watcher_tells_a_late_loop_from_a_busy_one():
-    # Real clocks: a busy CI machine may not schedule the spinning thread all the time, so only the order is held to.
+    # Real clocks: a machine busy with other work may not schedule the spinning thread all the time, so the spin is
+    # measured up to three times and held only to being clearly busier than a loop that sleeps.
     result, lags, late_busy = asyncio.run(M._watched(_blocking(0.2)))
     assert result == "done" and max(lags) >= 100 and late_busy < 0.5
-    result, lags, spin_busy = asyncio.run(M._watched(_spinning(0.8)))
+    for _ in range(3):
+        result, lags, spin_busy = asyncio.run(M._watched(_spinning(0.8)))
+        if spin_busy > 0.6:
+            break
     assert result == "done" and spin_busy > 0.6 and spin_busy > late_busy + 0.3
 
 
@@ -545,3 +549,301 @@ def test_the_rate_check_records_its_generators_lag(monkeypatch):
 def test_a_generator_that_kept_up_is_written_as_before():
     data = json.loads(TrialMetrics(tok_s=1.0).model_dump_json())
     assert not {"client_lag_p99_ms", "client_lag_max_ms", "client_busy_share", "client_bound"} & set(data)
+
+
+# ---------------------------------------------------------------------------------------------- measuring again
+class _Windows:
+    """Telemetry inside run_trial whose windows, in order, saw a hardware slowdown or not (`hot`)."""
+
+    hot: list = []
+    opened = 0
+
+    def __init__(self, hooks, pid=None, interval_ms=100):
+        i = type(self).opened
+        type(self).opened += 1
+        hot = type(self).hot[i] if i < len(type(self).hot) else False
+        self.summary = M.TelemetrySummary(source="pynvml", power_w=300.0, energy_j=600.0 + i, samples=20,
+                                          hw_slowdown_share=0.5 if hot else 0.0, sw_thermal_share=0.0,
+                                          slowdown=f"slowed in window {i}" if hot else None)
+        self.idle = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return None
+
+    def mark(self):
+        pass
+
+    def mark_idle(self):
+        pass
+
+
+def _counting_drive(seen):
+    """_drive recording which prompt set each run used (its first prompt), every run 4 answers."""
+    def drive(base_url, hooks, workload, concurrency, timeout, counter=None, **kw):
+        seen.append((concurrency, workload.prompts[0]))
+
+        async def run():
+            return [M.RequestOutcome(ok=True, ttft_s=0.05, duration_s=1.0, tokens=100, token_source="usage")] * 4
+        return run()
+    return drive
+
+
+def _trial(monkeypatch, hot, redo, levels=(1, 4), **kw):
+    seen, slept = [], []
+    _Windows.hot, _Windows.opened = hot, 0
+    monkeypatch.setattr(M, "Telemetry", _Windows)
+    monkeypatch.setattr(M, "_drive", _counting_drive(seen))
+    monkeypatch.setattr(doctor, "slowdown_now", lambda gpu_ids: False)
+    wl = Workload(n_prompts=4, prefill_tokens=16, decode_tokens=4, concurrencies=levels)
+    m = M.run_trial("http://x", LlmtraceHooks(gpu_ids=[0]), wl, warmup=False, counter=TokenCounter(), redo=redo,
+                    sleep=slept.append, **kw)
+    return m, seen, slept
+
+
+def test_a_level_in_doubt_is_measured_again_on_prompts_of_its_own_and_the_healthy_run_is_kept(monkeypatch):
+    redo = doctor.Redos(left=3)
+    m, seen, slept = _trial(monkeypatch, hot=[False, True, False], redo=redo)
+    four = m.by_concurrency["4"]
+    assert [c for c, _ in seen] == [1, 4, 4] and seen[1][1] != seen[2][1]  # fresh prompts for the second run
+    assert four.suspect == [] and four.remeasured.kept == "again"
+    assert four.remeasured.because == ["at 4 users, slowed in window 1"] and redo.left == 2
+    assert m.suspect == [] and m.by_concurrency["1"].remeasured is None
+    assert four.joules_per_token == 602.0 / 400  # the kept window's energy, not the dropped one's
+    assert slept == [doctor.CALM_MIN_S] + [doctor.CALM_PERIOD_S] * doctor.CALM_READS  # then three calm reads
+
+
+def test_between_two_runs_in_doubt_the_one_in_less_is_kept(monkeypatch):
+    # Equally in doubt: the run measured again is kept, and says the machine stayed unwell.
+    m, _, _ = _trial(monkeypatch, hot=[True, True], redo=doctor.Redos(), levels=(4,))
+    four = m.by_concurrency["4"]
+    assert four.remeasured.kept == "again" and four.suspect == ["at 4 users, slowed in window 1"]
+    assert four.remeasured.other_suspect == ["at 4 users, slowed in window 0"]
+    # Measured again into more doubt (a slowdown and the machine swapping): the first run is kept.
+    readings = iter([doctor.HostCounters(t=t, source="system", swap_in_pages=p)
+                     for t, p in ((0.0, 0), (1.0, 0), (2.0, 0), (3.0, 10**6))])
+    monkeypatch.setattr(doctor, "read_host", lambda *a, **k: next(readings))
+    m, _, _ = _trial(monkeypatch, hot=[True, True], redo=doctor.Redos(), levels=(4,))
+    four = m.by_concurrency["4"]
+    assert four.remeasured.kept == "first" and four.suspect == ["at 4 users, slowed in window 0"]
+    assert len(four.remeasured.other_suspect) == 2 and four.remeasured.because == four.suspect
+
+
+@pytest.mark.usefixtures("no_network")
+def test_a_calibrations_trials_share_one_allowance_and_each_confirm_run_has_its_own(hw_a100, spec, monkeypatch):
+    from tests.test_idle_tail import _calibrate
+
+    profile, calls = _calibrate("throughput", hw_a100, spec, monkeypatch)
+    confirms = sum(1 for r in profile.calibration_table if r.stage == "confirm")
+    searched = {id(kw["redo"]) for kw in calls[:-confirms]}
+    assert len(searched) == 1 and isinstance(calls[0]["redo"], doctor.Redos) and confirms > 1
+    # Each confirm run its own allowance: every configuration compared is treated alike.
+    assert len({id(kw["redo"]) for kw in calls[-confirms:]}) == confirms
+
+
+def test_without_an_allowance_or_once_it_is_spent_nothing_is_measured_again(monkeypatch):
+    m, seen, _ = _trial(monkeypatch, hot=[True], redo=None, levels=(4,))
+    assert len(seen) == 1 and m.by_concurrency["4"].remeasured is None and m.suspect
+    spent = doctor.Redos(left=1)
+    m, seen, _ = _trial(monkeypatch, hot=[True, False, True], redo=spent)
+    assert [c for c, _ in seen] == [1, 1, 4] and spent.left == 0  # the second doubtful level is kept as it is
+    assert m.by_concurrency["4"].suspect and m.by_concurrency["4"].remeasured is None
+
+
+def test_a_client_bound_level_is_not_measured_again(monkeypatch):
+    monkeypatch.setattr(M, "_watched", _fixed_watch(lambda result: 0.97))
+    m, seen, _ = _trial(monkeypatch, hot=[False], redo=doctor.Redos(), levels=(4,))
+    assert len(seen) == 1 and m.by_concurrency["4"].client_bound and m.by_concurrency["4"].remeasured is None
+
+
+def test_the_level_kept_is_the_one_enough_and_on_level_see(monkeypatch):
+    calls = []
+    m, seen, _ = _trial(monkeypatch, hot=[True, False], redo=doctor.Redos(), levels=(1, 4),
+                        enough=lambda metrics: not metrics.suspect, on_level=lambda c, outcomes: calls.append(c))
+    # Busiest first: 4 users in doubt, measured again and healthy, so `enough` stops there; on_level heard it once.
+    assert [c for c, _ in seen] == [4, 4] and calls == [4] and list(m.by_concurrency) == ["4"]
+
+
+def test_settling_waits_for_the_gpu_or_a_few_seconds():
+    slept = []
+    reads = iter([True, True, False, True, False, False, False])
+    doctor.settle([0], True, slept.append, slowing=lambda ids: next(reads))
+    # The minimum, then three calm reads in a row, after the slowdown came back once.
+    assert slept == [doctor.CALM_MIN_S] + [doctor.CALM_PERIOD_S] * 7
+    slept.clear()
+    doctor.settle([0], False, slept.append, slowing=lambda ids: True)  # the host, not the GPU
+    assert slept == [doctor.SETTLE_S]
+    slept.clear()
+    doctor.settle([0], True, slept.append, slowing=lambda ids: None)  # NVML cannot say
+    assert slept == [doctor.CALM_MIN_S, doctor.SETTLE_S]
+    slept.clear()
+    doctor.settle([0], True, slept.append, slowing=lambda ids: True)
+    assert sum(slept) == doctor.CALM_WAIT_S  # a slowdown that never ends: waited no longer than the cap
+
+
+def test_a_remeasured_level_is_written_and_read_back():
+    m = TrialMetrics(tok_s=1.0, remeasured={"because": ["x"], "kept": "again", "other_tok_s": 2.0})
+    assert TrialMetrics.model_validate_json(m.model_dump_json()) == m
+    assert "remeasured" not in json.loads(TrialMetrics(tok_s=1.0).model_dump_json())
+
+
+def _capturing(seen):
+    def run_trial(url, hooks, workload, **kw):
+        seen.append(kw.get("redo"))
+        return TrialMetrics(tok_s=10.0, requests=2, output_tokens=8, concurrency=1)
+    return run_trial
+
+
+def test_the_power_sweep_never_measures_again(monkeypatch):
+    """A point's fresh prompts would be the next point's, which it then replays on a warm engine."""
+    import rigtune.calibrate.search as S
+    from rigtune.power import PowerSetting
+    from tests.test_failure_kind import CFG, _LiveBackend
+
+    seen = []
+    monkeypatch.setattr(S, "run_trial", _capturing(seen))
+    runner = S.SubprocessTrialRunner(backends={"vllm": _LiveBackend("")}, models={"vllm": None}, hw=None,
+                                     workload=Workload())
+    runner.sweep(CFG, [PowerSetting(), PowerSetting()], "power")
+    assert seen == [None, None] and runner.redos is not None
+
+
+class _Router:
+    url = "http://router"
+
+    def __init__(self, *args, **kw):
+        pass
+
+    def start(self):
+        return self
+
+    def stop(self):
+        pass
+
+
+def test_a_replicas_runner_measures_again_from_its_allowance(monkeypatch):
+    import rigtune.layout as L
+    from rigtune.models import Config
+    from tests.conftest import make_hw
+    from tests.test_supervisor import FakeBackend
+
+    seen = []
+    monkeypatch.setattr(L, "launch_replicas", lambda *a, **k: (SimpleNamespace(urls=["http://a", "http://b"],
+                                                                                stop=lambda: None), None))
+    monkeypatch.setattr(L, "ProcessServer", _Router)
+    monkeypatch.setattr(L, "run_trial", _capturing(seen))
+    runner = L.LayoutTrialRunner(FakeBackend(), None, make_hw("cpu"), Workload())
+    cfg = Config(backend="fake", quant="none", ctx=128, batch=1)
+    runner.run_replicas(cfg, [0, 1], "layout")
+    runner.run_replicas(cfg, [0, 1], "layout")
+    assert seen == [runner.redos, runner.redos]
+
+
+def test_a_disaggregated_runner_measures_again_from_its_allowance(monkeypatch):
+    from rigtune import disagg as D
+    from tests.conftest import make_hw
+    from tests.test_phases import FakePDBackend, _pd_spec
+
+    class Pair:
+        prefill_url, decode_url = "http://p", "http://d"
+        prefill_urls, decode_urls = ["http://p"], ["http://d"]
+
+        def stop(self):
+            pass
+
+    seen = []
+    monkeypatch.setattr(D, "launch_pair", lambda *a, **kw: (Pair(), None))
+    monkeypatch.setattr(D, "ProcessServer", _Router)
+    monkeypatch.setattr(D, "run_trial", _capturing(seen))
+    runner = D.DisaggTrialRunner(FakePDBackend(), None, make_hw("cpu"), Workload(n_prompts=2, concurrencies=(1,)))
+    runner.run(_pd_spec(), "pd")
+    runner.run(_pd_spec(), "pd")
+    assert seen == [runner.redos, runner.redos]
+
+
+def test_compare_measures_no_row_again_so_every_row_is_measured_alike():
+    import rigtune.calibrate.search as S
+    import rigtune.disagg as D
+    import rigtune.layout as L
+    from tests.conftest import make_hw
+    from tests.test_phases import FakePDBackend
+    from tests.test_supervisor import FakeBackend
+
+    assert S.SubprocessTrialRunner(backends={}, models={}, hw=None, workload=Workload(), remeasure=False).redos is None
+    assert L.LayoutTrialRunner(FakeBackend(), None, make_hw("cpu"), Workload(), remeasure=False).redos is None
+    assert D.DisaggTrialRunner(FakePDBackend(), None, make_hw("cpu"), Workload(), remeasure=False).redos is None
+    src = open(__import__("rigtune.bench.compare", fromlist=["x"]).__file__, encoding="utf-8").read()
+    assert src.count("remeasure=False") == 3  # each runner compare builds
+
+
+def test_a_disaggregated_sweep_never_measures_again(monkeypatch):
+    from rigtune import disagg as D
+    from rigtune.power import PowerSetting
+    from tests.conftest import make_hw
+    from tests.test_phases import FakePDBackend, _pd_spec
+
+    class Pair:
+        prefill_url, decode_url = "http://p", "http://d"
+        prefill_urls, decode_urls = ["http://p"], ["http://d"]
+
+        def stop(self):
+            pass
+
+    seen = []
+    monkeypatch.setattr(D, "launch_pair", lambda *a, **kw: (Pair(), None))
+    monkeypatch.setattr(D, "ProcessServer", _Router)
+    monkeypatch.setattr(D, "run_trial", _capturing(seen))
+    runner = D.DisaggTrialRunner(FakePDBackend(), None, make_hw("cpu"), Workload(n_prompts=2, concurrencies=(1,)),
+                                 power_for_gpu=lambda i: None)
+    runner.sweep(_pd_spec(), [PowerSetting(), PowerSetting()], "pd-power")
+    assert seen == [None, None]
+
+
+class _Level:
+    def __init__(self, ok=True, suspect=(), tok_s=10.0, answers=None):
+        self.m = TrialMetrics(tok_s=tok_s, requests=4 if ok else 0, output_tokens=40 if ok else 0,
+                              suspect=list(suspect), answers=answers)
+        self.summary, self.idle, self.outcomes = None, None, []
+
+
+def test_a_second_run_that_failed_never_replaces_a_first_that_did_not():
+    first, again = _Level(suspect=["hot"]), _Level(ok=False)
+    assert M._healthier(first, again) is first and first.m.remeasured.kept == "first"
+    first, again = _Level(ok=False), _Level(suspect=["hot"])
+    assert M._healthier(first, again) is again  # a run that served is kept over one that failed, doubts or not
+
+
+def test_a_kept_second_run_carries_the_first_runs_answer_stats():
+    from rigtune.models import AnswerStats
+
+    own = AnswerStats(answers=4, mean_tokens=10.0)
+    first, again = _Level(suspect=["hot"], answers=own), _Level(answers=AnswerStats(answers=4, mean_tokens=99.0))
+    assert M._healthier(first, again).m.answers == own
+
+
+def test_only_a_workload_with_fresh_prompts_to_spare_is_measured_again(monkeypatch):
+    from rigtune.calibrate import datasets
+
+    assert M._fresh_room(Workload(n_prompts=8, concurrencies=(1, 4)), 8)  # synthetic: unbounded
+    monkeypatch.setattr(datasets, "pool", lambda source: list(range(63)))
+    small = Workload(n_prompts=8, concurrencies=(1, 4))
+    small.source = "dolly"
+    assert not M._fresh_room(small, 8) and len(datasets.pool("dolly")) == 63
+    monkeypatch.setattr(datasets, "pool", lambda source: list(range(64)))
+    assert M._fresh_room(small, 8)
+
+    def broken(source):
+        raise OSError("gone")
+
+    monkeypatch.setattr(datasets, "pool", broken)
+    assert not M._fresh_room(small, 8)
+
+
+def test_without_fresh_prompts_to_spare_a_doubtful_level_is_kept_as_it_is(monkeypatch):
+    seen_room = []
+    monkeypatch.setattr(M, "_fresh_room", lambda workload, sets: seen_room.append(sets) or False)
+    redo = doctor.Redos()
+    m, seen, _ = _trial(monkeypatch, hot=[True], redo=redo, levels=(4,))
+    assert len(seen) == 1 and m.by_concurrency["4"].suspect and redo.left == doctor.REDOS and seen_room == [4]

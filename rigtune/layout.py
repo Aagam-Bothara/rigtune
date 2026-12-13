@@ -28,6 +28,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from fastapi import FastAPI
 
 from rigtune.backends.base import BaseBackend, Process
+from rigtune.calibrate import doctor
 from rigtune.calibrate.measure import run_trial
 from rigtune.calibrate.objectives import (METRICS, Constraints, Ranked, capacity_level, pick, rank_by_level,
                                           _strategies, ranked_level, resolve_goal, strict_refusal, variant_key)
@@ -135,7 +136,7 @@ class LayoutTrialRunner:
     def __init__(self, backend: BaseBackend, model: PreparedModel, hw: HardwareDescriptor, workload: Workload,
                  log_dir: Optional[Path] = None, startup_timeout: float = 900.0,
                  request_timeout: float = 180.0, answers: bool = False, gate: Optional[Any] = None,
-                 on_level: Optional[Callable[[int, list], None]] = None):
+                 on_level: Optional[Callable[[int, list], None]] = None, remeasure: bool = True):
         self.backend = backend
         self.model = model
         self.hw = hw
@@ -146,6 +147,8 @@ class LayoutTrialRunner:
         self.answers = answers  # record each level's AnswerStats (compare --verdict)
         self.gate = gate  # grades the replicas' answers through the balancer (compare --check-answers)
         self.on_level = on_level  # given each level's requests as measured (compare --verdict)
+        # Levels the doctor may still measure again over the layout stage's trials; None (compare): never.
+        self.redos: Optional[doctor.Redos] = doctor.Redos() if remeasure else None
 
     def run_replicas(self, cfg: Config, gpus: List[int], stage: str) -> TrialResult:
         """Replicas of `cfg` on `gpus`: one per GPU, or one per group of cfg.tp GPUs (TP x DP)."""
@@ -168,7 +171,7 @@ class LayoutTrialRunner:
             more: Dict[str, Any] = {"answers": True} if self.answers else {}  # unchanged unless asked
             if self.on_level is not None:
                 more["on_level"] = self.on_level
-            m = run_trial(lb.url, hooks, self.workload, pid=None, request_timeout=self.request_timeout,
+            m = run_trial(lb.url, hooks, self.workload, pid=None, request_timeout=self.request_timeout, redo=self.redos,
                           clients=2 * len(groups), **more)
             if self.gate is not None and m.ok:  # the replicas are up and warm: grade them here
                 self.gate.record(lb.url, hooks.model_name, cfg)

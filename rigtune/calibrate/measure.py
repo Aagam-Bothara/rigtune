@@ -30,7 +30,7 @@ from rigtune.calibrate import doctor
 from rigtune.calibrate.datasets import CHARS_PER_TOKEN, Session, Step
 from rigtune.calibrate.tokens import TokenCounter, worst_source
 from rigtune.calibrate.workload import TURN_OVERHEAD, Workload
-from rigtune.models import AnswerStats, HostPressure, TrialMetrics
+from rigtune.models import AnswerStats, HostPressure, Remeasured, TrialMetrics
 
 logger = logging.getLogger(__name__)
 
@@ -1557,6 +1557,135 @@ def _shard(workload: Workload, units: list, shards: int = 1, concurrency: int = 
                    fitted=True, session_pool=pool, level_turns=max(1, turns))
 
 
+@dataclass
+class _Level:
+    """One level as measured: its metrics, its telemetry window's summary, the idle tail if it closed the trial, and
+    every request it sent (its close call's too)."""
+
+    m: TrialMetrics
+    summary: TelemetrySummary
+    idle: Optional[IdleSummary]
+    outcomes: List[RequestOutcome]
+
+
+def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: int, c: int, counter: TokenCounter,
+                   clients: int, request_timeout: float, answers: bool,
+                   close_call: Optional[Callable[[TrialMetrics], bool]], tail: Callable[[TrialMetrics], bool],
+                   idle_tail_s: float, sleep: Callable[[float], None], pid: Optional[int],
+                   prompt_tokens: int) -> _Level:
+    """Measure concurrency level `c` on prompt set k (its close call on k + the workload's number of levels)."""
+    level = _level_workload(workload, k, counter)
+    n = level.level_requests(c)
+    if n < len(level.prompts):
+        level = level.head(n)
+    host_start: List[Optional[doctor.HostCounters]] = [None]
+
+    def started() -> None:  # the host's counters as the level's first requests go out
+        if host_start[0] is None:
+            host_start[0] = doctor.read_host()
+
+    load = doctor.ClientLoad()  # what the level's load generators measured of themselves
+
+    def drive(lw: Workload) -> Tuple[List[RequestOutcome], float]:
+        texts = {"keep_text": True} if answers else {}  # the call is unchanged unless answers are kept
+        if clients > 1:
+            return _drive_clients(base_url, hooks, lw, c, request_timeout, clients, **texts, on_go=started,
+                                  load=load)
+        started()
+        t0 = time.perf_counter()
+        got, late, busy = asyncio.run(_watched(_drive(base_url, hooks, lw, c, request_timeout, counter, **texts)))
+        load.lags_ms.extend(late)
+        load.busy_shares.append(busy)
+        return got, time.perf_counter() - t0
+
+    resampled = False
+    tailed = False
+    counters = _prefix_counters(base_url, hooks) if workload.sessions else None  # outside the measured window
+    with Telemetry(hooks, pid=pid) as tel:
+        outcomes, wall = drive(level)
+        own = outcomes  # the level's own prompts, the same for every configuration
+        if close_call is not None and close_call(_metrics_from(outcomes, wall, c, hooks.tier_report)):
+            # Too close to the ceiling to call from these requests: as many again, on prompts of their own.
+            extra = _level_workload(workload, k + len(workload.concurrencies), counter)
+            if n < len(extra.prompts):
+                extra = extra.head(n)
+            more, more_wall = drive(extra)
+            outcomes, wall, resampled = outcomes + more, wall + more_wall, True
+        host_after = doctor.read_host()  # the level's requests, not the idle tail after them
+        if tail(_metrics_from(outcomes, wall, c, hooks.tier_report)):
+            tel.mark()
+            if idle_tail_s > IDLE_WINDOW_S:  # the final second, read on its own, is the idle power
+                sleep(idle_tail_s - IDLE_WINDOW_S)
+                tel.mark_idle()
+                sleep(IDLE_WINDOW_S)
+            else:
+                sleep(idle_tail_s)
+            tailed = True
+    m = _metrics_from(outcomes, wall, c, hooks.tier_report)
+    if answers:
+        m.answers = answer_stats(own)
+    if counters is not None:
+        after = _prefix_counters(base_url, hooks)
+        _engine_reuse(m, counters, after)
+        if hooks.tier_report:
+            _engine_sources(m, counters, after)
+    m.resampled = resampled
+    s = tel.summary
+    m.telemetry_source = s.source
+    m.prompt_tokens = prompt_tokens
+    m.peak_mem_mb = s.peak_mem_mb
+    m.gpu_util_pct = s.gpu_util_pct
+    m.power_w = s.power_w
+    m.sm_clock_mhz = s.sm_clock_mhz
+    m.counter_energy_j = s.counter_energy_j
+    m.hw_slowdown_share, m.sw_thermal_share = s.hw_slowdown_share, s.sw_thermal_share
+    host, why = doctor.host_pressure(host_start[0] or host_after, host_after)
+    m.client_lag_p99_ms, m.client_lag_max_ms = doctor.lag_stats(load.lags_ms)
+    m.client_busy_share = doctor.busiest(load)
+    m.client_bound = doctor.client_bound(m.client_busy_share)
+    m.host = HostPressure(**host) if host else None
+    m.suspect = [f"at {c} users, {x}" for x in ([s.slowdown] if s.slowdown else []) + why]
+    if s.energy_j is not None and m.output_tokens:
+        m.joules_per_token = s.energy_j / m.output_tokens
+    return _Level(m=m, summary=s, idle=tel.idle if tailed else None, outcomes=outcomes)
+
+
+def _healthier(first: _Level, again: _Level) -> _Level:
+    """The level measured again kept unless it failed where the first did not, or is in more doubt than the first;
+    either way it records both. A kept second run carries the first run's answer stats: they are judged on the
+    level's own prompts, the same for every configuration (compare --verdict), and a slowdown changes no greedy
+    answer."""
+    def worse(a: _Level, b: _Level) -> bool:  # a is the worse of the two to keep
+        return (not a.m.ok, len(a.m.suspect)) > (not b.m.ok, len(b.m.suspect))
+
+    kept, dropped = (first, again) if worse(again, first) else (again, first)
+    if kept is again:
+        kept.m.answers = first.m.answers
+    kept.m.remeasured = Remeasured(because=first.m.suspect, kept="first" if kept is first else "again",
+                                   other_tok_s=dropped.m.tok_s, other_suspect=dropped.m.suspect)
+    return kept
+
+
+def _fresh_room(workload: Workload, sets: int) -> bool:
+    """Whether the workload can give `sets` prompt sets per level of fresh prompts: a level measured again takes
+    its own (and its close call's) past the 2 per level every workload is sized for. Synthetic prompts always can;
+    a dataset or a session file only where its pool holds that many without wrapping round to prompts an engine
+    has already served."""
+    from rigtune.calibrate import datasets
+
+    if workload.source == "synthetic" and not workload.sessions:
+        return True
+    try:
+        if workload.sessions:
+            available = len(datasets.session_pool(workload.source[len(datasets.FILE_PREFIX):],
+                                                  workload.force_sessions))
+        else:
+            available = len(datasets.pool(workload.source))
+    except Exception:
+        return False
+    return available >= sets * workload.n_prompts
+
+
 def run_trial(
     base_url: str,
     hooks: LlmtraceHooks,
@@ -1574,6 +1703,7 @@ def run_trial(
     seed: int = 0,
     answers: bool = False,
     on_level: Optional[Callable[[int, List[RequestOutcome]], None]] = None,
+    redo: Optional[doctor.Redos] = None,
 ) -> TrialMetrics:
     """Run the workload at each concurrency level and fold into one TrialMetrics.
 
@@ -1593,6 +1723,11 @@ def run_trial(
     `close_call` (see objectives.close_call_level) flags a level whose tail is too close to its ceiling to call
     from its requests; that level is measured again with as many requests on fresh prompts, inside the same
     telemetry window, and judged on both runs together.
+
+    `redo` (doctor.Redos, shared by a calibration's trials) lets a level the doctor puts in doubt (TrialMetrics.suspect)
+    be measured once more on the same engine, on prompts of its own, once the GPU's slowdown has passed
+    (doctor.settle); the healthier run is kept and the level records both (TrialMetrics.remeasured). Before `enough`
+    or the summary reads the level, so both judge the run kept. None: never measured again.
 
     `idle_tail_s` > 0 keeps the last measured level's telemetry window open that long after its last request,
     and records the card's idle power and the wind-down to it (IdleSummary) on the trial. The level's own
@@ -1649,87 +1784,30 @@ def run_trial(
     levels = list(enumerate(workload.concurrencies))
     if enough is not None:
         levels.sort(key=lambda kc: -kc[1])
+    def measure(k: int, c: int, tail: Callable[[TrialMetrics], bool]) -> _Level:
+        return _measure_level(base_url, hooks, workload, k, c, counter, clients, request_timeout, answers, close_call,
+                              tail, idle_tail_s, sleep, pid, prompt_tokens)
+
+    rounds = len(workload.concurrencies)  # a level's prompts: k, its close call's k + rounds; again: + 2 rounds
     for i, (k, c) in enumerate(levels):
-        level = _level_workload(workload, k, counter)
-        n = level.level_requests(c)
-        if n < len(level.prompts):
-            level = level.head(n)
-        host_start: List[Optional[doctor.HostCounters]] = [None]
+        last = i == len(levels) - 1
 
-        def started() -> None:  # the host's counters as the level's first requests go out
-            if host_start[0] is None:
-                host_start[0] = doctor.read_host()
+        def tail(m: TrialMetrics) -> bool:  # the trial's last level: stay in the window while the card idles
+            return idle_tail_s > 0 and (last or _stops(enough, m))
 
-        load = doctor.ClientLoad()  # what the level's load generators measured of themselves
-
-        def drive(lw: Workload) -> Tuple[List[RequestOutcome], float]:
-            texts = {"keep_text": True} if answers else {}  # the call is unchanged unless answers are kept
-            if clients > 1:
-                return _drive_clients(base_url, hooks, lw, c, request_timeout, clients, **texts, on_go=started,
-                                      load=load)
-            started()
-            t0 = time.perf_counter()
-            got, late, busy = asyncio.run(_watched(_drive(base_url, hooks, lw, c, request_timeout, counter, **texts)))
-            load.lags_ms.extend(late)
-            load.busy_shares.append(busy)
-            return got, time.perf_counter() - t0
-
-        resampled = False
-        counters = _prefix_counters(base_url, hooks) if workload.sessions else None  # outside the measured window
-        with Telemetry(hooks, pid=pid) as tel:
-            outcomes, wall = drive(level)
-            own = outcomes  # the level's own prompts, the same for every configuration
-            if close_call is not None and close_call(_metrics_from(outcomes, wall, c, hooks.tier_report)):
-                # Too close to the ceiling to call from these requests: as many again, on prompts of their own.
-                extra = _level_workload(workload, k + len(workload.concurrencies), counter)
-                if n < len(extra.prompts):
-                    extra = extra.head(n)
-                more, more_wall = drive(extra)
-                outcomes, wall, resampled = outcomes + more, wall + more_wall, True
-            host_after = doctor.read_host()  # the level's requests, not the idle tail after them
-            if idle_tail_s > 0 and (i == len(levels) - 1 or _stops(enough, _metrics_from(outcomes, wall, c, hooks.tier_report))):
-                # The trial's last level: stay in the window while the card winds down to idle.
-                tel.mark()
-                if idle_tail_s > IDLE_WINDOW_S:  # the final second, read on its own, is the idle power
-                    sleep(idle_tail_s - IDLE_WINDOW_S)
-                    tel.mark_idle()
-                    sleep(IDLE_WINDOW_S)
-                else:
-                    sleep(idle_tail_s)
-                idle_after = c
-        m = _metrics_from(outcomes, wall, c, hooks.tier_report)
-        if answers:
-            m.answers = answer_stats(own)
-        if on_level is not None:  # every request of the level, the re-measure's too, for the record
-            on_level(c, outcomes)
-        if counters is not None:
-            after = _prefix_counters(base_url, hooks)
-            _engine_reuse(m, counters, after)
-            if hooks.tier_report:
-                _engine_sources(m, counters, after)
-        m.resampled = resampled
-        s = tel.summary
-        if idle_after == c and tel.idle is not None:
-            idle = tel.idle
+        lv = measure(k, c, tail)
+        if lv.m.suspect and redo is not None and _fresh_room(workload, 4 * rounds) and redo.take():
+            doctor.settle(hooks.gpu_ids, lv.summary.slowdown is not None, sleep)
+            lv = _healthier(lv, measure(k + 2 * rounds, c, tail))
+        m, s = lv.m, lv.summary
+        if on_level is not None:  # every request of the level as kept, the close call's too, for the record
+            on_level(c, lv.outcomes)
+        if lv.idle is not None:
+            idle, idle_after = lv.idle, c
         source = s.source if s.source != "none" else source
-        m.telemetry_source = s.source
-        m.prompt_tokens = prompt_tokens
-        m.peak_mem_mb = s.peak_mem_mb
-        m.gpu_util_pct = s.gpu_util_pct
-        m.power_w = s.power_w
-        m.sm_clock_mhz = s.sm_clock_mhz
-        m.counter_energy_j = s.counter_energy_j
-        m.hw_slowdown_share, m.sw_thermal_share = s.hw_slowdown_share, s.sw_thermal_share
-        host, why = doctor.host_pressure(host_start[0] or host_after, host_after)
-        m.client_lag_p99_ms, m.client_lag_max_ms = doctor.lag_stats(load.lags_ms)
-        m.client_busy_share = doctor.busiest(load)
-        m.client_bound = doctor.client_bound(m.client_busy_share)
-        m.host = HostPressure(**host) if host else None
-        m.suspect = [f"at {c} users, {x}" for x in ([s.slowdown] if s.slowdown else []) + why]
         if s.sm_clock_mhz is not None:
             clocks.append(s.sm_clock_mhz)
         if s.energy_j is not None and m.output_tokens:
-            m.joules_per_token = s.energy_j / m.output_tokens
             total_energy += s.energy_j
         else:
             energy_known = False

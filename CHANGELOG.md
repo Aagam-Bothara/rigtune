@@ -22,6 +22,15 @@
   Windows wakes a task 12-25 ms late even on an idle loop). A level whose busiest generator was on the CPU 90% of the
   time or more is `client_bound`: its tok/s is a floor set by the client (one Python client tops out near 3000
   tok/s), not the engine. Not a reason to measure again, which would hit the same ceiling: more client processes are.
+- **A level in doubt is measured again:** where the GPU slowed itself down or the machine ran short, a calibration
+  measures that level once more on the same warm engine, on prompts of its own, after a wait (for a GPU slowdown, at
+  least 10 s and then three calm reads in a row, at most 30 s in all; otherwise 5 s), and keeps the healthier run: the
+  second, unless it failed where the first did not or is in more doubt. The level records both (`remeasured`); a kept
+  second run carries the first run's answer stats, judged on the level's own prompts. Before `enough` or the summary
+  read the level. Only where the workload has fresh prompts to spare (synthetic prompts, or a dataset or session file
+  with four prompt sets per level), never inside a power sweep (a point's fresh prompts are the next point's), and
+  never under `compare`, so its rows are measured alike. At most 3 levels per runner, and in the confirm stage,
+  whose runs decide the pick, 3 for each run, so every configuration compared is treated alike. A client-bound level is not measured again; nor is an open-loop rate check.
 
 ## 0.5.0 (2026-12-13)
 

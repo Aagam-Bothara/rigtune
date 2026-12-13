@@ -35,6 +35,7 @@ from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Set,
 
 from rigtune import kvtier
 from rigtune.backends.base import BaseBackend, free_port
+from rigtune.calibrate import doctor
 from rigtune.calibrate.measure import MIN_OPEN_LOOP_RATE, run_trial, spec_counters
 from rigtune.calibrate.objectives import Constraints, pick, rank, resolve_goal, strict_refusal, variant_key
 from rigtune.calibrate.rate import compose
@@ -607,6 +608,7 @@ class SubprocessTrialRunner:
         idle_tail_s: float = 0.0,
         answers: bool = False,
         on_level: Optional[Callable[[int, list], None]] = None,
+        remeasure: bool = True,
     ):
         self.backends = backends
         self.models = models
@@ -625,6 +627,9 @@ class SubprocessTrialRunner:
         self.idle_tail_s = idle_tail_s  # seconds of idle measured after each trial's last level (0 = none)
         self.answers = answers  # record each level's AnswerStats (compare --verdict); off for calibration
         self.on_level = on_level  # given each level's requests as measured (compare --verdict keeps them)
+        # Levels the doctor may still measure again over this calibration's trials; None (compare): never, so every
+        # row of a comparison is measured alike.
+        self.redos: Optional[doctor.Redos] = doctor.Redos() if remeasure else None
         self._drafters_started: set = set()  # (engine, spec kind, repo) of drafters that started in this calibration
 
     @staticmethod
@@ -777,7 +782,7 @@ class SubprocessTrialRunner:
             metrics = run_trial(
                 f"http://127.0.0.1:{port}", hooks, self.workload, pid=proc.pid,
                 request_timeout=self.request_timeout, enough=self.enough, close_call=self.close_call,
-                idle_tail_s=self.idle_tail_s, arrival_rate=arrival_rate, answers=self.answers,
+                idle_tail_s=self.idle_tail_s, arrival_rate=arrival_rate, answers=self.answers, redo=self.redos,
                 **({"on_level": self.on_level} if self.on_level is not None else {}),
             )
             if spec_window is not None and metrics.ok:
@@ -875,6 +880,7 @@ class SubprocessTrialRunner:
                         metrics = run_trial(f"http://127.0.0.1:{port}", hooks,
                                             _point_workload(self.workload, i, len(settings)), pid=proc.pid,
                                             request_timeout=self.request_timeout, idle_tail_s=self.idle_tail_s)
+                        # No measuring again inside a sweep: a level's fresh prompts are the next point's.
                         err = None if metrics.ok else metrics.failure_summary()
                         res = TrialResult(config=cfg, stage=stage, metrics=metrics, error=err,
                                           failure_kind="request_failures" if err else None)
@@ -2002,6 +2008,9 @@ class StagedSearch:
     def stage_confirm(self) -> Optional[List[TrialResult]]:
         """Stage 5: re-measure the best few configurations and choose among the fresh runs only.
 
+        Its runs decide the pick, so the doctor may measure their doubtful levels again from an allowance each run has
+        to itself, whatever the earlier stages spent: every configuration compared is treated alike.
+
         The search keeps the best of many noisy trials, which flatters the leader: on Dolly-15k prompts
         on an A40 the pick measured 603 tok/s in calibration and 547 when `compare` re-measured it (the
         other four picks re-measured so far came within 1.4%). Judging a shortlist on new runs alone
@@ -2031,9 +2040,12 @@ class StagedSearch:
         if self.gate is not None and shortlist:
             self.gate.final_target = shortlist[0].base_key()  # grade the likely pick's own configuration on its run
         runs: Dict[str, List[TrialResult]] = {c.key(): [] for c in shortlist}
+        remeasures = getattr(self.runner, "redos", None) is not None
         stopped = False
         for _ in range(max(1, self.confirm_rounds)):
             for cfg in shortlist:
+                if remeasures:  # each run its own allowance, so every configuration compared is treated alike
+                    self.runner.redos = doctor.Redos()
                 res = self._remeasure(cfg)
                 if res is None:
                     stopped = True

@@ -742,7 +742,7 @@ def _run_disagg_row(profile: Profile, backends: Dict[str, BaseBackend], models: 
     backend = backends[profile.backend]
     power_for_gpu = (lambda i: power) if power is not None else None
     runner = disagg_runner or DisaggTrialRunner(backend, models[profile.backend], hw, workload, log_dir=log_dir,
-                                                power_for_gpu=power_for_gpu, **(more or {}))
+                                                power_for_gpu=power_for_gpu, remeasure=False, **(more or {}))
     row = ComparisonRow(label="rigtune", runtime=f"{profile.backend}-disaggregated",
                         runtime_version=backend.version(hw), config=spec.decode, config_key=spec.key(),
                         gpus=len(spec.prefill_pool) + len(spec.decode_pool))
@@ -767,7 +767,7 @@ def _run_replica_row(profile: Profile, backends: Dict[str, BaseBackend], models:
     backend = backends[profile.backend]
     gpus = [g.index for g in hw.gpus if g.vendor == "nvidia"][: profile.replicas * max(1, profile.config.tp)]
     runner = replica_runner or LayoutTrialRunner(backend, models[profile.backend], hw, workload,
-                                                 log_dir=log_dir, **(more or {}))
+                                                 log_dir=log_dir, remeasure=False, **(more or {}))
     row = ComparisonRow(label="rigtune", runtime=f"{profile.backend}-x{profile.replicas}",
                         runtime_version=backend.version(hw), config=profile.config,
                         config_key=f"{profile.config.key()} x{profile.replicas}",
@@ -990,8 +990,9 @@ def compare(
             more["gate"] = grader
         if sink is not None:
             more["on_level"] = sink
+        # Every row alike: the doctor marks a doubtful level and never measures one row's again.
         runner = SubprocessTrialRunner(backends=backends, models=models, hw=hw, workload=workload,
-                                       log_dir=log_dir, power=power, **more)
+                                       log_dir=log_dir, power=power, remeasure=False, **more)
 
     result = ComparisonResult(
         rigtune_version=__version__,

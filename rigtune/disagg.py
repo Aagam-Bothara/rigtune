@@ -36,6 +36,7 @@ import httpx
 from fastapi import FastAPI
 
 from rigtune.backends.base import BaseBackend, Process
+from rigtune.calibrate import doctor
 from rigtune.calibrate.measure import run_trial
 from rigtune.calibrate.objectives import Constraints, capacity_level, pick, ranked_level, strict_refusal
 from rigtune.calibrate.workload import Workload, with_minimum_requests
@@ -389,11 +390,13 @@ class DisaggTrialRunner:
                  log_dir: Optional[Path] = None, startup_timeout: float = 900.0, request_timeout: float = 180.0,
                  power_for_gpu: Optional[Callable[[int], Any]] = None, power_settle_s: float = 2.0,
                  answers: bool = False, gate: Optional[Any] = None,
-                 on_level: Optional[Callable[[int, list], None]] = None):
+                 on_level: Optional[Callable[[int, list], None]] = None, remeasure: bool = True):
         self.backend = backend
         self.answers = answers  # record each level's AnswerStats (compare --verdict)
         self.gate = gate  # grades the pair's answers through the router (compare --check-answers)
         self.on_level = on_level  # given each level's requests as measured (compare --verdict)
+        # Levels the doctor may still measure again over the pairs' trials; None (compare): never.
+        self.redos: Optional[doctor.Redos] = doctor.Redos() if remeasure else None
         self.model = model
         self.hw = hw
         self.workload = workload
@@ -462,7 +465,8 @@ class DisaggTrialRunner:
                         if self.on_level is not None:
                             more["on_level"] = self.on_level
                         m = run_trial(router.url, hooks, _point_workload(self.workload, i, len(settings)), pid=None,
-                                      request_timeout=self.request_timeout, clients=clients, **more)
+                                      request_timeout=self.request_timeout, clients=clients,
+                                      redo=self.redos if len(settings) == 1 else None, **more)  # not in a sweep
                         res = TrialResult(config=variant.decode, stage=stage, metrics=m, disagg=variant,
                                           error=None if m.ok else m.failure_summary())
                         if self.gate is not None and m.ok:  # the pair is up and warm: grade it here

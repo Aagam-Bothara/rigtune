@@ -476,6 +476,16 @@ class HostPressure(BaseModel):
         return {k: v for k, v in handler(self).items() if v is not None}
 
 
+class Remeasured(BaseModel):
+    """A level the doctor measured again (calibrate/doctor.py): why the first run was in doubt, which run was kept
+    ("again", unless it was in more doubt than the first), and the other run's tok/s and doubts."""
+
+    because: List[str]
+    kept: str
+    other_tok_s: float
+    other_suspect: List[str] = Field(default_factory=list)
+
+
 class TrialMetrics(BaseModel):
     tok_s: float = 0.0  # aggregate output tokens per second
     ttft_ms: Optional[float] = None  # p50 time to first token (None = not measured / failed)
@@ -592,12 +602,13 @@ class TrialMetrics(BaseModel):
     client_lag_p99_ms: Optional[float] = None
     client_lag_max_ms: Optional[float] = None
     client_bound: bool = False
+    remeasured: Optional[Remeasured] = None  # a level the doctor measured again, and which run it kept
 
     @model_serializer(mode="wrap")
     def _omit_unset_answers(self, handler) -> Dict[str, Any]:
         data = handler(self)
         for name in ("answers", "spec_acceptance", "hw_slowdown_share", "sw_thermal_share", "host",
-                     "client_lag_p99_ms", "client_lag_max_ms", "client_busy_share"):
+                     "client_lag_p99_ms", "client_lag_max_ms", "client_busy_share", "remeasured"):
             if data.get(name) is None:
                 data.pop(name, None)
         if not data.get("client_bound"):

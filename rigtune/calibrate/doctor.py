@@ -299,3 +299,73 @@ def busiest(load: ClientLoad) -> Optional[float]:
 
 def client_bound(busy_share: Optional[float]) -> bool:
     return busy_share is not None and busy_share >= CLIENT_BUSY_SHARE
+
+
+# ---------------------------------------------------------------------------------------------- measuring again
+# A level in doubt is measured once more on the same warm engine, on prompts of its own, after the GPU's own slowdown
+# has passed (or a few seconds, for the host), and the healthier of the two runs is kept: seconds, not a relaunch. A
+# calibration measures again at most REDOS times, so a machine that stays unhealthy is reported, not measured forever.
+REDOS = 3
+SETTLE_S = 5.0  # what a level in doubt for the host waits before it is measured again
+CALM_WAIT_S = 30.0  # the most a level in doubt for a GPU slowdown waits for the slowdown to end
+CALM_READS = 3  # reads in a row, CALM_PERIOD_S apart, without a hardware slowdown: the slowdown has ended
+CALM_PERIOD_S = 0.5
+CALM_MIN_S = 10.0  # an idle card clears its slowdown flags within seconds while it is still hot: wait this long first
+
+
+@dataclass
+class Redos:
+    """How many levels a calibration may still measure again (shared by its runners' trials)."""
+
+    left: int = REDOS
+
+    def take(self) -> bool:
+        if self.left <= 0:
+            return False
+        self.left -= 1
+        return True
+
+
+def slowdown_now(gpu_ids: Sequence[int]) -> Optional[bool]:
+    """Whether any of these GPUs reports a hardware slowdown right now; None when NVML cannot say."""
+    try:
+        import pynvml  # type: ignore
+
+        pynvml.nvmlInit()
+    except Exception:
+        return None
+    try:
+        ask = (getattr(pynvml, "nvmlDeviceGetCurrentClocksEventReasons", None)
+               or getattr(pynvml, "nvmlDeviceGetCurrentClocksThrottleReasons", None))
+        if ask is None:
+            return None
+        reasons = [reasons_from_bits(ask(pynvml.nvmlDeviceGetHandleByIndex(i))) for i in gpu_ids]
+        merged = union(reasons)
+        return None if merged is None else bool(merged & HARDWARE)
+    except Exception:
+        return None
+    finally:
+        try:
+            pynvml.nvmlShutdown()
+        except Exception:
+            pass
+
+
+def settle(gpu_ids: Sequence[int], gpu_slowed: bool, sleep: Callable[[float], None],
+           slowing: Optional[Callable[[Sequence[int]], Optional[bool]]] = None) -> None:
+    """Wait before a level in doubt is measured again: where its GPU slowed down, CALM_MIN_S and then until CALM_READS
+    reads in a row show no slowdown (at most CALM_WAIT_S in all); otherwise, or where NVML cannot say, SETTLE_S."""
+    if not gpu_slowed or not gpu_ids:
+        sleep(SETTLE_S)
+        return
+    read = slowing or slowdown_now
+    sleep(CALM_MIN_S)
+    calm, waited = 0, CALM_MIN_S
+    while waited < CALM_WAIT_S and calm < CALM_READS:
+        now = read(gpu_ids)
+        if now is None:
+            sleep(SETTLE_S)
+            return
+        calm = calm + 1 if not now else 0
+        sleep(CALM_PERIOD_S)
+        waited += CALM_PERIOD_S
