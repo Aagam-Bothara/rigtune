@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence, Union
 
 import httpx
 
@@ -48,9 +48,9 @@ class Supervisor:
         health_interval: float = 5.0,
         max_restarts: int = 5,
         power: Optional[object] = None,
-        gpu_index: Optional[int] = None,
+        gpu_index: Optional[Union[int, Sequence[int]]] = None,
     ):
-        self.gpu_index = gpu_index  # set for one replica of the replicas layout
+        self.gpu_index = gpu_index  # set for one replica of the replicas layout: its GPU, or its group of tp GPUs
         self.backend = backend
         self.cfg = cfg
         self.model = model

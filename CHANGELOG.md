@@ -2,27 +2,145 @@
 
 ## Unreleased
 
+- **A tensor-parallel engine's NVLink is judged on the GPUs it runs on:** one tensor-parallel engine (a `tp` pick,
+  not a replica) was judged by NVML's GPUs 0..tp-1, so under `CUDA_VISIBLE_DEVICES` rigtune could turn NCCL
+  peer-to-peer off between NVLinked GPUs, which is slower, or leave it on across PCIe, where it can hang at start-up
+  in a container. It now judges the first tp GPUs the variable names, in its order: by UUID, or by index where CUDA
+  numbers the GPUs as NVML does (`CUDA_DEVICE_ORDER=PCI_BUS_ID`, or GPUs NVML names alike). Where the engine's GPUs
+  cannot be told (a MIG instance, a GPU named twice, fewer than tp entries, differently named GPUs numbered fastest
+  first, NVML failing), a machine with no NVLink on any GPU still turns peer-to-peer off, as they meet over PCIe
+  whichever they are; otherwise they are not judged, as when NVML cannot tell.
+- **A multi-GPU trial's power and energy count every GPU:** with llmtrace installed, its sampler's readings (one per
+  GPU each tick) were averaged together, so a tensor-parallel, replicas or disaggregated trial read about 1/N of its
+  power, of its peak memory and of its closed-loop J/token (taken from the sampled power), and `cost_per_mtok` with
+  an energy price read low with it: `--objective efficiency`, which `--layout auto` allows, favoured multi-GPU
+  layouts about N times over. Each tick is now one reading over all the trial's GPUs, as without llmtrace: power and
+  memory summed, utilisation and SM clock averaged, each left out of a tick where a GPU did not report it.
+  `--arrival-rate` runs took their energy from the NVML energy counter, which sums the GPUs, where the driver
+  reports it. A multi-GPU profile calibrated with llmtrace installed before this read low: recalibrate it.
+- **Disaggregated engines are served through the same front end as one engine and replicas:** the prefill/decode
+  split is now how that front end sends a local request, so what it does in front of one engine and replicas applies
+  in front of disaggregated engines too, such as a 400 for a chat request with images to a model served text-only.
+  Both halves of a request still get one request id and only the client's credentials besides. Paths other than
+  completions, chat/completions and models now get a JSON 404, a prefill reply that is not a JSON object a 502
+  instead of an internal error, and replies carry the decode engine's headers.
+- **A level measured by several load-generator processes runs exactly its users:** replicas and disaggregated trials
+  split each level over several client processes (two per engine; for disaggregated pools, two per engine of the
+  larger pool), and each took at least one user and a rounded-up even share, so a level of 1 ran as 2 users through
+  a prefill/decode pair and as 8 through four replicas, and 8 users over six processes as 12. Now there are never
+  more processes than users, the users add up to the level (8 over 6 is 2, 2, 1, 1, 1, 1), and each process gets
+  prompts or sessions, and its share of a session level's turns and pool, in proportion to its users and adding up
+  exactly, so every process runs about as many rounds. A session level has no more users per process than it has
+  sessions there, since a session never has two steps in flight. Multi-engine levels below the process count, or not
+  a multiple of it, measure differently than before (every default level of a 6- or 12-process trial), and so do
+  session levels whose turns or pool do not divide evenly over the processes; single-engine trials are unchanged. A
+  multi-GPU profile cached before this was measured the old way and is reused as it is: recalibrate it to measure it
+  again.
+- **Disaggregated pools (kP + mD) on 4+ GPUs:** after measuring prefill/decode pairs, `--phases` measures the best
+  pair's settings as pools over every GPU (1P+3D, 2P+2D and 3P+1D on 4 GPUs; about a quarter, half and three
+  quarters prefill on more), and serves the one that wins. The router sends each prompt to the prefill engine where
+  it costs least (scored as the replicas balancer scores replicas: its prefix cache counts) and each decode to the
+  decode engine with the fewest in flight. An engine whose connection is refused (so it never saw the request) is
+  left out for a while and the request sent to another of its pool, each tried once; a decode engine found gone
+  after the prefill answered costs no second prefill, and while every decode engine has refused lately nothing is
+  prefilled. Every engine's /metrics is read every second, each on its own, as replicas' are: an engine's queue
+  steers the choice in its pool, and an engine is found gone, or back, before a request does; after a restart a
+  pool's engines are balanced afresh. The engines of a pool start, are watched and restart together.
+  `/rigtune/cluster` shows both pools. `--max-in-flight measured` and cost count every decode engine and every GPU.
+  The unified reference is one GPU, so `--phases auto` on 4+ GPUs compares pools with one GPU. The decode-GPU power
+  stage runs only when the best has one decode engine, and a connector config naming an `engine_id` measures no
+  pools. Not yet measured on GPUs.
+- **`--layout auto` measures replicas of tensor-parallel engines on 4+ GPUs (TP x DP):** as many tp=2 replicas as
+  the GPUs hold (2 on 4 GPUs, 3 on 6, 4 on 8), and tp=4 from 8 GPUs, each sharded at the single-GPU winner's
+  batch and with the freed memory spent on batch, as plain tensor parallelism is: 2 more trials on 4 GPUs, 4 on
+  8. `--layout replicas` stays one engine per GPU, whatever tp the single-GPU pick carries. The pick is served on
+  the same consecutive GPU groups (a GPU left over is not used), each replica a tensor-parallel engine pinned to
+  its group. `serve --profile` and the cache count a TP x DP profile's GPUs as replicas x tp. A `--layout auto`
+  profile cached before this is reused as it is. Not yet measured on GPUs.
+- **A tensor-parallel engine turns NCCL peer-to-peer off unless NVLink joins every pair of its GPUs:** NVML's
+  peer-to-peer NVLink status, which an NVSwitch machine reports for every pair, rather than each GPU having some
+  link (eight cards bridged in pairs have one each, and four of them cross PCIe). Where NVML cannot say for a pair,
+  each GPU is judged alone, as before. A replica's engine judges the GPUs of its own group (a replica on GPUs 2 and
+  3); an engine over the whole machine, and the profile's recorded launch arguments, judge the GPUs the engine would
+  see (see "A tensor-parallel engine's NVLink is judged on the GPUs it runs on"). A seed command's own
+  `--disable-custom-all-reduce` is no longer repeated.
+- **cost_per_mtok pays for every GPU a trial runs on:** `--gpu-hourly-usd` is one GPU's price, and a replicas,
+  tensor-parallel or disaggregated trial now pays it for each of its GPUs wherever trials are ranked by cost. A
+  cost goal is still calibrated on one GPU only (a custom goal is refused with a multi-GPU layout), so what this
+  changes today is `rigtune tradeoffs` re-scoring a layout or disaggregated profile under a cost goal or with
+  prices (the recorded 2xA100 layout calibration, re-scored at an hourly price, now picks one GPU over two-way
+  tensor parallelism, which made 1.7x the tokens on twice the GPUs), and `compare` rows, which carry their GPU
+  count. `rigtune serve --spillover-endpoint` takes `--gpu-hourly-usd` for the hybrid report without a cost goal,
+  and refuses a price that is not above 0 before starting anything.
+- **The replicas balancer follows the prompt prefix:** each request goes to the replica where it costs least, the
+  prompt tokens that replica would compute (less the part it is expected to hold) plus 1,024 tokens for each request
+  already in flight there, instead of the least busy replica, and no replica is sent a request that would put it more
+  than two requests (or a quarter of the average load per replica, if that is more) ahead of the least busy one. A
+  returning conversation goes back to the engine that holds its history unless that engine is busier by more than the
+  history is worth; users who share a long system prompt still spread, since the bound sends the overflow of the
+  replica that holds it to the others. Requests without a prompt alternate as before. What a replica holds is a guess:
+  keyed digests (never the text) of the first ~32k tokens of each prompt it answered with a 2xx in the last 10
+  minutes. A replica that cannot be reached is left out and its entries dropped (see below for how long), and a
+  request whose connection to it failed or timed out while connecting goes to another replica (each replica is tried
+  once); a request that reached its engine (a read timeout, a dropped connection, a broken reply) is never sent twice.
+  A request the front end cannot forward no longer keeps its replica's slot. `GET /rigtune/cluster` shows each
+  replica's requests in flight, the requests sent to it and the connections to it that failed. Calibration measures
+  replicas through the same balancer. Not yet measured on GPUs.
+- **The replicas front end reads each engine's /metrics** (every second, each replica on its own): a request
+  queued inside an engine counts twice in that replica's cost, since the front end's own count cannot tell it
+  from a running one, and a reading older than 3 s is ignored. The readings never decide whether a request
+  spills. vLLM serves the gauges (not with `--disable-log-stats`); SGLang serves /metrics only with
+  `--enable-metrics`, which rigtune does not pass, so SGLang replicas get no readings. A refused connection to
+  /metrics marks the replica gone before a request finds out, and an answer brings it back at once; a slow or
+  unaccepted one only misses a reading. Each read costs vLLM's API server several milliseconds (not measured on a
+  GPU yet). `/rigtune/cluster` shows each engine's last reading. Calibration measures replicas through the same
+  front end, so it polls too.
+- **Replicas are served by the same front end as one engine** (`create_app(..., replicas=[...])`; `create_lb_app`
+  is now a thin wrapper): the balancer above picks the replica, and everything else behaves as for one engine. The
+  engine's response headers pass through, an upstream timeout answers 504 instead of 502, `DELETE` and `OPTIONS`
+  on `/v1/*` are forwarded, and `/rigtune/profile` gives the same summary. For one engine and for replicas, the
+  engine's own `Date` and `Server` headers are no longer sent next to the front end's.
 - **Hybrid spillover (`rigtune serve --spillover-endpoint URL[@MODEL]`):** a POST that finds every local slot taken
   goes to a second OpenAI-compatible API instead of queueing. The local limit is the busiest load the pick was
   measured to serve within its limits (`--spillover-max-local measured`, the default) or a number you give.
   `X-Rigtune-Policy: local-only` keeps a request on the local engine whatever the load (and counts it in the load);
-  a spilled request carries only its body, content type, accepted types and the remote key
-  (`--spillover-key-env`), never the client's credentials, cookies or other headers. Replies say where they were
-  served (`X-Rigtune-Route: local | spillover`). A spilled request the remote API turns down before replying
-  (unreachable, 429, 5xx, 401/403/404 from a wrong key, URL or model, or 400/413/422 for a request it will not
-  take, such as a sampling temperature newer Claude models refuse) is served locally instead of failing, past the
-  limit. After a refusal of the remote's own the overflow stays local for a while instead of asking again (60 s after
-  a 401 or 403; after a 404, 60 s for that path only; a 429's Retry-After; 5 s otherwise), with one warning in the
-  log per pause; a request it will not take pauses nothing, so one client's requests never stop the others spilling
-  (`spillover_rejected_requests`, a warning at most once a minute per path). Warnings give the remote's reason
-  from its JSON error with the key and URL secrets taken out, cut where it starts quoting a structure (a best
-  effort to keep the request's own text out of the log); an error body is read for at most 2 s.
-  `/rigtune/hybrid` counts local and spilled requests, refusals, the requests served locally instead of spilling,
-  their tokens and, with `--spillover-price`, what the spilled ones cost. The URL may carry a path and its own query
+  a spilled request carries only its body, content type, accepted types and the remote key (`--spillover-key-env`),
+  never the client's credentials, cookies or other headers. Replies say where they were served (`X-Rigtune-Route:
+  local | spillover`). A spilled request the remote API turns down before replying (unreachable, 429, 5xx,
+  401/403/404 from a wrong key, URL or model, or 400/413/422 for a request it will not take, such as a sampling
+  temperature newer Claude models refuse) is served locally instead of failing, past the limit. After a refusal of
+  the remote's own the overflow stays local for a while instead of asking again (60 s after a 401 or 403; after a
+  404, 60 s for that path only; a 429's Retry-After; 5 s otherwise), with one warning in the log per pause; a
+  request it will not take pauses nothing, so one client's requests never stop the others spilling
+  (`spillover_rejected_requests`, a warning at most once a minute per path). Warnings give the remote's reason from
+  its JSON error with the key and URL secrets taken out, cut where it starts quoting a structure (a best effort to
+  keep the request's own text out of the log); an error body is read for at most 2 s. `/rigtune/hybrid` counts local
+  and spilled requests, refusals, the requests served locally instead of spilling, their tokens and, with
+  `--spillover-price`, what the spilled ones cost. The URL may carry a path and its own query
   (`https://host/api/v1?api-version=...`, sent with every spilled request in place of the client's); the remote's
-  connection must open within 10 s, after which a spilled request waits as long as a local one. Single-engine
-  profiles only (refused before calibrating), and not with `--max-in-flight`, which would hold requests back before
-  they could spill.
+  connection must open within 10 s, after which a spilled request waits as long as a local one. Single-engine,
+  replicas and disaggregated profiles. A request admitted under the limit that no local engine could be reached for
+  (its connection, to the one engine, to every replica, or to every prefill engine or after the prefill answered
+  every decode engine, was refused or timed out while connecting, so no engine began the reply) spills instead of
+  failing, unless spilling is paused after a refusal; a local-only one still fails, and so does one the remote then
+  refuses, with the local error as before (502, or 504 for a connection that timed out). With replicas the local
+  limit counts the requests in flight on all of them, and while some cannot be reached it shrinks to the share of
+  those that can (a replica whose connection failed, a request's or the /metrics poll's, counts as gone until it
+  answers again; with none reachable none is admitted, and every request spills, until the poll finds one back,
+  unless spilling is paused after a refusal). Only a failed connection tells it a replica is gone, so the requests
+  already admitted when one goes down stay where they are. Its measured default is the busiest load the replicas
+  layout met its limits at (without one, the engines' batch capacity), and calibration runs replicas at the same
+  user levels as one GPU, so a measured default is never above the workload's top level: give
+  `--spillover-max-local`, or calibrate on a workload with more users (`high-concurrency`), for more.
+  `--gpu-hourly-usd` is one GPU's price, and the report prices every GPU the profile runs on
+  (`cost_usd.local_gpus_hourly_usd`), both pools' for a disaggregated profile. With disaggregated engines the limit
+  counts the requests in flight on every engine and shrinks to the smaller share of the prefill or decode engines
+  that can be reached (0 while no engine of a pool can be reached, until the poll finds one back, and while a
+  supervisor's pool has no engine running); an engine counts as gone once its connection fails, a request's or the
+  /metrics poll's, and back once it answers. Its measured default is the disaggregated pick's own measured level,
+  capped by what its decode engines batch (without one, that batch capacity). Not with `--max-in-flight`, which
+  would hold requests back before they could spill. Overflow from replicas or disaggregated engines has not been
+  measured on GPUs.
 - **Spilled-request edits (`rigtune serve --spillover-omit FIELD,... --spillover-set FIELD=JSON`):** for a remote
   API that refuses what the local engine takes, a spilled request's top-level fields can be left out or set, e.g.
   `--spillover-omit temperature` for Claude models that take only the default sampling temperature behind

@@ -13,7 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Tuple
 
 import psutil
 
@@ -116,11 +116,76 @@ def _smi_bytes(value: str) -> Optional[int]:
         return None
 
 
+def engine_gpu_indices(n: int, environ: Optional[Mapping[str, str]] = None) -> Optional[List[int]]:
+    """The NVML indices of the first `n` GPUs an engine launched from this process uses: the first `n` entries of
+    CUDA_VISIBLE_DEVICES, in its order (indices, or GPU UUIDs or their prefixes), else NVML's first `n`. None when
+    that cannot be told: an entry that matches no single GPU NVML knows (a MIG instance, say), a GPU named twice,
+    fewer than `n` entries, NVML failing, or an index on a machine of mixed GPU models without
+    CUDA_DEVICE_ORDER=PCI_BUS_ID (CUDA then numbers the fastest first, NVML by PCI bus)."""
+    env = os.environ if environ is None else environ
+    try:
+        known = _probe_gpus_pynvml()
+    except Exception:  # a GPU lost since start-up, say: NVML cannot place any
+        return None
+    # CUDA numbers the fastest GPU first unless told to follow the PCI bus, as NVML does: on one model they agree.
+    same_order = env.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID" or len({g.name for g in known}) <= 1
+    visible = env.get("CUDA_VISIBLE_DEVICES")
+    if visible is None:
+        return list(range(n)) if same_order else None
+    wanted = [t.strip() for t in visible.split(",") if t.strip()][:n]
+    if len(wanted) < n:
+        return None
+    out: List[int] = []
+    for w in wanted:
+        if w.isdecimal():
+            if not same_order:
+                return None
+            out.append(int(w))
+            continue
+        match = [g.index for g in known if g.uuid and (g.uuid == w or g.uuid.startswith(w))]
+        if len(match) != 1:
+            return None
+        out.append(match[0])
+    return out if len(set(out)) == n else None
+
+
+def nvlink_on_any_gpu() -> Optional[bool]:
+    """Whether any GPU NVML sees has an active NVLink: False says every GPU here is on PCIe alone, whichever an
+    engine runs on. None when NVML cannot tell."""
+    try:
+        import pynvml  # type: ignore
+
+        pynvml.nvmlInit()
+        count = pynvml.nvmlDeviceGetCount()
+    except Exception:
+        return None
+    try:
+        for i in range(count):
+            h = pynvml.nvmlDeviceGetHandleByIndex(i)
+            for link in range(18):  # NVML_NVLINK_MAX_LINKS
+                try:
+                    if pynvml.nvmlDeviceGetNvLinkState(h, link) == pynvml.NVML_FEATURE_ENABLED:
+                        return True
+                except Exception:  # no such link, or no NVLink on this GPU
+                    break
+        return False
+    except Exception:
+        return None
+    finally:
+        try:
+            pynvml.nvmlShutdown()
+        except Exception:
+            pass
+
+
 def nvlink_between(indices: List[int]) -> Optional[bool]:
-    """Whether every GPU in `indices` has an active NVLink; None when NVML cannot tell.
+    """Whether NVLink joins every pair of GPUs in `indices`, from NVML's peer-to-peer NVLink status (an NVSwitch
+    machine reports it for every pair); where NVML cannot say for a pair, whether each GPU has an active NVLink.
+    None when NVML cannot tell at all.
 
     Tensor parallelism over PCIe alone can hang in NCCL's peer-to-peer path inside containers
-    (measured on a pair of A40s), so a tensor-parallel launch needs to know its interconnect.
+    (measured on a pair of A40s), so a tensor-parallel launch needs to know its interconnect. Each GPU having
+    a link is not enough: eight cards bridged in pairs have one each, and a group of four crosses PCIe.
     """
     try:
         import pynvml  # type: ignore
@@ -129,8 +194,17 @@ def nvlink_between(indices: List[int]) -> Optional[bool]:
     except Exception:
         return None
     try:
-        for i in indices:
-            h = pynvml.nvmlDeviceGetHandleByIndex(i)
+        handles = [pynvml.nvmlDeviceGetHandleByIndex(i) for i in indices]
+        pair_status = getattr(pynvml, "nvmlDeviceGetP2PStatus", None)
+        if pair_status is not None and len(handles) > 1:
+            nvlink = getattr(pynvml, "NVML_P2P_CAPS_INDEX_NVLINK", 2)
+            ok = getattr(pynvml, "NVML_P2P_STATUS_OK", 0)
+            try:
+                return all(pair_status(a, b, nvlink) == ok
+                           for k, a in enumerate(handles) for b in handles[k + 1:])
+            except Exception:
+                pass  # this NVML cannot say for a pair: judge each GPU alone
+        for h in handles:
             active = False
             for link in range(18):  # NVML_NVLINK_MAX_LINKS
                 try:

@@ -57,9 +57,16 @@ def _safe_token(text: str) -> str:
 
 
 def _ensure_under(root: Path, target: Path) -> Path:
-    resolved_root = root.resolve()
-    resolved_target = target.resolve()
-    if resolved_root not in resolved_target.parents:
+    """`target`, refused unless it lies inside `root`. Compared as normalised absolute paths (`..` folded in), not
+    through the filesystem: resolving a directory another process is creating at that moment can give another form
+    of the same path on Windows, which made a profile inside the cache look outside it."""
+    base = os.path.normcase(os.path.abspath(root))
+    full = os.path.normcase(os.path.abspath(target))
+    try:
+        inside = full != base and os.path.commonpath([base, full]) == base
+    except ValueError:  # on another drive
+        inside = False
+    if not inside:
         raise ValueError(f"path {target} escapes {root}")
     return target
 
@@ -189,7 +196,7 @@ def portable_problems(profile: Profile, hw: HardwareDescriptor) -> Tuple[List[st
     ram_differs = old_cpu.ram_total_bytes // 2**30 != new_cpu.ram_total_bytes // 2**30
     if profile.disagg is not None:
         refuse.append("it serves disaggregated prefill and decode on fixed GPUs; calibrate it on this machine")
-    need = max(profile.config.tp or 1, profile.replicas, 1)
+    need = max(1, profile.config.tp or 1) * max(1, profile.replicas)  # replicas of tensor-parallel engines too
     old_gpus, new_gpus = profile.hardware.gpus[:need], hw.gpus[:need]
     if old_gpus and len(new_gpus) < len(old_gpus):
         refuse.append(f"it needs {len(old_gpus)} GPU(s) and this machine has {len(hw.gpus)}")

@@ -511,11 +511,10 @@ async def _hold_local(c: httpx.AsyncClient, local_app: FastAPI) -> "asyncio.Task
     local_app.state.release.clear()
     local_app.state.entered.clear()
     held = asyncio.create_task(c.post("/v1/chat/completions", json={"model": "local-7b", "messages": []}))
-    for _ in range(500):
-        if local_app.state.entered.is_set():
-            break
+    deadline = time.monotonic() + 30  # generous: on a loaded machine the request can take seconds to arrive
+    while not local_app.state.entered.is_set() and time.monotonic() < deadline:
         await asyncio.sleep(0.01)
-    assert local_app.state.entered.is_set()
+    assert local_app.state.entered.is_set(), "the held request never reached the local engine"
     return held
 
 
@@ -649,10 +648,142 @@ def test_the_cli_refuses_spillover_options_it_cannot_honour():
     assert r.exit_code == 2 and "spillover-max-local" in r.output
     r = runner.invoke(cli.app, ["serve", "org/m", "--spillover-endpoint", "ftp://nope"])
     assert r.exit_code == 2
-    for layout in (["--phases", "disaggregated"], ["--layout", "replicas"]):  # refused before any calibration
-        r = runner.invoke(cli.app, ["serve", "org/m", "--spillover-endpoint", "https://api.example.com/v1@m", *layout],
-                          env={"COLUMNS": "250"})
-        assert r.exit_code == 2 and "one local engine" in r.output, layout
+
+
+def _serve_with(monkeypatch, profile, args):
+    """Run `rigtune serve m ARGS` up to uvicorn.run with `profile` and fake engines; return (result, app or None)."""
+    import uvicorn
+    from typer.testing import CliRunner
+
+    import rigtune.backends
+    import rigtune.layout
+    import rigtune.pipeline as pipeline
+    import rigtune.serve
+    from rigtune import cli
+
+    class FakeSupervisor:
+        def __init__(self, *a, **kw):
+            self.urls = ["http://127.0.0.1:9", "http://127.0.0.1:10"]
+            self.base_url = self.urls[0]
+            self.groups, self.gpus = [[0], [1]], [0, 1]  # as ReplicaSupervisor reports them
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def status(self):
+            return {"alive": True, "ready": True}
+
+    captured = {}
+    monkeypatch.delenv("RIGTUNE_API_KEY", raising=False)
+    monkeypatch.setattr(pipeline, "resolve_profile", lambda *a, **kw: profile)
+    monkeypatch.setattr(rigtune.backends, "get_backend",
+                        lambda *a, **kw: type("B", (), {"materialize": lambda self, *x: None})())
+    monkeypatch.setattr(rigtune.serve, "Supervisor", FakeSupervisor)
+    monkeypatch.setattr(rigtune.layout, "ReplicaSupervisor", FakeSupervisor)
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: captured.setdefault("app", app))
+    monkeypatch.setattr(cli.signal, "signal", lambda *a: None)
+    r = CliRunner().invoke(cli.app, ["serve", "m", *args], env={"COLUMNS": "250"})
+    return r, captured.get("app")
+
+
+@pytest.mark.parametrize("replicas,tp,extra,expected", [
+    (2, 1, [], 6), (2, 1, ["--spillover-max-local", "3"], 3), (2, 1, ["--layout", "replicas"], 6), (1, 1, [], 6),
+    (1, 2, [], 6),
+])
+def test_serve_spills_past_the_limit_over_all_replicas(monkeypatch, hw_a100, spec, prepared_vllm,
+                                                       replicas, tp, extra, expected):
+    """A replicas profile is served with the hybrid front end: the local limit is the profile's measured level (the
+    replicas layout's own measurement) or the one given, counted over all the replicas; the GPU price is one GPU's,
+    and the report prices every GPU the profile runs on."""
+    from fastapi.testclient import TestClient
+
+    from tests.test_cache_and_pipeline import _profile
+
+    profile = _profile(hw_a100, spec, prepared_vllm)
+    profile.replicas = replicas
+    profile.config = profile.config.model_copy(update={"batch": 64, "tp": tp})
+    profile.served_concurrency = 6
+    r, app = _serve_with(monkeypatch, profile, ["--spillover-endpoint", "https://api.example.com/v1@m",
+                                                "--gpu-hourly-usd", "2.5", "--optimise", "cost_per_mtok", *extra])
+    assert r.exit_code == 0, r.output
+    assert f"up to {expected} requests in flight locally" in r.output
+    assert (f"over {replicas} replicas" in r.output) == (replicas > 1)
+    with TestClient(app) as client:
+        snap = client.get("/rigtune/hybrid").json()
+        assert snap["enabled"] and snap["max_local_in_flight"] == expected
+        assert snap["cost_usd"]["local_gpus_hourly_usd"] == 2.5 * replicas * tp
+        assert (client.get("/rigtune/cluster").status_code == 200) == (replicas > 1)
+
+
+def test_serve_takes_a_gpu_price_for_the_hybrid_report_alone(monkeypatch, hw_a100, spec, prepared_vllm):
+    """With --spillover-endpoint, --gpu-hourly-usd prices the report without a cost goal; without it, a price that
+    prices nothing is still refused."""
+    from fastapi.testclient import TestClient
+
+    from tests.test_cache_and_pipeline import _profile
+
+    profile = _profile(hw_a100, spec, prepared_vllm)
+    profile.replicas = 2
+    r, app = _serve_with(monkeypatch, profile, ["--spillover-endpoint", "https://api.example.com/v1@m",
+                                                "--gpu-hourly-usd", "2.0"])
+    assert r.exit_code == 0, r.output
+    with TestClient(app) as client:
+        assert client.get("/rigtune/hybrid").json()["cost_usd"]["local_gpus_hourly_usd"] == 4.0
+    r, app = _serve_with(monkeypatch, profile, ["--gpu-hourly-usd", "2.0"])
+    assert r.exit_code == 2 and "price cost_per_mtok" in r.output and app is None
+    for bad in ("-2", "0", "nan", "inf"):  # refused before anything starts, not by the report after it
+        r, app = _serve_with(monkeypatch, profile, ["--spillover-endpoint", "https://api.example.com/v1@m",
+                                                    "--gpu-hourly-usd", bad])
+        assert r.exit_code == 2 and "price above 0" in r.output and app is None, bad
+    for named in (["--optimise", "COST_PER_MTOK"], ["--limit", "Cost_per_mtok<=5"]):  # the metric in any case
+        r, app = _serve_with(monkeypatch, profile, ["--spillover-endpoint", "https://api.example.com/v1@m",
+                                                    "--gpu-hourly-usd", "2.0", *named])
+        assert r.exit_code == 0, (named, r.output)
+
+
+@pytest.mark.parametrize("decodes,over", [([1], ""), ([1, 2, 3], " over 3 decode engines")])
+def test_serve_spills_from_disaggregated_engines(monkeypatch, hw_a100, spec, prepared_vllm, decodes, over):
+    """A disaggregated profile is served with the hybrid front end: the local limit is its measured level, capped by
+    what its decode engines batch, and the report prices every GPU of both pools."""
+    from fastapi.testclient import TestClient
+
+    import rigtune.disagg
+    from rigtune.models import DisaggSpec
+    from tests.test_cache_and_pipeline import _profile
+
+    class FakePD:
+        def __init__(self, *a, **kw):
+            self.prefill_urls = ["http://127.0.0.1:9"]
+            self.decode_urls = [f"http://127.0.0.1:{10 + i}" for i in range(len(decodes))]
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def status(self):
+            return {"alive": True, "ready": True}
+
+    monkeypatch.setattr(rigtune.disagg, "DisaggSupervisor", FakePD)
+    profile = _profile(hw_a100, spec, prepared_vllm)
+    profile.disagg = DisaggSpec(prefill=profile.config, decode=profile.config.model_copy(update={"batch": 4}),
+                                prefill_gpus=[0], decode_gpus=decodes)
+    profile.served_concurrency = 6
+    r, app = _serve_with(monkeypatch, profile, ["--spillover-endpoint", "https://api.example.com/v1@m",
+                                                "--gpu-hourly-usd", "2.5"])
+    assert r.exit_code == 0, r.output
+    expected = min(6, 4 * len(decodes))
+    assert f"up to {expected} requests in flight locally{over}, the rest to" in r.output
+    with TestClient(app) as client:
+        snap = client.get("/rigtune/hybrid").json()
+        assert snap["enabled"] and snap["max_local_in_flight"] == expected
+        assert snap["cost_usd"]["local_gpus_hourly_usd"] == 2.5 * (1 + len(decodes))
+        cluster = client.get("/rigtune/cluster").json()  # the fake engines' URLs answer nothing: the limit now is
+        assert len(cluster["decode"]) == len(decodes) and "max_local_in_flight_now" in cluster  # the poll's to say
 
 
 async def test_a_spillover_url_with_a_path_and_query_is_used_as_given():
@@ -997,3 +1128,80 @@ async def test_a_404_pauses_spilling_only_for_its_own_path():
                 await embeddings
     assert snap["spillover_paused_for_s"] == 0.0 and list(snap["spillover_paused_paths"]) == ["embeddings"]
     assert chat.headers["x-rigtune-route"] == "spillover" and chat.json()["id"] == "chatcmpl-cloud"
+
+
+# --------------------------------------------------------------------------- no local engine reachable
+
+
+def _dead_url() -> str:
+    with socket.socket() as s:  # a port bound once and released: nothing listens there
+        s.bind(("127.0.0.1", 0))
+        return f"http://127.0.0.1:{s.getsockname()[1]}"
+
+
+@pytest.mark.parametrize("replicas,stream", [(False, False), (True, False), (True, True)])
+async def test_a_request_no_local_engine_could_be_reached_for_spills(replicas, stream):
+    """The connection to every engine failed, so none got the request: under the limit it spills instead of a 502."""
+    cloud_app = _make_fake_backend("cloud")
+    with _Server(cloud_app) as cloud_srv:
+        dead = [_dead_url(), _dead_url()]
+        proxy_app = create_app(dead[0], replicas=dead if replicas else None, poll_s=None,  # the request finds out
+                               spillover=parse_spillover(f"{cloud_srv.url}@cloud-70b"), max_local_in_flight=4)
+        async with proxy_app.router.lifespan_context(proxy_app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(proxy_app), base_url="http://proxy") as c:
+                r = await c.post("/v1/chat/completions", json={"model": "local", "messages": [], "stream": stream})
+                snap = (await c.get("/rigtune/hybrid")).json()
+    assert r.status_code == 200 and r.headers["x-rigtune-route"] == "spillover"
+    assert ("data: [DONE]" in r.text) if stream else r.json()["id"] == "chatcmpl-cloud"
+    assert snap["spilled_requests"] == 1 and snap["local_requests"] == 0 and snap["local_in_flight"] == 0
+    assert snap["tokens"]["spilled_output"] == 50 and len(cloud_app.state.requests) == 1
+
+
+async def test_a_local_only_request_or_one_while_spilling_is_paused_still_fails_when_no_engine_is_reachable(caplog):
+    cloud_app = _make_fake_backend("cloud")
+    refusing = FastAPI()
+    refusing.state.calls = 0
+
+    @refusing.post("/v1/chat/completions")
+    async def busy(req: Request):
+        refusing.state.calls += 1
+        return JSONResponse({"error": {"message": "overloaded"}}, status_code=503)
+
+    @refusing.post("/v2/v1/chat/completions")  # under another path: a request the remote will not take
+    async def rejects(req: Request):
+        refusing.state.calls += 1
+        return JSONResponse({"error": {"message": "temperature is deprecated"}}, status_code=400)
+
+    with _Server(cloud_app) as cloud_srv, _Server(refusing) as refusing_srv:
+        body = {"model": "local", "messages": []}
+        proxy_app = create_app(_dead_url(), spillover=parse_spillover(f"{cloud_srv.url}@m"), max_local_in_flight=4)
+        async with proxy_app.router.lifespan_context(proxy_app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(proxy_app), base_url="http://proxy") as c:
+                pinned = await c.post("/v1/chat/completions", json=body, headers={"X-Rigtune-Policy": "local-only"})
+        assert pinned.status_code == 502 and not cloud_app.state.requests  # local-only never leaves
+
+        proxy_app = create_app(_dead_url(), spillover=parse_spillover(f"{refusing_srv.url}@m"), max_local_in_flight=4)
+        async with proxy_app.router.lifespan_context(proxy_app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(proxy_app), base_url="http://proxy") as c:
+                first = await c.post("/v1/chat/completions", json=body)  # the remote refuses it too: a 502
+                second = await c.post("/v1/chat/completions", json=body)  # spilling is paused: not asked again
+                snap = (await c.get("/rigtune/hybrid")).json()
+        assert first.status_code == 502 and second.status_code == 502 and refusing.state.calls == 1
+        assert "backend unavailable" in first.json()["error"]["message"]
+        assert snap["spilled_requests"] == 0 and snap["spillover_refusals"] == 1 and snap["local_in_flight"] == 0
+
+        dead = [_dead_url(), _dead_url()]  # replicas, all gone, and a remote that will not take the request
+        proxy_app = create_app(dead[0], replicas=dead, poll_s=None, spillover=parse_spillover(f"{refusing_srv.url}/v2@m"),
+                               max_local_in_flight=4)
+        async with proxy_app.router.lifespan_context(proxy_app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(proxy_app), base_url="http://proxy") as c:
+                with caplog.at_level("WARNING", logger="rigtune.serve.proxy"):
+                    third = await c.post("/v1/chat/completions", json=body)
+                snap = (await c.get("/rigtune/hybrid")).json()
+                cluster = (await c.get("/rigtune/cluster")).json()
+        assert third.status_code == 502 and third.headers["x-rigtune-route"] == "local"
+        assert "replica" in third.json()["error"]["message"]
+        assert snap["spilled_requests"] == 0 and snap["spillover_rejected_requests"] == 1 and snap["local_in_flight"] == 0
+        assert [r["in_flight"] for r in cluster["replicas"]] == [0, 0]
+        rejected = [r.getMessage() for r in caplog.records if "would not take" in r.getMessage()]
+        assert rejected and "served locally" not in rejected[0] and "could be reached" in rejected[0]

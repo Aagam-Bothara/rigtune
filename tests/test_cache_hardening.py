@@ -232,3 +232,16 @@ def test_simultaneous_saves_do_not_share_a_temporary_file(tmp_home, hw_a100, spe
     assert len(set(staged)) == 2  # one writer cannot replace the other's staging file
     assert cache.load(hw_a100, spec, "balanced").config == p.config
     assert sorted(x.name for x in paths[0].parent.iterdir()) == [paths[0].name]  # no staging file left behind
+
+
+def test_a_path_is_confined_to_the_cache_without_asking_the_filesystem(tmp_path, monkeypatch):
+    """Resolving a directory being created at that moment could give another form of the same path on Windows, and a
+    profile inside the cache looked outside it when two saves ran at once: the check is on the path's text."""
+    from pathlib import Path
+
+    root = tmp_path / "not-made-yet" / "profiles"
+    monkeypatch.setattr(Path, "resolve", lambda self, strict=False: (_ for _ in ()).throw(AssertionError("resolved")))
+    assert cache._ensure_under(root, root / "hw" / "model" / "balanced.json") == root / "hw" / "model" / "balanced.json"
+    for outside in (root / ".." / "elsewhere.json", root, tmp_path / "profiles-not" / "x.json"):
+        with pytest.raises(ValueError, match="escapes"):
+            cache._ensure_under(root, outside)

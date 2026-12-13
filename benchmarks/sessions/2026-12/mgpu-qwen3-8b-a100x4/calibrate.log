@@ -1,0 +1,153 @@
+[04:41:14] WARNING  agent-s0.jsonl has 480 sessions: each of the 3 concurrency levels, and its re-measure, gets 80 of its own (it could use 128), so the busiest levels may run out of sessions before  
+                    their turn budget and end below their concurrency                                                                                                                                   
+-> probe
+-> probe
+-> select
+-> prepare + plan
+[04:41:18] INFO     HTTP Request: GET https://huggingface.co/api/agent-harnesses "HTTP/1.1 200 OK"                                                                                                      
+           INFO     HTTP Request: HEAD https://huggingface.co/Qwen/Qwen3-8B/resolve/main/config.json "HTTP/1.1 307 Temporary Redirect"                                                                  
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+           WARNING  Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.                                           
+           INFO     HTTP Request: HEAD                                                                                                                                                                  
+                    https://huggingface.co/api/resolve-cache/models/Qwen/Qwen3-8B/b968826d9c46dd6066d109eabc6255188de91218/config.json?%2FQwen%2FQwen3-8B%2Fresolve%2Fmain%2Fconfig.json=&etag=%22d46195
+                    ac87f837ad233d02b2f80f148bf7c005e0%22 "HTTP/1.1 200 OK"                                                                                                                             
+[04:41:19] INFO     HTTP Request: GET https://huggingface.co/api/models/Qwen/Qwen3-8B?blobs=true "HTTP/1.1 200 OK"                                                                                      
+           INFO     vllm: 15/27 configs feasible                                                                                                                                                        
+-> calibrate
+  quant vllm/bf16/ctx16384/b64/gmu0.95 ...
+[04:41:22] INFO     asking vllm's own Python what it offers (once per install, up to 120 s): /usr/bin/python3                                                                                           
+[04:41:45] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3-8B --served-model-name Qwen/Qwen3-8B --host 127.0.0.1 --port 30812 --max-model-len 16384 --max-num-seqs 64 --gpu-memory-utilization    
+                    0.95 --dtype bfloat16 --enable-prompt-tokens-details                                                                                                                                
+[04:44:13] INFO     HTTP Request: GET https://huggingface.co/api/models/Qwen/Qwen3-8B "HTTP/1.1 200 OK"                                                                                                 
+           INFO     HTTP Request: GET https://huggingface.co/api/models/Qwen/Qwen3-8B/tree/main/additional_chat_templates?recursive=false&expand=false "HTTP/1.1 404 Not Found"                         
+           INFO     HTTP Request: GET https://huggingface.co/api/models/Qwen/Qwen3-8B/tree/main?recursive=true&expand=false "HTTP/1.1 200 OK"                                                           
+[04:44:14] INFO     HTTP Request: GET https://huggingface.co/api/models/Qwen/Qwen3-8B "HTTP/1.1 200 OK"                                                                                                 
+  quant vllm/bf16/ctx16384/b64/gmu0.95  987.6 tok/s at 64 users  TTFT 475 ms (p95 1553)  0.392 J/tok
+[04:45:38] INFO     stage 1 kept: [('vllm', 'bf16')]                                                                                                                                                    
+           WARNING  suffix decoding not offered (asked /usr/bin/python3): arctic-inference is not installed in vLLM's Python; see docs/usage.md#suffix-decoding, then run `rigtune recalibrate`. Install
+                    line: CMAKE_ARGS="-DPython_EXECUTABLE=/usr/bin/python3" /usr/bin/python3 -m pip install --no-cache-dir --force-reinstall arctic-inference==0.1.1                                    
+   spec vllm/bf16/ctx16384/b64/gmu0.95/sd=ngram_gpu:4 ...
+           INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3-8B --served-model-name Qwen/Qwen3-8B --host 127.0.0.1 --port 51314 --max-model-len 16384 --max-num-seqs 64 --gpu-memory-utilization    
+                    0.95 --dtype bfloat16 --speculative-config {"method": "ngram_gpu", "num_speculative_tokens": 4, "prompt_lookup_max": 4, "prompt_lookup_min": 2} --enable-prompt-tokens-details      
+   spec vllm/bf16/ctx16384/b64/gmu0.95/sd=ngram_gpu:4  597.5 tok/s at 64 users  TTFT 325 ms (p95 1170)  0.657 J/tok
+   spec vllm/bf16/ctx16384/b64/gmu0.95/sd=draft:Qwen/Qwen3-0.6B:4 ...
+[04:50:05] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3-8B --served-model-name Qwen/Qwen3-8B --host 127.0.0.1 --port 32934 --max-model-len 16384 --max-num-seqs 64 --gpu-memory-utilization    
+                    0.95 --dtype bfloat16 --speculative-config {"method": "draft_model", "model": "Qwen/Qwen3-0.6B", "num_speculative_tokens": 4} --enable-prompt-tokens-details                        
+   spec vllm/bf16/ctx16384/b64/gmu0.95/sd=draft:Qwen/Qwen3-0.6B:4  631.2 tok/s at 64 users  TTFT 633 ms (p95 1827)  0.591 J/tok
+     kv vllm/bf16/ctx16384/b64/gmu0.95/kvfp8_e5m2 ...
+[04:54:29] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3-8B --served-model-name Qwen/Qwen3-8B --host 127.0.0.1 --port 44990 --max-model-len 16384 --max-num-seqs 64 --gpu-memory-utilization    
+                    0.95 --dtype bfloat16 --kv-cache-dtype fp8_e5m2 --attention-backend FLASHINFER --enable-prompt-tokens-details                                                                       
+     kv vllm/bf16/ctx16384/b64/gmu0.95/kvfp8_e5m2  1208.4 tok/s at 64 users  TTFT 468 ms (p95 1531)  0.313 J/tok
+[04:57:54] INFO     stage 2 chose: {('vllm', 'bf16'): 'vllm/bf16/ctx16384/b64/gmu0.95'}                                                                                                                 
+  batch vllm/bf16/ctx16384/b16/gmu0.95 ...
+           INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3-8B --served-model-name Qwen/Qwen3-8B --host 127.0.0.1 --port 24851 --max-model-len 16384 --max-num-seqs 16 --gpu-memory-utilization    
+                    0.95 --dtype bfloat16 --enable-prompt-tokens-details                                                                                                                                
+  batch vllm/bf16/ctx16384/b16/gmu0.95  706.9 tok/s at 64 users  TTFT 10182 ms (p95 12446)  0.510 J/tok
+   spec vllm/bf16/ctx16384/b64/gmu0.95/kvfp8_e5m2/sd=ngram_gpu:4 ...
+[05:01:20] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3-8B --served-model-name Qwen/Qwen3-8B --host 127.0.0.1 --port 64862 --max-model-len 16384 --max-num-seqs 64 --gpu-memory-utilization    
+                    0.95 --dtype bfloat16 --kv-cache-dtype fp8_e5m2 --speculative-config {"method": "ngram_gpu", "num_speculative_tokens": 4, "prompt_lookup_max": 4, "prompt_lookup_min": 2}           
+                    --attention-backend FLASHINFER --enable-prompt-tokens-details                                                                                                                       
+   spec vllm/bf16/ctx16384/b64/gmu0.95/kvfp8_e5m2/sd=ngram_gpu:4  840.0 tok/s at 64 users  TTFT 295 ms (p95 777)  0.462 J/tok
+confirm vllm/bf16/ctx16384/b64/gmu0.95/kvfp8_e5m2 ...
+[05:04:43] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3-8B --served-model-name Qwen/Qwen3-8B --host 127.0.0.1 --port 47012 --max-model-len 16384 --max-num-seqs 64 --gpu-memory-utilization    
+                    0.95 --dtype bfloat16 --kv-cache-dtype fp8_e5m2 --attention-backend FLASHINFER --enable-prompt-tokens-details                                                                       
+confirm vllm/bf16/ctx16384/b64/gmu0.95/kvfp8_e5m2  1205.2 tok/s at 64 users  TTFT 531 ms (p95 1701)  0.313 J/tok
+[05:07:02] INFO     saved profile /vol/runs/mgpu-qwen3-8b-a100x4/rigtune-home/profiles/58b63286688e66a6/Qwen__Qwen3-8B/balanced-file-agent-s0-da939b15-sessions-explicit-budget-1800s-ttft-p95.json     
+-> layout
+ layout vllm/bf16/ctx16384/b64/gmu0.95/kvfp8_e5m2 ...
+           INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3-8B --served-model-name Qwen/Qwen3-8B --host 127.0.0.1 --port 45839 --max-model-len 16384 --max-num-seqs 64 --gpu-memory-utilization    
+                    0.95 --dtype bfloat16 --kv-cache-dtype fp8_e5m2 --attention-backend FLASHINFER --enable-prompt-tokens-details                                                                       
+           INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3-8B --served-model-name Qwen/Qwen3-8B --host 127.0.0.1 --port 53119 --max-model-len 16384 --max-num-seqs 64 --gpu-memory-utilization    
+                    0.95 --dtype bfloat16 --kv-cache-dtype fp8_e5m2 --attention-backend FLASHINFER --enable-prompt-tokens-details                                                                       
+           INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3-8B --served-model-name Qwen/Qwen3-8B --host 127.0.0.1 --port 46826 --max-model-len 16384 --max-num-seqs 64 --gpu-memory-utilization    
+                    0.95 --dtype bfloat16 --kv-cache-dtype fp8_e5m2 --attention-backend FLASHINFER --enable-prompt-tokens-details                                                                       
+           INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3-8B --served-model-name Qwen/Qwen3-8B --host 127.0.0.1 --port 42599 --max-model-len 16384 --max-num-seqs 64 --gpu-memory-utilization    
+                    0.95 --dtype bfloat16 --kv-cache-dtype fp8_e5m2 --attention-backend FLASHINFER --enable-prompt-tokens-details                                                                       
+ layout vllm/bf16/ctx16384/b64/gmu0.95/kvfp8_e5m2  2439.0 tok/s at 64 users  TTFT 271 ms (p95 781)  0.570 J/tok
+ layout vllm/bf16/ctx16384/b64/gmu0.90/kvfp8_e5m2/tp2 ...
+[05:10:21] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3-8B --served-model-name Qwen/Qwen3-8B --host 127.0.0.1 --port 46513 --max-model-len 16384 --max-num-seqs 64 --gpu-memory-utilization    
+                    0.90 --dtype bfloat16 --kv-cache-dtype fp8_e5m2 --tensor-parallel-size 2 --attention-backend FLASHINFER --enable-prompt-tokens-details                                              
+           INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3-8B --served-model-name Qwen/Qwen3-8B --host 127.0.0.1 --port 61402 --max-model-len 16384 --max-num-seqs 64 --gpu-memory-utilization    
+                    0.90 --dtype bfloat16 --kv-cache-dtype fp8_e5m2 --tensor-parallel-size 2 --attention-backend FLASHINFER --enable-prompt-tokens-details                                              
+ layout vllm/bf16/ctx16384/b64/gmu0.90/kvfp8_e5m2/tp2  2874.0 tok/s at 64 users  TTFT 306 ms (p95 907)  0.487 J/tok
+ layout vllm/bf16/ctx16384/b128/gmu0.90/kvfp8_e5m2/tp2 ...
+[05:14:11] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3-8B --served-model-name Qwen/Qwen3-8B --host 127.0.0.1 --port 23911 --max-model-len 16384 --max-num-seqs 128 --gpu-memory-utilization   
+                    0.90 --dtype bfloat16 --kv-cache-dtype fp8_e5m2 --tensor-parallel-size 2 --attention-backend FLASHINFER --enable-prompt-tokens-details                                              
+           INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3-8B --served-model-name Qwen/Qwen3-8B --host 127.0.0.1 --port 46215 --max-model-len 16384 --max-num-seqs 128 --gpu-memory-utilization   
+                    0.90 --dtype bfloat16 --kv-cache-dtype fp8_e5m2 --tensor-parallel-size 2 --attention-backend FLASHINFER --enable-prompt-tokens-details                                              
+ layout vllm/bf16/ctx16384/b128/gmu0.90/kvfp8_e5m2/tp2  2823.1 tok/s at 64 users  TTFT 264 ms (p95 648)  0.491 J/tok
+ layout vllm/bf16/ctx16384/b64/gmu0.90/kvfp8_e5m2/tp4 ...
+[05:18:09] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3-8B --served-model-name Qwen/Qwen3-8B --host 127.0.0.1 --port 41154 --max-model-len 16384 --max-num-seqs 64 --gpu-memory-utilization    
+                    0.90 --dtype bfloat16 --kv-cache-dtype fp8_e5m2 --tensor-parallel-size 4 --attention-backend FLASHINFER --enable-prompt-tokens-details                                              
+ layout vllm/bf16/ctx16384/b64/gmu0.90/kvfp8_e5m2/tp4  2442.2 tok/s at 64 users  TTFT 912 ms (p95 1587)  0.485 J/tok
+ layout vllm/bf16/ctx16384/b128/gmu0.90/kvfp8_e5m2/tp4 ...
+[05:21:53] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen3-8B --served-model-name Qwen/Qwen3-8B --host 127.0.0.1 --port 59077 --max-model-len 16384 --max-num-seqs 128 --gpu-memory-utilization   
+                    0.90 --dtype bfloat16 --kv-cache-dtype fp8_e5m2 --tensor-parallel-size 4 --attention-backend FLASHINFER --enable-prompt-tokens-details                                              
+ layout vllm/bf16/ctx16384/b128/gmu0.90/kvfp8_e5m2/tp4  2586.0 tok/s at 64 users  TTFT 671 ms (p95 1509)  0.464 J/tok
+[05:25:34] INFO     saved profile                                                                                                                                                                       
+                    /vol/runs/mgpu-qwen3-8b-a100x4/rigtune-home/profiles/58b63286688e66a6/Qwen__Qwen3-8B/balanced-file-agent-s0-da939b15-sessions-explicit-budget-1800s-layout-auto-ttft-p95.json       
+                                                                 Calibration                                                                 
+┏━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━┳━━━━━━┳━━━━━━┳━━━━━━━┳━━━━━━━━┓
+┃ stage   ┃ config                                                    ┃  tok/s ┃ TTFT ms ┃ TPOT ms ┃ peak MB ┃    W ┃  MHz ┃ J/tok ┃ status ┃
+┡━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━╇━━━━━━╇━━━━━━╇━━━━━━━╇━━━━━━━━┩
+│ quant   │ vllm/bf16/ctx16384/b64/gmu0.95                            │  987.6 │     475 │    48.8 │   77487 │  387 │ 1345 │ 0.392 │ ok     │
+│ spec    │ vllm/bf16/ctx16384/b64/gmu0.95/sd=ngram_gpu:4             │  597.5 │     325 │    89.7 │   77629 │  393 │ 1303 │ 0.657 │ ok     │
+│ spec    │ vllm/bf16/ctx16384/b64/gmu0.95/sd=draft:Qwen/Qwen3-0.6B:4 │  631.2 │     633 │    77.7 │   77703 │  373 │ 1333 │ 0.591 │ ok     │
+│ kv      │ vllm/bf16/ctx16384/b64/gmu0.95/kvfp8_e5m2                 │ 1208.4 │     468 │    37.6 │   77873 │  378 │ 1382 │ 0.313 │ ok     │
+│ batch   │ vllm/bf16/ctx16384/b16/gmu0.95                            │  706.9 │   10182 │    19.9 │   77463 │  361 │ 1386 │ 0.510 │ ok     │
+│ spec    │ vllm/bf16/ctx16384/b64/gmu0.95/kvfp8_e5m2/sd=ngram_gpu:4  │  840.0 │     295 │    60.4 │   78497 │  388 │ 1381 │ 0.462 │ ok     │
+│ confirm │ vllm/bf16/ctx16384/b64/gmu0.95/kvfp8_e5m2                 │ 1205.2 │     531 │    37.3 │   78901 │  377 │ 1382 │ 0.313 │ ok     │
+│ layout  │ vllm/bf16/ctx16384/b64/gmu0.95/kvfp8_e5m2 x4              │ 2439.0 │     271 │    17.1 │  315604 │ 1016 │ 1342 │ 0.795 │ ok     │
+│ layout  │ vllm/bf16/ctx16384/b64/gmu0.90/kvfp8_e5m2/tp2 x2          │ 2874.0 │     306 │    14.4 │  301868 │ 1078 │ 1375 │ 0.629 │ ok     │
+│ layout  │ vllm/bf16/ctx16384/b128/gmu0.90/kvfp8_e5m2/tp2 x2         │ 2823.1 │     264 │    14.7 │  301532 │ 1079 │ 1375 │ 0.625 │ ok     │
+│ layout  │ vllm/bf16/ctx16384/b64/gmu0.90/kvfp8_e5m2/tp4             │ 2442.2 │     912 │    13.9 │  301428 │ 1083 │ 1410 │ 0.559 │ ok     │
+│ layout  │ vllm/bf16/ctx16384/b128/gmu0.90/kvfp8_e5m2/tp4            │ 2586.0 │     671 │    13.8 │  301196 │ 1098 │ 1410 │ 0.542 │ ok     │
+└─────────┴───────────────────────────────────────────────────────────┴────────┴─────────┴─────────┴─────────┴──────┴──────┴───────┴────────┘
+objective: balanced   workload: file-agent-s0-da939b15-sessions-explicit
+backend: vllm 0.33.0  (flashinfer 0.7.2.post1, tokenizers 0.23.3, torch 2.14.0+cu130, transformers 5.20.2)
+config:   vllm/bf16/ctx16384/b128/gmu0.90/kvfp8_e5m2/tp2
+layout:  2 replicas, each a tensor-parallel engine on 2 GPUs, behind a load balancer
+options: budget=1800s, layout=auto, ttft=p95
+launch:   /usr/local/bin/vllm serve Qwen/Qwen3-8B --served-model-name Qwen/Qwen3-8B --host 127.0.0.1 --port 0 --max-model-len 16384 --max-num-seqs 128 --gpu-memory-utilization 0.90 --dtype bfloat16 
+--kv-cache-dtype fp8_e5m2 --tensor-parallel-size 2 --attention-backend FLASHINFER --enable-prompt-tokens-details
+env:      VLLM_ATTENTION_BACKEND=FLASHINFER
+note: client self-check: at 64 users this machine's load generator is part of what is measured (p95 time to first token 65.5 ms over the engine's (allowed 5.0); throughput 0.968 of the engine's 
+(allowed 0.97) at 64), so levels that busy may read slower than the engine is. What would fix it: spread 64 users over 1 load-generator processes (one per 64 users); rigtune does so only for multi-GPU
+layouts so far.
+note: re-measured the best configuration and chose on the fresh runs: the pick measured 1208 tok/s in the search and 1205 re-measured
+note: calibration budget of 1800s reached after 7 trials; skipped 7: spec vllm/bf16/ctx16384/b64/gmu0.95/kvfp8_e5m2/sd=draft:Qwen/Qwen3-0.6B:4; prefill 
+vllm/bf16/ctx16384/b64/gmu0.95/pb2048/kvfp8_e5m2; prefill vllm/bf16/ctx16384/b64/gmu0.95/pb8192/kvfp8_e5m2; prefill vllm/bf16/ctx16384/b64/gmu0.95/pb16384/kvfp8_e5m2; prefill 
+vllm/bf16/ctx16384/b64/gmu0.95/pb2048/kvfp8_e5m2/sd=ngram_gpu:4; and 2 more
+note: winner scored at concurrency 64: 1205.2 tok/s, TTFT 531 ms (p95 1701), 0.313 J/tok
+note: vllm: suffix decoding not tried: arctic-inference is not installed in vLLM's Python; see docs/usage.md#suffix-decoding, then run `rigtune recalibrate`
+note: calibration took 1541s over 7 trials
+note: workload: file-agent-s0-da939b15-sessions-explicit: 7 turns per slot from agent-s0.jsonl sessions of up to 6 requests given whole, prompts up to 6912 tokens, answers up to 512 tokens (natural 
+stop), one session per slot, concurrency 8/32/64, TTFT ceiling 20000 ms, TPOT ceiling 150 ms
+note: best multi-GPU layout 2 replicas of tp=2: 2823 tok/s (+133.6% vs one GPU 1208); 2 replicas of tp=2 wins under balanced
+Trade-offs under balanced: max tok_s; ttft_p95_ms<=20000; tpot_ms<=150
+
+| why | configuration | users | stage | tok/s | p95 TTFT ms | TPOT ms | request ms | J/tok | W | peak MiB | misses |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| the pick | vllm/bf16/ctx16384/b128/gmu0.90/kvfp8_e5m2/tp2 x2 | 64 | layout | 2823.1 | 648 | 14.7 | 2604 | 0.491 | 1230 | 301532 | - |
+| best tok/s, limits ignored (within noise of the pick) | vllm/bf16/ctx16384/b64/gmu0.90/kvfp8_e5m2/tp2 x2 | 64 | layout | 2874.0 | 907 | 14.4 | 2593 | 0.487 | 1242 | 301868 | - |
+| best p95 TTFT ms, limits ignored | vllm/bf16/ctx16384/b128/gmu0.90/kvfp8_e5m2/tp2 x2 | 8 | layout | 664.8 | 195 | 7.8 | 1318 | 1.609 | 873 | 301532 | - |
+| best TPOT ms, limits ignored | vllm/bf16/ctx16384/b128/gmu0.90/kvfp8_e5m2/tp4 | 8 | layout | 861.5 | 206 | 5.8 | 1066 | 1.124 | 970 | 301196 | - |
+| best request ms, limits ignored | vllm/bf16/ctx16384/b128/gmu0.90/kvfp8_e5m2/tp4 | 8 | layout | 861.5 | 206 | 5.8 | 1066 | 1.124 | 970 | 301196 | - |
+| best J/tok, limits ignored | vllm/bf16/ctx16384/b64/gmu0.95/kvfp8_e5m2 | 64 | confirm | 1205.2 | 1701 | 37.3 | 6463 | 0.313 | 377 | 78901 | - |
+| best W, limits ignored | vllm/bf16/ctx16384/b16/gmu0.95 | 64 | batch | 706.9 | 12446 | 19.9 | 13340 | 0.510 | 361 | 77463 | - |
+| best peak MiB, limits ignored | vllm/bf16/ctx16384/b16/gmu0.95 | 64 | batch | 706.9 | 12446 | 19.9 | 13340 | 0.510 | 361 | 77463 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms (within noise of the pick) | vllm/bf16/ctx16384/b64/gmu0.90/kvfp8_e5m2/tp2 x2 | 64 | layout | 2874.0 | 907 | 14.4 | 2593 | 0.487 | 1242 | 301868 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms | vllm/bf16/ctx16384/b128/gmu0.90/kvfp8_e5m2/tp2 x2 | 64 | layout | 2823.1 | 648 | 14.7 | 2604 | 0.491 | 1230 | 301532 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms | vllm/bf16/ctx16384/b128/gmu0.90/kvfp8_e5m2/tp4 | 64 | layout | 2586.0 | 1509 | 13.8 | 2871 | 0.464 | 1204 | 301196 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms | vllm/bf16/ctx16384/b128/gmu0.90/kvfp8_e5m2/tp4 | 32 | layout | 2026.5 | 972 | 9.4 | 1891 | 0.550 | 1120 | 301196 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms | vllm/bf16/ctx16384/b64/gmu0.90/kvfp8_e5m2/tp2 x2 | 32 | layout | 1976.7 | 896 | 10.2 | 1836 | 0.663 | 1117 | 301868 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms | vllm/bf16/ctx16384/b64/gmu0.90/kvfp8_e5m2/tp4 | 32 | layout | 1968.6 | 708 | 9.6 | 1908 | 0.560 | 1100 | 301428 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms | vllm/bf16/ctx16384/b64/gmu0.95/kvfp8_e5m2 x4 | 32 | layout | 1573.8 | 549 | 13.2 | 2300 | 0.851 | 1063 | 315604 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms | vllm/bf16/ctx16384/b128/gmu0.90/kvfp8_e5m2/tp4 | 8 | layout | 861.5 | 206 | 5.8 | 1066 | 1.124 | 970 | 301196 | - |
+
+- 1 more points meet the limits and are unbeaten on tok_s, ttft_p95_ms, tpot_ms; not shown
+- without ttft_p95_ms<=20000: no recorded configuration does better on tok_s
+- without tpot_ms<=150: no recorded configuration does better on tok_s
+- recorded points only: configurations the search never tried are absent, so each cost is a floor
+- search-stage rows are each configuration's run during the search (the best of noisy runs picked it out); confirm rows are fresh re-measurements
+- levels a trial stopped before (measured busiest first) are absent; --all-levels measures them

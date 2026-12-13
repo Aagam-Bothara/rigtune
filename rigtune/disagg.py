@@ -29,17 +29,11 @@ import sys
 import tempfile
 import threading
 import time
-import uuid
-from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import httpx
-# Module level on purpose: with postponed annotations FastAPI resolves `request: Request` from the
-# module's globals, so a function-local import leaves it unresolved and every call returns 422.
-from fastapi import FastAPI, Request, Response
-from fastapi.responses import JSONResponse
-from starlette.background import BackgroundTask
+from fastapi import FastAPI
 
 from rigtune.backends.base import BaseBackend, Process
 from rigtune.calibrate.measure import run_trial
@@ -47,7 +41,8 @@ from rigtune.calibrate.objectives import Constraints, capacity_level, pick, rank
 from rigtune.calibrate.workload import Workload, with_minimum_requests
 from rigtune.models import Config, DisaggSpec, GPUInfo, HardwareDescriptor, PreparedModel, Profile, TrialMetrics, TrialResult
 from rigtune.power import PowerSetting, setting_of, with_power
-from rigtune.serve.streaming import ClosingStreamingResponse, ManagedResponse
+from rigtune.serve.affinity import POLL_S
+from rigtune.serve.hybrid import SpilloverTarget
 from rigtune.serve.supervisor import MISSES_TOLERATED
 
 logger = logging.getLogger(__name__)
@@ -146,6 +141,36 @@ def candidate_pairs(hw: HardwareDescriptor, backend: BaseBackend, model: Prepare
     return out
 
 
+def pool_splits(n: int) -> List[int]:
+    """How many of n GPUs to give the prefill pool (the rest decode), for n >= 4: every split on 4 GPUs, and on
+    more a quarter, half and three quarters."""
+    if n < 4:
+        return []
+    if n == 4:
+        return [1, 2, 3]
+    q = max(1, n // 4)
+    return sorted({q, n // 2, n - q})
+
+
+def pool_candidates(hw: HardwareDescriptor, backend: BaseBackend, model: PreparedModel,
+                    pair: DisaggSpec) -> List[DisaggSpec]:
+    """kP + mD pools of a measured pair's configurations over every GPU (4 or more), each engine checked against
+    the memory of its own GPU. None when the KV connector's config names an engine_id: every engine of a pool would
+    share it, and a decode engine tells prefill engines apart by it."""
+    gpus = nvidia_gpus(hw)
+    out: List[DisaggSpec] = []
+    if "engine_id" in (pair.kv_transfer_config or {}):
+        return out
+    for k in pool_splits(len(gpus)):
+        pre, dec = gpus[:k], gpus[k:]
+        if all(_fits(hw, g, backend, model, pair.prefill) for g in pre) and \
+                all(_fits(hw, g, backend, model, pair.decode) for g in dec):
+            out.append(pair.model_copy(update={
+                "prefill_gpu": pre[0].index, "decode_gpu": dec[0].index,
+                "prefill_gpus": [g.index for g in pre], "decode_gpus": [g.index for g in dec]}))
+    return out
+
+
 def with_decode_power(spec: DisaggSpec, setting: PowerSetting) -> DisaggSpec:
     return spec.model_copy(update={"decode": with_power(spec.decode, setting)})
 
@@ -185,112 +210,22 @@ def decode_request_body(body: Dict[str, Any], prefill_response: Dict[str, Any]) 
 
 def create_pd_app(prefill_url: Any, decode_url: Any, profile: Optional[Profile] = None,
                   status_fn: Optional[Callable[[], Dict[str, Any]]] = None,
-                  request_timeout: Optional[float] = None):
-    """OpenAI-compatible front end that splits every completion across the two engines.
-    `prefill_url` and `decode_url` may be strings or zero-arg callables (so supervisor restarts update routes)."""
-    state: Dict[str, Any] = {}
+                  request_timeout: Optional[float] = None, spillover: Optional[SpilloverTarget] = None,
+                  max_local_in_flight: Optional[int] = None, gpu_hourly_usd: Optional[float] = None,
+                  poll_s: Optional[float] = POLL_S) -> FastAPI:
+    """OpenAI-compatible front end that splits every completion across a prefill engine and a decode engine: the
+    proxy's (rigtune.serve.proxy.create_app) with `prefills` and `decodes`, so what serves replicas and one engine
+    serves these too. `prefill_url` and `decode_url` may be a URL or a list of them (pools: kP + mD), or zero-arg
+    callables returning either (so supervisor restarts update routes). With pools, the prefill engine is the one a
+    Balancer picks for the prompt (its prefix cache counts, as for replicas), and the decode engine the one with the
+    fewest in flight; every `poll_s` (None: never) each engine's /metrics is read, as replicas' are. With
+    `spillover`, the requests past `max_local_in_flight` over all the engines go to it, as for one engine;
+    `gpu_hourly_usd` is what all the pools' GPUs cost per hour together."""
+    from rigtune.serve.proxy import create_app
 
-    def _prefill_url() -> str:
-        return prefill_url() if callable(prefill_url) else prefill_url
-
-    def _decode_url() -> str:
-        return decode_url() if callable(decode_url) else decode_url
-
-    @asynccontextmanager
-    async def lifespan(_: Any):
-        limits = httpx.Limits(max_connections=1024, max_keepalive_connections=128)
-        state["client"] = httpx.AsyncClient(timeout=request_timeout, limits=limits)
-        try:
-            yield
-        finally:
-            await state["client"].aclose()
-
-    app = FastAPI(title="rigtune (disaggregated prefill/decode)", lifespan=lifespan)
-
-    def _err(msg: str, code: int = 502) -> JSONResponse:
-        logger.warning("prefill/decode router: %s", msg)
-        return JSONResponse({"error": {"message": msg, "type": "upstream_error"}}, status_code=code)
-
-    @app.get("/health")
-    async def health() -> JSONResponse:
-        body: Dict[str, Any] = {"status": "ok", "prefill": _prefill_url(), "decode": _decode_url()}
-        if status_fn is not None:
-            body["backend"] = status_fn()
-            if not body["backend"].get("ready", body["backend"].get("alive", True)):
-                body["status"] = "degraded"
-        return JSONResponse(body, status_code=200 if body["status"] == "ok" else 503)
-
-    @app.get("/rigtune/profile")
-    async def get_profile() -> JSONResponse:
-        if profile is None:
-            return JSONResponse({"error": "no profile"}, status_code=404)
-        data = profile.model_dump(mode="json", exclude={"calibration_table", "hardware", "prepared", "prepared_all"})
-        data["calibration_trials"] = len(profile.calibration_table)
-        if status_fn is not None:
-            data["runtime"] = status_fn()
-        return JSONResponse(data)
-
-    @app.get("/v1/models")
-    async def models() -> Response:
-        try:
-            r = await state["client"].get(_decode_url() + "/v1/models")
-        except httpx.HTTPError as exc:
-            return _err(f"decode engine unavailable: {exc}")
-        return Response(content=r.content, status_code=r.status_code, media_type=r.headers.get("content-type"))
-
-    async def _split(path: str, request: Request) -> Response:
-        client: httpx.AsyncClient = state["client"]
-        try:
-            body = await request.json()
-        except ValueError:
-            return JSONResponse({"error": {"message": "request body must be valid JSON",
-                                           "type": "invalid_request_error"}}, status_code=400)
-        if not isinstance(body, dict):
-            return JSONResponse({"error": {"message": "request body must be a JSON object",
-                                           "type": "invalid_request_error"}}, status_code=400)
-        headers = {"X-Request-Id": request.headers.get("x-request-id") or uuid.uuid4().hex}
-        if request.headers.get("authorization"):
-            headers["Authorization"] = request.headers["authorization"]
-        try:
-            pre = await client.post(_prefill_url() + path, json=prefill_request_body(body), headers=headers)
-        except httpx.HTTPError as exc:
-            return _err(f"prefill engine unavailable: {exc}",
-                        504 if isinstance(exc, httpx.TimeoutException) else 502)
-        if pre.status_code != 200:
-            logger.warning("prefill engine returned HTTP %d: %s", pre.status_code, pre.text[:300])
-            return Response(content=pre.content, status_code=pre.status_code,
-                            media_type=pre.headers.get("content-type"))
-        try:
-            pre_json = pre.json()
-        except ValueError:
-            return _err("prefill engine returned a non-JSON response")
-        req = client.build_request("POST", _decode_url() + path, json=decode_request_body(body, pre_json),
-                                   headers=headers)
-        try:
-            up = await client.send(req, stream=True)
-        except httpx.HTTPError as exc:
-            return _err(f"decode engine unavailable: {exc}",
-                        504 if isinstance(exc, httpx.TimeoutException) else 502)
-        managed = ManagedResponse(up)  # closed once, whether the stream ends, fails or is cancelled early
-        if "text/event-stream" in up.headers.get("content-type", ""):
-            return ClosingStreamingResponse(managed.iter_bytes(), close=managed.close, status_code=up.status_code,
-                                            media_type="text/event-stream", background=BackgroundTask(managed.close))
-        try:
-            content = await managed.read()
-        except httpx.HTTPError as exc:
-            return _err(f"decode engine unavailable: {exc}",
-                        504 if isinstance(exc, httpx.TimeoutException) else 502)
-        return Response(content=content, status_code=up.status_code, media_type=up.headers.get("content-type"))
-
-    @app.post("/v1/completions")
-    async def completions(request: Request) -> Response:
-        return await _split("/v1/completions", request)
-
-    @app.post("/v1/chat/completions")
-    async def chat(request: Request) -> Response:
-        return await _split("/v1/chat/completions", request)
-
-    return app
+    return create_app("", profile=profile, status_fn=status_fn, request_timeout=request_timeout,
+                      prefills=prefill_url, decodes=decode_url, spillover=spillover,
+                      max_local_in_flight=max_local_in_flight, gpu_hourly_usd=gpu_hourly_usd, poll_s=poll_s)
 
 
 class ProcessServer:
@@ -301,11 +236,13 @@ class ProcessServer:
     """
 
     def __init__(self, kind: str, urls: Sequence[str], request_timeout: Optional[float] = None,
-                 port: Optional[int] = None, log_path: Optional[Path] = None):
+                 port: Optional[int] = None, log_path: Optional[Path] = None, prefills: int = 1):
         self.port = port or _free_ports(1)[0]
         self.argv = [sys.executable, "-m", "rigtune.router", kind, "--port", str(self.port)]
         if request_timeout is not None:
             self.argv += ["--timeout", str(request_timeout)]
+        if kind == "pd" and prefills != 1:
+            self.argv += ["--prefills", str(prefills)]
         self.argv += list(urls)
         self._proc: Optional[subprocess.Popen] = None
         # Keep the router's log next to the engines' when there is a log directory: its warnings are
@@ -360,8 +297,20 @@ def _free_ports(n: int) -> List[int]:
 
 @dataclasses.dataclass
 class PDProcesses:
+    """A prefill engine and a decode engine, or pools of them (the first of each, then the rest)."""
+
     prefill: Process
     decode: Process
+    more_prefills: List[Process] = dataclasses.field(default_factory=list)
+    more_decodes: List[Process] = dataclasses.field(default_factory=list)
+
+    @property
+    def prefills(self) -> List[Process]:
+        return [self.prefill, *self.more_prefills]
+
+    @property
+    def decodes(self) -> List[Process]:
+        return [self.decode, *self.more_decodes]
 
     @property
     def prefill_url(self) -> str:
@@ -371,14 +320,22 @@ class PDProcesses:
     def decode_url(self) -> str:
         return f"http://127.0.0.1:{self.decode.port}"
 
+    @property
+    def prefill_urls(self) -> List[str]:
+        return [f"http://127.0.0.1:{p.port}" for p in self.prefills]
+
+    @property
+    def decode_urls(self) -> List[str]:
+        return [f"http://127.0.0.1:{p.port}" for p in self.decodes]
+
     def alive(self) -> bool:
-        return self.prefill.alive() and self.decode.alive()
+        return all(p.alive() for p in (*self.prefills, *self.decodes))
 
     def wait_ready(self, timeout: float) -> bool:
-        return self.prefill.wait_ready(timeout=timeout) and self.decode.wait_ready(timeout=timeout)
+        return all(p.wait_ready(timeout=timeout) for p in (*self.prefills, *self.decodes))
 
     def stop(self) -> None:
-        for p in (self.decode, self.prefill):
+        for p in (*self.decodes, *self.prefills):
             try:
                 p.stop()
             except Exception as exc:  # pragma: no cover
@@ -386,32 +343,38 @@ class PDProcesses:
 
 
 def _startup_error(pair: PDProcesses) -> str:
-    """Why a pair did not come up: both return codes and the first log tail that says anything."""
-    pre, dec = pair.prefill, pair.decode
-    return (f"engines failed to start (prefill rc={pre.returncode()}, decode rc={dec.returncode()})\n"
-            f"{pre.tail_log(10) or dec.tail_log(10)}")
+    """Why a pair or pool did not come up: the return codes and the first log tail that says anything."""
+    pre = ",".join(str(p.returncode()) for p in pair.prefills)
+    dec = ",".join(str(p.returncode()) for p in pair.decodes)
+    tail = next((t for t in (p.tail_log(10) for p in (*pair.prefills, *pair.decodes)) if t), "")
+    return f"engines failed to start (prefill rc={pre}, decode rc={dec})\n{tail}"
 
 
 def launch_pair(backend: BaseBackend, spec: DisaggSpec, model: PreparedModel, log_dir: Optional[Path] = None,
                 startup_timeout: float = 900.0, wait_ready: bool = True) -> Tuple[PDProcesses, Optional[str]]:
-    """Start both engines on their GPUs. Returns (processes, error message or None). With wait_ready=False it
-    returns once both are created, for a caller that waits for them itself (DisaggSupervisor, so it can stop
-    them while they start)."""
-    p_port, d_port, p_side, d_side = _free_ports(4)
-    p_ls = backend.disagg_launch_spec(_strip_power(spec.prefill), model, p_port, "prefill", spec.kv_transfer_config,
-                                      spec.prefill_gpu, p_side)
-    d_ls = backend.disagg_launch_spec(_strip_power(spec.decode), model, d_port, "decode", spec.kv_transfer_config,
-                                      spec.decode_gpu, d_side)
+    """Start every prefill and decode engine on its GPU. Returns (processes, error message or None). With
+    wait_ready=False it returns once all are created, for a caller that waits for them itself (DisaggSupervisor,
+    so it can stop them while they start)."""
+    roles = [("prefill", g, spec.prefill) for g in spec.prefill_pool] + [("decode", g, spec.decode)
+                                                                        for g in spec.decode_pool]
+    ports = _free_ports(2 * len(roles))  # an HTTP port and a KV side channel for each engine
     stamp = int(time.time())
-    logs = (log_dir / f"{stamp}_pd_prefill.log", log_dir / f"{stamp}_pd_decode.log") if log_dir else (None, None)
     hp = backend.health_path
-    pre = Process(p_ls, p_port, f"http://127.0.0.1:{p_port}{hp}", log_path=logs[0]).start()
+    one_each = len(roles) == 2
+    started: List[Process] = []
     try:
-        dec = Process(d_ls, d_port, f"http://127.0.0.1:{d_port}{hp}", log_path=logs[1]).start()
+        for k, (role, gpu, cfg) in enumerate(roles):
+            port, side = ports[2 * k], ports[2 * k + 1]
+            ls = backend.disagg_launch_spec(_strip_power(cfg), model, port, role, spec.kv_transfer_config, gpu, side)
+            name = f"{stamp}_pd_{role}.log" if one_each else f"{stamp}_pd_{role}{gpu}.log"
+            started.append(Process(ls, port, f"http://127.0.0.1:{port}{hp}",
+                                   log_path=log_dir / name if log_dir else None).start())
     except BaseException:
-        pre.stop()  # no prefill engine left running without its decode partner
+        for p in started:  # no engine left running without its partners
+            p.stop()
         raise
-    pair = PDProcesses(pre, dec)
+    n_pre = len(spec.prefill_pool)
+    pair = PDProcesses(started[0], started[n_pre], more_prefills=started[1:n_pre], more_decodes=started[n_pre + 1:])
     if wait_ready and not pair.wait_ready(startup_timeout):
         err = _startup_error(pair)
         pair.stop()
@@ -442,8 +405,8 @@ class DisaggTrialRunner:
 
     def _hooks(self, spec: DisaggSpec):
         hooks = self.backend.workload_hooks(self.hw, self.model)
-        if hooks.gpu_ids:  # energy is the whole system's: sample both GPUs
-            hooks = dataclasses.replace(hooks, gpu_ids=[spec.prefill_gpu, spec.decode_gpu])
+        if hooks.gpu_ids:  # energy is the whole system's: sample every engine's GPU
+            hooks = dataclasses.replace(hooks, gpu_ids=[*spec.prefill_pool, *spec.decode_pool])
         return hooks
 
     def run(self, spec: DisaggSpec, stage: str) -> TrialResult:
@@ -461,9 +424,11 @@ class DisaggTrialRunner:
         ctl = None
         results: List[TrialResult] = []
         try:
-            router = ProcessServer("pd", [pair.prefill_url, pair.decode_url], request_timeout=self.request_timeout,
+            router = ProcessServer("pd", [*pair.prefill_urls, *pair.decode_urls], request_timeout=self.request_timeout,
                                    log_path=(self.log_dir / f"{int(time.time())}_router.log") if self.log_dir
-                                   else None).start()
+                                   else None, prefills=len(pair.prefill_urls)).start()
+            # Two load-generator processes per engine of the larger pool: one Python client cannot drive several.
+            clients = 2 * max(len(pair.prefill_urls), len(pair.decode_urls))
             hooks = self._hooks(base)
             from rigtune.calibrate.search import _point_workload  # sessions of their own per point, on one pair
 
@@ -472,7 +437,9 @@ class DisaggTrialRunner:
                 if progress:
                     progress(stage, variant.decode, None)
                 error: Optional[str] = None
-                if not s.is_default:
+                if not s.is_default and len(base.decode_pool) > 1:
+                    error = "a decode power setting is measured on one decode engine, not a pool"
+                elif not s.is_default:
                     if ctl is None and self.power_for_gpu is not None:
                         ctl = self.power_for_gpu(base.decode_gpu)
                     if ctl is None:
@@ -495,7 +462,7 @@ class DisaggTrialRunner:
                         if self.on_level is not None:
                             more["on_level"] = self.on_level
                         m = run_trial(router.url, hooks, _point_workload(self.workload, i, len(settings)), pid=None,
-                                      request_timeout=self.request_timeout, clients=2, **more)
+                                      request_timeout=self.request_timeout, clients=clients, **more)
                         res = TrialResult(config=variant.decode, stage=stage, metrics=m, disagg=variant,
                                           error=None if m.ok else m.failure_summary())
                         if self.gate is not None and m.ok:  # the pair is up and warm: grade it here
@@ -520,7 +487,7 @@ class DisaggTrialRunner:
 
 
 class DisaggSupervisor:
-    """Keep both engines alive; restart the pair together, since the KV connector ties them."""
+    """Keep every engine alive; restart the pair or pools together, since the KV connector ties them."""
 
     def __init__(self, backend: BaseBackend, spec: DisaggSpec, model: PreparedModel, log_dir: Optional[Path] = None,
                  startup_timeout: float = 900.0, health_interval: float = 5.0, max_restarts: int = 5,
@@ -551,6 +518,16 @@ class DisaggSupervisor:
     def decode_url(self) -> str:
         assert self.pair is not None
         return self.pair.decode_url
+
+    @property
+    def prefill_urls(self) -> List[str]:
+        assert self.pair is not None
+        return self.pair.prefill_urls
+
+    @property
+    def decode_urls(self) -> List[str]:
+        assert self.pair is not None
+        return self.pair.decode_urls
 
     def start(self) -> None:
         if not self._launch():
@@ -591,18 +568,18 @@ class DisaggSupervisor:
                 raise RuntimeError(err)
             self._ready = True
             self.last_error = None
-            logger.info("prefill engine on GPU %d (%s), decode engine on GPU %d (%s)", self.spec.prefill_gpu,
-                        pair.prefill_url, self.spec.decode_gpu, pair.decode_url)
+            logger.info("prefill engines on GPUs %s (%s), decode engines on GPUs %s (%s)", self.spec.prefill_pool,
+                        ", ".join(pair.prefill_urls), self.spec.decode_pool, ", ".join(pair.decode_urls))
             return True
 
     def healthy(self) -> bool:
-        """One health poll: both engines alive and answering 2xx."""
+        """One health poll: every engine alive and answering 2xx."""
         if self._stop.is_set() or self.pair is None or not self.pair.alive():
             return False
         try:
             with httpx.Client(timeout=5.0) as c:
                 return all(200 <= c.get(u + self.backend.health_path).status_code < 300
-                           for u in (self.pair.prefill_url, self.pair.decode_url))
+                           for u in (*self.pair.prefill_urls, *self.pair.decode_urls))
         except httpx.HTTPError:
             return False
 
@@ -624,7 +601,7 @@ class DisaggSupervisor:
                 logger.error(self.last_error)
                 return
             self.restarts += 1
-            logger.warning("prefill/decode pair unhealthy; restart %d/%d", self.restarts, self.max_restarts)
+            logger.warning("prefill/decode engines unhealthy; restart %d/%d", self.restarts, self.max_restarts)
             if self.pair is not None:
                 self.pair.stop()
             if self._stop.wait(min(60.0, 2.0 ** self.restarts)):  # a shutdown during the backoff launches nothing
@@ -658,9 +635,13 @@ class DisaggSupervisor:
             "alive": bool(pair and pair.alive()),
             "ready": bool(self._ready and not self._stop.is_set() and pair and pair.alive()),
             "prefill": {"gpu": self.spec.prefill_gpu, "pid": pair.prefill.pid if pair else None,
-                        "config": self.spec.prefill.key()},
+                        "config": self.spec.prefill.key(),
+                        **({"gpus": self.spec.prefill_pool, "pids": [p.pid for p in pair.prefills] if pair else []}
+                           if len(self.spec.prefill_pool) > 1 else {})},
             "decode": {"gpu": self.spec.decode_gpu, "pid": pair.decode.pid if pair else None,
-                       "config": self.spec.decode.key()},
+                       "config": self.spec.decode.key(),
+                       **({"gpus": self.spec.decode_pool, "pids": [p.pid for p in pair.decodes] if pair else []}
+                          if len(self.spec.decode_pool) > 1 else {})},
             "restarts": self.restarts,
             "last_error": self.last_error,
             "power": {
@@ -762,7 +743,21 @@ def calibrate_disaggregated(
 
     notes: List[str] = [f"disaggregated: tried {len(pairs)} prefill/decode pairs on GPUs "
                         f"{pairs[0].prefill_gpu} (prefill) and {pairs[0].decode_gpu} (decode)"]
-    if power_mode != "off":
+    pools = pool_candidates(hw, backend, model, best.disagg) if best.disagg is not None else []
+    if pools:  # 4+ GPUs: the best pair's configurations as pools over every GPU
+        for p in pools:
+            if progress:
+                progress("pd", p.decode, None)
+            res = redact_trial(runner.run(p, "pd-pools"), model.spec_paths)
+            results.append(res)
+            if progress:
+                progress("pd", p.decode, res)
+        best, _ = pick(results, objective, constraints)
+        notes.append("disaggregated pools: tried " + ", ".join(
+            f"{len(p.prefill_pool)}P+{len(p.decode_pool)}D" for p in pools) + " of the best pair's configurations")
+    if power_mode != "off" and best.disagg is not None and len(best.disagg.decode_pool) > 1:
+        notes.append("decode-GPU power stage skipped: it measures one decode engine, and the best is a pool")
+    elif power_mode != "off":
         from rigtune.power import candidate_points, controller_for
 
         sweep = getattr(runner, "sweep", None)
@@ -791,7 +786,10 @@ def calibrate_disaggregated(
         d, u = best.metrics, ref.metrics
         gain = (d.tok_s - u.tok_s) / u.tok_s * 100 if u.tok_s else 0.0
         verdict = "disaggregated wins" if winner.disagg is not None else "unified wins"
-        notes.append(f"best pair {best.disagg.key()}: {d.tok_s:.0f} tok/s ({gain:+.1f}% vs unified "
+        what = "best pair" if len(best.disagg.prefill_pool) + len(best.disagg.decode_pool) == 2 else (
+            f"best pools ({len(best.disagg.prefill_pool) + len(best.disagg.decode_pool)} GPUs; the unified engine runs "
+            "on one)")
+        notes.append(f"{what} {best.disagg.key()}: {d.tok_s:.0f} tok/s ({gain:+.1f}% vs unified "
                      f"{u.tok_s:.0f}); {verdict} under {objective}")
     elapsed = time.monotonic() - t0
 
@@ -807,6 +805,7 @@ def calibrate_disaggregated(
         from rigtune.pairing import redact_paths
         launch = backend.disagg_launch_spec(chosen.disagg.decode, model, 0, "decode",
                                             chosen.disagg.kv_transfer_config, chosen.disagg.decode_gpu, 0)
+        # (a pool's: the first decode engine's)
         # Shown and saved: a local draft directory appears under its alias, as in the unified profile.
         out.launch_args = [redact_paths(arg, model.spec_paths) for arg in launch.args]
         out.served_concurrency = capacity_level(chosen, objective, constraints) or ranked_level(chosen, pool,
@@ -815,6 +814,6 @@ def calibrate_disaggregated(
         notes.append("auto: serving unified, which measured better")
     if chosen.disagg is not None and constraints is not None and constraints.arrival_rate is not None:
         notes.append(f"the rate check measured the unified pick at {constraints.arrival_rate:g} req/s; the "
-                     f"disaggregated pair served was not re-measured at that rate, and records no idle tail")
+                     f"disaggregated engines served were not re-measured at that rate, and record no idle tail")
     out.notes = list(base.notes) + notes
     return out

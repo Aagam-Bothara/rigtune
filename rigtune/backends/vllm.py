@@ -11,7 +11,7 @@ import re
 import shutil
 import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from rigtune import kernels, paths, speculative
 from rigtune.spec_length import graph_cap_for, probe_tokens
@@ -27,7 +27,7 @@ from rigtune.hfconfig import dtype_bytes, kv_element_bytes, load_arch
 from rigtune.introspect import OWN_DRAFTER_FILE
 from rigtune.memory import HybridKV, MemoryModel, estimate
 from rigtune.models import ArchInfo, Config, GiB, HardwareDescriptor, ModelSpec, PreparedModel
-from rigtune.hardware import nvlink_between
+from rigtune.hardware import engine_gpu_indices, nvlink_between, nvlink_on_any_gpu
 from rigtune.quantized import INT4_METHODS, INT8_METHODS, PREQUANTIZED, as_stored, hf_weight_options, stored_quant
 
 # The fp8 KV-cache type offered on Ampere. It runs through FlashInfer: vLLM 0.11's default Triton
@@ -1404,7 +1404,8 @@ class VllmBackend(BaseBackend):
 
     # ---- launch
 
-    def launch_spec(self, cfg: Config, model: PreparedModel, port: int) -> LaunchSpec:
+    def launch_spec(self, cfg: Config, model: PreparedModel, port: int,
+                    gpus: Optional[Sequence[int]] = None) -> LaunchSpec:
         refusal = self.config_refusal(cfg, model)
         if refusal:
             raise ValueError(refusal)
@@ -1463,9 +1464,16 @@ class VllmBackend(BaseBackend):
         # PCIe-only GPUs: peer-to-peer can hang at start-up inside containers. Measured on a pair of
         # A40s: NCCL's P2P path hangs at init, and with only that disabled the engine's custom
         # all-reduce (CUDA IPC, also P2P) hangs next. With both off it starts in under a minute.
-        if cfg.tp > 1 and nvlink_between(list(range(cfg.tp))) is False:
+        # `gpus`: the GPUs this engine runs on (a replica's group); else the first tp the engine sees, which under
+        # CUDA_VISIBLE_DEVICES are its first tp entries, not NVML's GPUs 0..tp-1.
+        # Where they cannot be told, a machine with no NVLink on any GPU is PCIe whichever they are.
+        group = (list(gpus) if gpus else engine_gpu_indices(cfg.tp)) if cfg.tp > 1 else None
+        linked = (nvlink_between(group) if group is not None
+                  else False if cfg.tp > 1 and nvlink_on_any_gpu() is False else None)
+        if linked is False:
             env["NCCL_P2P_DISABLE"] = "1"
-            args += ["--disable-custom-all-reduce"]
+            if "--disable-custom-all-reduce" not in args:  # a seed command may have it already
+                args += ["--disable-custom-all-reduce"]
         if self.report_reuse and feature("prompt_tokens_details"):
             args += ["--enable-prompt-tokens-details"]
         if cfg.kv_tier is not None:

@@ -109,6 +109,7 @@ class ComparisonRow(BaseModel):
     config: Config
     config_key: str
     launch_args: List[str] = Field(default_factory=list)
+    gpus: int = 1  # every GPU the row ran on (at least its config's tp): cost_per_mtok pays for each
     ok: bool = False
     error: Optional[str] = None
     metrics: TrialMetrics = Field(default_factory=TrialMetrics)
@@ -141,8 +142,11 @@ class ComparisonRow(BaseModel):
 
     @model_serializer(mode="wrap")
     def _omit_unset_provenance(self, handler) -> Dict[str, Any]:
-        return _drop(handler(self), ("kind", "source", "run_records", "answer_check", "launch_env",
+        data = _drop(handler(self), ("kind", "source", "run_records", "answer_check", "launch_env",
                                      "scored_objective"))
+        if self.gpus == 1:  # written only for a multi-GPU row, so a one-GPU row reads as it always did
+            data.pop("gpus", None)
+        return data
 
 
 class SkippedRow(BaseModel):
@@ -222,7 +226,9 @@ def _score_row(row: ComparisonRow, objective: str, cons: Constraints) -> None:
 
     if not row.ok:
         return
-    tr = TrialResult(config=row.config, stage="compare", metrics=row.metrics)
+    # Priced as the GPUs it ran on: replicas, each at its config's tp.
+    tp = max(1, row.config.tp or 1)
+    tr = TrialResult(config=row.config, stage="compare", metrics=row.metrics, replicas=max(1, max(row.gpus, tp) // tp))
     ranked = rank([tr], objective, cons)
     if not ranked:
         return
@@ -234,7 +240,7 @@ def _score_row(row: ComparisonRow, objective: str, cons: Constraints) -> None:
     row.scored_tpot_ms = m.tpot_ms
     row.scored_joules_per_token = m.joules_per_token
     if objective == CUSTOM:
-        goal = resolve_goal(objective, cons)
+        goal = resolve_goal(objective, cons).for_trial(tr)
         row.scored_objective = goal.reader(goal.optimise)(m)
     row.meets_slo = ranked[0].feasible
 
@@ -738,7 +744,8 @@ def _run_disagg_row(profile: Profile, backends: Dict[str, BaseBackend], models: 
     runner = disagg_runner or DisaggTrialRunner(backend, models[profile.backend], hw, workload, log_dir=log_dir,
                                                 power_for_gpu=power_for_gpu, **(more or {}))
     row = ComparisonRow(label="rigtune", runtime=f"{profile.backend}-disaggregated",
-                        runtime_version=backend.version(hw), config=spec.decode, config_key=spec.key())
+                        runtime_version=backend.version(hw), config=spec.decode, config_key=spec.key(),
+                        gpus=len(spec.prefill_pool) + len(spec.decode_pool))
     if progress:
         progress("rigtune", None)
     tr = runner.run(spec, "compare:rigtune")  # type: ignore[attr-defined]
@@ -758,12 +765,13 @@ def _run_replica_row(profile: Profile, backends: Dict[str, BaseBackend], models:
     from rigtune.layout import LayoutTrialRunner
 
     backend = backends[profile.backend]
-    gpus = [g.index for g in hw.gpus if g.vendor == "nvidia"][: profile.replicas]
+    gpus = [g.index for g in hw.gpus if g.vendor == "nvidia"][: profile.replicas * max(1, profile.config.tp)]
     runner = replica_runner or LayoutTrialRunner(backend, models[profile.backend], hw, workload,
                                                  log_dir=log_dir, **(more or {}))
     row = ComparisonRow(label="rigtune", runtime=f"{profile.backend}-x{profile.replicas}",
                         runtime_version=backend.version(hw), config=profile.config,
-                        config_key=f"{profile.config.key()} x{profile.replicas}")
+                        config_key=f"{profile.config.key()} x{profile.replicas}",
+                        gpus=profile.replicas * max(1, profile.config.tp))
     if progress:
         progress("rigtune", None)
     tr = runner.run_replicas(profile.config, gpus, "compare:rigtune")  # type: ignore[attr-defined]
@@ -1097,7 +1105,8 @@ def compare(
         measurers.append(("rigtune", lambda: _run_replica_row(profile, backends, models, hw, workload, log_dir,
                                                                 replica_runner, objective, cons, progress,
                                                                 pick_more)))
-        result.notes.append(f"rigtune serves {profile.replicas} replicas on {profile.replicas} GPUs; the stock rows "
+        n_gpus = profile.replicas * max(1, profile.config.tp)
+        result.notes.append(f"rigtune serves {profile.replicas} replicas on {n_gpus} GPUs; the stock rows "
                             "use one GPU, so this row is not a like-for-like throughput comparison")
     else:
         measurers.append(("rigtune", lambda: run_row("rigtune", profile.config)))

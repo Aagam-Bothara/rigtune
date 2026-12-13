@@ -33,11 +33,11 @@ import math
 import re
 import statistics
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from rigtune.calibrate.rate import Composition, compose, lowest_level
 from rigtune.calibrate.tail import quantile_interval
-from rigtune.models import OBJECTIVES, TrialMetrics, TrialResult
+from rigtune.models import OBJECTIVES, Profile, TrialMetrics, TrialResult
 
 
 @dataclass
@@ -141,8 +141,16 @@ class Metric:
     optimisable: bool = True  # False: a limit only
 
 
+def gpus_of(r: Union[TrialResult, Profile]) -> int:
+    """The GPUs a trial, or the profile serving its pick, runs on: a disaggregated pair's or pools' engines, else its
+    replicas times each one's tensor-parallel size."""
+    if r.disagg is not None:
+        return len(r.disagg.prefill_pool) + len(r.disagg.decode_pool)
+    return max(1, r.replicas) * max(1, r.config.tp or 1)
+
+
 def cost_per_mtok(m: TrialMetrics, usd_per_hour: Optional[float], usd_per_kwh: Optional[float]) -> Optional[float]:
-    """US dollars per million output tokens at one level: the GPU's hourly price, plus its measured power at
+    """US dollars per million output tokens at one level: the GPUs' hourly price, plus the measured power at
     usd_per_kwh when that is given. None without an hourly price, without throughput, or with an energy price and
     no power reading. Output tokens only: a prompt's tokens cost nothing here."""
     if usd_per_hour is None or not (m.tok_s > 0 and math.isfinite(m.tok_s)):
@@ -239,6 +247,12 @@ class Goal:
     # Prices for cost_per_mtok, in US dollars: the GPU per hour, and energy per kWh (which makes power count).
     gpu_hourly_usd: Optional[float] = None
     kwh_usd: Optional[float] = None
+
+    def for_trial(self, r: TrialResult) -> "Goal":
+        """This goal for one trial: gpu_hourly_usd is one GPU's price, so a trial on several pays for each."""
+        if self.gpu_hourly_usd is None:
+            return self
+        return dataclasses.replace(self, gpu_hourly_usd=self.gpu_hourly_usd * gpus_of(r))
 
     def reader(self, name: str) -> Callable[[TrialMetrics], Optional[float]]:
         """How a level's value of `name` is read under this goal: cost_per_mtok at the goal's prices."""
@@ -484,7 +498,9 @@ def _variant_key(r: TrialResult) -> str:
     """What makes two trials 'the same configuration at different power': everything but power."""
     d = getattr(r, "disagg", None)
     reps = getattr(r, "replicas", 1)
-    return (r.config.base_key() + (f"|pd:{d.prefill.key()}" if d is not None else "")
+    pools = (f"|{len(d.prefill_pool)}P{len(d.decode_pool)}D"
+             if d is not None and len(d.prefill_pool) + len(d.decode_pool) > 2 else "")
+    return (r.config.base_key() + (f"|pd:{d.prefill.key()}" if d is not None else "") + pools
             + (f"|x{reps}" if reps > 1 else ""))
 
 
@@ -662,16 +678,17 @@ def rank(results: Sequence[TrialResult], objective: str, cons: Optional[Constrai
     bounds = goal.bounds(ok)  # a floor relative to the best is relative to these trials
     ranked: List[Ranked] = []
     for r in ok:
-        # Score the trial at its best concurrency level for this objective.
+        # Score the trial at its best concurrency level for this objective, at its own GPUs' price.
+        g = goal.for_trial(r)
         per_level = []
         for m in _levels(r):
-            if goal.custom:
-                key = goal.violation_key(m, bounds)
-                per_level.append(Ranked(result=r, metrics=m, score=goal.score(m), feasible=key[0] == 0.0,
+            if g.custom:
+                key = g.violation_key(m, bounds)
+                per_level.append(Ranked(result=r, metrics=m, score=g.score(m), feasible=key[0] == 0.0,
                                         violation=key[1], violation_key=key))
                 continue
-            violation = goal.violation(m, bounds)
-            per_level.append(Ranked(result=r, metrics=m, score=goal.score(m), feasible=violation == 0.0,
+            violation = g.violation(m, bounds)
+            per_level.append(Ranked(result=r, metrics=m, score=g.score(m), feasible=violation == 0.0,
                                     violation=violation))
         per_level.sort(key=_sort_key)
         ranked.append(per_level[0])

@@ -2,34 +2,29 @@
 
 With more than one GPU there are three ways to spend them, and which wins depends on the model:
 
-  * replicas - one full engine per GPU, requests spread by a least-outstanding load balancer.
-               No inter-GPU traffic at all, so for a model that fits on one card this is usually
-               the throughput winner; it does nothing for a single request's latency.
+  * replicas - one full engine per GPU (or, on 4+ GPUs, per group of tensor-parallel GPUs: TP x DP) behind a balancer that sends a request where its prompt prefix is
+               already cached unless that replica is busier (rigtune.serve.affinity). No inter-GPU traffic
+               at all, so for a model that fits on one card this is usually the throughput winner; it does
+               nothing for a single request's latency.
   * tp       - one engine sharded across the GPUs (tensor parallel). Every layer all-reduces
                between cards, which costs bandwidth, but it frees memory per card for more KV
                cache and cuts per-token latency on models that are bandwidth bound per GPU.
   * disaggregated prefill/decode - see rigtune.disagg (`--phases`).
 
 `--layout auto` measures replicas and tensor parallelism against the single-GPU winner and keeps
-the best under the objective.
+the best under the objective; on 4 or more GPUs it also measures replicas of tensor-parallel engines
+(2 x tp=2 on 4 GPUs; 4 x tp=2 and 2 x tp=4 on 8).
 """
 
 from __future__ import annotations
 
 import dataclasses
-import itertools
 import logging
-import threading
 import time
-from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
-import httpx
-# Module level: with postponed annotations FastAPI resolves `request: Request` from module globals.
-from fastapi import FastAPI, Request, Response
-from fastapi.responses import JSONResponse
-from starlette.background import BackgroundTask
+from fastapi import FastAPI
 
 from rigtune.backends.base import BaseBackend, Process
 from rigtune.calibrate.measure import run_trial
@@ -37,8 +32,9 @@ from rigtune.calibrate.objectives import Constraints, capacity_level, pick, rank
 from rigtune.calibrate.workload import Workload, with_minimum_requests
 from rigtune.disagg import ProcessServer, _free_ports, nvidia_gpus
 from rigtune.models import Config, HardwareDescriptor, PreparedModel, Profile, TrialMetrics, TrialResult
-from rigtune.serve.proxy import HOP_BY_HOP, media_refusal, normalize_v1_path
-from rigtune.serve.streaming import ClosingStreamingResponse, ManagedResponse
+from rigtune.serve.affinity import POLL_S
+from rigtune.serve.hybrid import SpilloverTarget
+from rigtune.serve.proxy import create_app
 
 logger = logging.getLogger(__name__)
 
@@ -50,103 +46,41 @@ def _strip(cfg: Config) -> Config:
     return cfg.model_copy(update={"power_limit_w": None, "sm_clock_mhz": None, "tp": 1, "kv_tier": None})
 
 
+def _replica_cfg(cfg: Config) -> Config:
+    """What each replica runs: the configuration stripped of what one GPU's budget set, at its own tp (1 for one
+    engine per GPU; more for replicas of tensor-parallel engines, with their memory fraction capped)."""
+    tp = max(1, cfg.tp or 1)
+    out = _strip(cfg).model_copy(update={"tp": tp})
+    if tp > 1 and out.gpu_memory_utilization is not None:
+        out = out.model_copy(update={"gpu_memory_utilization": min(out.gpu_memory_utilization,
+                                                                   TP_MAX_GPU_MEMORY_UTILIZATION)})
+    return out
+
+
+def gpu_groups(gpus: Sequence[int], tp: int) -> List[List[int]]:
+    """`gpus` cut into consecutive groups of `tp`, one per replica; GPUs left over are not used."""
+    tp = max(1, tp)
+    if len(gpus) < tp:
+        raise ValueError(f"a tp={tp} replica needs {tp} GPUs; {len(gpus)} given")
+    return [list(gpus[i * tp:(i + 1) * tp]) for i in range(len(gpus) // tp)]
+
+
 # --------------------------------------------------------------------------- load balancer
 
 
 def create_lb_app(upstreams: List[str], profile: Optional[Profile] = None,
                   status_fn: Optional[Callable[[], Dict[str, Any]]] = None,
-                  request_timeout: Optional[float] = None) -> FastAPI:
-    """OpenAI-compatible front end over N identical engines: least outstanding requests wins."""
+                  request_timeout: Optional[float] = None, spillover: Optional[SpilloverTarget] = None,
+                  max_local_in_flight: Optional[int] = None, gpu_hourly_usd: Optional[float] = None,
+                  poll_s: Optional[float] = POLL_S) -> FastAPI:
+    """OpenAI-compatible front end over N identical engines: the single-engine proxy with `replicas`, which sends
+    each request to the replica where it costs least (rigtune.serve.affinity.Balancer). With `spillover`, the
+    requests past `max_local_in_flight` over all the replicas go to it, as for one engine."""
     if not upstreams:
         raise ValueError("load balancer needs at least one upstream")
-    state: Dict[str, Any] = {"inflight": [0] * len(upstreams), "rr": itertools.count(), "served": [0] * len(upstreams)}
-    lock = threading.Lock()
-
-    @asynccontextmanager
-    async def lifespan(_: Any):
-        limits = httpx.Limits(max_connections=1024, max_keepalive_connections=128)
-        state["client"] = httpx.AsyncClient(timeout=request_timeout, limits=limits)
-        try:
-            yield
-        finally:
-            await state["client"].aclose()
-
-    app = FastAPI(title="rigtune (replicas)", lifespan=lifespan)
-
-    def _choose() -> int:
-        with lock:
-            low = min(state["inflight"])
-            tied = [i for i, n in enumerate(state["inflight"]) if n == low]
-            i = tied[next(state["rr"]) % len(tied)]
-            state["inflight"][i] += 1
-            state["served"][i] += 1
-            return i
-
-    def _release(i: int) -> None:
-        with lock:
-            state["inflight"][i] = max(0, state["inflight"][i] - 1)
-
-    app.state.lb = state
-
-    @app.get("/health")
-    async def health() -> JSONResponse:
-        body: Dict[str, Any] = {"status": "ok", "replicas": upstreams}
-        if status_fn is not None:
-            body["backend"] = status_fn()
-            if not body["backend"].get("ready", body["backend"].get("alive", True)):
-                body["status"] = "degraded"
-        return JSONResponse(body, status_code=200 if body["status"] == "ok" else 503)
-
-    @app.get("/rigtune/profile")
-    async def get_profile() -> JSONResponse:
-        if profile is None:
-            return JSONResponse({"error": "no profile"}, status_code=404)
-        data = profile.model_dump(mode="json", exclude={"calibration_table", "hardware", "prepared", "prepared_all"})
-        data["calibration_trials"] = len(profile.calibration_table)
-        if status_fn is not None:
-            data["runtime"] = status_fn()
-        return JSONResponse(data)
-
-    @app.api_route("/v1/{path:path}", methods=["GET", "POST"])
-    async def forward(path: str, request: Request) -> Response:
-        norm = normalize_v1_path(path)
-        if norm is None:
-            return JSONResponse({"error": {"message": "invalid request path", "type": "invalid_request_error"}},
-                                status_code=400)
-        client: httpx.AsyncClient = state["client"]
-        body = await request.body()
-        refused = media_refusal(profile, request.method, norm, body)  # a text-only pick's replicas take no media
-        if refused is not None:
-            return refused
-        i = _choose()
-        headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP}
-        req = client.build_request(request.method, f"{upstreams[i]}/v1/{norm}", content=body,
-                                   headers=headers, params=request.query_params)
-        try:
-            up = await client.send(req, stream=True)
-        except httpx.HTTPError as exc:
-            _release(i)
-            logger.warning("load balancer: replica %d unavailable: %s", i, exc)
-            return JSONResponse({"error": {"message": f"replica {i} unavailable: {exc}", "type": "upstream_error"}},
-                                status_code=502)
-        except BaseException:  # cancelled while connecting: the replica's slot is still released
-            _release(i)
-            raise
-        # Closed and released once, whether the stream ends, fails or is cancelled before its first chunk.
-        managed = ManagedResponse(up, on_close=lambda: _release(i))
-        if "text/event-stream" in up.headers.get("content-type", ""):
-            return ClosingStreamingResponse(managed.iter_bytes(), close=managed.close, status_code=up.status_code,
-                                            media_type="text/event-stream", background=BackgroundTask(managed.close))
-        try:
-            content = await managed.read()
-        except httpx.HTTPError as exc:
-            logger.warning("load balancer: replica %d failed mid-response: %s", i, exc)
-            status = 504 if isinstance(exc, httpx.TimeoutException) else 502
-            return JSONResponse({"error": {"message": f"replica {i} unavailable: {exc}", "type": "upstream_error"}},
-                                status_code=status)
-        return Response(content=content, status_code=up.status_code, media_type=up.headers.get("content-type"))
-
-    return app
+    return create_app(upstreams[0], profile=profile, status_fn=status_fn, request_timeout=request_timeout,
+                      replicas=upstreams, spillover=spillover, max_local_in_flight=max_local_in_flight,
+                      gpu_hourly_usd=gpu_hourly_usd, poll_s=poll_s)
 
 
 # --------------------------------------------------------------------------- replicas
@@ -173,17 +107,20 @@ class ReplicaSet:
 
 def launch_replicas(backend: BaseBackend, cfg: Config, model: PreparedModel, gpus: List[int],
                     log_dir: Optional[Path] = None, startup_timeout: float = 900.0):
-    """One engine per GPU. Returns (replica set, error message or None)."""
-    ports = _free_ports(len(gpus))
+    """One engine per GPU, or per group of cfg.tp GPUs. Returns (replica set, error message or None)."""
+    cfg = _replica_cfg(cfg)
+    groups = gpu_groups(gpus, cfg.tp)
+    ports = _free_ports(len(groups))
     stamp = int(time.time())
     procs = []
-    for gpu, port in zip(gpus, ports):
-        spec = backend.replica_launch_spec(_strip(cfg), model, port, gpu)
-        log = log_dir / f"{stamp}_replica{gpu}.log" if log_dir else None
+    for group, port in zip(groups, ports):
+        spec = backend.replica_launch_spec(cfg, model, port, group)
+        log = log_dir / f"{stamp}_replica{'-'.join(map(str, group))}.log" if log_dir else None
         procs.append(Process(spec, port, f"http://127.0.0.1:{port}{backend.health_path}", log_path=log).start())
     rs = ReplicaSet(procs)
     if not all(p.wait_ready(timeout=startup_timeout) for p in procs):
-        err = "replicas failed to start: " + ", ".join(f"GPU {g} rc={p.returncode()}" for g, p in zip(gpus, procs))
+        err = "replicas failed to start: " + ", ".join(f"GPU {','.join(map(str, g))} rc={p.returncode()}"
+                                                       for g, p in zip(groups, procs))
         tail = next((p.tail_log(10) for p in procs if p.tail_log(10)), "")
         rs.stop()
         return rs, f"{err}\n{tail}"
@@ -209,11 +146,14 @@ class LayoutTrialRunner:
         self.on_level = on_level  # given each level's requests as measured (compare --verdict)
 
     def run_replicas(self, cfg: Config, gpus: List[int], stage: str) -> TrialResult:
-        cfg = _strip(cfg)
-        rs, err = launch_replicas(self.backend, cfg, self.model, gpus, self.log_dir, self.startup_timeout)
+        """Replicas of `cfg` on `gpus`: one per GPU, or one per group of cfg.tp GPUs (TP x DP)."""
+        cfg = _replica_cfg(cfg)
+        groups = gpu_groups(gpus, cfg.tp)
+        used = [g for group in groups for g in group]
+        rs, err = launch_replicas(self.backend, cfg, self.model, used, self.log_dir, self.startup_timeout)
         if err:
             return TrialResult(config=cfg, stage=stage, metrics=TrialMetrics(), launched=False, error=err,
-                               replicas=len(gpus))
+                               replicas=len(groups))
         lb = None
         try:
             lb = ProcessServer("lb", rs.urls, request_timeout=self.request_timeout,
@@ -221,20 +161,21 @@ class LayoutTrialRunner:
                                ).start()
             hooks = self.backend.workload_hooks(self.hw, self.model)
             if hooks.gpu_ids:
-                hooks = dataclasses.replace(hooks, gpu_ids=list(gpus))
+                hooks = dataclasses.replace(hooks, gpu_ids=used)
             # Two load-generator processes per replica: one Python client cannot drive several engines.
             more: Dict[str, Any] = {"answers": True} if self.answers else {}  # unchanged unless asked
             if self.on_level is not None:
                 more["on_level"] = self.on_level
             m = run_trial(lb.url, hooks, self.workload, pid=None, request_timeout=self.request_timeout,
-                          clients=2 * len(gpus), **more)
+                          clients=2 * len(groups), **more)
             if self.gate is not None and m.ok:  # the replicas are up and warm: grade them here
                 self.gate.record(lb.url, hooks.model_name, cfg)
-            return TrialResult(config=cfg, stage=stage, metrics=m, replicas=len(gpus),
+            return TrialResult(config=cfg, stage=stage, metrics=m, replicas=len(groups),
                                error=None if m.ok else m.failure_summary())
         except Exception as exc:
             logger.exception("replica trial crashed")
-            return TrialResult(config=cfg, stage=stage, metrics=TrialMetrics(), error=str(exc), replicas=len(gpus))
+            return TrialResult(config=cfg, stage=stage, metrics=TrialMetrics(), error=str(exc),
+                               replicas=len(groups))
         finally:
             if lb is not None:
                 lb.stop()
@@ -242,17 +183,21 @@ class LayoutTrialRunner:
 
 
 class ReplicaSupervisor:
-    """Serve N replicas, each kept alive by its own Supervisor pinned to one GPU."""
+    """Serve N replicas, each kept alive by its own Supervisor pinned to one GPU, or to a group of cfg.tp GPUs."""
 
     def __init__(self, backend: BaseBackend, cfg: Config, model: PreparedModel, gpus: List[int],
                  log_dir: Optional[Path] = None, startup_timeout: float = 900.0, health_interval: float = 5.0):
         from rigtune.serve.supervisor import Supervisor
 
-        self.gpus = gpus
+        cfg = _replica_cfg(cfg)
+        self.groups = gpu_groups(gpus, cfg.tp)
+        self.gpus = [g for group in self.groups for g in group]
         self.supervisors = [
-            Supervisor(backend, _strip(cfg), model, log_path=(log_dir / f"serve-replica{g}.log") if log_dir else None,
-                       startup_timeout=startup_timeout, health_interval=health_interval, gpu_index=g)
-            for g in gpus
+            Supervisor(backend, cfg, model,
+                       log_path=(log_dir / f"serve-replica{'-'.join(map(str, group))}.log") if log_dir else None,
+                       startup_timeout=startup_timeout, health_interval=health_interval,
+                       gpu_index=group[0] if len(group) == 1 else group)
+            for group in self.groups
         ]
 
     @property
@@ -303,6 +248,24 @@ def tp_candidates(cfg: Config, n: int) -> List[Config]:
         doubled = doubled.model_copy(update={"prefill_budget": None})  # vLLM: budget must cover the batch
     out.append(doubled)
     return out
+
+
+def tp_replica_candidates(cfg: Config, n: int) -> List[Config]:
+    """TP x DP on n GPUs: replicas of tp-way engines for every tp from 2 that leaves at least two replicas (n >= 4),
+    each shard both at the winner's batch and with the freed memory spent on batch, as tp_candidates."""
+    out: List[Config] = []
+    tp = 2
+    while tp * 2 <= n:
+        out += tp_candidates(cfg, tp)
+        tp *= 2
+    return out
+
+
+def _shape(r: TrialResult) -> str:
+    """How a multi-GPU trial is laid out, in words."""
+    if r.replicas > 1 and r.config.tp > 1:
+        return f"{r.replicas} replicas of tp={r.config.tp}"
+    return f"{r.replicas} replicas" if r.replicas > 1 else f"tp={r.config.tp}"
 
 
 def _fallback(base: Profile, layout: str, reason: str) -> Profile:
@@ -380,7 +343,16 @@ def calibrate_layout(
         runner = replica_runner or LayoutTrialRunner(backend, model, hw, workload, log_dir=log_dir)
         if progress:
             progress("layout", base.config, None)
-        _record(runner.run_replicas(base.config, gpus, "layout"))
+        # One engine per GPU, whatever tp the single-GPU pick carries (a seed command can set one).
+        _record(runner.run_replicas(base.config.model_copy(update={"tp": 1}), gpus, "layout"))
+        if layout == "auto" and backend.supports_tp:  # replicas of tensor-parallel engines (TP x DP), 4+ GPUs
+            mm = backend.memory_model(hw)
+            for cfg in tp_replica_candidates(base.config, len(gpus)):
+                if not estimate(hw, model, cfg, mm).feasible:
+                    continue
+                if progress:
+                    progress("layout", cfg, None)
+                _record(runner.run_replicas(cfg, gpus[:len(gpus) // cfg.tp * cfg.tp], "layout"))
     if layout in ("tp", "auto") and backend.supports_tp:
         runner = tp_runner or SubprocessTrialRunner(backends={backend.name: backend}, models={backend.name: model},
                                                     hw=hw, workload=workload, log_dir=log_dir)
@@ -411,7 +383,7 @@ def calibrate_layout(
         raise RuntimeError(refusal)
     if ref is not None:
         gain = (best.metrics.tok_s - ref.metrics.tok_s) / ref.metrics.tok_s * 100 if ref.metrics.tok_s else 0.0
-        shape = f"{best.replicas} replicas" if best.replicas > 1 else f"tp={best.config.tp}"
+        shape = _shape(best)
         verdict = "one GPU wins" if winner is ref else f"{shape} wins"
         notes.append(f"best multi-GPU layout {shape}: {best.metrics.tok_s:.0f} tok/s ({gain:+.1f}% vs one GPU "
                      f"{ref.metrics.tok_s:.0f}); {verdict} under {objective}")

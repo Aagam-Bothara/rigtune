@@ -69,6 +69,22 @@ On one A100 serving Qwen3.5-9B, up to 32 requests at a time and the rest to Clau
 
 It buys a latency bound at peaks without a second GPU. It doesn't save money: at those loads it costs about twice the busy GPU's rate per token ($0.44–0.49 against $0.20–0.22 per million), though less than Haiku alone ($0.55). It doesn't speed up the first token either (Haiku's p95 is about 0.85 s, the GPU's 0.2–0.7 s). The limit of 32 was set by hand from an earlier measurement on this card ([session](https://github.com/Aagam-Bothara/rigtune/tree/main/benchmarks/sessions/2026-12/overflow-qwen9b-haiku55-a100/)). I also tested routing each coding request between Haiku 5.5 and Sonnet 5.5: it saved 24% for two fewer of 102 tasks solved, so I didn't build it ([session](https://github.com/Aagam-Bothara/rigtune/tree/main/benchmarks/sessions/2026-12/router-opportunity-polyglot-py/)).
 
+## Several GPUs: replicas that keep each conversation's cache
+
+*New since 0.4.0, in the next release.*
+
+With `--layout auto` on two or more GPUs, rigtune also measures one engine per GPU, replicas of tensor-parallel engines (on 4+) and tensor parallelism across all of them, and serves the fastest. Replicas sit behind a balancer that sends each request where its prompt's prefix is already cached, so a conversation's history isn't recomputed on another GPU.
+
+On 4× A100 with Qwen3-8B and agent traffic (held-out traces, median of 3 repeats, nothing failed), it picked 2 replicas of 2-way tensor parallelism:
+
+| users | stock vLLM, tensor parallel ×4 | stock vLLM, data parallel ×4 | rigtune |
+|---|---|---|---|
+| 8 | **966 tok/s** | 493 | 789 |
+| 32 | 2,035 | 1,381 | **2,052** |
+| 64 | 2,679 | 2,039 | **3,039** (+13.5%) |
+
+At 64 users it also had a 29% faster median first token and used 14% less energy per token. vLLM's own data parallelism was slowest everywhere: its balancer scatters conversations away from their cached history. rigtune isn't faster at light load, though: at 8 users one engine across all four GPUs answers sooner, and the pick is tuned for the busiest level. Its row includes the fp8 KV cache its single-GPU search found, so the gain is the layout and the tuning together, on one model, one card type and one run ([session](https://github.com/Aagam-Bothara/rigtune/tree/main/benchmarks/sessions/2026-12/mgpu-qwen3-8b-a100x4/)).
+
 ## Quickstart
 
 ```bash

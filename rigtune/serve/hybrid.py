@@ -518,10 +518,11 @@ class HybridTracker:
         self.spilled_output_tokens: int = 0
         self.gpu_hourly_usd: Optional[float] = gpu_hourly_usd
 
-    def try_acquire_local(self) -> bool:
-        """Non-blocking slot acquisition for local serving. Returns True if a slot was acquired."""
+    def try_acquire_local(self, limit: Optional[int] = None) -> bool:
+        """Non-blocking slot acquisition for local serving, under `limit` if given (else max_local_in_flight).
+        Returns True if a slot was acquired."""
         with self._lock:
-            if self.local_in_flight < self.max_local_in_flight:
+            if self.local_in_flight < (self.max_local_in_flight if limit is None else limit):
                 self.local_in_flight += 1
                 return True
             return False
@@ -669,6 +670,7 @@ class HybridTracker:
             },
             "cost_usd": {
                 "local_gpu_usd": local_gpu_usd,
+                "local_gpus_hourly_usd": self.gpu_hourly_usd,
                 "spilled_api_usd": spilled_api_usd,
                 "total_usd": total_usd,
                 "blended_per_1m_output_tokens": blended_per_1m_output,
