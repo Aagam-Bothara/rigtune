@@ -14,7 +14,11 @@ load is how it normally runs, and the power stage sets caps and clocks on purpos
 
 from __future__ import annotations
 
-from typing import Iterable, List, Optional, Sequence
+import os
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 # NVML's clock-event reason bits (nvmlClocksEventReason*, formerly nvmlClocksThrottleReason*), as nvidia-ml-py has them.
 HW_SLOWDOWN_BIT = 0x8
@@ -86,3 +90,171 @@ def union(per_gpu: Sequence[Optional[frozenset]]) -> Optional[frozenset]:
 def merge_suspects(levels: List[List[str]]) -> List[str]:
     """Reasons across levels, each once, in the order first seen."""
     return list(dict.fromkeys(s for level in levels for s in level))
+
+
+# ---------------------------------------------------------------------------------------------- the host
+# Counters read at a level's start and end, never by a thread beside the measurement. Inside a container, its own
+# cgroup's (cgroup v2: cpu.pressure, memory.pressure, cpu.stat, memory.events; cgroup v1: memory.oom_control's
+# oom_kill), never the machine's: /proc and psutil there count every tenant, and another tenant's out-of-memory kill
+# is not ours. Outside a container, the machine's (/proc/pressure, /proc/vmstat). Windows reads nothing.
+
+# A level is in doubt when, over its window:
+MEMORY_STALL_SHARE = 0.05  # every runnable task stalled on memory (reclaim, swap) this share of the time
+CPU_STALL_SHARE = 0.10  # every runnable task waited for a CPU this share of the time (a cgroup's own reading only)
+SWAP_IN_MB = 64.0  # the machine swapped in this much (outside a container)
+# Recorded and never counted: a container's CPU quota throttling it. A busy-polling engine on a small quota is
+# throttled in most periods, so it would mark every level, and measuring again does not lift a quota.
+
+
+@dataclass
+class HostCounters:
+    """Cumulative counters at one moment, and where they came from ("cgroup" or "system"); None where not read."""
+
+    t: float
+    source: Optional[str] = None
+    cpu_some_us: Optional[float] = None  # PSI: time at least one task waited for a CPU
+    cpu_full_us: Optional[float] = None  # PSI: time every non-idle task waited (a non-root cgroup only)
+    mem_full_us: Optional[float] = None  # PSI: time every non-idle task stalled on memory
+    periods: Optional[int] = None  # cgroup cpu.stat nr_periods: CFS quota periods
+    throttled_periods: Optional[int] = None  # cgroup cpu.stat nr_throttled: periods the quota ran out in
+    oom_kills: Optional[int] = None
+    swap_in_pages: Optional[int] = None  # /proc/vmstat pswpin (outside a container)
+    page_size: int = 4096
+
+
+def _psi(text: str) -> Dict[str, float]:
+    """{'some': total µs, 'full': total µs} from a PSI file."""
+    out: Dict[str, float] = {}
+    for line in text.splitlines():
+        kind, _, rest = line.partition(" ")
+        for item in rest.split():
+            if item.startswith("total="):
+                out[kind] = float(item[len("total="):])
+    return out
+
+
+def _keyed(text: Optional[str], key: str) -> Optional[str]:
+    for line in (text or "").splitlines():
+        k, _, v = line.partition(" ")
+        if k == key:
+            return v.strip()
+    return None
+
+
+def _text(path: Path) -> Optional[str]:
+    try:
+        return path.read_text()
+    except OSError:
+        return None
+
+
+def _cgroup_dirs(root: Path) -> Tuple[Optional[Path], Optional[Path]]:
+    """(this process's cgroup v2 directory, its cgroup v1 memory directory), each where it is mounted as usual."""
+    v2 = v1 = None
+    for line in (_text(root / "proc/self/cgroup") or "").splitlines():
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        hier, controllers, path = parts
+        rel = path.strip().lstrip("/")
+        if hier == "0" and not controllers:
+            d = root / "sys/fs/cgroup" / rel
+            v2 = d if (d / "cgroup.controllers").exists() or (d / "cpu.pressure").exists() else None
+        elif "memory" in controllers.split(","):
+            for d in (root / "sys/fs/cgroup/memory" / rel, root / "sys/fs/cgroup/memory"):
+                if (d / "memory.oom_control").exists():
+                    v1 = d
+                    break
+    return v2, v1
+
+
+def _in_container(root: Path) -> bool:
+    return ((root / ".dockerenv").exists() or (root / "run/.containerenv").exists()
+            or bool(os.environ.get("container")) or bool(os.environ.get("KUBERNETES_SERVICE_HOST")))
+
+
+def read_host(root: Path = Path("/"), clock: Callable[[], float] = time.monotonic,
+              windows: Optional[bool] = None, container: Optional[bool] = None) -> HostCounters:
+    """The counters now. Never raises: each that cannot be read stays None."""
+    c = HostCounters(t=clock())
+    if os.name == "nt" if windows is None else windows:
+        return c
+    boxed = _in_container(root) if container is None else container
+    try:
+        v2, v1 = _cgroup_dirs(root)
+    except Exception:
+        v2 = v1 = None
+    if v2 is not None and (v2 / "cpu.pressure").exists():
+        c.source = "cgroup"
+        cpu = _psi(_text(v2 / "cpu.pressure") or "")
+        c.cpu_some_us, c.cpu_full_us = cpu.get("some"), cpu.get("full")
+        c.mem_full_us = _psi(_text(v2 / "memory.pressure") or "").get("full")
+        stat = _text(v2 / "cpu.stat")
+        for name, key in (("periods", "nr_periods"), ("throttled_periods", "nr_throttled")):
+            try:
+                v = _keyed(stat, key)
+                setattr(c, name, int(v) if v is not None else None)
+            except ValueError:
+                pass
+        kills = _keyed(_text(v2 / "memory.events"), "oom_kill")
+    elif v1 is not None and boxed:
+        c.source = "cgroup"
+        kills = _keyed(_text(v1 / "memory.oom_control"), "oom_kill")
+    elif not boxed:
+        c.source = "system"
+        c.cpu_some_us = _psi(_text(root / "proc/pressure/cpu") or "").get("some")  # "full" is undefined here
+        c.mem_full_us = _psi(_text(root / "proc/pressure/memory") or "").get("full")
+        vmstat = _text(root / "proc/vmstat")
+        kills = _keyed(vmstat, "oom_kill")
+        try:
+            pages = _keyed(vmstat, "pswpin")
+            c.swap_in_pages = int(pages) if pages is not None else None
+            c.page_size = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+        except (ValueError, OSError):
+            pass
+    else:
+        return c  # a container whose own counters are not exposed: the machine's are not ours
+    try:
+        c.oom_kills = int(kills) if kills is not None else None
+    except ValueError:
+        pass
+    return c
+
+
+def host_pressure(before: HostCounters, after: HostCounters) -> Tuple[Dict[str, Any], List[str]]:
+    """(what the machine or container went through between two readings, why that puts a level in doubt). Only
+    counters read on both sides from the same source are compared."""
+    if before.source is None or before.source != after.source:
+        return {}, []
+    window_us = max(after.t - before.t, 1e-6) * 1e6
+
+    def grew(name: str) -> Optional[float]:
+        a, b = getattr(before, name), getattr(after, name)
+        return max(0, b - a) if a is not None and b is not None else None
+
+    out: Dict[str, Any] = {}
+    for key, name in (("cpu_some_share", "cpu_some_us"), ("cpu_full_share", "cpu_full_us"),
+                      ("memory_stall_share", "mem_full_us")):
+        v = grew(name)
+        if v is not None:
+            out[key] = round(v / window_us, 4)
+    periods, throttled = grew("periods"), grew("throttled_periods")
+    if periods and throttled is not None:
+        out["cpu_quota_share"] = round(throttled / periods, 4)
+    kills = grew("oom_kills")
+    if kills is not None:
+        out["oom_kills"] = int(kills)
+    pages = grew("swap_in_pages")
+    if pages is not None:
+        out["swap_in_mb"] = round(pages * after.page_size / 2**20, 1)
+    where = "the container" if after.source == "cgroup" else "the machine"
+    why = []
+    if out.get("oom_kills"):
+        why.append(f"the kernel killed {out['oom_kills']} process(es) in {where} for memory")
+    if out.get("memory_stall_share", 0) > MEMORY_STALL_SHARE:
+        why.append(f"every task in {where} stalled on memory {out['memory_stall_share']:.0%} of the time")
+    if out.get("swap_in_mb", 0) > SWAP_IN_MB:
+        why.append(f"{where} swapped in {out['swap_in_mb']:.0f} MB")
+    if out.get("cpu_full_share", 0) > CPU_STALL_SHARE:
+        why.append(f"every task in {where} waited for a CPU {out['cpu_full_share']:.0%} of the time")
+    return out, why

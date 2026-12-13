@@ -4,25 +4,18 @@
 
 - **Each measured level says whether the GPU slowed itself down:** NVML's clock-event reasons, which llmtrace already
   read on every telemetry tick (and the pynvml fallback now reads too), are carried to each level of a trial. A level
-  in which the hardware slowed the GPU down (HW slowdown, HW thermal slowdown, HW power brake) in 3 or more ticks is
-  marked as in doubt (`suspect`); the shares of ticks with a hardware slowdown and with SW thermal slowdown are
+  in which the hardware slowed the GPU down (HW slowdown, HW thermal slowdown, HW power brake) in 3 ticks in a row is
+  marked as in doubt (`suspect`, naming the level); the shares of ticks with a hardware slowdown and with SW thermal slowdown are
   recorded. SW thermal slowdown (the steady state of passively cooled cards) and the power cap (a card at its limit
   under load) do not count. Recorded only, for now; left out of the file when unread.
-- **Each multi-GPU layout tuned for itself:** `--layout` measured every layout at the single-GPU pick's settings; on
-  4x A100 one tensor-parallel engine at them (batch 64, an fp8 KV cache through FlashInfer) took 912 ms to a first
-  token at 64 users where stock vLLM took 244. Each layout best at some level of users is now tuned from its best
-  trial, one setting at a time (the unquantized KV cache, the engine's own kernels, the next batch, a larger token
-  budget per step), within 4 more trials in all (about 16 minutes on 4 GPUs). The layout the pick would serve is
-  judged as the pick is, any other at the levels it is best at; a change is kept only where it measurably helps, or
-  ties and is the simpler (the unquantized cache, the engine's own kernels), and a tuned layout can become the pick.
-  The notes say what each tuning kept. Tested on simulated trials only.
-- **Layouts judged one level of users at a time:** `--layout` profiles now note where, at one measured level of
-  users, another measured layout (one GPU included, whichever layout was asked for) beat the pick by 10% or more
-  under the objective, or met its limits where the pick did not ("layout at 8 users: tp=4 beat the pick by 29% under
-  throughput"), and `rigtune explain` prints a profile's layouts with their tok/s at each level, the single-GPU pick
-  beside them and the served one marked; two trials of one shape are told apart by the settings they differ in. On 4x A100 the
-  pick lost at 8 users to one tensor-parallel engine; a profile now says so. The profile records which single-GPU
-  configuration its layouts were compared with (`layout_reference`, left out of the file when unset).
+- **And whether the machine ran short:** each level also reads Linux's pressure-stall counters, CFS quota throttling,
+  kernel out-of-memory kills and swap-in at its start (once its load generators are up) and its end, with no thread
+  beside the measurement, into `TrialMetrics.host` (a trial's is its worst level's). Inside a container only its own
+  cgroup's counters are read (cgroup v2, or v1's per-container oom_kill), never the machine's, which count every
+  tenant; outside one, the machine's. A level is in doubt when the kernel killed a process for memory, every task
+  stalled on memory more than 5% of the time, the machine swapped in more than 64 MB, or (a container's own reading)
+  every task waited for a CPU more than 10% of the time. A container's CPU quota throttling it is recorded and not
+  counted: a busy-polling engine on a small quota is throttled in most periods. Not read on Windows.
 
 ## 0.5.0 (2026-12-13)
 

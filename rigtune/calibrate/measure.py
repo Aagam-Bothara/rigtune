@@ -30,7 +30,7 @@ from rigtune.calibrate import doctor
 from rigtune.calibrate.datasets import CHARS_PER_TOKEN, Session, Step
 from rigtune.calibrate.tokens import TokenCounter, worst_source
 from rigtune.calibrate.workload import TURN_OVERHEAD, Workload
-from rigtune.models import AnswerStats, TrialMetrics
+from rigtune.models import AnswerStats, HostPressure, TrialMetrics
 
 logger = logging.getLogger(__name__)
 
@@ -1418,7 +1418,8 @@ def _client_main(index: int, base_url: str, hooks: LlmtraceHooks, workload: Work
 
 
 def _drive_clients(base_url: str, hooks: LlmtraceHooks, workload: Workload, concurrency: int, timeout: float,
-                   clients: int, keep_text: bool = False) -> Tuple[List[RequestOutcome], float]:
+                   clients: int, keep_text: bool = False,
+                   on_go: Optional[Callable[[], None]] = None) -> Tuple[List[RequestOutcome], float]:
     """Drive one level from several processes, with the prompts and the concurrency split between them.
 
     One Python client tops out near 3000 streamed tokens/s (through the replica balancer on two A40s:
@@ -1455,6 +1456,8 @@ def _drive_clients(base_url: str, hooks: LlmtraceHooks, workload: Workload, conc
         except queue.Empty:
             if not any(p.is_alive() for p in procs):
                 break
+    if on_go is not None:  # once every process is up: their start-up is not the level's
+        on_go()
     t0 = time.perf_counter()
     go.set()
     results: Dict[int, List[RequestOutcome]] = {}
@@ -1622,10 +1625,17 @@ def run_trial(
         n = level.level_requests(c)
         if n < len(level.prompts):
             level = level.head(n)
+        host_start: List[Optional[doctor.HostCounters]] = [None]
+
+        def started() -> None:  # the host's counters as the level's first requests go out
+            if host_start[0] is None:
+                host_start[0] = doctor.read_host()
+
         def drive(lw: Workload) -> Tuple[List[RequestOutcome], float]:
             texts = {"keep_text": True} if answers else {}  # the call is unchanged unless answers are kept
             if clients > 1:
-                return _drive_clients(base_url, hooks, lw, c, request_timeout, clients, **texts)
+                return _drive_clients(base_url, hooks, lw, c, request_timeout, clients, **texts, on_go=started)
+            started()
             t0 = time.perf_counter()
             got = asyncio.run(_drive(base_url, hooks, lw, c, request_timeout, counter, **texts))
             return got, time.perf_counter() - t0
@@ -1642,6 +1652,7 @@ def run_trial(
                     extra = extra.head(n)
                 more, more_wall = drive(extra)
                 outcomes, wall, resampled = outcomes + more, wall + more_wall, True
+            host_after = doctor.read_host()  # the level's requests, not the idle tail after them
             if idle_tail_s > 0 and (i == len(levels) - 1 or _stops(enough, _metrics_from(outcomes, wall, c, hooks.tier_report))):
                 # The trial's last level: stay in the window while the card winds down to idle.
                 tel.mark()
@@ -1675,7 +1686,9 @@ def run_trial(
         m.sm_clock_mhz = s.sm_clock_mhz
         m.counter_energy_j = s.counter_energy_j
         m.hw_slowdown_share, m.sw_thermal_share = s.hw_slowdown_share, s.sw_thermal_share
-        m.suspect = [f"at {c} users, {s.slowdown}"] if s.slowdown else []
+        host, why = doctor.host_pressure(host_start[0] or host_after, host_after)
+        m.host = HostPressure(**host) if host else None
+        m.suspect = [f"at {c} users, {x}" for x in ([s.slowdown] if s.slowdown else []) + why]
         if s.sm_clock_mhz is not None:
             clocks.append(s.sm_clock_mhz)
         if s.energy_j is not None and m.output_tokens:
@@ -1718,6 +1731,7 @@ def run_trial(
         by_concurrency=per_level,
         # The doctor's doubts about any level, the level the summary reports first; the worst share of any level.
         suspect=doctor.merge_suspects([best.suspect] + [x.suspect for x in per_level.values()]),
+        host=_worst_host(x.host for x in per_level.values()),
         hw_slowdown_share=_worst(x.hw_slowdown_share for x in per_level.values()),
         sw_thermal_share=_worst(x.sw_thermal_share for x in per_level.values()),
     )
@@ -1738,6 +1752,16 @@ def run_trial(
     return summary
 
 
+def _worst_host(levels: Iterable[Optional[HostPressure]]) -> Optional[HostPressure]:
+    """Each field's worst over the levels that read it: a trial's host as its suspects describe it."""
+    read = [h for h in levels if h is not None]
+    if not read:
+        return None
+    fields = {k: max(v) for k in HostPressure.model_fields
+              if (v := [getattr(h, k) for h in read if getattr(h, k) is not None])}
+    return HostPressure(**fields)
+
+
 def _worst(values: Iterable[Optional[float]]) -> Optional[float]:
     read = [v for v in values if v is not None]
     return max(read) if read else None
@@ -1748,8 +1772,10 @@ def _open_loop(base_url: str, hooks: LlmtraceHooks, workload: Workload, rate: fl
     """One open-loop run at `rate` requests per second (see run_trial)."""
     times, window = arrival_schedule(rate, OPEN_LOOP_REQUESTS, seed, OPEN_LOOP_MAX_S, OPEN_LOOP_MIN_S)
     lw = replace(workload, prompts=_open_loop_prompts(workload, len(times), counter), n_prompts=len(times))
+    host_before = doctor.read_host()
     with Telemetry(hooks, pid=pid) as tel:
         outcomes, wall, peak = asyncio.run(_drive_open(base_url, hooks, lw, times, window, timeout, counter))
+        host, why = doctor.host_pressure(host_before, doctor.read_host())
     m = _metrics_from(outcomes, wall, max(1, peak))
     s = tel.summary
     energy = s.counter_energy_j if s.counter_energy_j is not None else s.energy_j
@@ -1759,7 +1785,8 @@ def _open_loop(base_url: str, hooks: LlmtraceHooks, workload: Workload, rate: fl
     m.peak_mem_mb, m.gpu_util_pct, m.power_w, m.sm_clock_mhz = s.peak_mem_mb, s.gpu_util_pct, s.power_w, s.sm_clock_mhz
     m.counter_energy_j = s.counter_energy_j
     m.hw_slowdown_share, m.sw_thermal_share = s.hw_slowdown_share, s.sw_thermal_share
-    m.suspect = [f"at {rate:g} requests a second, {s.slowdown}"] if s.slowdown else []
+    m.host = HostPressure(**host) if host else None
+    m.suspect = [f"at {rate:g} requests a second, {x}" for x in ([s.slowdown] if s.slowdown else []) + why]
     if energy is not None and served > 0:
         m.joules_per_request = energy / served
         m.joules_per_token = energy / m.output_tokens if m.output_tokens else None

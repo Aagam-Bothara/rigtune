@@ -107,7 +107,7 @@ def test_several_client_processes_keep_the_answers_text_when_asked(monkeypatch):
     calls = []
 
     def fake_clients(base_url, hooks, workload, concurrency, timeout, clients, **kw):
-        calls.append(kw)
+        calls.append({k: v for k, v in kw.items() if k != "on_go"})  # the doctor's start-of-level hook: every call
         return [_out(12, LOOP if kw.get("keep_text") else "")] * 4, 1.0
 
     monkeypatch.setattr(M, "_drive_clients", fake_clients)

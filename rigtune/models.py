@@ -459,6 +459,23 @@ class SpecAcceptance(BaseModel):
     source: str
 
 
+class HostPressure(BaseModel):
+    """What the machine, or inside a container the container, went through while a level was measured
+    (calibrate/doctor.py host_pressure): shares of the window from Linux's pressure-stall information. A field is
+    absent where it was not read. On a trial, each field is its worst level's."""
+
+    cpu_some_share: Optional[float] = None  # at least one task waited for a CPU
+    cpu_full_share: Optional[float] = None  # every runnable task waited for one (a container's own reading only)
+    memory_stall_share: Optional[float] = None  # every runnable task stalled on memory
+    cpu_quota_share: Optional[float] = None  # share of CFS periods the container's CPU quota ran out in (recorded)
+    oom_kills: Optional[int] = None  # processes the kernel killed for memory
+    swap_in_mb: Optional[float] = None
+
+    @model_serializer(mode="wrap")
+    def _omit_unread(self, handler) -> Dict[str, Any]:
+        return {k: v for k, v in handler(self).items() if v is not None}
+
+
 class TrialMetrics(BaseModel):
     tok_s: float = 0.0  # aggregate output tokens per second
     ttft_ms: Optional[float] = None  # p50 time to first token (None = not measured / failed)
@@ -566,11 +583,12 @@ class TrialMetrics(BaseModel):
     suspect: List[str] = Field(default_factory=list)
     hw_slowdown_share: Optional[float] = None
     sw_thermal_share: Optional[float] = None
+    host: Optional[HostPressure] = None  # what the host went through, where it was read
 
     @model_serializer(mode="wrap")
     def _omit_unset_answers(self, handler) -> Dict[str, Any]:
         data = handler(self)
-        for name in ("answers", "spec_acceptance", "hw_slowdown_share", "sw_thermal_share"):
+        for name in ("answers", "spec_acceptance", "hw_slowdown_share", "sw_thermal_share", "host"):
             if data.get(name) is None:
                 data.pop(name, None)
         if not data.get("suspect"):

@@ -187,6 +187,22 @@ def _no_head_search(request, monkeypatch):
         hs.Search(target=target_id, revision=revision, day="test"), []))
 
 
+def pytest_configure(config):
+    config.addinivalue_line("markers", "real_host: read the host's own pressure counters "
+                                       "(rigtune.calibrate.doctor.read_host), not the quiet host every other test sees")
+
+
+@pytest.fixture(autouse=True)
+def _quiet_host(request, monkeypatch):
+    """Every measured level reads the host's pressure counters (calibrate/doctor.py), which on a busy CI machine would
+    put a test's level in doubt: every test sees a host that read nothing. Tests of the reader are marked real_host."""
+    if request.node.get_closest_marker("real_host"):
+        return
+    from rigtune.calibrate import doctor
+
+    monkeypatch.setattr(doctor, "read_host", lambda *a, **k: doctor.HostCounters(t=0.0))
+
+
 @pytest.fixture(autouse=True)
 def _isolated_kernel_cache(tmp_path, monkeypatch):
     """A vLLM launch sets TRITON_CACHE_DIR under rigtune's kernel cache: never the developer's own, in a test."""
