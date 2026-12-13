@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (2026-12-13)
+
+The release behind the multi-GPU and overflow results. On several GPUs: a prefix-aware balancer for replicas,
+replicas of tensor-parallel engines (TP x DP) and disaggregated prefill/decode pools on 4+ GPUs; on 4x A100 with
+Qwen3-8B and agent traffic, rigtune's pick (2 replicas of TP=2) served 13.5% more than stock vLLM's tensor
+parallelism and 49% more than its data parallelism at 64 users, tied at 32 and was slower at 8. Overflow to a cloud
+API from one engine, replicas or pools: on one A100 with Claude Haiku 5.5 it held the p95 time to a whole answer at
+5.2-5.5 s where the GPU alone took 9.6-13.4 s at 64-96 users ([sessions](benchmarks/sessions/2026-12/)).
 
 - **A tensor-parallel engine's NVLink is judged on the GPUs it runs on:** one tensor-parallel engine (a `tp` pick,
   not a replica) was judged by NVML's GPUs 0..tp-1, so under `CUDA_VISIBLE_DEVICES` rigtune could turn NCCL
