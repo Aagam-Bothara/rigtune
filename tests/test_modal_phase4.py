@@ -35,13 +35,18 @@ def test_the_plan_runs_every_step_in_order_with_the_agreed_commands():
     steps = mod.build_plan(mod.Params(), py="py", out="/o", levels=LEVELS)
     labels = [s.label for s in steps]
     assert labels == [f"trace-s{k}" for k in range(15)] + [
-        "sleep-wake", "calibrate", "sched-fifo", "sched-priority", "ramp-rigtune", "ramp-stock-tp", "ramp-stock-dp",
+        "sleep-wake", "switch-check", "calibrate", "sched-fifo", "sched-priority", "ramp-rigtune", "ramp-stock-tp", "ramp-stock-dp",
         "layout-8-1", "layout-64-1"]
     by = {s.label: s for s in steps}
 
     sleep = by["sleep-wake"].cmd
     assert sleep[:2] == ["py", "/src/bench/sleep_wake_check.py"] and _flag(sleep, "--tp") == "2,4"
     assert _flag(sleep, "--gpus") == "0,1,2,3" and _flag(sleep, "--out") == "/o/sleep-wake.json"
+
+    switch = by["switch-check"].cmd
+    assert switch[:2] == ["py", "/src/bench/switch_check.py"] and _flag(switch, "--gpus") == "0,1,2,3"
+    assert _flag(switch, "--cycles") == "5" and _flag(switch, "--load-seconds") == "60"
+    assert _flag(switch, "--out") == "/o/switch.json" and by["switch-check"].kind == "switch"
 
     cal = by["calibrate"].cmd
     assert cal[:3] == ["rigtune", "recalibrate", "Qwen/Qwen3-8B"] and _flag(cal, "--layout") == "auto"
@@ -111,6 +116,7 @@ def test_a_profile_given_skips_calibration_and_its_trace():
     ({"budget": "soon"}, "--budget takes 90s, 10m or 1h"),
     ({"layout_mixes": "8=1;light"}, "'light' is not LEVEL=WEIGHT"),
     ({"layout_levels": "", "layout_mixes": "8=1"}, "--layout-levels"),
+    ({"gpus": 3, "sleep_tp": "2"}, "--gpus 3 is not even"),
 ])
 def test_settings_that_cannot_run_are_refused_before_anything_starts(change, message):
     mod = _script()
@@ -162,8 +168,8 @@ def test_the_cost_estimate_and_the_modal_timeout():
     steps = mod.build_plan(mod.Params(), levels=LEVELS)
     c = mod.cost(mod.Params(), steps)
     # Traces 1 + sleep 2 x 6 + calibrate 2 x 30 + scheduler 2 x (4 + 10 + 1) + ramp (4 + 4.5 + 1) + 2 x (2.5 + 4.5 + 1)
-    # + layout 2 x (4 + 3 repeats x 3 levels x 1.5 + 1)
-    assert c["minutes"] == pytest.approx(1 + 12 + 60 + 30 + 9.5 + 16 + 37, abs=0.05)
+    # + layout 2 x (4 + 3 repeats x 3 levels x 1.5 + 1) + switch 2 x 2.5 + 11 loads x (1 + 0.25) + 1
+    assert c["minutes"] == pytest.approx(1 + 12 + 60 + 30 + 9.5 + 16 + 37 + 19.75, abs=0.05)
     assert c["usd"] == pytest.approx(c["minutes"] / 60 * 4 * 2.69, abs=0.01)
     reused = mod.build_plan(mod.Params(profile="/vol/p.json"))
     assert mod.cost(mod.Params(), reused)["minutes"] < c["minutes"] - 59  # no calibration
@@ -259,6 +265,49 @@ def test_the_layout_arm_is_tabled_level_by_level_with_each_mix_side_by_side(tmp_
     assert "| 8 | 64=1 | 2 x tp2 | 1 | 790 | 200 | 600 | 25.0 | 40.0 | 0/450 |" in text
     assert "| 32 | 64=1 | 2 x tp2 | 0 | — | — | — | — | — | — |" in text  # a level it never measured
     assert "| 64 | 64=1 | 2 x tp2 | 1 | 3,040 |" in text
+
+
+def test_the_switch_check_runs_only_after_the_sleep_verdict(tmp_path):
+    mod = _script()
+    assert mod.switch_gate(tmp_path) == "the sleep/wake check left no verdict"
+    _write(tmp_path / "sleep-wake.json", {"verdict": "restart"})
+    assert mod.switch_gate(tmp_path) == "the sleep/wake check said 'restart'"
+    _write(tmp_path / "sleep-wake.json", {"verdict": "sleep"})
+    assert mod.switch_gate(tmp_path) is None
+    labels = [s.label for s in mod.build_plan(mod.Params(switch_cycles=0), levels=LEVELS)]
+    assert "switch-check" not in labels and "sleep-wake" in labels
+
+
+def test_the_switch_table_shows_every_switch_and_the_first_tokens_after_it(tmp_path):
+    mod = _script()
+    p = mod.Params()
+    steps = mod.build_plan(p, out=str(tmp_path), levels=LEVELS)
+    sw = lambda c, a, b, gap, ok: {"cycle": c, "from": a, "to": b, "gap_s": gap, "ok": ok, "steps_s": {  # noqa: E731
+        "stop": 0.0, "drain": 2.0, "reset": 0.05, "sleep": 1.5, "wake": gap - 4.0, "canary": 0.45}}
+    _write(tmp_path / "switch.json", {
+        "verdict": "switch failed", "reason": "cycle 1, heavy->light: the gap was 16.0 s, over 15 s",
+        "switches": [sw(1, "light", "heavy", 9.0, True), sw(1, "heavy", "light", 16.0, False)],
+        "phases": [{"first_ttft_max_s": 0.2, "steady_ttft_p50_s": 0.1},
+                   {"first_ttft_max_s": 1.75, "steady_ttft_p50_s": 0.3},
+                   {"first_ttft_max_s": 0.9, "steady_ttft_p50_s": 0.12}],
+        "gap_s": {"max": 16.0, "median": 12.5}, "creep_mib": 40.0, "creeps": False,
+        "host_memory_peak": {"source": "rss", "gib": 48.2},
+        "light_sizing": {"util": 0.9, "kv_cache_memory_bytes": 64 * 2**30}})
+    summary = mod.summarize(tmp_path, p, steps, {"switch-check": 1})
+    assert summary["switch"]["switches"][1]["first_ttft_max_s"] == 0.9  # the load after the second switch
+
+    text = mod.tables(summary)
+    assert "## g. Scripted switch: switch failed" in text and "the gap was 16.0 s, over 15 s" in text
+    assert "| 1 | light -> heavy | 9.00 | 2.00 | 0.05 | 1.50 | 5.00 | 0.45 | yes | 1.75 | 0.30 |" in text
+    assert "| 1 | heavy -> light | 16.00 | 2.00 | 0.05 | 1.50 | 12.00 | 0.45 | no | 0.90 | 0.12 |" in text
+    assert "Leftover across cycles: steady (40 MiB). Host memory peak: 48.2 GiB (rss)" in text
+    assert "--gpu-memory-utilization 0.90, KV cache 64.0 GiB" in text
+
+    skipped = mod.summarize(tmp_path / "none", p, steps, {"switch-check": None},
+                            skipped={"switch-check": "the sleep/wake check said 'restart'"})
+    text = mod.tables(skipped)
+    assert "## g. Scripted switch: not run" in text and "Not run: the sleep/wake check said 'restart'." in text
+    assert "switch-check (code" not in text
 
 
 def test_a_run_with_nothing_measured_still_gets_its_tables(tmp_path):

@@ -11,7 +11,11 @@ the same GPUs and is measured by benchmarks/measure_endpoint.py on agent traces 
 that calibration never saw. Every finished step is kept on the volume, so a preempted run picks up where it stopped.
 In order:
   a. benchmarks/sleep_wake_check.py at tensor-parallel 2 and 4: can an engine sleep while a second one runs on the
-     same GPUs, and wake again? Its verdict, "sleep" or "restart", is recorded.
+     same GPUs, and wake again? Its verdict, "sleep" or "restart", is recorded, and gates step g.
+  g. Only when step a said "sleep": benchmarks/switch_check.py switches the GPUs between the heavy layout (two
+     TP=2 engines) and the light one (one TP=4 engine) under load, --switch-cycles times, by sleeping one layout
+     and waking the other: every step's time, the gap, memory, the canary after each wake, and its own verdict.
+     It runs right after step a, since neither needs a calibration.
   b. `rigtune recalibrate MODEL --backend vllm --layout auto` on trace 0, as modal_multigpu.py runs it, unless
      --profile names a profile on the volume (or a run directory holding one) to serve instead.
   c. The scheduler arm: `rigtune serve MODEL --profile P --max-in-flight N --queue-order fifo`, then the same with
@@ -61,6 +65,7 @@ SESSIONS = REPO / "benchmarks" / "sessions" / "2026-12"
 BENCH = "/src/bench"  # where the image puts the benchmark scripts
 PORT = 9100           # every server measured
 SLEEP_PORT = 9200     # the sleep/wake check's engines, two per size
+SWITCH_PORT = 9300    # the switch check's engines: the heavy layout's two, then the light one
 ORDERS = ("fifo", "priority")
 CONTENDERS = ("rigtune", "stock-tp", "stock-dp")
 USD_PER_GPU_HOUR = 2.69  # Modal's A100 80 GB list price, GPU only, as benchmarks/modal_overflow.py prices it
@@ -76,7 +81,7 @@ TRAFFIC_MIX = "--traffic-mix"
 # 67-96 s (rigtune's two, started in turn, about 3 min), a level of agent traffic measured in about a minute, and a
 # 30 min calibration budget taking about an hour in all.
 EST = {"traces": 1.0, "engine_start": 2.5, "rigtune_start": 4.0, "phase": 1.5, "stop": 1.0,
-       "calibrate_per_budget": 2.0, "sleep_per_size": 6.0}
+       "calibrate_per_budget": 2.0, "sleep_per_size": 6.0, "switch": 0.25}
 
 
 @dataclass(frozen=True)
@@ -103,6 +108,8 @@ class Params:
     layout_levels: str = "8,32,64"
     layout_repeats: int = 3
     layout_measure_minutes: float = 40.0
+    switch_cycles: int = 5
+    switch_load_seconds: float = 60.0
 
 
 HELP = {
@@ -124,6 +131,8 @@ HELP = {
     "layout_levels": "the levels the layout arm measures each server at",
     "layout_repeats": "held-out traces the layout arm measures each server on, one repeat each",
     "layout_measure_minutes": "the most the layout arm's measurement of one server may take",
+    "switch_cycles": "light -> heavy -> light switches the switch check makes; 0 skips it",
+    "switch_load_seconds": "the load each layout serves before the switch check switches it away",
 }
 
 _MIX = re.compile(r"^\d+=\d+(\.\d+)?(,\d+=\d+(\.\d+)?)*$")
@@ -169,7 +178,17 @@ def validate(p: Params) -> None:
     if _mixes(p.layout_mixes) and (not _ints(p.layout_levels) or min(_ints(p.layout_levels)) < 1
                                    or p.layout_repeats < 1):
         raise ValueError("the layout arm needs --layout-levels of 1 or more and --layout-repeats of 1 or more")
+    if p.switch_cycles > 0 and (p.gpus < 2 or p.gpus % 2):
+        raise ValueError(f"the switch check splits the GPUs in two halves: --gpus {p.gpus} is not even")
     budget_minutes(p.budget)
+
+
+def switch_gate(out: pathlib.Path) -> Optional[str]:
+    """Why step g must not run, or None: it runs only when the sleep/wake check said "sleep"."""
+    verdict = (_load(out / "sleep-wake.json") or {}).get("verdict")
+    if verdict == "sleep":
+        return None
+    return f"the sleep/wake check said {verdict!r}" if verdict else "the sleep/wake check left no verdict"
 
 
 def _mixes(text: str) -> List[str]:
@@ -190,11 +209,11 @@ def preset_levels(workload: str) -> Tuple[int, ...]:
 @dataclass
 class Step:
     label: str
-    kind: str                # trace | sleep | calibrate | sched | ramp | layout
+    kind: str                # trace | sleep | switch | calibrate | sched | ramp | layout
     title: str
     minutes: float           # expected
     limit_minutes: float     # the most it may take, by its timeouts
-    cmd: List[str] = field(default_factory=list)  # run to its end (trace, sleep, calibrate)
+    cmd: List[str] = field(default_factory=list)  # run to its end (trace, sleep, switch, calibrate)
     creates: str = ""        # a trace: written at creates + ".part", renamed when whole
     server: List[str] = field(default_factory=list)  # started for the step and stopped at its end
     flood: List[str] = field(default_factory=list)   # run beside the measurements (sched)
@@ -251,6 +270,16 @@ def build_plan(p: Params, py: str = "python3", out: Optional[str] = None,
                           cmd=[py, f"{BENCH}/sleep_wake_check.py", "--model", p.model, "--gpus", gpus, "--tp",
                                p.sleep_tp, "--port", str(SLEEP_PORT), "--start-timeout", "600", "--out",
                                f"{out}/sleep-wake.json"]))
+    if tps and p.switch_cycles > 0:
+        load_min = p.switch_load_seconds / 60
+        steps.append(Step("switch-check", "switch", f"g. switch heavy <-> light {p.switch_cycles} times under load, "
+                                                    "if step a said sleep",
+                          2 * EST["engine_start"] + (2 * p.switch_cycles + 1) * (load_min + EST["switch"])
+                          + EST["stop"],
+                          20.0 + (2 * p.switch_cycles + 1) * (load_min + 4.0) + 5.0,
+                          cmd=[py, f"{BENCH}/switch_check.py", "--model", p.model, "--gpus", gpus, "--cycles",
+                               str(p.switch_cycles), "--load-seconds", f"{p.switch_load_seconds:g}", "--port",
+                               str(SWITCH_PORT), "--start-timeout", "600", "--out", f"{out}/switch.json"]))
     if not p.profile:
         steps.append(Step("calibrate", "calibrate", f"b. calibrate --layout auto on trace 0, budget {p.budget}",
                           EST["calibrate_per_budget"] * budget_minutes(p.budget), 120.0,
@@ -321,7 +350,7 @@ def build_plan(p: Params, py: str = "python3", out: Optional[str] = None,
 def cost(p: Params, steps: Sequence[Step], usd_per_gpu_hour: float = USD_PER_GPU_HOUR) -> Dict[str, float]:
     minutes = sum(s.minutes for s in steps)
     limit = sum(s.limit_minutes for s in steps)
-    return {"minutes": round(minutes, 1), "gpu_hours": round(minutes / 60 * p.gpus, 2),
+    return {"minutes": round(minutes, 2), "gpu_hours": round(minutes / 60 * p.gpus, 2),
             "usd": round(minutes / 60 * p.gpus * usd_per_gpu_hour, 2), "limit_hours": round(limit / 60, 2),
             "limit_usd": round(limit / 60 * p.gpus * usd_per_gpu_hour, 2)}
 
@@ -454,12 +483,34 @@ def layout_summary(measure: Optional[dict], profile: Optional[dict], levels: Seq
     return {"served": served_layout(profile), "levels": per_level}
 
 
+def switch_summary(res: Optional[dict]) -> Dict[str, Any]:
+    if not isinstance(res, dict):
+        return {"verdict": None, "reason": "the switch check left no result", "switches": []}
+    phases = res.get("phases") or []
+    rows = []
+    for i, sw in enumerate(res.get("switches") or []):
+        after = phases[i + 1] if i + 1 < len(phases) else {}  # the load the switch woke a layout for
+        rows.append({"cycle": sw.get("cycle"), "switch": f"{sw.get('from')} -> {sw.get('to')}",
+                     "gap_s": sw.get("gap_s"), **{k + "_s": (sw.get("steps_s") or {}).get(k)
+                                                  for k in ("drain", "reset", "sleep", "wake", "canary")},
+                     "ok": sw.get("ok"), "first_ttft_max_s": after.get("first_ttft_max_s"),
+                     "steady_ttft_p50_s": after.get("steady_ttft_p50_s")})
+    return {"verdict": res.get("verdict"), "reason": res.get("reason"), "gap_s": res.get("gap_s"),
+            "creep_mib": res.get("creep_mib"), "creeps": res.get("creeps"),
+            "host_memory_peak": res.get("host_memory_peak"), "light_sizing": res.get("light_sizing"),
+            "switches": rows}
+
+
 def summarize(out: pathlib.Path, p: Params, steps: Sequence[Step], codes: Dict[str, Any],
-              profile: Optional[str] = None, pick: Optional[dict] = None) -> Dict[str, Any]:
+              profile: Optional[str] = None, pick: Optional[dict] = None,
+              skipped: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """Everything the run measured, read back from the files the plan's commands write."""
     summary: Dict[str, Any] = {"name": p.name, "model": p.model, "gpus": p.gpus, "params": asdict(p),
-                               "codes": codes, "profile": profile, "rigtune_pick": pick or {},
+                               "codes": codes, "skipped": skipped or {}, "profile": profile,
+                               "rigtune_pick": pick or {},
                                "sleep_wake": sleep_summary(_load(out / "sleep-wake.json")),
+                               "switch": (switch_summary(_load(out / "switch.json"))
+                                          if any(s.kind == "switch" for s in steps) else None),
                                "scheduler": {}, "ramp": {}, "layout": {}}
     for s in steps:
         if s.kind == "sched":
@@ -499,6 +550,26 @@ def tables(summary: Dict[str, Any]) -> str:
             out.append(f"| {tp} | {r['verdict']} | {_f(r['sleep_s'], 1)} | {_f(r['wake_s'], 1)} | {_f(residue, 1)} | "
                        f"{_f(r['second_util'], 2)} | {_f(r['second_start_s'], 0)} |")
         out.append("")
+    sc = summary.get("switch")
+    if sc is not None:
+        skipped = (summary.get("skipped") or {}).get("switch-check")
+        out += [f"## g. Scripted switch: {sc['verdict'] or 'not run'}", "",
+                f"Not run: {skipped}." if skipped else str(sc.get("reason") or ""), ""]
+        if sc["switches"]:
+            out += ["| cycle | switch | gap s | drain s | reset s | sleep s | wake s | canary s | ok | "
+                    "first TTFT max s after | steady TTFT p50 s |", "|---|---|---|---|---|---|---|---|---|---|---|"]
+            for r in sc["switches"]:
+                out.append(f"| {r['cycle']} | {r['switch']} | {_f(r['gap_s'], 2)} | {_f(r['drain_s'], 2)} | "
+                           f"{_f(r['reset_s'], 2)} | {_f(r['sleep_s'], 2)} | {_f(r['wake_s'], 2)} | "
+                           f"{_f(r['canary_s'], 2)} | {'yes' if r['ok'] else 'no'} | {_f(r['first_ttft_max_s'], 2)} | "
+                           f"{_f(r['steady_ttft_p50_s'], 2)} |")
+            host = sc.get("host_memory_peak") or {}
+            sizing = sc.get("light_sizing") or {}
+            kv = sizing.get("kv_cache_memory_bytes")
+            out += ["", f"Leftover across cycles: {'grows' if sc.get('creeps') else 'steady'} "
+                        f"({_f(sc.get('creep_mib'), 0)} MiB). Host memory peak: {_f(host.get('gib'), 1)} GiB "
+                        f"({host.get('source') or '—'}). Light layout: --gpu-memory-utilization "
+                        f"{_f(sizing.get('util'), 2)}, KV cache {_f(None if kv is None else kv / 2**30, 1)} GiB.", ""]
     if summary["scheduler"]:
         out += [f"## c. Scheduler arm: {p['sched_level']} agent users beside {p['flood_users']} background users, "
                 f"--max-in-flight {p['max_in_flight']}", "",
@@ -659,7 +730,7 @@ def _run_impl(params: dict, volume) -> dict:
                                capture_output=True, text=True)
             used = [int(x) for x in q.stdout.split() if x.strip().isdigit()]
             ports_free = True
-            for port in (PORT, SLEEP_PORT, SLEEP_PORT + 1):
+            for port in (PORT, SLEEP_PORT, SLEEP_PORT + 1, SWITCH_PORT, SWITCH_PORT + 1, SWITCH_PORT + 2):
                 with socket.socket() as s:
                     ports_free = ports_free and s.connect_ex(("127.0.0.1", port)) != 0
             if used and max(used) < 1024 and ports_free:
@@ -793,6 +864,7 @@ def _run_impl(params: dict, volume) -> dict:
         return code
 
     codes: Dict[str, Any] = {}
+    skipped: Dict[str, str] = {}  # steps not run, and why
     profile, data = resolve_profile(pathlib.Path(p.profile)) if p.profile else (None, {})
     if p.profile and profile is None:
         print(f"=== --profile {p.profile}: no profile there; the rigtune steps will not run ===", flush=True)
@@ -802,7 +874,10 @@ def _run_impl(params: dict, volume) -> dict:
                 subprocess.run(s.cmd, env=env, check=True)
                 pathlib.Path(s.creates + ".part").rename(s.creates)
                 volume.commit()
-        elif s.kind in ("sleep", "calibrate"):
+        elif s.kind == "switch" and switch_gate(out):
+            codes[s.label], skipped[s.label] = None, str(switch_gate(out))
+            print(f"=== {s.label}: not run, {skipped[s.label]} ===", flush=True)
+        elif s.kind in ("sleep", "switch", "calibrate"):
             codes[s.label] = step(s)
             if s.kind == "calibrate":
                 profile, data = resolve_profile(home / "profiles")
@@ -812,7 +887,7 @@ def _run_impl(params: dict, volume) -> dict:
         else:
             codes[s.label] = serve(s, [str(profile) if x == PROFILE else x for x in s.server])
     stop.set()
-    summary = summarize(out, p, steps, codes, str(profile) if profile else None, pick_of(profile, data))
+    summary = summarize(out, p, steps, codes, str(profile) if profile else None, pick_of(profile, data), skipped)
     (out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     (out / "summary.md").write_text(tables(summary), encoding="utf-8")
     volume.commit()
@@ -884,7 +959,8 @@ command -v vllm > /dev/null || { echo "no vllm command on PATH"; exit 1; }
     image = modal.Image.from_registry("vllm/vllm-openai:v0.33.0", add_python="3.12").entrypoint([]).add_local_dir(
         REPO, "/src/rigtune", copy=True, ignore=[".git", ".claude", "**/__pycache__", "benchmarks", "tests",
                                                  "research_notes", "reports", "*.egg-info", "build", "dist"])
-    for _script in ("measure_endpoint.py", "make_agent_trace.py", "sleep_wake_check.py", "background_flood.py"):
+    for _script in ("measure_endpoint.py", "make_agent_trace.py", "sleep_wake_check.py", "switch_check.py",
+                    "background_flood.py"):
         image = image.add_local_file(REPO / "benchmarks" / _script, f"{BENCH}/{_script}", copy=True)
     image = image.run_commands(f"echo {base64.b64encode(INSTALL.encode()).decode()} | base64 -d > /tmp/install.sh "
                                "&& bash /tmp/install.sh")
@@ -904,6 +980,7 @@ command -v vllm > /dev/null || { echo "no vllm command on PATH"; exit 1; }
              ready_minutes: float = _D.ready_minutes, phase_minutes: float = _D.phase_minutes,
              layout_mixes: str = _D.layout_mixes, layout_levels: str = _D.layout_levels,
              layout_repeats: int = _D.layout_repeats, layout_measure_minutes: float = _D.layout_measure_minutes,
+             switch_cycles: int = _D.switch_cycles, switch_load_seconds: float = _D.switch_load_seconds,
              gpu: str = "A100-80GB", hf_secret: str = HF_SECRET, usd_per_gpu_hour: float = USD_PER_GPU_HOUR,
              hours: float = 0.0, dry_run: bool = False, spawn: bool = False) -> None:
         values = dict(locals())
