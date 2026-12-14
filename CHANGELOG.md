@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **An ordered admission queue:** with `--max-in-flight`, waiting requests are now served by class, not only in
+  arrival order (the new default; `--queue-order fifo` keeps arrival order). A request that continues a
+  conversation (an assistant turn, a tool call or result in its history, or a Responses `previous_response_id`)
+  goes ahead of new conversations that arrived up to 10 s before it, so an agent's next step does not wait behind
+  tasks not yet begun; under a steady stream of follow-ups a new conversation therefore waits longer than before,
+  and past `--queue-timeout` if the queue is long. A request marked `X-Rigtune-Priority: background` goes last
+  (behind new conversations up to 10 s newer and follow-ups up to 20 s newer), holds at most `--background-share`
+  of the slots (default 0.5) and gives up its place in a full queue to anything else. When the queue is full, a
+  newcomer that ranks ahead of its last waiter takes that waiter's place (429 for the waiter); a client that
+  disconnects while waiting leaves the queue. A request admitted at once is read after admission as before; one
+  that waits reads its body while waiting, or, in priority order with no header, before it queues (its body sets its
+  place), within `--queue-timeout`. `GET /rigtune/scheduler` reports each class's requests in flight and waiting,
+  refusals and queue wait.
+  Unmeasured on GPUs.
 - **Agent task completion time:** session replay now records, at each level, how long each agent task took from
   its first measured step sent to its last answer (`task_p50_s`, `task_p95_s`, over the sessions that finished with
   no step failed, cut or truncated; `tasks_done`, `tasks_unfinished`), the metric the scheduler work aims at. A

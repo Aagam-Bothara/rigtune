@@ -1874,6 +1874,14 @@ def serve(
                                              "429 (default twice the limit)"),
     queue_timeout: float = typer.Option(30.0, "--queue-timeout",
                                         help="With --max-in-flight: seconds a queued request waits before 429"),
+    queue_order: str = typer.Option(
+        "priority", "--queue-order",
+        help="With --max-in-flight: serve the queue by class (`priority`: a request continuing a conversation first, "
+             "one marked X-Rigtune-Priority: background last) or in arrival order (`fifo`)"),
+    background_share: float = typer.Option(
+        0.5, "--background-share",
+        help="With --max-in-flight and --queue-order priority: the share of its slots that requests marked "
+             "X-Rigtune-Priority: background may hold at once"),
     idle_timeout: Optional[float] = typer.Option(None, "--idle-timeout",
                                                  help="Close a stream that sends nothing for this many seconds, "
                                                       "with an SSE error event. Off by default"),
@@ -1965,7 +1973,8 @@ def serve(
             max_in_flight=1 if max_in_flight == "measured" else (int(max_in_flight) if max_in_flight else None),
             queue=queue, queue_timeout=queue_timeout, idle_timeout=idle_timeout,
             max_body_bytes=int(max_body_mb * 2**20) if max_body_mb is not None else None,
-            body_timeout=body_timeout, api_key=api_key)
+            body_timeout=body_timeout, api_key=api_key, order=queue_order.strip().lower(),
+            background_share=background_share)
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from None
     wl = _workload(workload, workload_file, sessions, session_pool, session_turns, history, session_system)
