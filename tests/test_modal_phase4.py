@@ -34,8 +34,9 @@ def test_the_plan_runs_every_step_in_order_with_the_agreed_commands():
     mod = _script()
     steps = mod.build_plan(mod.Params(), py="py", out="/o", levels=LEVELS)
     labels = [s.label for s in steps]
-    assert labels == [f"trace-s{k}" for k in range(12)] + [
-        "sleep-wake", "calibrate", "sched-fifo", "sched-priority", "ramp-rigtune", "ramp-stock-tp", "ramp-stock-dp"]
+    assert labels == [f"trace-s{k}" for k in range(15)] + [
+        "sleep-wake", "calibrate", "sched-fifo", "sched-priority", "ramp-rigtune", "ramp-stock-tp", "ramp-stock-dp",
+        "layout-8-1", "layout-64-1"]
     by = {s.label: s for s in steps}
 
     sleep = by["sleep-wake"].cmd
@@ -55,7 +56,7 @@ def test_the_plan_runs_every_step_in_order_with_the_agreed_commands():
                            "Qwen/Qwen3-8B", "--users", "16", "--prompt-words", "3000", "--max-tokens", "256",
                            "--duration", "600", "--priority", "background", "--out", f"/o/sched-{order}-flood.json"]
         (label, level, cmd), = s.measures
-        assert level == 64 and _flag(cmd, "--levels") == "64" and "--finish-sessions" in cmd
+        assert level == (64,) and _flag(cmd, "--levels") == "64" and "--finish-sessions" in cmd
         assert _flag(cmd, "--label") == label == f"sched-{order}" and _flag(cmd, "--clients") == "8"
         assert len(_files(cmd)) == 8 and s.fetch == "/rigtune/scheduler"
         assert s.measure_timeout_s == 600 - 30 - 30  # the agents stop before the flood does
@@ -63,7 +64,7 @@ def test_the_plan_runs_every_step_in_order_with_the_agreed_commands():
 
     for contender in ("rigtune", "stock-tp", "stock-dp"):
         s = by[f"ramp-{contender}"]
-        assert [lv for _, lv, _ in s.measures] == [8, 64, 8]
+        assert [lv for _, lv, _ in s.measures] == [(8,), (64,), (8,)]
         labels = [_flag(cmd, "--label") for _, _, cmd in s.measures]
         assert labels == [f"ramp-{contender}-p1-8", f"ramp-{contender}-p2-64", f"ramp-{contender}-p3-8"]
         assert len({_flag(cmd, "--out") for _, _, cmd in s.measures}) == 3  # no phase overwrites another
@@ -74,19 +75,32 @@ def test_the_plan_runs_every_step_in_order_with_the_agreed_commands():
     assert by["ramp-rigtune"].server == ["rigtune", "serve", "Qwen/Qwen3-8B", "--profile", mod.PROFILE, "--port",
                                          "9100"]
 
-    # Calibration's trace is never measured, and no two measurements share a trace.
+    for mix, label in (("8=1", "layout-8-1"), ("64=1", "layout-64-1")):
+        s = by[label]
+        assert s.server == ["rigtune", "serve", "Qwen/Qwen3-8B", "--profile", mod.PROFILE, "--port", "9100",
+                            "--traffic-mix", mix]
+        (mlabel, levels, cmd), = s.measures
+        assert mlabel == label and levels == (8, 32, 64) and _flag(cmd, "--levels") == "8,32,64"
+        assert "--finish-sessions" in cmd and _flag(cmd, "--out") == f"/o/{label}.json"
+        assert s.fetch == "/rigtune/profile" and mod.fetched(label, s.fetch) == f"{label}-profile.json"
+    layout = _files(by["layout-8-1"].measures[0][2])
+    assert layout == _files(by["layout-64-1"].measures[0][2]) and len(layout) == 3
+    assert all(f.endswith("-n480.jsonl") for f in layout)  # three levels' worth of sessions, as on 13 Dec
+
+    # Calibration's trace is never measured, and no two measurements on one server share a trace.
     sched = _files(by["sched-fifo"].measures[0][2])
     ramp = [_files(cmd)[0] for _, _, cmd in by["ramp-rigtune"].measures]
-    assert len(set(sched + ramp)) == len(sched) + len(ramp) and "/o/agent-s0-n480.jsonl" not in sched + ramp
-    assert {s.creates for s in steps if s.kind == "trace"} == set(sched + ramp + ["/o/agent-s0-n480.jsonl"])
+    measured = sched + ramp + layout
+    assert len(set(measured)) == len(measured) and "/o/agent-s0-n480.jsonl" not in measured
+    assert {s.creates for s in steps if s.kind == "trace"} == set(measured + ["/o/agent-s0-n480.jsonl"])
 
 
 def test_a_profile_given_skips_calibration_and_its_trace():
     mod = _script()
     steps = mod.build_plan(mod.Params(profile="/vol/runs/mgpu-qwen3-8b-a100x4", contenders="stock-tp"), out="/o")
     labels = [s.label for s in steps]
-    assert "calibrate" not in labels and "trace-s0" not in labels and labels[-1] == "ramp-stock-tp"
-    assert mod.resolve_profile.__doc__  # how a directory is searched is said where it is done
+    assert "calibrate" not in labels and "trace-s0" not in labels
+    assert labels[-3:] == ["ramp-stock-tp", "layout-8-1", "layout-64-1"]
 
 
 @pytest.mark.parametrize("change, message", [
@@ -95,6 +109,8 @@ def test_a_profile_given_skips_calibration_and_its_trace():
     ({"ramp": "8,0"}, "levels of 1 or more"),
     ({"flood_seconds": 100.0}, "--flood-seconds"),
     ({"budget": "soon"}, "--budget takes 90s, 10m or 1h"),
+    ({"layout_mixes": "8=1;light"}, "'light' is not LEVEL=WEIGHT"),
+    ({"layout_levels": "", "layout_mixes": "8=1"}, "--layout-levels"),
 ])
 def test_settings_that_cannot_run_are_refused_before_anything_starts(change, message):
     mod = _script()
@@ -128,12 +144,26 @@ def test_the_dry_run_prints_every_command_and_the_cost_and_runs_nothing(monkeypa
     assert "Nothing was run" not in text
 
 
+def test_the_modal_entrypoint_takes_every_setting_the_plan_has():
+    """`modal run` builds the plan's settings from the entrypoint's own arguments: one missing would fail there,
+    after the image was built."""
+    pytest.importorskip("modal")
+    import dataclasses
+    import inspect
+
+    mod = _script()
+    taken = inspect.signature(mod.main.info.raw_f).parameters
+    assert {f.name for f in dataclasses.fields(mod.Params)} <= set(taken)
+    assert all(taken[f.name].default == f.default for f in dataclasses.fields(mod.Params))
+
+
 def test_the_cost_estimate_and_the_modal_timeout():
     mod = _script()
     steps = mod.build_plan(mod.Params(), levels=LEVELS)
     c = mod.cost(mod.Params(), steps)
     # Traces 1 + sleep 2 x 6 + calibrate 2 x 30 + scheduler 2 x (4 + 10 + 1) + ramp (4 + 4.5 + 1) + 2 x (2.5 + 4.5 + 1)
-    assert c["minutes"] == pytest.approx(1 + 12 + 60 + 30 + 9.5 + 16, abs=0.05)
+    # + layout 2 x (4 + 3 repeats x 3 levels x 1.5 + 1)
+    assert c["minutes"] == pytest.approx(1 + 12 + 60 + 30 + 9.5 + 16 + 37, abs=0.05)
     assert c["usd"] == pytest.approx(c["minutes"] / 60 * 4 * 2.69, abs=0.01)
     reused = mod.build_plan(mod.Params(profile="/vol/p.json"))
     assert mod.cost(mod.Params(), reused)["minutes"] < c["minutes"] - 59  # no calibration
@@ -200,6 +230,35 @@ def test_the_tables_are_built_from_the_files_the_commands_write(tmp_path):
     assert "| rigtune | 2 | 64 | 3,010 | 200 | 600 | 0.80 | 0/450 |" in text
     assert "| stock-tp | 2 | 64 | — | — | — | — | — |" in text
     assert "Steps that did not finish: ramp-stock-tp (code 3)" in text
+
+
+def test_the_layout_arm_is_tabled_level_by_level_with_each_mix_side_by_side(tmp_path):
+    mod = _script()
+    p = mod.Params()
+    steps = mod.build_plan(p, out=str(tmp_path), levels=LEVELS)
+    light = [{"8": _row(960.0, 20.0, 31.0, 40, 0, ttft=100.0), "32": _row(2000.0, 40.0, 70.0, 120, 0),
+              "64": _row(2600.0, 60.0, 99.0, 150, 1)},
+             {"8": _row(980.0, 22.0, 33.0, 40, 0, ttft=110.0), "32": _row(2050.0, 41.0, 72.0, 120, 0),
+              "64": _row(2650.0, 62.0, 101.0, 150, 0)}]
+    _write(tmp_path / "layout-8-1.json", {"runs": [{"metrics": {"by_concurrency": r}} for r in light]})
+    _write(tmp_path / "layout-8-1-profile.json", {"status": 200, "body": {"replicas": None, "config": {"tp": 4}}})
+    _write(tmp_path / "layout-64-1.json", {"runs": [{"metrics": {"by_concurrency": {
+        "8": _row(790.0, 25.0, 40.0, 40, 0), "64": _row(3040.0, 50.0, 80.0, 160, 0)}}}]})
+    _write(tmp_path / "layout-64-1-profile.json", {"status": 200, "body": {"replicas": 2, "config": {"tp": 2}}})
+
+    summary = mod.summarize(tmp_path, p, steps, {})
+    light_8 = summary["layout"]["8=1"]["levels"]["8"]
+    assert light_8["repeats"] == 2 and light_8["tok_s"] == 970.0 and light_8["ttft_ms"] == 105.0
+    assert light_8["task_p50_s"] == 21.0 and light_8["task_p95_s"] == 32.0
+    assert summary["layout"]["64=1"]["served"] == {"replicas": 2, "tp": 2, "batch": None}
+
+    text = mod.tables(summary)
+    at8 = text[text.index("## f. Layout arm"):]
+    assert at8.index("| 8 | 8=1 |") < at8.index("| 8 | 64=1 |") < at8.index("| 32 | 8=1 |")
+    assert "| 8 | 8=1 | 1 x tp4 | 2 | 970 | 105 | 315 | 21.0 | 32.0 | 0/900 |" in text
+    assert "| 8 | 64=1 | 2 x tp2 | 1 | 790 | 200 | 600 | 25.0 | 40.0 | 0/450 |" in text
+    assert "| 32 | 64=1 | 2 x tp2 | 0 | — | — | — | — | — | — |" in text  # a level it never measured
+    assert "| 64 | 64=1 | 2 x tp2 | 1 | 3,040 |" in text
 
 
 def test_a_run_with_nothing_measured_still_gets_its_tables(tmp_path):

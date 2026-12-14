@@ -24,6 +24,11 @@ In order:
      with no restart between phases: measure_endpoint.py once per phase, back to back, each with a label and a
      trace of its own. One call with --levels 8,64,8 would not do: it keys its results by level, so the second 8
      would overwrite the first.
+  f. The layout arm: the calibrated profile served twice, `rigtune serve MODEL --profile P --traffic-mix 8=1` (the
+     light-load winner, expected one TP=4 engine) and `--traffic-mix 64=1` (the heavy-load winner, expected two TP=2
+     engines), each measured at 8, 32 and 64 users with --finish-sessions on held-out traces, one repeat per
+     trace. GET /rigtune/profile is saved at the end of each, for the layout it served. --traffic-mix is being
+     built on the main branch; TRAFFIC_MIX names it here.
 Saves every log and result, summary.json and summary.md under /vol/runs/<name>/; the local entrypoint writes
 modal_<name>.json and benchmarks/sessions/2026-12/<name>/summary.{json,md}. The rest comes down with
 `modal volume get rigtune-triton-cache runs/<name> benchmarks/sessions/2026-12/<name>`.
@@ -39,6 +44,7 @@ import base64
 import json
 import math
 import pathlib
+import re
 import shlex
 import statistics
 import sys
@@ -62,6 +68,9 @@ HF_SECRET = "huggingface"
 FLOOD_LEAD_S = 30.0  # the flood runs alone this long first, so the agents arrive at a full queue
 FLOOD_TAIL_S = 30.0  # and the agents' measurement is stopped this long before the flood's deadline
 PROFILE = "{profile}"  # in a server's command: the profile step b calibrated, or --profile; filled in the container
+# rigtune serve's flag that picks, from a --layout auto profile, the layout that wins on a mix of loads given as
+# LEVEL=WEIGHT,... It is being built on the main branch; its name and form are taken from that plan.
+TRAFFIC_MIX = "--traffic-mix"
 
 # The dry run's cost, in minutes of the whole machine, from the 13 Dec run on these GPUs: a vLLM engine ready in
 # 67-96 s (rigtune's two, started in turn, about 3 min), a level of agent traffic measured in about a minute, and a
@@ -90,6 +99,10 @@ class Params:
     contenders: str = ",".join(CONTENDERS)
     ready_minutes: float = 15.0
     phase_minutes: float = 20.0
+    layout_mixes: str = "8=1;64=1"
+    layout_levels: str = "8,32,64"
+    layout_repeats: int = 3
+    layout_measure_minutes: float = 40.0
 
 
 HELP = {
@@ -107,7 +120,13 @@ HELP = {
     "contenders": "the ramp's servers, comma-separated: rigtune, stock-tp, stock-dp",
     "ready_minutes": "the most a server may take to answer /v1/models",
     "phase_minutes": "the most one ramp phase's measurement may take",
+    "layout_mixes": "the layout arm's --traffic-mix values, separated by semicolons; empty skips the arm",
+    "layout_levels": "the levels the layout arm measures each server at",
+    "layout_repeats": "held-out traces the layout arm measures each server on, one repeat each",
+    "layout_measure_minutes": "the most the layout arm's measurement of one server may take",
 }
+
+_MIX = re.compile(r"^\d+=\d+(\.\d+)?(,\d+=\d+(\.\d+)?)*$")
 
 
 def _ints(text: str) -> List[int]:
@@ -144,7 +163,22 @@ def validate(p: Params) -> None:
     if p.flood_seconds < FLOOD_LEAD_S + FLOOD_TAIL_S + 60:
         raise ValueError(f"--flood-seconds must leave the agents a minute: at least "
                          f"{FLOOD_LEAD_S + FLOOD_TAIL_S + 60:g}")
+    bad_mix = [m for m in _mixes(p.layout_mixes) if not _MIX.match(m)]
+    if bad_mix:
+        raise ValueError(f"--layout-mixes: {bad_mix[0]!r} is not LEVEL=WEIGHT,... (e.g. 8=1 or 8=3,64=1)")
+    if _mixes(p.layout_mixes) and (not _ints(p.layout_levels) or min(_ints(p.layout_levels)) < 1
+                                   or p.layout_repeats < 1):
+        raise ValueError("the layout arm needs --layout-levels of 1 or more and --layout-repeats of 1 or more")
     budget_minutes(p.budget)
+
+
+def _mixes(text: str) -> List[str]:
+    return [m.strip().replace(" ", "") for m in str(text).split(";") if m.strip()]
+
+
+def mix_label(mix: str) -> str:
+    """layout-8-1 for 8=1, layout-8-3-64-1 for 8=3,64=1: a step's and its files' name."""
+    return "layout-" + "-".join(re.findall(r"\d+(?:\.\d+)?", mix))
 
 
 def preset_levels(workload: str) -> Tuple[int, ...]:
@@ -156,17 +190,23 @@ def preset_levels(workload: str) -> Tuple[int, ...]:
 @dataclass
 class Step:
     label: str
-    kind: str                # trace | sleep | calibrate | sched | ramp
+    kind: str                # trace | sleep | calibrate | sched | ramp | layout
     title: str
     minutes: float           # expected
     limit_minutes: float     # the most it may take, by its timeouts
     cmd: List[str] = field(default_factory=list)  # run to its end (trace, sleep, calibrate)
     creates: str = ""        # a trace: written at creates + ".part", renamed when whole
-    server: List[str] = field(default_factory=list)  # started for the step and stopped at its end (sched, ramp)
+    server: List[str] = field(default_factory=list)  # started for the step and stopped at its end
     flood: List[str] = field(default_factory=list)   # run beside the measurements (sched)
-    measures: List[Tuple[str, int, List[str]]] = field(default_factory=list)  # (label, level, command), in turn
+    # (label, levels, command), run in turn against the server; each writes <label>.json
+    measures: List[Tuple[str, Tuple[int, ...], List[str]]] = field(default_factory=list)
     measure_timeout_s: float = 0.0
-    fetch: str = ""          # a path fetched from the server at the end, saved as <label>-scheduler.json
+    fetch: str = ""          # a path fetched from the server at the end, saved as fetched(label, fetch)
+
+
+def fetched(label: str, path: str) -> str:
+    """The file a step's fetch is saved as: sched-fifo-scheduler.json for /rigtune/scheduler."""
+    return f"{label}-{path.rstrip('/').rsplit('/', 1)[-1]}.json"
 
 
 def build_plan(p: Params, py: str = "python3", out: Optional[str] = None,
@@ -181,16 +221,21 @@ def build_plan(p: Params, py: str = "python3", out: Optional[str] = None,
     ramp = _ints(p.ramp)
     steps: List[Step] = []
 
-    # Traces: seed 0 to calibrate on (only when calibrating), then one per scheduler repeat and one per ramp phase,
-    # so no measurement meets the cache another left. A single-level measurement gets half a file's sessions, as
-    # each of 13 Dec's levels did: 2 x users x 1.25.
+    # Traces: seed 0 to calibrate on (only when calibrating), then one per scheduler repeat, one per ramp phase and
+    # one per layout-arm repeat, so no measurement meets the cache another left on its server, and none is the one
+    # calibration saw. Each level of a measurement gets half a file's sessions over its levels (the other half is
+    # for a re-measure), as on 13 Dec: 2 x levels x the top level x 1.25.
     per_measure = int(2 * max(p.sched_level, *ramp) * 1.25)
+    mixes, layout_levels = _mixes(p.layout_mixes), _ints(p.layout_levels)
     seeds: List[Tuple[str, int, int, str]] = []
     if not p.profile:
         lv = tuple(levels) if levels else preset_levels(p.workload)
         seeds.append(("calibrate", 0, int(2 * len(lv) * max(lv) * 1.25), "to calibrate on"))
     seeds += [(f"sched-{k + 1}", 1 + k, per_measure, f"scheduler repeat {k + 1}") for k in range(p.sched_traces)]
     seeds += [(f"ramp-{i + 1}", 1 + p.sched_traces + i, per_measure, f"ramp phase {i + 1}") for i in range(len(ramp))]
+    if mixes:
+        first, n = 1 + p.sched_traces + len(ramp), int(2 * len(layout_levels) * max(layout_levels) * 1.25)
+        seeds += [(f"layout-{k + 1}", first + k, n, f"layout repeat {k + 1}") for k in range(p.layout_repeats)]
     trace: Dict[str, str] = {}
     for key, seed, n, why in seeds:
         path = trace[key] = f"{out}/agent-s{seed}-n{n}.jsonl"
@@ -231,7 +276,7 @@ def build_plan(p: Params, py: str = "python3", out: Optional[str] = None,
                    "--prompt-words", str(p.flood_prompt_words), "--max-tokens", str(p.flood_max_tokens),
                    "--duration", f"{p.flood_seconds:g}", "--priority", "background", "--out",
                    f"{out}/{label}-flood.json"],
-            measures=[(label, p.sched_level, measure)], measure_timeout_s=window, fetch="/rigtune/scheduler"))
+            measures=[(label, (p.sched_level,), measure)], measure_timeout_s=window, fetch="/rigtune/scheduler"))
 
     servers = {
         "rigtune": ["rigtune", "serve", p.model, "--profile", PROFILE, "--port", str(PORT)],
@@ -244,7 +289,7 @@ def build_plan(p: Params, py: str = "python3", out: Optional[str] = None,
         measures = []
         for i, level in enumerate(ramp):
             label = f"ramp-{c}-p{i + 1}-{level}"
-            measures.append((label, level, [py, f"{BENCH}/measure_endpoint.py", "--label", label, "--url", url,
+            measures.append((label, (level,), [py, f"{BENCH}/measure_endpoint.py", "--label", label, "--url", url,
                                             "--model", p.model, "--workload", p.workload, "--levels", str(level),
                                             "--workload-file", trace[f"ramp-{i + 1}"], "--gpus", gpus, "--clients",
                                             clients, "--out", f"{out}/{label}.json"]))
@@ -254,6 +299,22 @@ def build_plan(p: Params, py: str = "python3", out: Optional[str] = None,
                           start + len(ramp) * EST["phase"] + EST["stop"],
                           p.ready_minutes + len(ramp) * p.phase_minutes + 3.0,
                           server=servers[c], measures=measures, measure_timeout_s=p.phase_minutes * 60))
+
+    for mix in mixes:
+        label = mix_label(mix)
+        measure = [py, f"{BENCH}/measure_endpoint.py", "--label", label, "--url", url, "--model", p.model,
+                   "--workload", p.workload, "--levels", ",".join(map(str, layout_levels)), "--finish-sessions",
+                   "--gpus", gpus, "--clients", clients, "--out", f"{out}/{label}.json"]
+        for k in range(p.layout_repeats):
+            measure += ["--workload-file", trace[f"layout-{k + 1}"]]
+        steps.append(Step(label, "layout", f"f. layout arm: the profile served with {TRAFFIC_MIX} {mix}, measured "
+                                           f"at {p.layout_levels} users, {p.layout_repeats} repeats",
+                          EST["rigtune_start"] + p.layout_repeats * len(layout_levels) * EST["phase"] + EST["stop"],
+                          p.ready_minutes + p.layout_measure_minutes + 3.0,
+                          server=["rigtune", "serve", p.model, "--profile", PROFILE, "--port", str(PORT), TRAFFIC_MIX,
+                                  mix],
+                          measures=[(label, tuple(layout_levels), measure)],
+                          measure_timeout_s=p.layout_measure_minutes * 60, fetch="/rigtune/profile"))
     return steps
 
 
@@ -294,7 +355,7 @@ def render_plan(p: Params, steps: Sequence[Step], usd_per_gpu_hour: float = USD_
         for label, _, cmd in s.measures:
             lines.append("    measure  " + _show(cmd, profile_text))
         if s.fetch:
-            lines.append(f"    fetch    GET http://127.0.0.1:{PORT}{s.fetch} -> {s.label}-scheduler.json")
+            lines.append(f"    fetch    GET http://127.0.0.1:{PORT}{s.fetch} -> {fetched(s.label, s.fetch)}")
     c = cost(p, steps, usd_per_gpu_hour)
     lines += ["",
               f"Hugging Face token: {'from the Modal secret ' + repr(hf_secret) if hf_secret else 'none'}; "
@@ -371,23 +432,49 @@ def phase_summary(measure: Optional[dict], level: int) -> Dict[str, Any]:
             "requests": m.get("requests")}
 
 
+def served_layout(profile: Optional[dict]) -> Dict[str, Any]:
+    """The layout a server said it serves, from GET /rigtune/profile as the run saved it ({"status", "body"})."""
+    body = profile.get("body") if isinstance(profile, dict) else None
+    if not isinstance(body, dict):
+        return {}
+    cfg = body.get("config") or {}
+    return {"replicas": body.get("replicas"), "tp": cfg.get("tp"), "batch": cfg.get("batch")}
+
+
+def layout_summary(measure: Optional[dict], profile: Optional[dict], levels: Sequence[int]) -> Dict[str, Any]:
+    per_level = {}
+    for level in levels:
+        got = level_rows(measure, level)
+        per_level[str(level)] = {
+            "repeats": len(got), "tok_s": _median(m.get("tok_s") for m in got),
+            "ttft_ms": _median(m.get("ttft_ms") for m in got), "ttft_p95_ms": _median(m.get("ttft_p95_ms") for m in got),
+            "task_p50_s": _median(m.get("task_p50_s") for m in got),
+            "task_p95_s": _median(m.get("task_p95_s") for m in got),
+            "failed": _sum(m.get("failed") for m in got), "requests": _sum(m.get("requests") for m in got)}
+    return {"served": served_layout(profile), "levels": per_level}
+
+
 def summarize(out: pathlib.Path, p: Params, steps: Sequence[Step], codes: Dict[str, Any],
               profile: Optional[str] = None, pick: Optional[dict] = None) -> Dict[str, Any]:
     """Everything the run measured, read back from the files the plan's commands write."""
     summary: Dict[str, Any] = {"name": p.name, "model": p.model, "gpus": p.gpus, "params": asdict(p),
                                "codes": codes, "profile": profile, "rigtune_pick": pick or {},
                                "sleep_wake": sleep_summary(_load(out / "sleep-wake.json")),
-                               "scheduler": {}, "ramp": {}}
+                               "scheduler": {}, "ramp": {}, "layout": {}}
     for s in steps:
         if s.kind == "sched":
-            label, level, _ = s.measures[0]
+            label, levels, _ = s.measures[0]
             summary["scheduler"][s.label.split("-", 1)[1]] = sched_summary(
                 _load(out / f"{label}.json"), _load(out / f"{s.label}-flood.json"),
-                _load(out / f"{s.label}-timing.json"), level)
+                _load(out / f"{s.label}-timing.json"), levels[0])
         elif s.kind == "ramp":
             summary["ramp"][s.label.split("-", 1)[1]] = [
-                dict(phase_summary(_load(out / f"{label}.json"), level), phase=i + 1)
-                for i, (label, level, _) in enumerate(s.measures)]
+                dict(phase_summary(_load(out / f"{label}.json"), levels[0]), phase=i + 1)
+                for i, (label, levels, _) in enumerate(s.measures)]
+        elif s.kind == "layout":
+            label, levels, _ = s.measures[0]
+            summary["layout"][s.server[-1]] = layout_summary(_load(out / f"{label}.json"),
+                                                             _load(out / fetched(s.label, s.fetch)), levels)
     return summary
 
 
@@ -434,6 +521,23 @@ def tables(summary: Dict[str, Any]) -> str:
                 failed = "—" if r["requests"] is None else f"{_f(r['failed'])}/{_f(r['requests'])}"
                 out.append(f"| {contender} | {r['phase']} | {r['users']} | {_f(r['tok_s'])} | {_f(r['ttft_ms'])} | "
                            f"{_f(r['ttft_p95_ms'])} | {_f(r['prefix_reuse'], 2)} | {failed} |")
+        out.append("")
+    if summary.get("layout"):
+        out += ["## f. Layout arm: one profile, served for each traffic mix", "",
+                "| users | traffic mix | layout served | repeats | tok/s | TTFT p50 ms | TTFT p95 ms | task p50 s | "
+                "task p95 s | failed |", "|---|---|---|---|---|---|---|---|---|---|"]
+        levels = sorted({int(lv) for r in summary["layout"].values() for lv in r["levels"]})
+        for level in levels:
+            for mix, r in summary["layout"].items():
+                m = r["levels"].get(str(level))
+                if m is None:
+                    continue
+                served = r["served"]
+                layout = (f"{served.get('replicas') or 1} x tp{served['tp']}" if served.get("tp") else "—")
+                failed = "—" if m["requests"] is None else f"{_f(m['failed'])}/{_f(m['requests'])}"
+                out.append(f"| {level} | {mix} | {layout} | {m['repeats']} | {_f(m['tok_s'])} | {_f(m['ttft_ms'])} | "
+                           f"{_f(m['ttft_p95_ms'])} | {_f(m['task_p50_s'], 1)} | {_f(m['task_p95_s'], 1)} | "
+                           f"{failed} |")
         out.append("")
     bad = [f"{k} (code {v})" for k, v in summary["codes"].items() if v not in (0, None)]
     if bad:
@@ -614,14 +718,14 @@ def _run_impl(params: dict, volume) -> dict:
             time.sleep(FLOOD_LEAD_S)
             deadline = t0 + p.flood_seconds - FLOOD_TAIL_S
         bad = 0
-        for label, level, cmd in s.measures:
+        for label, levels, cmd in s.measures:
             start = time.time()
             limit = s.measure_timeout_s if deadline is None else deadline - start
             print(f"=== {label}: {shlex.join(cmd)} ===", flush=True)
             code = run_group(cmd, limit, out / f"{label}.log")
             tail(out / f"{label}.log", 1500)
             timing.setdefault("measures", {})[label] = {
-                "level": level, "start_s": round(start - t0, 1), "end_s": round(time.time() - t0, 1), "code": code,
+                "levels": list(levels), "start_s": round(start - t0, 1), "end_s": round(time.time() - t0, 1), "code": code,
                 "stopped_at_flood_end": code == 124 and deadline is not None,
                 "repeats": finished_repeats(out / f"{label}.json")}
             # 1: some requests failed, which the results show; 124 beside a flood: stopped at its end, as planned,
@@ -674,7 +778,7 @@ def _run_impl(params: dict, volume) -> dict:
             else:
                 code = measure_all(s, timing)
                 if s.fetch:
-                    fetch(s.fetch, out / f"{s.label}-scheduler.json")
+                    fetch(s.fetch, out / fetched(s.label, s.fetch))
         except Exception as exc:
             print(f"=== {s.label}: {type(exc).__name__}: {exc} ===", flush=True)
             code = 6
@@ -702,7 +806,7 @@ def _run_impl(params: dict, volume) -> dict:
             codes[s.label] = step(s)
             if s.kind == "calibrate":
                 profile, data = resolve_profile(home / "profiles")
-        elif PROFILE in s.server and profile is None:
+        elif PROFILE in s.server and profile is None:  # sched, ramp and layout steps serve it
             print(f"=== {s.label}: no profile to serve; not measured ===", flush=True)
             codes[s.label] = None
         else:
@@ -798,6 +902,8 @@ command -v vllm > /dev/null || { echo "no vllm command on PATH"; exit 1; }
              flood_prompt_words: int = _D.flood_prompt_words, flood_max_tokens: int = _D.flood_max_tokens,
              flood_seconds: float = _D.flood_seconds, ramp: str = _D.ramp, contenders: str = _D.contenders,
              ready_minutes: float = _D.ready_minutes, phase_minutes: float = _D.phase_minutes,
+             layout_mixes: str = _D.layout_mixes, layout_levels: str = _D.layout_levels,
+             layout_repeats: int = _D.layout_repeats, layout_measure_minutes: float = _D.layout_measure_minutes,
              gpu: str = "A100-80GB", hf_secret: str = HF_SECRET, usd_per_gpu_hour: float = USD_PER_GPU_HOUR,
              hours: float = 0.0, dry_run: bool = False, spawn: bool = False) -> None:
         values = dict(locals())
