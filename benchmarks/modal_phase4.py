@@ -47,7 +47,6 @@ from __future__ import annotations
 import argparse
 import base64
 import json
-import math
 import os
 import pathlib
 import re
@@ -71,6 +70,7 @@ SLEEP_PORT = 9200     # the sleep/wake check's engines, two per size
 SWITCH_PORT = 9300    # the switch check's engines: the heavy layout's two, then the light one
 ORDERS = ("fifo", "priority")
 CONTENDERS = ("rigtune", "stock-tp", "stock-dp")
+HOURS = 6.0  # the Modal function's timeout: the most the run can cost, whatever its steps' limits add up to
 USD_PER_GPU_HOUR = 2.69  # Modal's A100 80 GB list price, GPU only, as benchmarks/modal_overflow.py prices it
 HF_SECRET = ""  # no Modal secret: the default model is public
 FLOOD_LEAD_S = 30.0   # the flood runs alone this long first, so the agents arrive at a full queue
@@ -122,7 +122,7 @@ class Params:
     flood_users: int = 32
     flood_prompt_words: int = 3000
     flood_max_tokens: int = 256
-    sched_measure_minutes: float = 30.0
+    sched_measure_minutes: float = 20.0
     # Long enough that no agent request is refused for waiting: a refused agent's session drops out of the task
     # times (measure._task_stats), which would flatter whichever order refuses more. Refusals and timeouts are still
     # counted per class, from /rigtune/scheduler.
@@ -130,11 +130,11 @@ class Params:
     ramp: str = "8,64,8"
     contenders: str = ",".join(CONTENDERS)
     ready_minutes: float = 15.0
-    phase_minutes: float = 20.0
+    phase_minutes: float = 8.0
     layout_mixes: str = "8=1;64=1"
     layout_levels: str = "8,32,64"
     layout_repeats: int = 3
-    layout_measure_minutes: float = 40.0
+    layout_measure_minutes: float = 20.0
     switch_cycles: int = 5
     switch_load_seconds: float = 60.0
 
@@ -310,7 +310,7 @@ def build_plan(p: Params, py: str = "python3", out: Optional[str] = None,
                                                     "if step a said sleep",
                           2 * EST["engine_start"] + (2 * p.switch_cycles + 1) * (load_min + EST["switch"])
                           + EST["stop"],
-                          20.0 + (2 * p.switch_cycles + 1) * (load_min + 4.0) + 5.0,
+                          20.0 + (2 * p.switch_cycles + 1) * (load_min + 2.0) + 5.0,
                           cmd=[py, f"{BENCH}/switch_check.py", "--model", p.model, "--gpus", gpus, "--cycles",
                                str(p.switch_cycles), "--load-seconds", f"{p.switch_load_seconds:g}", "--port",
                                str(SWITCH_PORT), "--start-timeout", "600", "--out", f"{out}/switch.json"]))
@@ -383,18 +383,15 @@ def build_plan(p: Params, py: str = "python3", out: Optional[str] = None,
     return steps
 
 
-def cost(p: Params, steps: Sequence[Step], usd_per_gpu_hour: float = USD_PER_GPU_HOUR) -> Dict[str, float]:
+def cost(p: Params, steps: Sequence[Step], usd_per_gpu_hour: float = USD_PER_GPU_HOUR,
+         hours: float = HOURS) -> Dict[str, float]:
+    """Expected, and at worst: every step at its limit, or the Modal timeout (`hours`) if that comes first."""
     minutes = sum(s.minutes for s in steps)
     limit = sum(s.limit_minutes for s in steps)
+    worst = min(limit / 60, hours)
     return {"minutes": round(minutes, 2), "gpu_hours": round(minutes / 60 * p.gpus, 2),
             "usd": round(minutes / 60 * p.gpus * usd_per_gpu_hour, 2), "limit_hours": round(limit / 60, 2),
-            "limit_usd": round(limit / 60 * p.gpus * usd_per_gpu_hour, 2)}
-
-
-def modal_timeout_s(steps: Sequence[Step]) -> int:
-    """The Modal function's timeout: every step at its limit, in whole half hours, within Modal's 24 h."""
-    hours = math.ceil(sum(s.limit_minutes for s in steps) / 30) / 2
-    return int(min(24.0, max(1.0, hours)) * 3600)
+            "worst_hours": round(worst, 2), "worst_usd": round(worst * p.gpus * usd_per_gpu_hour, 2)}
 
 
 def _show(cmd: Sequence[str], profile_text: str) -> str:
@@ -414,7 +411,8 @@ def warnings(p: Params) -> List[str]:
 
 
 def render_plan(p: Params, steps: Sequence[Step], usd_per_gpu_hour: float = USD_PER_GPU_HOUR,
-                hf_secret: str = HF_SECRET, gpu: str = "A100-80GB", levels: Optional[Sequence[int]] = None) -> str:
+                hf_secret: str = HF_SECRET, gpu: str = "A100-80GB", levels: Optional[Sequence[int]] = None,
+                hours: float = HOURS) -> str:
     profile_text = (shlex.quote(p.profile) if p.profile.endswith(".json") else
                     f"<the newest --layout auto profile under {p.profile}>" if p.profile else
                     "<the profile step b calibrates>")
@@ -438,14 +436,17 @@ def render_plan(p: Params, steps: Sequence[Step], usd_per_gpu_hour: float = USD_
                          f"its result (killed after {FLOOD_EXIT_S:g} s)")
         if s.fetch:
             lines.append(f"    fetch    GET http://127.0.0.1:{PORT}{s.fetch} -> {fetched(s.label, s.fetch)}")
-    c = cost(p, steps, usd_per_gpu_hour)
+    c = cost(p, steps, usd_per_gpu_hour, hours)
     lines += ["",
               (f"Hugging Face token: from the Modal secret {hf_secret!r}; never printed." if hf_secret else
                "Hugging Face token: none (--hf-secret names a Modal secret, for a gated model)."),
               f"Expected: about {c['minutes']:.0f} min on {p.gpus} GPUs = {c['gpu_hours']:.1f} GPU-hours, about "
               f"${c['usd']:.0f} at ${usd_per_gpu_hour:g} per GPU-hour (GPU only; Modal bills CPU and memory on top).",
-              f"At most: {c['limit_hours']:.1f} h if every step ran to its limit (${c['limit_usd']:.0f}); the Modal "
-              f"timeout is {modal_timeout_s(steps) / 3600:g} h."]
+              (f"At most: {c['worst_hours']:g} h, the Modal timeout (--hours), ${c['worst_usd']:.0f}. Every step at its "
+               f"limit would take {c['limit_hours']:.1f} h: a run that slow stops before its last steps."
+               if c["limit_hours"] > hours else
+               f"At most: {c['limit_hours']:.1f} h if every step ran to its limit (${c['worst_usd']:.0f}), within the "
+               f"{hours:g} h Modal timeout (--hours).")]
     if loud:  # the reused profile's run is the cheaper one, but not the one whose layout arm means something
         fresh = cost(p, build_plan(replace(p, profile=""), levels=levels), usd_per_gpu_hour)
         lines[-2] = lines[-2].replace("Expected:", "Expected, reusing the profile:", 1)
@@ -587,7 +588,12 @@ def summarize(out: pathlib.Path, p: Params, steps: Sequence[Step], codes: Dict[s
                                "switch": (switch_summary(_load(out / "switch.json"))
                                           if any(s.kind == "switch" for s in steps) else None),
                                "scheduler": {}, "ramp": {}, "layout": {}}
+    summary["cut_short"] = {}
     for s in steps:
+        cut = (_load(out / f"{s.label}-timing.json") or {}).get("skipped") if s.measures else None
+        if isinstance(cut, dict):
+            summary["cut_short"][s.label] = (f"after {cut.get('after')}: {cut.get('reason')}; not run: "
+                                             f"{', '.join(cut.get('not_run') or [])}")
         if s.kind == "sched":
             label, levels, _ = s.measures[0]
             summary["scheduler"][s.label.split("-", 1)[1]] = sched_summary(
@@ -701,6 +707,8 @@ def tables(summary: Dict[str, Any]) -> str:
                            f"{_f(m['ttft_p95_ms'])} | {_f(m['task_p50_s'], 1)} | {_f(m['task_p95_s'], 1)} | "
                            f"{failed} |")
         out.append("")
+    for label, why in (summary.get("cut_short") or {}).items():
+        out += [f"{label} stopped measuring {why}.", ""]
     bad = [f"{k} (code {v})" for k, v in summary["codes"].items() if v not in (0, None)]
     if bad:
         out += ["Steps that did not finish: " + ", ".join(bad), ""]
@@ -709,14 +717,32 @@ def tables(summary: Dict[str, Any]) -> str:
 
 # -- the run, in the container ----------------------------------------------------------------------------------------
 
+def measurement_dead(result: Optional[dict], code: int) -> Optional[str]:
+    """Why a measurement says the server is not serving at all (every request of a repeat failed, or none was sent,
+    or it wrote nothing), or None. The step's later measurements are then skipped: each would only wait out its
+    limit."""
+    if not isinstance(result, dict) or not result.get("runs"):
+        return f"it wrote no result (exit code {code})"
+    for run in result["runs"]:
+        m = run.get("metrics") or {}
+        requests, failed = m.get("requests") or 0, m.get("failed") or 0
+        if requests == 0:
+            return f"repeat {run.get('repeat')} sent no request"
+        if failed >= requests:
+            return f"every request of repeat {run.get('repeat')} failed ({failed}/{requests})"
+    return None
+
+
 def run_beside_flood(s: Step, start_flood: Optional[Callable[[], Any]], measure: Callable[[str, List[str]], int],
-                     repeats: Callable[[str], int], kill: Callable[[Any], None], timing: Dict[str, Any],
+                     read: Callable[[str], Optional[dict]], kill: Callable[[Any], None], timing: Dict[str, Any],
                      lead_s: float = FLOOD_LEAD_S, exit_s: float = FLOOD_EXIT_S,
                      sleep: Callable[[float], None] = time.sleep) -> int:
     """A step's measurements in turn, each to its end; with a flood, the flood first and, once they are done, its
     stop file: it stops sending, finishes its requests in flight and writes its result, or is killed after
-    `exit_s`. Returns the first code that is a failure of the step: 1 is not one, a measurement whose requests
-    partly failed, or a flood that got no answer, both of which the results show."""
+    `exit_s`. `read` gives a measurement's result file. After one that found the server not serving at all
+    (measurement_dead), the rest are skipped and timing["skipped"] says why. Returns the first code that is a failure
+    of the step: 1 is not one, a measurement whose requests partly failed, or a flood that got no answer, both of
+    which the results show."""
     import subprocess
 
     t0 = time.time()
@@ -730,13 +756,19 @@ def run_beside_flood(s: Step, start_flood: Optional[Callable[[], Any]], measure:
         sleep(lead_s)
     bad = 0
     try:
-        for label, levels, cmd in s.measures:
+        for i, (label, levels, cmd) in enumerate(s.measures):
             start = time.time()
             code = measure(label, cmd)
+            result = read(label)
             timing.setdefault("measures", {})[label] = {
                 "levels": list(levels), "start_s": round(start - t0, 1), "end_s": round(time.time() - t0, 1),
-                "code": code, "repeats": repeats(label)}
+                "code": code, "repeats": len(result.get("runs", [])) if isinstance(result, dict) else 0}
             bad = bad or (0 if code in (0, 1) else code)
+            why = measurement_dead(result, code)
+            if why and i + 1 < len(s.measures):
+                timing["skipped"] = {"after": label, "reason": why, "not_run": [m[0] for m in s.measures[i + 1:]]}
+                bad = bad or 7
+                break
     except BaseException:  # a measurement that broke, or the run stopped: the flood must not outlive it
         if flood is not None and flood.poll() is None:
             kill(flood)
@@ -1025,10 +1057,6 @@ class Runner:
         self.mark(s.label, code)
         return code
 
-    def finished_repeats(self, path: pathlib.Path) -> int:
-        data = _load(path)
-        return len(data.get("runs", [])) if isinstance(data, dict) else 0
-
     def measure_all(self, s: Step, timing: Dict[str, Any]) -> int:
         def start_flood():
             print(f"=== {s.label} flood: {shlex.join(s.flood)} ===", flush=True)
@@ -1040,9 +1068,8 @@ class Runner:
             self.tail(self.out / f"{label}.log", 1500)
             return code
 
-        bad = run_beside_flood(s, start_flood if s.flood else None, measure,
-                               lambda label: self.finished_repeats(self.out / f"{label}.json"), self.ops.kill_group,
-                               timing, sleep=self.ops.sleep)
+        bad = run_beside_flood(s, start_flood if s.flood else None, measure, lambda label: _load(self.out / f"{label}.json"),
+                               self.ops.kill_group, timing, sleep=self.ops.sleep)
         if s.flood:
             self.tail(self.out / f"{s.label}-flood.log", 600)
         return bad
@@ -1190,6 +1217,7 @@ def parse(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--hf-secret", default=HF_SECRET,
                     help="a Modal secret that sets HF_TOKEN, for a gated model (default: none)")
     ap.add_argument("--usd-per-gpu-hour", type=float, default=USD_PER_GPU_HOUR)
+    ap.add_argument("--hours", type=float, default=HOURS, help="the Modal function's timeout: the run's cost at worst")
     ap.add_argument("--dry-run", action="store_true", help="print the plan and its cost (all this command ever does)")
     return ap.parse_args(argv)
 
@@ -1210,7 +1238,7 @@ def cli(argv: Optional[List[str]] = None) -> int:
     except ValueError as exc:
         print(exc, file=sys.stderr)
         return 2
-    print(render_plan(p, steps, a.usd_per_gpu_hour, a.hf_secret, a.gpu))
+    print(render_plan(p, steps, a.usd_per_gpu_hour, a.hf_secret, a.gpu, hours=a.hours))
     print(f"This tree: {source_version()} (recorded in params.json by a real run).")
     if not a.dry_run:
         print("\nNothing was run: python only prints the plan. `modal run benchmarks/modal_phase4.py` runs it.")
@@ -1270,16 +1298,16 @@ PYEOF
              layout_repeats: int = _D.layout_repeats, layout_measure_minutes: float = _D.layout_measure_minutes,
              switch_cycles: int = _D.switch_cycles, switch_load_seconds: float = _D.switch_load_seconds,
              gpu: str = "A100-80GB", hf_secret: str = HF_SECRET, usd_per_gpu_hour: float = USD_PER_GPU_HOUR,
-             hours: float = 0.0, dry_run: bool = False, spawn: bool = False) -> None:
+             hours: float = HOURS, dry_run: bool = False, spawn: bool = False) -> None:
         values = dict(locals())
         _this_repo_first()
         p = Params(**{f.name: values[f.name] for f in fields(Params)})
         steps = build_plan(p)
-        print(render_plan(p, steps, usd_per_gpu_hour, hf_secret, gpu), flush=True)
+        print(render_plan(p, steps, usd_per_gpu_hour, hf_secret, gpu, hours=hours), flush=True)
         if dry_run:
             return
         opts: Dict[str, Any] = {"gpu": f"{gpu}:{p.gpus}",
-                                "timeout": int(hours * 3600) if hours > 0 else modal_timeout_s(steps)}
+                                "timeout": int(min(24.0, hours) * 3600)}  # Modal allows 24 h at most
         if hf_secret:
             opts["secrets"] = [modal.Secret.from_name(hf_secret)]
         fn = run.with_options(**opts)

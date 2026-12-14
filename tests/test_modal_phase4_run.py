@@ -61,6 +61,7 @@ class FakeOps:
     def __init__(self, out: Path, sleep_verdict="sleep", calibrate_code=0, ready_state="ready", flood_hangs=False):
         self.out, self.sleep_verdict, self.calibrate_code = out, sleep_verdict, calibrate_code
         self.ready_state, self.flood_hangs = ready_state, flood_hangs
+        self.dead = set()  # measurements whose every request fails
         self.calls, self.commits, self.killed = [], 0, []
 
     def commit(self):
@@ -120,9 +121,14 @@ class FakeOps:
                                                 encoding="utf-8")
             return self.calibrate_code
         if script.endswith("measure_endpoint.py"):
-            self.calls.append(("measure", _flag(cmd, "--label")))
-            Path(_flag(cmd, "--out")).write_text(json.dumps(_measure_result(cmd)), encoding="utf-8")
-            return 0
+            label = _flag(cmd, "--label")
+            self.calls.append(("measure", label))
+            result = _measure_result(cmd)
+            if label in self.dead:  # the server refused every request
+                for run in result["runs"]:
+                    run["metrics"].update(failed=100, requests=100)
+            Path(_flag(cmd, "--out")).write_text(json.dumps(result), encoding="utf-8")
+            return 1 if label in self.dead else 0
         raise AssertionError(f"no fake for {cmd}")
 
     def kill_gpu_processes(self):
@@ -313,6 +319,30 @@ def test_kill_group_ends_a_real_process_tree(tmp_path):
     while not gone(worker) and time.monotonic() < deadline:
         time.sleep(0.05)
     assert proc.poll() is not None and gone(worker)
+
+
+def test_a_step_stops_measuring_once_a_repeat_has_every_request_fail(tmp_path):
+    mod = _script()
+    p = mod.Params(**SMALL)
+    out = tmp_path / "runs" / p.name
+    ops = FakeOps(out)
+    ops.dead = {"ramp-stock-tp-p1-8"}
+    summary = mod.Runner(p, out, ops).run()
+
+    assert ("measure", "ramp-stock-tp-p2-64") not in ops.calls and ("measure", "ramp-rigtune-p2-64") in ops.calls
+    assert summary["codes"]["ramp-stock-tp"] == 7
+    assert summary["cut_short"] == {"ramp-stock-tp": "after ramp-stock-tp-p1-8: every request of repeat 1 failed "
+                                                     "(100/100); not run: ramp-stock-tp-p2-64, ramp-stock-tp-p3-8"}
+    assert "ramp-stock-tp stopped measuring after ramp-stock-tp-p1-8" in mod.tables(summary)
+
+
+def test_a_measurement_that_found_no_server_is_told_apart():
+    mod = _script()
+    ok = {"runs": [{"repeat": 1, "metrics": {"requests": 50, "failed": 49}}]}
+    assert mod.measurement_dead(ok, 1) is None  # a struggling server is measured, not skipped
+    assert mod.measurement_dead(None, 2) == "it wrote no result (exit code 2)"
+    assert mod.measurement_dead({"runs": [{"repeat": 2, "metrics": {"requests": 0, "failed": 0}}]}, 1) == (
+        "repeat 2 sent no request")
 
 
 def test_a_run_started_again_picks_up_where_it_stopped(tmp_path):

@@ -59,15 +59,15 @@ def test_the_plan_runs_every_step_in_order_with_the_agreed_commands():
         assert "--background-share" not in s.server  # left at its default
         assert s.flood == ["py", "/src/bench/background_flood.py", "--url", "http://127.0.0.1:9100", "--model",
                            "Qwen/Qwen3-8B", "--users", "32", "--prompt-words", "3000", "--max-tokens", "256",
-                           "--duration", "2130", "--stop-file", f"/o/sched-{order}-flood.stop", "--priority",
+                           "--duration", "1530", "--stop-file", f"/o/sched-{order}-flood.stop", "--priority",
                            "background", "--out", f"/o/sched-{order}-flood.json"]
         assert s.flood_stop == f"/o/sched-{order}-flood.stop"  # the harness creates it when the agents are done
         (label, level, cmd), = s.measures
         assert level == (64,) and _flag(cmd, "--levels") == "64" and "--finish-sessions" in cmd
         assert _flag(cmd, "--label") == label == f"sched-{order}" and _flag(cmd, "--clients") == "8"
         assert len(_files(cmd)) == 3 and s.fetch == "/rigtune/scheduler"
-        # The agents run to their end, at most 30 min; the flood's --duration is only a cap past that.
-        assert s.measure_timeout_s == 1800 and 30 + 1800 + 300 == 2130
+        # The agents run to their end, at most 20 min; the flood's --duration is only a cap past that.
+        assert s.measure_timeout_s == 1200 and 30 + 1200 + 300 == 1530
     assert _files(by["sched-fifo"].measures[0][2]) == _files(by["sched-priority"].measures[0][2])
 
     for contender in ("rigtune", "stock-tp", "stock-dp"):
@@ -152,7 +152,8 @@ def test_the_dry_run_prints_every_command_and_the_cost_and_runs_nothing(monkeypa
     assert "GET http://127.0.0.1:9100/rigtune/scheduler" in text
     assert "then     create /vol/runs/p4-qwen3-8b-a100x4/sched-fifo-flood.stop: the flood finishes" in text
     c = mod.cost(mod.Params(), steps, 3.0)
-    assert c["usd"] == round(c["minutes"] / 60 * 4 * 3.0, 2) and c["limit_usd"] > c["usd"] > 0
+    assert c["usd"] == round(c["minutes"] / 60 * 4 * 3.0, 2) and c["worst_usd"] > c["usd"] > 0
+    assert f"At most: 6 h, the Modal timeout (--hours), ${c['worst_usd']:.0f}." in text
     assert f"{c['gpu_hours']:.1f} GPU-hours" in text and f"${c['usd']:.0f} at $3 per GPU-hour" in text
     assert "Hugging Face token: none" in text and "hf_not_to_be_printed" not in text
     assert "Nothing was run" not in text and "This tree: abc1234-dirty" in text
@@ -208,7 +209,8 @@ def test_the_flood_runs_through_the_measurement_and_stops_at_its_stop_file(tmp_p
         seen["during"] = (seen["flood"].poll(), Path(s.flood_stop).exists())
         return 1  # some agent requests failed: a result, not a failed step
 
-    code = mod.run_beside_flood(s, start_flood, measure, lambda label: 3, lambda proc: proc.kill(), timing,
+    three = {"runs": [{"repeat": k, "metrics": {"requests": 10, "failed": 1}} for k in (1, 2, 3)]}
+    code = mod.run_beside_flood(s, start_flood, measure, lambda label: three, lambda proc: proc.kill(), timing,
                                 lead_s=0.0, exit_s=30.0, sleep=lambda x: None)
     assert seen["during"] == (None, False)  # the flood was sending while the agents were measured
     assert code == 0 and timing["flood_code"] == 0 and Path(s.flood_stop).exists()
@@ -232,7 +234,8 @@ def test_a_flood_that_ignores_its_stop_file_is_killed_and_the_step_fails(tmp_pat
         proc.kill()
         proc.wait()
 
-    code = mod.run_beside_flood(s, start_flood, lambda label, cmd: 0, lambda label: 3, kill, timing,
+    three = {"runs": [{"repeat": k, "metrics": {"requests": 10, "failed": 1}} for k in (1, 2, 3)]}
+    code = mod.run_beside_flood(s, start_flood, lambda label, cmd: 0, lambda label: three, kill, timing,
                                 lead_s=0.0, exit_s=0.5, sleep=lambda x: None)
     assert code == 124 and timing["flood_code"] == 124 and len(killed) == 1
     assert mod.run_beside_flood(mod.Step("ramp-x", "ramp", "t", 1, 1, measures=[("m", (8,), ["c"])]), None,
@@ -292,7 +295,13 @@ def test_the_cost_estimate_and_the_modal_timeout():
     assert c["usd"] == pytest.approx(c["minutes"] / 60 * 4 * 2.69, abs=0.01)
     reused = mod.build_plan(mod.Params(profile="/vol/p.json"))
     assert mod.cost(mod.Params(), reused)["minutes"] < c["minutes"] - 59  # no calibration
-    assert mod.modal_timeout_s(steps) % 1800 == 0 and mod.modal_timeout_s(steps) >= c["limit_hours"] * 3600
+    # At worst, every step at its limit or the 6 h Modal timeout, whichever comes first.
+    assert c["worst_hours"] == min(c["limit_hours"], 6.0) == 6.0 and c["worst_usd"] == round(6.0 * 4 * 2.69, 2)
+    short = mod.cost(mod.Params(), steps, hours=24.0)
+    assert short["worst_hours"] == short["limit_hours"] < 24
+    s = {x.label: x for x in steps}
+    assert s["ramp-rigtune"].measure_timeout_s == 8 * 60 and s["layout-8-1"].measure_timeout_s == 20 * 60
+    assert s["sched-fifo"].measure_timeout_s == 20 * 60
     assert mod.budget_minutes("90s") == 1.5 and mod.budget_minutes("1h") == 60 and mod.budget_minutes("30m") == 30
 
 
