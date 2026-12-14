@@ -1,0 +1,2 @@
+[transformers] You are using a model of type `qwen4_moe` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+ramp-stock-dp-p2-64 repeat 1: 5525 tok/s at its best level, 0/384 failed, agent tasks p50 6.4 s / p95 29.3 s (119 finished, 43 not)

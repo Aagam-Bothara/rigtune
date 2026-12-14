@@ -1,0 +1,197 @@
+{
+  "name": "p5-qwen4-h100x4-sharegpt",
+  "model": "Qwen/Qwen4-35B-A3B-FP8",
+  "gpus": 4,
+  "params": {
+    "name": "p5-qwen4-h100x4-sharegpt",
+    "model": "Qwen/Qwen4-35B-A3B-FP8",
+    "gpus": 4,
+    "workload": "long-concurrent",
+    "budget": "25m",
+    "profile": "",
+    "sleep_tp": "",
+    "max_in_flight": 48,
+    "sched_level": 64,
+    "sched_traces": 0,
+    "flood_users": 32,
+    "flood_prompt_words": 3000,
+    "flood_max_tokens": 256,
+    "sched_measure_minutes": 20.0,
+    "sched_queue_timeout": 600.0,
+    "ramp": "8,64,8",
+    "contenders": "rigtune,stock-tp,stock-dp",
+    "ready_minutes": 15.0,
+    "phase_minutes": 8.0,
+    "layout_mixes": "",
+    "layout_levels": "8,32,64",
+    "layout_repeats": 3,
+    "layout_measure_minutes": 20.0,
+    "switch_cycles": 0,
+    "switch_load_seconds": 60.0,
+    "engine": "vllm",
+    "dataset": "sharegpt",
+    "smoke": true,
+    "trust_remote_code": true,
+    "vllm_image": "qwen4"
+  },
+  "warnings": [],
+  "codes": {
+    "smoke": 0,
+    "calibrate": 0,
+    "ramp-rigtune": 0,
+    "ramp-stock-tp": 0,
+    "ramp-stock-dp": 0
+  },
+  "skipped": {},
+  "profile": "/vol/runs/p5-qwen4-h100x4-sharegpt/rigtune-home/profiles/551abdd8b9bd6ec7/Qwen__Qwen4-35B-A3B-FP8/balanced-file-sharegpt-s0-n4608-df8932a7-sessions-budget-1500s-layout-auto-ttft-p95-trust-remote-code.json",
+  "rigtune_pick": {
+    "profile": "/vol/runs/p5-qwen4-h100x4-sharegpt/rigtune-home/profiles/551abdd8b9bd6ec7/Qwen__Qwen4-35B-A3B-FP8/balanced-file-sharegpt-s0-n4608-df8932a7-sessions-budget-1500s-layout-auto-ttft-p95-trust-remote-code.json",
+    "layout": "auto",
+    "replicas": 4,
+    "tp": 1,
+    "batch": 256,
+    "disagg": false,
+    "served_concurrency": 64
+  },
+  "sleep_wake": {
+    "verdict": null,
+    "reason": "the check left no result",
+    "per_tp": {}
+  },
+  "switch": null,
+  "scheduler": {},
+  "ramp": {
+    "rigtune": [
+      {
+        "users": 8,
+        "measured": true,
+        "tok_s": 1635.383290919711,
+        "ttft_ms": 151.1745935001727,
+        "ttft_p95_ms": 234.38552200013874,
+        "prefix_reuse": 0.3356,
+        "failed": 0,
+        "requests": 48,
+        "task_p50_s": 4.751,
+        "task_p95_s": 14.637,
+        "phase": 1
+      },
+      {
+        "users": 64,
+        "measured": true,
+        "tok_s": 7432.846519687359,
+        "ttft_ms": 257.02063199992153,
+        "ttft_p95_ms": 395.94447799981936,
+        "prefix_reuse": 0.2495,
+        "failed": 0,
+        "requests": 384,
+        "task_p50_s": 4.707,
+        "task_p95_s": 20.902,
+        "phase": 2
+      },
+      {
+        "users": 8,
+        "measured": true,
+        "tok_s": 1613.6247664430216,
+        "ttft_ms": 125.03333099994052,
+        "ttft_p95_ms": 205.66644700011238,
+        "prefix_reuse": 0.3653,
+        "failed": 0,
+        "requests": 48,
+        "task_p50_s": 4.782,
+        "task_p95_s": 14.463,
+        "phase": 3
+      }
+    ],
+    "stock-tp": [
+      {
+        "users": 8,
+        "measured": true,
+        "tok_s": 1513.1208776287647,
+        "ttft_ms": 249.70159950021298,
+        "ttft_p95_ms": 1679.6659400001772,
+        "prefix_reuse": 0.4514,
+        "failed": 0,
+        "requests": 48,
+        "task_p50_s": 5.311,
+        "task_p95_s": 15.759,
+        "phase": 1
+      },
+      {
+        "users": 64,
+        "measured": true,
+        "tok_s": 6091.637141886504,
+        "ttft_ms": 424.16597650003496,
+        "ttft_p95_ms": 664.1028419999202,
+        "prefix_reuse": 0.3284,
+        "failed": 0,
+        "requests": 384,
+        "task_p50_s": 5.596,
+        "task_p95_s": 25.531,
+        "phase": 2
+      },
+      {
+        "users": 8,
+        "measured": true,
+        "tok_s": 1695.1705697574416,
+        "ttft_ms": 221.02909950012872,
+        "ttft_p95_ms": 279.2908329997772,
+        "prefix_reuse": 0.4194,
+        "failed": 0,
+        "requests": 48,
+        "task_p50_s": 4.487,
+        "task_p95_s": 13.913,
+        "phase": 3
+      }
+    ],
+    "stock-dp": [
+      {
+        "users": 8,
+        "measured": true,
+        "tok_s": 1127.9762496687483,
+        "ttft_ms": 171.10572749970743,
+        "ttft_p95_ms": 573.502026999904,
+        "prefix_reuse": 0.0895,
+        "failed": 0,
+        "requests": 48,
+        "task_p50_s": 6.792,
+        "task_p95_s": 21.317,
+        "phase": 1
+      },
+      {
+        "users": 64,
+        "measured": true,
+        "tok_s": 5525.419250210369,
+        "ttft_ms": 364.27148400002807,
+        "ttft_p95_ms": 548.8280330000634,
+        "prefix_reuse": 0.0793,
+        "failed": 0,
+        "requests": 384,
+        "task_p50_s": 6.354,
+        "task_p95_s": 29.266,
+        "phase": 2
+      },
+      {
+        "users": 8,
+        "measured": true,
+        "tok_s": 1216.0608731585617,
+        "ttft_ms": 172.62604899997314,
+        "ttft_p95_ms": 311.54746399988653,
+        "prefix_reuse": 0.0904,
+        "failed": 0,
+        "requests": 48,
+        "task_p50_s": 6.703,
+        "task_p95_s": 19.597,
+        "phase": 3
+      }
+    ]
+  },
+  "layout": {},
+  "not_ready": {},
+  "dp_spread": {},
+  "smoke": {
+    "code": 0,
+    "server": "ready",
+    "answer": "The user asked me to reply with one word: \"ready.\" I should just do that.ready"
+  },
+  "cut_short": {}
+}

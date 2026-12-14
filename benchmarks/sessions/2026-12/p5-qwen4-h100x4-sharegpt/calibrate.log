@@ -1,0 +1,183 @@
+-> probe
+-> probe
+-> select
+-> prepare + plan
+[14:54:23] INFO     HTTP Request: HEAD https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/main/config.json "HTTP/1.1 307 Temporary Redirect"                                                         
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+           WARNING  Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.                                           
+           INFO     HTTP Request: HEAD                                                                                                                                                                  
+                    https://huggingface.co/api/resolve-cache/models/Qwen/Qwen4-35B-A3B-FP8/96ea0a8503cae69ab63ba4710bce595e50d2998e/config.json?%2FQwen%2FQwen4-35B-A3B-FP8%2Fresolve%2Fmain%2Fconfig.js
+                    on=&etag=%227ee2e3fb7c53edae755b8602eacdd29c92c2c283%22 "HTTP/1.1 200 OK"                                                                                                           
+[14:54:24] INFO     HTTP Request: GET https://huggingface.co/api/models/Qwen/Qwen4-35B-A3B-FP8?blobs=true "HTTP/1.1 200 OK"                                                                             
+           INFO     asking vLLM's own Python which batch it runs on NVIDIA H200 (once per install and GPU)                                                                                              
+[14:54:28] INFO     vllm: 26/27 configs feasible                                                                                                                                                        
+-> calibrate
+           WARNING  vllm 0.1.dev26393+gf247de72b has not been checked with rigtune (checked: 0.11.0, 0.29.0, 0.33.0); its flags, defaults and memory rules may differ from what rigtune plans for       
+  quant vllm/ckpt-fp8/ctx16384/b64/gmu0.95 ...
+[14:54:31] INFO     asking vllm's own Python what it offers (once per install, up to 120 s): /usr/bin/python3                                                                                           
+[14:54:40] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 24092 --max-model-len 16384 --max-num-seqs 64           
+                    --gpu-memory-utilization 0.95 --trust-remote-code --enable-prompt-tokens-details                                                                                                    
+[14:57:03] INFO     HTTP Request: GET https://huggingface.co/api/models/Qwen/Qwen4-35B-A3B-FP8 "HTTP/1.1 200 OK"                                                                                        
+[transformers] You are using a model of type `qwen4_moe` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+[14:57:04] INFO     HTTP Request: GET https://huggingface.co/api/models/Qwen/Qwen4-35B-A3B-FP8/tree/main/additional_chat_templates?recursive=false&expand=false "HTTP/1.1 404 Not Found"                
+           INFO     HTTP Request: GET https://huggingface.co/api/models/Qwen/Qwen4-35B-A3B-FP8/tree/main?recursive=true&expand=false "HTTP/1.1 200 OK"                                                  
+  quant vllm/ckpt-fp8/ctx16384/b64/gmu0.95  3603.7 tok/s at 64 users  TTFT 466 ms (p95 747)  0.140 J/tok
+[14:58:00] INFO     stage 1 kept: [('vllm', 'ckpt-fp8')]                                                                                                                                                
+   spec vllm/ckpt-fp8/ctx16384/b64/gmu0.95/sd=ngram:4 ...
+           INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 34559 --max-model-len 16384 --max-num-seqs 64           
+                    --gpu-memory-utilization 0.95 --speculative-config {"method": "ngram", "num_speculative_tokens": 4, "prompt_lookup_max": 4, "prompt_lookup_min": 2} --trust-remote-code             
+                    --enable-prompt-tokens-details                                                                                                                                                      
+   spec vllm/ckpt-fp8/ctx16384/b64/gmu0.95/sd=ngram:4  2474.4 tok/s at 64 users  TTFT 155 ms (p95 501)  0.236 J/tok
+     kv vllm/ckpt-fp8/ctx16384/b64/gmu0.95/kvfp8 ...
+[15:00:51] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 20676 --max-model-len 16384 --max-num-seqs 64           
+                    --gpu-memory-utilization 0.95 --kv-cache-dtype fp8 --trust-remote-code --enable-prompt-tokens-details                                                                               
+     kv vllm/ckpt-fp8/ctx16384/b64/gmu0.95/kvfp8  3816.3 tok/s at 64 users  TTFT 479 ms (p95 702)  0.140 J/tok
+ memory vllm/ckpt-fp8/ctx32768/b64/gmu0.95 ...
+[15:03:03] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 31372 --max-model-len 32768 --max-num-seqs 64           
+                    --gpu-memory-utilization 0.95 --trust-remote-code --enable-prompt-tokens-details                                                                                                    
+ memory vllm/ckpt-fp8/ctx32768/b64/gmu0.95  3819.2 tok/s at 64 users  TTFT 390 ms (p95 619)  0.138 J/tok
+[15:05:13] INFO     stage 2 chose: {('vllm', 'ckpt-fp8'): 'vllm/ckpt-fp8/ctx32768/b64/gmu0.95'}                                                                                                         
+  batch vllm/ckpt-fp8/ctx32768/b16/gmu0.95 ...
+           INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 22624 --max-model-len 32768 --max-num-seqs 16           
+                    --gpu-memory-utilization 0.95 --trust-remote-code --enable-prompt-tokens-details                                                                                                    
+  batch vllm/ckpt-fp8/ctx32768/b16/gmu0.95  1643.2 tok/s at 64 users  TTFT 14203 ms (p95 15114)  0.262 J/tok
+  batch vllm/ckpt-fp8/ctx32768/b256/gmu0.95 ...
+[15:08:10] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 23104 --max-model-len 32768 --max-num-seqs 256          
+                    --gpu-memory-utilization 0.95 --trust-remote-code --enable-prompt-tokens-details                                                                                                    
+  batch vllm/ckpt-fp8/ctx32768/b256/gmu0.95  4019.9 tok/s at 64 users  TTFT 427 ms (p95 635)  0.137 J/tok
+   spec vllm/ckpt-fp8/ctx32768/b256/gmu0.95/sd=ngram:4 ...
+[15:10:16] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 37474 --max-model-len 32768 --max-num-seqs 256          
+                    --gpu-memory-utilization 0.95 --speculative-config {"method": "ngram", "num_speculative_tokens": 4, "prompt_lookup_max": 4, "prompt_lookup_min": 2} --trust-remote-code             
+                    --enable-prompt-tokens-details                                                                                                                                                      
+   spec vllm/ckpt-fp8/ctx32768/b256/gmu0.95/sd=ngram:4  2516.3 tok/s at 64 users  TTFT 143 ms (p95 500)  0.235 J/tok
+prefill vllm/ckpt-fp8/ctx32768/b256/gmu0.95/pb2048 ...
+[15:12:59] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 60148 --max-model-len 32768 --max-num-seqs 256          
+                    --gpu-memory-utilization 0.95 --max-num-batched-tokens 2048 --trust-remote-code --enable-prompt-tokens-details                                                                      
+prefill vllm/ckpt-fp8/ctx32768/b256/gmu0.95/pb2048  3459.5 tok/s at 64 users  TTFT 523 ms (p95 1077)  0.142 J/tok
+confirm vllm/ckpt-fp8/ctx32768/b256/gmu0.95 ...
+[15:15:10] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 64715 --max-model-len 32768 --max-num-seqs 256          
+                    --gpu-memory-utilization 0.95 --trust-remote-code --enable-prompt-tokens-details                                                                                                    
+confirm vllm/ckpt-fp8/ctx32768/b256/gmu0.95  3917.3 tok/s at 64 users  TTFT 378 ms (p95 568)  0.137 J/tok
+[15:17:20] INFO     saved profile                                                                                                                                                                       
+                    /vol/runs/p5-qwen4-h100x4-sharegpt/rigtune-home/profiles/551abdd8b9bd6ec7/Qwen__Qwen4-35B-A3B-FP8/balanced-file-sharegpt-s0-n4608-df8932a7-sessions-budget-1500s-ttft-p95-trust-remo
+                    te-code.json                                                                                                                                                                        
+-> layout
+ layout vllm/ckpt-fp8/ctx32768/b256/gmu0.95 ...
+           INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 52059 --max-model-len 32768 --max-num-seqs 256          
+                    --gpu-memory-utilization 0.95 --trust-remote-code --enable-prompt-tokens-details                                                                                                    
+           INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 59137 --max-model-len 32768 --max-num-seqs 256          
+                    --gpu-memory-utilization 0.95 --trust-remote-code --enable-prompt-tokens-details                                                                                                    
+           INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 56925 --max-model-len 32768 --max-num-seqs 256          
+                    --gpu-memory-utilization 0.95 --trust-remote-code --enable-prompt-tokens-details                                                                                                    
+           INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 23161 --max-model-len 32768 --max-num-seqs 256          
+                    --gpu-memory-utilization 0.95 --trust-remote-code --enable-prompt-tokens-details                                                                                                    
+ layout vllm/ckpt-fp8/ctx32768/b256/gmu0.95  7315.4 tok/s at 64 users  TTFT 260 ms (p95 349)  0.254 J/tok
+ layout vllm/ckpt-fp8/ctx32768/b256/gmu0.90/tp2 ...
+[15:19:59] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 21512 --max-model-len 32768 --max-num-seqs 256          
+                    --gpu-memory-utilization 0.90 --tensor-parallel-size 2 --trust-remote-code --enable-prompt-tokens-details                                                                           
+           INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 35318 --max-model-len 32768 --max-num-seqs 256          
+                    --gpu-memory-utilization 0.90 --tensor-parallel-size 2 --trust-remote-code --enable-prompt-tokens-details                                                                           
+ layout vllm/ckpt-fp8/ctx32768/b256/gmu0.90/tp2  6638.1 tok/s at 64 users  TTFT 262 ms (p95 488)  0.262 J/tok
+ layout vllm/ckpt-fp8/ctx32768/b512/gmu0.90/tp2 ...
+[15:24:15] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 18450 --max-model-len 32768 --max-num-seqs 512          
+                    --gpu-memory-utilization 0.90 --tensor-parallel-size 2 --trust-remote-code --enable-prompt-tokens-details                                                                           
+[15:24:16] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 65173 --max-model-len 32768 --max-num-seqs 512          
+                    --gpu-memory-utilization 0.90 --tensor-parallel-size 2 --trust-remote-code --enable-prompt-tokens-details                                                                           
+ layout vllm/ckpt-fp8/ctx32768/b512/gmu0.90/tp2  6539.1 tok/s at 64 users  TTFT 244 ms (p95 467)  0.266 J/tok
+ layout vllm/ckpt-fp8/ctx32768/b256/gmu0.90/tp4 ...
+[15:27:11] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 37626 --max-model-len 32768 --max-num-seqs 256          
+                    --gpu-memory-utilization 0.90 --tensor-parallel-size 4 --trust-remote-code --enable-prompt-tokens-details                                                                           
+ layout vllm/ckpt-fp8/ctx32768/b256/gmu0.90/tp4  5971.0 tok/s at 64 users  TTFT 334 ms (p95 562)  0.255 J/tok
+ layout vllm/ckpt-fp8/ctx32768/b512/gmu0.90/tp4 ...
+[15:30:14] INFO     waited 1 s for the GPUs' memory to come back down before launching vllm/ckpt-fp8/ctx32768/b512/gmu0.90/tp4                                                                          
+           INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 16854 --max-model-len 32768 --max-num-seqs 512          
+                    --gpu-memory-utilization 0.90 --tensor-parallel-size 4 --trust-remote-code --enable-prompt-tokens-details                                                                           
+ layout vllm/ckpt-fp8/ctx32768/b512/gmu0.90/tp4  5734.0 tok/s at 64 users  TTFT 358 ms (p95 617)  0.261 J/tok
+ layout vllm/ckpt-fp8/ctx32768/b256/gmu0.95/pb16384 ...
+[15:33:03] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 34002 --max-model-len 32768 --max-num-seqs 256          
+                    --gpu-memory-utilization 0.95 --max-num-batched-tokens 16384 --trust-remote-code --enable-prompt-tokens-details                                                                     
+           INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 28459 --max-model-len 32768 --max-num-seqs 256          
+                    --gpu-memory-utilization 0.95 --max-num-batched-tokens 16384 --trust-remote-code --enable-prompt-tokens-details                                                                     
+           INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 18926 --max-model-len 32768 --max-num-seqs 256          
+                    --gpu-memory-utilization 0.95 --max-num-batched-tokens 16384 --trust-remote-code --enable-prompt-tokens-details                                                                     
+           INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 21840 --max-model-len 32768 --max-num-seqs 256          
+                    --gpu-memory-utilization 0.95 --max-num-batched-tokens 16384 --trust-remote-code --enable-prompt-tokens-details                                                                     
+ layout vllm/ckpt-fp8/ctx32768/b256/gmu0.95/pb16384  7386.5 tok/s at 64 users  TTFT 247 ms (p95 312)  0.254 J/tok
+ layout vllm/ckpt-fp8/ctx32768/b256/gmu0.90/pb16384/tp2 ...
+[15:35:41] INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 65238 --max-model-len 32768 --max-num-seqs 256          
+                    --gpu-memory-utilization 0.90 --max-num-batched-tokens 16384 --tensor-parallel-size 2 --trust-remote-code --enable-prompt-tokens-details                                            
+           INFO     launch: /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 20515 --max-model-len 32768 --max-num-seqs 256          
+                    --gpu-memory-utilization 0.90 --max-num-batched-tokens 16384 --tensor-parallel-size 2 --trust-remote-code --enable-prompt-tokens-details                                            
+ layout vllm/ckpt-fp8/ctx32768/b256/gmu0.90/pb16384/tp2  6528.1 tok/s at 64 users  TTFT 278 ms (p95 431)  0.266 J/tok
+[15:38:27] INFO     saved profile                                                                                                                                                                       
+                    /vol/runs/p5-qwen4-h100x4-sharegpt/rigtune-home/profiles/551abdd8b9bd6ec7/Qwen__Qwen4-35B-A3B-FP8/balanced-file-sharegpt-s0-n4608-df8932a7-sessions-budget-1500s-layout-auto-ttft-p9
+                    5-trust-remote-code.json                                                                                                                                                            
+                                                             Calibration                                                              
+┏━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━┳━━━━━━┳━━━━━━┳━━━━━━━┳━━━━━━━━┓
+┃ stage   ┃ config                                             ┃  tok/s ┃ TTFT ms ┃ TPOT ms ┃ peak MB ┃    W ┃  MHz ┃ J/tok ┃ status ┃
+┡━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━╇━━━━━━╇━━━━━━╇━━━━━━━╇━━━━━━━━┩
+│ quant   │ vllm/ckpt-fp8/ctx16384/b64/gmu0.95                 │ 3603.7 │     466 │    16.3 │  137465 │  506 │ 1971 │ 0.140 │ ok     │
+│ spec    │ vllm/ckpt-fp8/ctx16384/b64/gmu0.95/sd=ngram:4      │ 2474.4 │     155 │    24.3 │  137407 │  584 │ 1979 │ 0.236 │ ok     │
+│ kv      │ vllm/ckpt-fp8/ctx16384/b64/gmu0.95/kvfp8           │ 3816.3 │     479 │    15.3 │  137977 │  536 │ 1967 │ 0.140 │ ok     │
+│ memory  │ vllm/ckpt-fp8/ctx32768/b64/gmu0.95                 │ 3819.2 │     390 │    15.3 │  137465 │  527 │ 1971 │ 0.138 │ ok     │
+│ batch   │ vllm/ckpt-fp8/ctx32768/b16/gmu0.95                 │ 1643.2 │   14203 │     9.3 │  137237 │  431 │ 1980 │ 0.262 │ ok     │
+│ batch   │ vllm/ckpt-fp8/ctx32768/b256/gmu0.95                │ 4019.9 │     427 │    14.5 │  137939 │  550 │ 1970 │ 0.137 │ ok     │
+│ spec    │ vllm/ckpt-fp8/ctx32768/b256/gmu0.95/sd=ngram:4     │ 2516.3 │     143 │    23.8 │  137397 │  591 │ 1979 │ 0.235 │ ok     │
+│ prefill │ vllm/ckpt-fp8/ctx32768/b256/gmu0.95/pb2048         │ 3459.5 │     523 │    17.0 │  136671 │  491 │ 1980 │ 0.142 │ ok     │
+│ confirm │ vllm/ckpt-fp8/ctx32768/b256/gmu0.95                │ 3917.3 │     378 │    14.9 │  137427 │  539 │ 1971 │ 0.137 │ ok     │
+│ layout  │ vllm/ckpt-fp8/ctx32768/b256/gmu0.95 x4             │ 7315.4 │     260 │     7.8 │  550142 │ 1610 │ 1979 │ 0.331 │ ok     │
+│ layout  │ vllm/ckpt-fp8/ctx32768/b256/gmu0.90/tp2 x2         │ 6638.1 │     262 │     8.6 │  523428 │ 1546 │ 1979 │ 0.336 │ ok     │
+│ layout  │ vllm/ckpt-fp8/ctx32768/b512/gmu0.90/tp2 x2         │ 6539.1 │     244 │     8.8 │  522720 │ 1544 │ 1979 │ 0.341 │ ok     │
+│ layout  │ vllm/ckpt-fp8/ctx32768/b256/gmu0.90/tp4            │ 5971.0 │     334 │     9.7 │  524070 │ 1370 │ 1980 │ 0.324 │ ok     │
+│ layout  │ vllm/ckpt-fp8/ctx32768/b512/gmu0.90/tp4            │ 5734.0 │     358 │    10.0 │  524176 │ 1372 │ 1980 │ 0.328 │ ok     │
+│ layout  │ vllm/ckpt-fp8/ctx32768/b256/gmu0.95/pb16384 x4     │ 7386.5 │     247 │     7.7 │  546424 │ 1631 │ 1978 │ 0.333 │ ok     │
+│ layout  │ vllm/ckpt-fp8/ctx32768/b256/gmu0.90/pb16384/tp2 x2 │ 6528.1 │     278 │     8.8 │  524068 │ 1556 │ 1978 │ 0.338 │ ok     │
+└─────────┴────────────────────────────────────────────────────┴────────┴─────────┴─────────┴─────────┴──────┴──────┴───────┴────────┘
+objective: balanced   workload: file-sharegpt-s0-n4608-df8932a7-sessions
+backend: vllm 0.1.dev26393+gf247de72b  (flashinfer 0.7.6, tokenizers 0.23.3, torch 2.14.0+cu132, transformers 5.24.1)
+config:   vllm/ckpt-fp8/ctx32768/b256/gmu0.95
+layout:  4 replicas, one per GPU, behind a load balancer
+options: budget=1500s, layout=auto, ttft=p95
+launch:   /usr/local/bin/vllm serve Qwen/Qwen4-35B-A3B-FP8 --served-model-name Qwen/Qwen4-35B-A3B-FP8 --host 127.0.0.1 --port 0 --max-model-len 32768 --max-num-seqs 256 --gpu-memory-utilization 0.95 
+--trust-remote-code --enable-prompt-tokens-details
+note: vllm 0.1.dev26393+gf247de72b has not been checked with rigtune (checked: 0.11.0, 0.29.0, 0.33.0); its flags, defaults and memory rules may differ from what rigtune plans for
+note: vllm: Qwen/Qwen4-35B-A3B-FP8 is stored quantized (fp8, 8-bit weights), so it is served as stored (ckpt-fp8) and no other precision was tried
+note: client self-check: at 64 users this machine's load generator is part of what is measured (p95 time to first token 37.1 ms over the engine's (allowed 5.0) at 64), so levels that busy may read 
+slower than the engine is. What would fix it: spread 64 users over 1 load-generator processes (one per 64 users); rigtune does so only for multi-GPU layouts so far.
+note: re-measured the best configuration of 3 shortlisted (the budget ran out) and chose on the fresh runs: the pick measured 4020 tok/s in the search and 3917 re-measured
+note: calibration budget of 1500s reached after 9 trials; skipped 4: prefill vllm/ckpt-fp8/ctx32768/b256/gmu0.95/pb8192; prefill vllm/ckpt-fp8/ctx32768/b256/gmu0.95/pb16384; kv 
+vllm/ckpt-fp8/ctx32768/b256/gmu0.95/kvfp8; confirm vllm/ckpt-fp8/ctx32768/b64/gmu0.95
+note: winner scored at concurrency 64: 3917.3 tok/s, TTFT 378 ms (p95 568), 0.137 J/tok
+note: vllm ngram:4 at batch 256 does not fit: its recurrent state alone is 79.7 GiB (1280 states of 63.8 MiB); the search does not lower the batch for a speculation setting
+note: calibration took 1369s over 9 trials
+note: workload: file-sharegpt-s0-n4608-df8932a7-sessions: 6 turns per slot from sharegpt-s0-n4608.jsonl sessions of up to 8 turns with generated history, prompts up to 6144 tokens, answers up to 512 
+tokens (natural stop), one session per slot, concurrency 8/32/64, TTFT ceiling 20000 ms, TPOT ceiling 150 ms
+note: layout tuning of 4 replicas (the layout the pick would serve, judged as the pick is): a larger token budget per step not kept
+note: layout tuning of 2 replicas of tp=2 (best at 8 users, judged there): a larger token budget per step not kept
+note: best multi-GPU layout 4 replicas: 7315 tok/s (+82.0% vs one GPU 4020); 4 replicas wins under balanced
+note: layout by load: no other layout beat the pick by 10% or more at any level compared (8, 32, 64 users)
+Trade-offs under balanced: max tok_s; ttft_p95_ms<=20000; tpot_ms<=150
+
+| why | configuration | users | stage | tok/s | p95 TTFT ms | TPOT ms | request ms | J/tok | W | peak MiB | misses |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| the pick | vllm/ckpt-fp8/ctx32768/b256/gmu0.95 x4 | 64 | layout | 7315.4 | 349 | 7.8 | 3982 | 0.254 | 1846 | 550142 | - |
+| best tok/s, limits ignored (within noise of the pick) | vllm/ckpt-fp8/ctx32768/b256/gmu0.95/pb16384 x4 | 64 | layout | 7386.5 | 312 | 7.7 | 3960 | 0.254 | 1870 | 546424 | - |
+| best p95 TTFT ms, limits ignored | vllm/ckpt-fp8/ctx32768/b256/gmu0.95 x4 | 8 | layout | 1678.3 | 215 | 4.4 | 2421 | 0.794 | 1330 | 548088 | - |
+| best TPOT ms, limits ignored | vllm/ckpt-fp8/ctx32768/b256/gmu0.90/tp4 | 8 | layout | 1704.9 | 933 | 4.0 | 2319 | 0.706 | 1206 | 524062 | - |
+| best request ms, limits ignored | vllm/ckpt-fp8/ctx32768/b512/gmu0.90/tp2 x2 | 8 | layout | 1781.1 | 263 | 4.1 | 2263 | 0.754 | 1332 | 522704 | - |
+| best J/tok, limits ignored | vllm/ckpt-fp8/ctx32768/b256/gmu0.95 | 64 | batch | 4019.9 | 635 | 14.5 | 7392 | 0.137 | 550 | 137939 | - |
+| best W, limits ignored | vllm/ckpt-fp8/ctx32768/b16/gmu0.95 | 64 | batch | 1643.2 | 15114 | 9.3 | 18680 | 0.262 | 431 | 137237 | - |
+| best peak MiB, limits ignored | vllm/ckpt-fp8/ctx32768/b256/gmu0.95/pb2048 | 64 | prefill | 3459.5 | 1077 | 17.0 | 8739 | 0.142 | 491 | 136671 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms (within noise of the pick) | vllm/ckpt-fp8/ctx32768/b256/gmu0.95/pb16384 x4 | 64 | layout | 7386.5 | 312 | 7.7 | 3960 | 0.254 | 1870 | 546424 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms | vllm/ckpt-fp8/ctx32768/b256/gmu0.95/pb16384 x4 | 32 | layout | 4615.3 | 238 | 6.0 | 3052 | 0.367 | 1681 | 544884 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms | vllm/ckpt-fp8/ctx32768/b256/gmu0.90/pb16384/tp2 x2 | 8 | layout | 1790.5 | 264 | 4.1 | 2275 | 0.746 | 1338 | 520920 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms | vllm/ckpt-fp8/ctx32768/b512/gmu0.90/tp2 x2 | 8 | layout | 1781.1 | 263 | 4.1 | 2263 | 0.754 | 1332 | 522704 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms | vllm/ckpt-fp8/ctx32768/b256/gmu0.90/tp2 x2 | 8 | layout | 1778.9 | 259 | 4.1 | 2296 | 0.749 | 1329 | 522388 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms | vllm/ckpt-fp8/ctx32768/b256/gmu0.90/tp4 | 8 | layout | 1704.9 | 933 | 4.0 | 2319 | 0.706 | 1206 | 524062 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms | vllm/ckpt-fp8/ctx32768/b256/gmu0.95/pb16384 x4 | 8 | layout | 1670.5 | 219 | 4.4 | 2420 | 0.806 | 1341 | 544370 | - |
+
+- without ttft_p95_ms<=20000: no recorded configuration does better on tok_s
+- without tpot_ms<=150: no recorded configuration does better on tok_s
+- recorded points only: configurations the search never tried are absent, so each cost is a floor
+- search-stage rows are each configuration's run during the search (the best of noisy runs picked it out); confirm rows are fresh re-measurements
+- levels a trial stopped before (measured busiest first) are absent; --all-levels measures them
