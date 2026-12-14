@@ -7,8 +7,11 @@ The heavy layout is two engines of tensor-parallel 2 (the first and second half 
 of tensor-parallel 4 over all of them. Every engine runs `vllm serve` with --enable-sleep-mode, and with
 --enable-prompt-tokens-details so that a woken engine's cached prompt tokens can be read.
   1. The heavy layout starts and answers a canary prompt once per engine (its reference answer), then sleeps.
-  2. The light layout starts beside the sleepers' leftover, its KV cache given in bytes (--kv-cache-memory-bytes:
-     what the memory left allows, less an estimate of the engine's other needs), and answers the canary.
+  2. The light layout starts beside the sleepers' leftover at the --gpu-memory-utilization the memory they left
+     allows, and vLLM sizes its KV cache from its own profile of the model (weights, CUDA graphs, activations), so
+     the sizing holds for any model; --size-by kv-bytes gives the KV cache in bytes instead, less an estimate of
+     the engine's other needs (--light-overhead-gb), which held for a 0.6B model and ran a 9B out of memory. Then
+     it answers the canary.
   3. Light load for --load-seconds, then the switch, each step timed:
        stop   the load stops sending;
        drain  the engines say they are idle: vllm:num_requests_running + vllm:num_requests_waiting from /metrics
@@ -252,7 +255,7 @@ class SwitchCheck:
                  load_seconds: float = 60.0, light_users: int = 8, heavy_users: int = 64, max_tokens: int = 128,
                  margin_mib: float = 2048.0, light_overhead_mib: float = 8192.0, max_util: float = 0.90,
                  heavy_util: float = 0.85,
-                 min_util: float = 0.75, size_by: str = "kv-bytes", max_gap_s: float = 15.0,
+                 min_util: float = 0.75, size_by: str = "util", max_gap_s: float = 15.0,
                  start_timeout_s: float = 900.0, request_timeout_s: float = 120.0, drain_timeout_s: float = 120.0,
                  drain_poll_s: float = 1.0, settle_s: float = 2.0, poll_s: float = 1.0, spike_window_s: float = 10.0,
                  creep_tolerance_mib: float = 256.0, extra_args: Sequence[str] = (),
@@ -636,9 +639,9 @@ def parse(argv: Optional[List[str]] = None) -> argparse.Namespace:
                    help="the heavy layout's --gpu-memory-utilization: room for the light layout's leftover when it wakes")
     p.add_argument("--light-overhead-gb", type=float, default=8.0,
                    help="GiB per GPU the light engine needs beside its KV cache (weights, CUDA graphs, activations)")
-    p.add_argument("--size-by", choices=("kv-bytes", "util"), default="kv-bytes",
-                   help="size the light layout's KV cache with --kv-cache-memory-bytes, or only by "
-                        "--gpu-memory-utilization")
+    p.add_argument("--size-by", choices=("util", "kv-bytes"), default="util",
+                   help="size the light layout by --gpu-memory-utilization alone, vLLM sizing its own KV cache "
+                        "(the default), or give its KV cache in bytes with --kv-cache-memory-bytes")
     p.add_argument("--min-util", type=float, default=0.75)
     p.add_argument("--max-gap", type=float, default=15.0, help="seconds a switch may take for the verdict to be ok")
     p.add_argument("--drain-poll-s", type=float, default=1.0)

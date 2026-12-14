@@ -700,7 +700,8 @@ def tables(summary: Dict[str, Any]) -> str:
             out += ["", f"Leftover across cycles: {'grows' if sc.get('creeps') else 'steady'} "
                         f"({_f(sc.get('creep_mib'), 0)} MiB). Host memory peak: {_f(host.get('gib'), 1)} GiB "
                         f"({host.get('source') or '—'}). Light layout: --gpu-memory-utilization "
-                        f"{_f(sizing.get('util'), 2)}, KV cache {_f(None if kv is None else kv / 2**30, 1)} GiB.", ""]
+                        f"{_f(sizing.get('util'), 2)}, KV cache "
+                        + (f"{_f(kv / 2**30, 1)} GiB." if kv else "sized by vLLM."), ""]
     if summary["scheduler"]:
         out += [f"## c. Scheduler arm: {p['sched_level']} agent users beside {p['flood_users']} background users, "
                 f"--max-in-flight {p['max_in_flight']}", "",

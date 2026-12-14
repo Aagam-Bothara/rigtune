@@ -80,7 +80,7 @@ def test_the_dry_run_prints_the_plan_and_the_cost_and_runs_nothing(monkeypatch, 
     assert mod.cli(["--dry-run", "--gpu", "H200", "--usd-per-gpu-hour", "4.5"]) == 0
 
 
-def _checks_run_on_fakes(tmp_path, refuse_light=False, sick=False):
+def _checks_run_on_fakes(tmp_path, refuse_light=False, sick=False, size_by=None):
     """Both checks, run as the job runs them, against their tests' fake engines on two fake GPUs."""
     from tests import test_sleep_wake_check as sw_tests
     from tests import test_switch_check as sc_tests
@@ -97,7 +97,8 @@ def _checks_run_on_fakes(tmp_path, refuse_light=False, sick=False):
     switch_out = tmp_path / "switch.json"
     sc_tests._script().main(["--model", "m", "--gpus", "0,1", "--cycles", "2", "--load-seconds", "0.3",
                              "--light-users", "2", "--heavy-users", "2", "--max-tokens", "4", "--drain-poll-s",
-                             "0.05", "--port", str(sc_tests._free_base()), "--out", str(switch_out)],
+                             "0.05", "--port", str(sc_tests._free_base()), "--out", str(switch_out),
+                             *(["--size-by", size_by] if size_by else [])],
                             launcher=sc_tests.FakeLauncher(gpus, refuse=refuse), memory=gpus.read, **sc_tests.FAST)
     return (json.loads(sleep_out.read_text(encoding="utf-8")), json.loads(switch_out.read_text(encoding="utf-8")))
 
@@ -123,7 +124,7 @@ def test_a_precheck_that_passed_confirms_every_assumption(tmp_path):
 
 def test_a_refused_assumption_is_shown_as_such_and_what_it_hid_as_not_reached(tmp_path):
     mod = _load("modal_precheck")
-    sleep, switch = _checks_run_on_fakes(tmp_path, refuse_light=True, sick=True)
+    sleep, switch = _checks_run_on_fakes(tmp_path, refuse_light=True, sick=True, size_by="kv-bytes")
     summary = mod.summarize(mod.Params(), sleep, switch, {"sleep-wake": 0, "switch": 1})
     status = {a["assumption"].split(" (")[0]: (a["status"], a["evidence"]) for a in summary["assumptions"]}
 
@@ -170,3 +171,15 @@ def test_it_imports_and_plans_without_modal(monkeypatch):
     mod = _load("modal_precheck")
     assert mod.modal is None and not hasattr(mod, "app")
     assert len(mod.plan(mod.Params())) == 2
+
+
+
+def test_by_default_the_light_layout_is_sized_by_its_memory_fraction_alone(tmp_path):
+    mod = _load("modal_precheck")
+    sleep, switch = _checks_run_on_fakes(tmp_path)
+    summary = mod.summarize(mod.Params(), sleep, switch, {"sleep-wake": 0, "switch": 0})
+    texts = {a["assumption"]: a for a in summary["assumptions"]}
+    light = texts["the light layout starts beside the sleeping one at the --gpu-memory-utilization their leftover "
+                  "allows, vLLM sizing its own KV cache"]
+    assert light["status"] == "confirmed" and "--kv-cache-memory-bytes" not in light["evidence"]
+    assert ", KV cache sized by vLLM." in mod.summary_md(summary)

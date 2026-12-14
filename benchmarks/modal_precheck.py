@@ -247,14 +247,18 @@ def assumptions(sleep: Optional[dict], switch: Optional[dict]) -> List[Dict[str,
                           lambda r: f"woke in {r['timings_s'].get('wake')} s ({r.get('wake_form')} form)"),
     ]
     sizing = (switch or {}).get("light_sizing") or {} if isinstance(switch, dict) else {}
-    text = "vLLM starts an engine given --kv-cache-memory-bytes and --gpu-memory-utilization together"
+    by_bytes = bool(sizing.get("kv_cache_memory_bytes"))
+    text = ("vLLM starts an engine given --kv-cache-memory-bytes and --gpu-memory-utilization together" if by_bytes
+            else "the light layout starts beside the sleeping one at the --gpu-memory-utilization their leftover "
+                 "allows, vLLM sizing its own KV cache")
     reason = str((switch or {}).get("reason") or "") if isinstance(switch, dict) else ""
+    flags = f"--gpu-memory-utilization {sizing.get('util')}" + (
+        f" --kv-cache-memory-bytes {sizing.get('kv_cache_memory_bytes')}" if by_bytes else "")
     if "the light layout did not start" in reason:
         out.append({"assumption": text, "status": REFUTED, "evidence": reason})
-    elif "light" in ((switch or {}).get("start_s") or {}) and sizing.get("kv_cache_memory_bytes"):
+    elif "light" in ((switch or {}).get("start_s") or {}):
         out.append({"assumption": text, "status": CONFIRMED,
-                    "evidence": f"--gpu-memory-utilization {sizing.get('util')} --kv-cache-memory-bytes "
-                                f"{sizing.get('kv_cache_memory_bytes')}: ready in {switch['start_s']['light']} s"})
+                    "evidence": f"{flags}: ready in {switch['start_s']['light']} s"})
     else:
         out.append({"assumption": text, "status": NOT_REACHED, "evidence": "the light layout was never started"})
     out += [
@@ -325,8 +329,10 @@ def summary_md(s: Dict[str, Any]) -> str:
     if st:
         sizing = st.get("light_sizing") or {}
         if sizing:
-            out += [f"Light layout: --gpu-memory-utilization {sizing.get('util')}, --kv-cache-memory-bytes "
-                    f"{sizing.get('kv_cache_memory_bytes')}. Start (s): {st.get('start_s')}.", ""]
+            kv = sizing.get("kv_cache_memory_bytes")
+            out += [f"Light layout: --gpu-memory-utilization {sizing.get('util')}"
+                    + (f", --kv-cache-memory-bytes {kv}" if kv else ", KV cache sized by vLLM")
+                    + f". Start (s): {st.get('start_s')}.", ""]
         rows = st.get("switches") or []
         if rows:
             out += ["| cycle | switch | stop | drain | reset | sleep | wake | canary | gap s | ok |",

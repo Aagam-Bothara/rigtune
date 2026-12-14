@@ -240,8 +240,8 @@ def test_two_layouts_switch_back_and_forth_under_load(tmp_path, capsys):
         "light"}
 
     # The heavy layout: two TP=2 engines on a half each, at 0.85 to leave the light one's leftover room when they
-    # wake; the light one on all four, sized in bytes to what the sleepers left: (80000 - 2000 - 2048) / 80000
-    # -> 0.90, and 0.90 x 80000 - 8192 MiB of KV.
+    # wake; the light one on all four, at what the sleepers left: (80000 - 2000 - 2048) / 80000 -> 0.90, its KV
+    # cache sized by vLLM itself (no --kv-cache-memory-bytes), which holds for any model.
     by_name = {e["CUDA_VISIBLE_DEVICES"]: c for c, e in zip(launcher.cmds, launcher.envs)}
     for devices in ("0,1", "2,3"):
         c = by_name[devices]
@@ -249,8 +249,8 @@ def test_two_layouts_switch_back_and_forth_under_load(tmp_path, capsys):
         assert "--kv-cache-memory-bytes" not in c
     light = by_name["0,1,2,3"]
     assert light[light.index("--tensor-parallel-size") + 1] == "4"
-    assert light[light.index("--gpu-memory-utilization") + 1] == "0.90"
-    assert light[light.index("--kv-cache-memory-bytes") + 1] == str(int((0.9 * TOTAL - 8192) * 2**20))
+    assert light[light.index("--gpu-memory-utilization") + 1] == "0.90" and "--kv-cache-memory-bytes" not in light
+    assert res["light_sizing"]["size_by"] == "util" and res["light_sizing"]["kv_cache_memory_bytes"] is None
     assert all("--enable-sleep-mode" in c and "--enable-prompt-tokens-details" in c for c in launcher.cmds)
     assert all(e["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID" and e["VLLM_SERVER_DEV_MODE"] == "1" for e in launcher.envs)
     for name, app in launcher.apps.items():
@@ -342,7 +342,7 @@ def test_leftover_that_grows_from_cycle_to_cycle_is_reported(tmp_path):
 def test_too_little_room_for_the_light_layout_fails_before_it_starts(tmp_path):
     gpus = FakeGpus()
     launcher = FakeLauncher(gpus)
-    code, res = _run(tmp_path, launcher, gpus, args=["--light-overhead-gb", "80"])
+    code, res = _run(tmp_path, launcher, gpus, args=["--size-by", "kv-bytes", "--light-overhead-gb", "80"])
     assert code == 1 and res["reason"].startswith("setup: the sleeping heavy layout left too little room")
     assert len(launcher.procs) == 2 and all(p.stops == 1 for p in launcher.procs)
 
@@ -354,7 +354,7 @@ def test_vllm_refusing_the_light_layouts_flags_gives_a_verdict_that_names_them(t
     said = ("vllm serve: error: argument --kv-cache-memory-bytes: not allowed with argument "
             "--gpu-memory-utilization")
     launcher = FakeLauncher(gpus, refuse={"light": (2, f"usage: vllm serve [-h] ...\n{said}\n")})
-    code, res = _run(tmp_path, launcher, gpus)
+    code, res = _run(tmp_path, launcher, gpus, args=["--size-by", "kv-bytes"])
 
     kv = int((0.9 * TOTAL - 8192) * 2**20)
     assert code == 1 and res["verdict"] == "switch failed" and res["switches"] == []
