@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Serve the layout for your traffic mix:** `rigtune serve --traffic-mix 8=0.7,64=0.3` serves, among the layouts
+  a `--layout` calibration measured, the one that does best over the mix (its share of each level's best, weighted
+  by how much of the time traffic runs there) among those within the goal's limits at every level of it, instead of
+  the busiest level's winner, measuring nothing. Calibration's pick stays if it met the limits at every level of the
+  mix, unless the mix's best beats it by more than the 2% tie band; a mix calibration's pick cannot be weighed over,
+  or no layout meets the limits of, is refused with the reason; a layout asked for by name is never swapped for one
+  GPU. On the per-level numbers the 13 Dec 4x A100
+  calibration logged, `8=0.8,64=0.2` scores tp=4 (30% faster at 8 users) 98% against 81% for the two tp=2 replicas
+  calibration served (not run on that profile: it was not kept). `rigtune explain --traffic-mix` shows each
+  layout's score and what serve would serve. Switching layouts while serving is not built: the paid run measures
+  first whether it would pay.
 - **Bulk background load for benchmarks** (`benchmarks/background_flood.py`): closed-loop users sending long,
   never-repeated prompts marked `X-Rigtune-Priority: background`, for a time or until a stop file appears,
   reporting what they got (tok/s, latency, refusals). The paid run's scheduler arm runs it beside the agents being

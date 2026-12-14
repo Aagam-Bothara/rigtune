@@ -30,8 +30,9 @@ from fastapi import FastAPI
 from rigtune.backends.base import BaseBackend, Process
 from rigtune.calibrate import doctor
 from rigtune.calibrate.measure import run_trial
-from rigtune.calibrate.objectives import (METRICS, Constraints, Ranked, capacity_level, pick, rank_by_level,
-                                          _strategies, ranked_level, resolve_goal, strict_refusal, variant_key)
+from rigtune.calibrate.objectives import (METRICS, Constraints, MixScore, Ranked, capacity_level, mix_scores,
+                                          pick, rank_by_level, _strategies, ranked_level, resolve_goal,
+                                          strict_refusal, variant_key)
 from rigtune.calibrate.workload import Workload, with_minimum_requests
 from rigtune.disagg import ProcessServer, _free_ports, nvidia_gpus
 from rigtune.models import Config, HardwareDescriptor, PreparedModel, Profile, TrialMetrics, TrialResult
@@ -305,6 +306,106 @@ def layout_trials(profile: Profile) -> List[TrialResult]:
         return []
     ref = _single_reference(profile, profile.layout_reference) if profile.layout_reference else None
     return ([ref] if ref is not None else []) + measured
+
+
+@dataclasses.dataclass
+class MixChoice:
+    """What `--traffic-mix` would serve (layout.choose_for_mix): the trial, every candidate's score over the mix,
+    calibration's pick among them, and notes for the profile."""
+    served: MixScore
+    scores: List[MixScore]
+    calibrated: MixScore
+    rows: List[TrialResult]
+    notes: List[str]
+
+
+def choose_for_mix(profile: Profile, mix: Dict[int, float]) -> MixChoice:
+    """Which measured layout a traffic mix (`--traffic-mix`) serves, measuring nothing: among what --layout measured
+    (the single-GPU pick too under --layout auto, as calibration weighs it there; a layout asked for by name is
+    never swapped for one GPU), the best over the mix (objectives.mix_scores) of those that met the goal's limits
+    at every level of it, under the goal the profile was calibrated for. Calibration's pick stays if it met the
+    limits at every level of the mix, unless that best beats it by more than the noise band ties are judged within.
+    ValueError, saying why, for a profile without layouts, a disaggregated one, one picked at an arrival rate (its
+    latency was judged at that rate, which closed-loop levels cannot), a mix whose levels calibration's pick did not
+    all measure (it could not be weighed against the others), or one at which no layout met the limits at every
+    level."""
+    from rigtune.goals import recorded_constraints
+
+    if profile.disagg is not None:
+        raise ValueError("--traffic-mix picks among multi-GPU layouts; this profile serves disaggregated engines")
+    rows = layout_trials(profile)
+    if profile.layout != "auto":  # a layout asked for by name is served as asked, as calibrate_layout serves it
+        rows = [r for r in rows if r.stage == "layout"]
+    if not rows:
+        raise ValueError("--traffic-mix picks among the layouts a --layout calibration measured; this profile "
+                         "measured none")
+    cons = recorded_constraints(profile.calibration_constraints)
+    if cons.arrival_rate is not None:
+        raise ValueError(f"this profile was picked on joules per request at {cons.arrival_rate:g} req/s, with "
+                         "latency judged at that rate; a mix weighs closed-loop levels, which cannot judge it so")
+    scores = mix_scores(rows, profile.objective, cons, mix)
+    levels = ", ".join(str(n) for n in mix)
+    was = next((s for s in scores if s.result.config.key() == profile.config.key()
+                and s.result.replicas == profile.replicas), None)
+    if was is None:
+        served_row = next((r for r in rows if r.config.key() == profile.config.key()
+                           and r.replicas == profile.replicas), None)
+        if served_row is None:  # one GPU served, in a profile written before its reference was recorded
+            raise ValueError("calibration's pick (one GPU) is not in this profile's table of layouts (it was written "
+                             "before the single-GPU pick was recorded there), so it cannot be weighed against them; "
+                             "calibrate again with --layout auto")
+        raise ValueError(f"calibration's pick ({layout_label(served_row, rows)}) was not measured at every level of "
+                         f"the mix ({levels} users), so it cannot be weighed against the layouts over it; give levels "
+                         "it measured (`rigtune explain` shows them)")
+    top = scores[0]
+    if not top.feasible:
+        within = sorted({lv for lv, ranked in rank_by_level(rows, profile.objective, cons).items()
+                         if any(x.feasible for x in ranked)})
+        raise ValueError(f"no measured layout met the {profile.objective} limits at every level of the mix "
+                         f"({levels} users): " + "; ".join(f"{layout_label(s.result, rows)} missed them at "
+                                                          f"{', '.join(map(str, s.missed))}" for s in scores[:3])
+                         + (f"; some layout met them at {', '.join(map(str, within))} users" if within else ""))
+    served = top
+    # Calibration's pick stays unless the mix's best beats it by more than the noise band ties are judged within:
+    # a twin of it a shade ahead (another batch of the same shape, say) is no reason to serve something else.
+    if was.feasible and was.total >= top.total * (1 - max(cons.noise_tolerance, 0.0)):
+        served = was
+    mix_text = ",".join(f"{n}={w:.2g}" for n, w in mix.items())
+    note = (f"traffic mix {mix_text}: serving {layout_label(served.result, rows)}, {served.total:.0%} of the best "
+            "at each level of the mix, weighted")
+    if served is not was:
+        note += f"; calibration's pick, {layout_label(was.result, rows)}, scores {was.total:.0%}"
+        if not was.feasible:
+            note += f" and missed the limits at {', '.join(map(str, was.missed))} users"
+    return MixChoice(served, scores, was, rows, [note])
+
+
+def repick_for_mix(profile: Profile, mix: Dict[int, float], launch_args: Callable[[Config], List[str]]) -> Profile:
+    """The profile with the layout served re-picked for a traffic mix (choose_for_mix): a mostly quiet deployment
+    may want the layout that is fastest for few users, where calibration serves the busiest level's winner. The
+    pick's config, engines, launch arguments (from `launch_args`) and served concurrency change together; a note
+    says when the served concurrency, which --max-in-flight measured and spillover's local limit follow, falls."""
+    from rigtune.goals import recorded_constraints
+
+    choice = choose_for_mix(profile, mix)
+    chosen = choice.served.result
+    out = profile.model_copy(deep=True)
+    notes = list(choice.notes)
+    if choice.served is not choice.calibrated:
+        cons = recorded_constraints(profile.calibration_constraints)
+        out.config = chosen.config
+        out.replicas = chosen.replicas
+        out.launch_args = launch_args(chosen.config)
+        out.served_concurrency = (capacity_level(chosen, profile.objective, cons)
+                                  or ranked_level(chosen, choice.rows, profile.objective, cons))
+        if out.served_concurrency is not None and profile.served_concurrency is not None \
+                and out.served_concurrency < profile.served_concurrency:
+            notes.append(f"traffic mix: {layout_label(chosen, choice.rows)} met the goal's limits up to "
+                         f"{out.served_concurrency} users, calibration's pick up to {profile.served_concurrency}; "
+                         "--max-in-flight measured and spillover's local limit follow the layout served")
+    out.traffic_mix = {str(n): round(w, 4) for n, w in mix.items()}
+    out.notes = list(profile.notes) + notes
+    return out
 
 
 # Settings that tell apart two trials of one shape (the batch tp_candidates doubles, or what tuning changed).

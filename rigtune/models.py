@@ -851,11 +851,14 @@ class Profile(BaseModel):
     # --layout: the key of the single-GPU pick its layouts were measured against (layout.calibrate_layout), so
     # `rigtune explain` can set it beside them. Left out of the file when unset, as calibration_id is.
     layout_reference: Optional[str] = None
+    # `rigtune serve --traffic-mix`: the weights by level the served layout was re-picked for (layout.repick_for_mix),
+    # on the profile being served only; a calibrated profile is written with the busiest level's pick, without one.
+    traffic_mix: Optional[Dict[str, float]] = None
 
     @model_serializer(mode="wrap")
     def _omit_unset_fields(self, handler) -> Dict[str, Any]:
         data = handler(self)
-        for name in ("calibration_id", "layout_reference"):
+        for name in ("calibration_id", "layout_reference", "traffic_mix"):
             if data.get(name) is None:
                 data.pop(name, None)
         return data

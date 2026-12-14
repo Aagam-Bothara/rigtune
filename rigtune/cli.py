@@ -12,7 +12,7 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence
 
 import typer
 from rich.console import Console
@@ -20,7 +20,7 @@ from rich.logging import RichHandler
 from rich.table import Table
 
 from rigtune import __version__
-from rigtune.models import OBJECTIVES, GiB, ModelSpec, Profile, TrialResult
+from rigtune.models import OBJECTIVES, Config, GiB, ModelSpec, Profile, TrialResult
 
 app = typer.Typer(help="rigtune: an autotuner for LLM serving. It measures serving settings on your GPU and your "
                        "traffic, then serves the fastest behind one OpenAI-compatible API. Put it in front of the "
@@ -205,17 +205,25 @@ def _seed_trusts_remote_code(seed: Optional[str]) -> bool:
     return any(is_trust_remote_code_flag(k) and v is not False and v is not None for k, v in parsed.extra.items())
 
 
-def _portable_profile(path: Path, model: str) -> Profile:
-    """`serve --profile`: the profile at `path`, checked against this machine (cache.portable_problems)."""
-    from rigtune import cache as profile_cache
-    from rigtune.hardware import probe
-
+def _portable_profile(path: Path, model: str, check: bool = True) -> Profile:
+    """`serve --profile`: the profile at `path`, checked against this machine (cache.portable_problems) unless
+    `check` is off (the caller checks the layout it will serve instead)."""
     try:
         profile = Profile.model_validate_json(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(f"{path} is not a rigtune profile: {exc}", param_hint="--profile") from None
     if profile.model_id.lower() != model.lower():
         raise typer.BadParameter(f"{path} is a profile of {profile.model_id}, not {model}", param_hint="--profile")
+    if check:
+        _check_portable(profile)
+    return profile
+
+
+def _check_portable(profile: Profile) -> None:
+    """`serve --profile`: refuse, saying why, a profile this machine cannot serve (cache.portable_problems)."""
+    from rigtune import cache as profile_cache
+    from rigtune.hardware import probe
+
     refuse, warn = profile_cache.portable_problems(profile, probe())
     for w in warn:
         err.print(f"[yellow]--profile: {w}[/]")
@@ -223,7 +231,6 @@ def _portable_profile(path: Path, model: str) -> Profile:
         for r in refuse:
             err.print(f"[red]--profile: not served here: {r}[/]")
         raise typer.Exit(2)
-    return profile
 
 
 def _find_profile(which: str) -> Profile:
@@ -339,6 +346,43 @@ def _power_mode(value: str) -> str:
     if value not in MODES:
         raise typer.BadParameter(f"power must be one of {', '.join(MODES)}")
     return value
+
+
+def _traffic_mix(text: Optional[str]) -> Optional[Dict[int, float]]:
+    """--traffic-mix parsed (objectives.parse_traffic_mix), or None without one."""
+    if text is None:
+        return None
+    from rigtune.calibrate.objectives import parse_traffic_mix
+
+    try:
+        return parse_traffic_mix(text)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--traffic-mix") from None
+
+
+def _for_traffic_mix(profile: Profile, mix: Dict[int, float]) -> Profile:
+    """The profile with its served layout re-picked for --traffic-mix among those it measured
+    (layout.repick_for_mix), its launch arguments rebuilt as calibration records them; a usage error, with the
+    reason, for any mix layout.choose_for_mix refuses."""
+    from rigtune.backends import get_backend
+    from rigtune.layout import repick_for_mix
+    from rigtune.pairing import redact_paths
+
+    def launch_args(cfg: Config) -> List[str]:
+        prepared = profile.prepared
+        if prepared is None:  # serve stops on such a profile just after, saying so
+            return list(profile.launch_args)
+        be = get_backend(profile.backend, report_reuse=bool(profile.workload_spec.get("sessions"))
+                         or profile.options.get("reuse") == "on")
+        return [redact_paths(arg, prepared.spec_paths) for arg in be.launch_spec(cfg, prepared, 0).args]
+
+    try:
+        out = repick_for_mix(profile, mix, launch_args)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--traffic-mix") from None
+    for note in out.notes[len(profile.notes):]:
+        err.print(note, style="dim", markup=False)
+    return out
 
 
 def _power_controller(profile: Profile):
@@ -705,6 +749,16 @@ BUDGET_OPT = typer.Option(None, "--budget", callback=_duration,
                           help="Stop calibrating after about this long (90s, 10m, 1h). Stages run in a fixed order "
                                "(precision, memory, batch, then variations and combinations); later trials are "
                                "skipped, the best so far wins, and the profile lists what was skipped.")
+TRAFFIC_MIX_OPT = typer.Option(
+    None, "--traffic-mix",
+    help="LEVEL=WEIGHT,...: how much of the time traffic runs at each level of users (e.g. 8=0.7,64=0.3). Serves "
+         "the layout a --layout calibration measured that does best over it (its share of each level's best, "
+         "weighted, among those within the goal's limits at every level of it) instead of the busiest level's "
+         "winner; measures nothing")
+EXPLAIN_MIX_OPT = typer.Option(
+    None, "--traffic-mix",
+    help="LEVEL=WEIGHT,...: also show how each measured layout scores over this mix, and which `rigtune serve "
+         "--traffic-mix` would serve")
 RATE_OPT = typer.Option(None, "--arrival-rate", callback=_rate,
                         help="efficiency: the requests per second the server will see (0.5, 12/min, 720/h). Scores "
                              "each configuration by joules per request at that rate, the card's idle draw between "
@@ -1724,6 +1778,7 @@ def profiles(
 @app.command()
 def explain(
     which: str = typer.Argument(..., help="A profile JSON, or part of a cached profile's model id"),
+    traffic_mix: Optional[str] = EXPLAIN_MIX_OPT,
 ) -> None:
     """Say again what a calibration did with the command it started from (`rigtune vllm serve ...`, or --seed): the
     pick against the command, each setting changed, what was kept and what was never tuned. For a --layout
@@ -1740,13 +1795,17 @@ def explain(
         if not found:
             err.print(f"no cached profile matching {which}", style="red", markup=False)
             raise typer.Exit(2)
-    told = [(path, pr, explain_lines(pr), explain_layout(pr)) for path, pr in found]
+    mix = _traffic_mix(traffic_mix)
+    told = [(path, pr, explain_lines(pr), explain_layout(pr, mix)) for path, pr in found]
     path, p, lines, layouts = next((t for t in told if t[2]), None) or next((t for t in told if t[3]), told[0])
     others = [str(t[0]) for t in told if t[3] and t[1] is not p and t[1].model_id == p.model_id]
     if not layouts and others:  # the command's profile is the one meant; say where its layouts were measured
         import shlex
 
-        layouts = [f"layouts were measured in another cached profile: rigtune explain {shlex.quote(others[0])}"]
+        layouts = [f"layouts were measured in another cached profile: rigtune explain {shlex.quote(others[0])}"
+                   + (f" --traffic-mix {shlex.quote(traffic_mix)}" if traffic_mix else "")]
+    elif not layouts and mix is not None:  # say why nothing is weighed, as serve does
+        layouts = [f"traffic mix {traffic_mix}: this profile measured no layout (--layout) to weigh over it"]
     doctors = [n for n in p.notes if n.startswith(("doctor: ", "doctor ("))]  # what the machine did to its measurements
     if not lines and not layouts and not doctors:
         err.print("[yellow]that profile was not calibrated from a command (rigtune vllm serve ..., or --seed), "
@@ -1900,6 +1959,7 @@ def serve(
         None, "--profile", exists=True, dir_okay=False,
         help="Serve this profile's pick, calibrated on this or another machine with the same GPU, instead of the "
              "cached one; nothing is calibrated, and the calibration options are not used"),
+    traffic_mix: Optional[str] = TRAFFIC_MIX_OPT,
     spillover_endpoint: Optional[str] = typer.Option(
         None, "--spillover-endpoint",
         help="Send the POST /v1/* requests that find every local slot taken to this OpenAI-compatible API instead "
@@ -1962,6 +2022,10 @@ def serve(
         raise typer.BadParameter("--spillover-key-env, --spillover-price, --spillover-omit, --spillover-set and "
                                  "--spillover-max-local need --spillover-endpoint", param_hint="--spillover-endpoint")
 
+    mix = _traffic_mix(traffic_mix)  # checked before an hour of calibration, not after
+    if mix is not None and profile_file is None and layout == "single":
+        raise typer.BadParameter("it picks among the layouts a --layout calibration measures: add --layout auto (or "
+                                 "tp, replicas), or serve such a profile with --profile", param_hint="--traffic-mix")
     api_key = os.environ.get(api_key_env) or None
     if require_api_key and not api_key:
         raise typer.BadParameter(f"environment variable {api_key_env} is empty or unset", param_hint="--api-key-env")
@@ -1978,6 +2042,10 @@ def serve(
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from None
     wl = _workload(workload, workload_file, sessions, session_pool, session_turns, history, session_system)
+    if mix is not None and profile_file is None and set(mix) - set(wl.concurrencies):
+        raise typer.BadParameter(f"levels {', '.join(str(n) for n in sorted(set(mix) - set(wl.concurrencies)))} "
+                                 f"are not measured by this workload ({', '.join(map(str, wl.concurrencies))} users)",
+                                 param_hint="--traffic-mix")
     # With --spillover-endpoint the GPU's price also prices the hybrid report, so it may be given for that alone;
     # calibration's goal sees it only when it names cost_per_mtok.
     names_cost = (optimise or "").strip().lower() == "cost_per_mtok" or any(
@@ -1996,7 +2064,7 @@ def serve(
     trust_remote_code = trust_remote_code or _seed_trusts_remote_code(seed)
     spec = ModelSpec(hf_id=model, trust_remote_code=trust_remote_code)
     if profile_file is not None:
-        profile = _portable_profile(profile_file, model)
+        profile = _portable_profile(profile_file, model, check=mix is None)  # with a mix: the layout it serves
     else:
         view = _search_view(objective, cons)
         profile = _calibrating(view, resolve_profile, spec, objective, force_backend=backend,
@@ -2013,6 +2081,10 @@ def serve(
                                              min_requests=min_requests, drafts=drafts, draft=draft, hub=hub,
                                              kernel=kernel), layout=layout)
         view.stop()
+    if mix is not None:
+        profile = _for_traffic_mix(profile, mix)
+        if profile_file is not None:  # what this machine must hold is the layout served, not calibration's pick
+            _check_portable(profile)
     _print_profile(profile)
     if profile.prepared is None:
         err.print("[red]profile has no prepared model; run `rigtune recalibrate`[/]")

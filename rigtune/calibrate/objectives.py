@@ -718,6 +718,93 @@ def rank_by_level(results: Sequence[TrialResult], objective: str, cons: Optional
     return out
 
 
+def parse_traffic_mix(text: str) -> Dict[int, float]:
+    """`--traffic-mix 8=0.6,32=0.3,64=0.1`: how much of the time traffic runs at each concurrency level, as weights
+    normalised to add up to 1. ValueError on a malformed entry, a level below 1, a weight that is not above 0, or a
+    level given twice."""
+    out: Dict[int, float] = {}
+    for part in (p.strip() for p in text.split(",")):
+        level, sep, weight = part.partition("=")
+        try:
+            n, w = int(level), float(weight)
+        except ValueError:
+            n, w = 0, math.nan
+        if not sep or n < 1 or not (math.isfinite(w) and w > 0):
+            raise ValueError(f"{part!r} is not LEVEL=WEIGHT (a level of users at least 1, a weight above 0)")
+        if n in out:
+            raise ValueError(f"level {n} is given twice")
+        out[n] = w
+    if not out:
+        raise ValueError("no LEVEL=WEIGHT given")
+    peak = max(out.values())  # scaled first, so weights near the float limit cannot overflow their sum
+    total = sum(w / peak for w in out.values())
+    return {n: w / peak / total for n, w in sorted(out.items())}
+
+
+@dataclasses.dataclass
+class MixScore:
+    """How a trial does over a traffic mix: at each weighted level, its share of that level's best under the goal
+    (0 where it missed the limits), the weighted sum of those shares (1 = best at every level), and whether it met
+    the goal's limits at every level of the mix."""
+    result: TrialResult
+    total: float
+    by_level: Dict[int, float]
+    feasible: bool
+    missed: List[int] = dataclasses.field(default_factory=list)  # levels of the mix where it missed the limits
+
+
+def mix_scores(results: Sequence[TrialResult], objective: str, cons: Optional[Constraints],
+               mix: Dict[int, float]) -> List[MixScore]:
+    """Each trial that measured every level of `mix`, scored over it: those that met the goal's limits at every
+    level of the mix first, then the rest, each group best total first (ties in the order given). The limits are
+    not traded for speed: the weights only rank what meets them.
+
+    A level is judged on its own, as rank_by_level judges it: a trial's share is its value of the goal's metric over
+    the best within limits there, the right way up for a metric to minimise. For efficiency, a level where no trial
+    has an energy reading is compared on tok/s, as the goal falls back; where some have one, a trial without it
+    ranks behind them all (share 0), as rank_by_level ranks it. A trial that did not measure a weighted level is
+    not scored at all, rather than scored 0 there. ValueError when no trial measured them all."""
+    by_level = rank_by_level(results, objective, cons)
+    goal = resolve_goal(objective, cons or Constraints())
+    candidates = [r for r in _ok_results(results)
+                  if all(any(m.concurrency == n for m in _levels(r)) for n in mix)]
+    if not candidates:
+        measured = ", ".join(str(n) for n in by_level) or "none"
+        raise ValueError(f"no measured configuration has every level of the traffic mix ({', '.join(map(str, mix))} "
+                         f"users); levels measured: {measured}")
+    shares: Dict[int, Dict[int, float]] = {id(r): {} for r in candidates}
+    missed: Dict[int, List[int]] = {id(r): [] for r in candidates}
+    for n in mix:
+        here = [x for x in by_level[n] if id(x.result) in shares]
+        values: Dict[int, Optional[float]] = {
+            id(x.result): goal.for_trial(x.result).reader(goal.optimise)(x.metrics) for x in here}
+        values = {k: v if v is not None and math.isfinite(v) and v >= 0 else None for k, v in values.items()}
+        on = goal.optimise
+        # decided over the trials within limits, which set the best: a reading only an excluded trial has is no
+        # reason to score the rest on a reading they lack
+        if goal.energy_fallback and all(values[id(x.result)] is None for x in here if x.feasible):
+            values, on = {id(x.result): x.metrics.tok_s for x in here}, "tok_s"
+        sense = METRICS[on].sense if on in METRICS else "max"
+        for x in here:
+            if not x.feasible:
+                missed[id(x.result)].append(n)
+        fine = {id(x.result): v for x in here if x.feasible and (v := values[id(x.result)]) is not None}
+        best = (max(fine.values()) if sense == "max" else min(fine.values())) if fine else None
+        for x in here:
+            v = fine.get(id(x.result))
+            if v is None or best is None:
+                share = 0.0
+            elif sense == "max":
+                share = v / best if best > 0 else 1.0
+            else:
+                share = best / v if v > 0 else 1.0
+            shares[id(x.result)][n] = min(1.0, share)
+    scored = [MixScore(r, sum(mix[n] * shares[id(r)][n] for n in mix), shares[id(r)], not missed[id(r)],
+                       missed[id(r)]) for r in candidates]
+    order = {id(r): i for i, r in enumerate(candidates)}
+    return sorted(scored, key=lambda s: (not s.feasible, -round(s.total, 9), order[id(s.result)]))
+
+
 def capacity_level(result: Optional[TrialResult], objective: str, cons: Optional[Constraints]) -> Optional[int]:
     """The busiest concurrency level measured for `result` at which it met the constraints, each level judged on
     its own; None when no measured level met them."""

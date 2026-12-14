@@ -156,10 +156,11 @@ def explain(profile: Profile) -> List[str]:
     return lines + tail
 
 
-def explain_layout(profile: Profile) -> List[str]:
+def explain_layout(profile: Profile, mix: Optional[Dict[int, float]] = None) -> List[str]:
     """What a --layout calibration measured: each layout's tok/s at each level of users beside the single-GPU pick
     it was compared with, the one served marked, then where another beat it by a level's own measurement (the notes
-    calibrate_layout wrote). Empty for a profile that measured no layout."""
+    calibrate_layout wrote). With `mix` (--traffic-mix), how each layout scores over it and which it would serve.
+    Empty for a profile that measured no layout."""
     from rigtune.calibrate.objectives import _levels
     from rigtune.layout import layout_label, layout_trials
 
@@ -180,5 +181,21 @@ def explain_layout(profile: Profile) -> List[str]:
     if not any(r.stage != "layout" for r in rows):
         lines.append("  (the single-GPU pick they were compared with is not recorded in this profile)")
     lines += [n for n in profile.notes if n.startswith(("best multi-GPU layout", "layout at ", "layout by load",
-                                                         "auto: serving on one GPU"))]
+                                                         "auto: serving on one GPU", "traffic mix "))]
+    if mix:
+        from rigtune.layout import choose_for_mix
+
+        mix_text = ",".join(f"{n}={w:.2g}" for n, w in mix.items())
+        try:
+            choice = choose_for_mix(profile, mix)
+        except ValueError as exc:
+            return lines + [f"traffic mix {mix_text}: {exc}"]
+        lines.append(f"for the traffic mix {mix_text}, each layout's share of the best at each level, weighted "
+                     "(only those within the goal's limits at every level of it can be served):")
+        for s in choice.scores:
+            levels_text = ", ".join(f"{n}: {v:.0%}" for n, v in s.by_level.items())
+            lines.append(f"  {layout_label(s.result, choice.rows)}: {s.total:.0%} ({levels_text})"
+                         + ("" if s.feasible else f", missed the limits at {', '.join(map(str, s.missed))}")
+                         + ("  <- served for this mix" if s is choice.served else ""))
+        lines += choice.notes
     return lines
