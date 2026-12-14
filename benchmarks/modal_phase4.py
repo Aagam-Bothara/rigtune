@@ -79,6 +79,23 @@ PROFILE = "{profile}"  # in a server's command: the profile step b calibrated, o
 # rigtune serve's flag that picks, from a --layout auto profile, the layout that wins on a mix of loads given as
 # LEVEL=WEIGHT,... It is being built on the main branch; its name and form are taken from that plan.
 TRAFFIC_MIX = "--traffic-mix"
+# rigtune serve's flags this run needs, which main gained in December. The image refuses to build from a tree whose
+# rigtune lacks one (SERVE_FLAGS_CHECK), and tests/test_modal_phase4_cli.py parses every planned command with them.
+REQUIRED_SERVE_FLAGS = ("--max-in-flight", "--queue-order", "--background-share", "--queue-timeout", TRAFFIC_MIX)
+# Run by the image's rigtune Python: the options of the real `rigtune serve` command, not its --help text, which rich
+# wraps at a build's 80 columns.
+SERVE_FLAGS_CHECK = f"""
+import sys
+from typer.main import get_command
+from rigtune.cli import app
+serve = get_command(app).commands["serve"]
+have = {{opt for param in serve.params for opt in param.opts}}
+missing = [f for f in {REQUIRED_SERVE_FLAGS!r} if f not in have]
+if missing:
+    sys.exit("rigtune serve here has no " + ", ".join(missing) + ": build the image from a tree that has them "
+             "(main, or a branch merged onto it)")
+print("rigtune serve has every flag the run needs")
+"""
 
 # The dry run's cost, in minutes of the whole machine, from the 13 Dec run on these GPUs: a vLLM engine ready in
 # 67-96 s (rigtune's two, started in turn, about 3 min), a level of agent traffic measured in about a minute, and a
@@ -858,8 +875,8 @@ class Runner:
 
     PORTS = (PORT, SLEEP_PORT, SLEEP_PORT + 1, SWITCH_PORT, SWITCH_PORT + 1, SWITCH_PORT + 2)
 
-    def __init__(self, p: Params, out: pathlib.Path, ops: Any):
-        self.p, self.out, self.ops = p, out, ops
+    def __init__(self, p: Params, out: pathlib.Path, ops: Any, source: str = ""):
+        self.p, self.out, self.ops, self.source = p, out, ops, source
         self.home = out / "rigtune-home"
 
     def tail(self, path: pathlib.Path, n: int = 3000) -> None:
@@ -954,10 +971,15 @@ class Runner:
         p, out = self.p, self.out
         out.mkdir(parents=True, exist_ok=True)
         recorded = out / "params.json"
-        if recorded.exists() and json.loads(recorded.read_text(encoding="utf-8")) != asdict(p):
-            raise RuntimeError(f"runs/{p.name} holds a run with other settings ({recorded.read_text()}); use another "
-                               "--name")
-        recorded.write_text(json.dumps(asdict(p)), encoding="utf-8")
+        before = json.loads(recorded.read_text(encoding="utf-8")) if recorded.exists() else None
+        sources = list((before or {}).pop("sources", []))  # the code each start ran: not a setting
+        if before is not None and before != asdict(p):
+            raise RuntimeError(f"runs/{p.name} holds a run with other settings ({before}); use another --name")
+        if self.source and self.source not in sources[-1:]:
+            if sources:
+                print(f"=== resumed from {self.source}, started from {sources[-1]} ===", flush=True)
+            sources.append(self.source)
+        recorded.write_text(json.dumps({**asdict(p), "sources": sources}), encoding="utf-8")
         levels = self.ops.levels(p.workload)  # never from an import here: this Python has no rigtune
         steps = build_plan(p, py=self.ops.py, out=str(out), levels=levels)
         print(render_plan(p, steps, levels=levels), flush=True)
@@ -1005,13 +1027,25 @@ class Runner:
         return summary
 
 
-def _run_impl(params: dict, volume) -> dict:
+def source_version(repo: pathlib.Path = REPO) -> str:
+    """`git describe --always --dirty` of the tree the image is built from, for params.json."""
+    import subprocess
+
+    try:
+        q = subprocess.run(["git", "describe", "--always", "--dirty"], cwd=repo, capture_output=True, text=True,
+                           timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"unknown ({type(exc).__name__})"
+    return q.stdout.strip() or f"unknown ({q.stderr.strip()[:100]})"
+
+
+def _run_impl(params: dict, volume, source: str = "") -> dict:
     p = Params(**params)
     out = pathlib.Path("/vol/runs") / p.name
     env = {**os.environ, "RIGTUNE_HOME": str(out / "rigtune-home"), "HF_HOME": "/vol/hf", "COLUMNS": "200",
            "CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
     py = pathlib.Path("/usr/local/bin/rigtune-python").read_text().strip()
-    return Runner(p, out, ContainerOps(volume, env, py, p.ready_minutes)).run()
+    return Runner(p, out, ContainerOps(volume, env, py, p.ready_minutes), source).run()
 
 
 def write_local(summary: Dict[str, Any], repo: pathlib.Path = REPO) -> List[pathlib.Path]:
@@ -1055,6 +1089,7 @@ def cli(argv: Optional[List[str]] = None) -> int:
         print(exc, file=sys.stderr)
         return 2
     print(render_plan(p, steps, a.usd_per_gpu_hour, a.hf_secret, a.gpu))
+    print(f"This tree: {source_version()} (recorded in params.json by a real run).")
     if not a.dry_run:
         print("\nNothing was run: python only prints the plan. `modal run benchmarks/modal_phase4.py` runs it.")
     return 0
@@ -1081,7 +1116,10 @@ chmod +x /usr/local/bin/rigtune
 echo "$PY" > /usr/local/bin/rigtune-python
 rigtune --help > /dev/null
 command -v vllm > /dev/null || { echo "no vllm command on PATH"; exit 1; }
-'''
+"$PY" - <<'PYEOF'
+SERVE_FLAGS_CHECK
+PYEOF
+'''.replace("SERVE_FLAGS_CHECK", SERVE_FLAGS_CHECK.strip())
     image = modal.Image.from_registry("vllm/vllm-openai:v0.33.0", add_python="3.12").entrypoint([]).add_local_dir(
         REPO, "/src/rigtune", copy=True, ignore=[".git", ".claude", "**/__pycache__", "benchmarks", "tests",
                                                  "research_notes", "reports", "*.egg-info", "build", "dist"])
@@ -1093,8 +1131,8 @@ command -v vllm > /dev/null || { echo "no vllm command on PATH"; exit 1; }
     volume = modal.Volume.from_name("rigtune-triton-cache", create_if_missing=True)
 
     @app.function(image=image, volumes={"/vol": volume}, gpu="A100-80GB:4", memory=131072, timeout=8 * 3600)
-    def run(params: dict) -> dict:
-        return _run_impl(params, volume)
+    def run(params: dict, source: str = "") -> dict:
+        return _run_impl(params, volume, source)
 
     @app.local_entrypoint()
     def main(name: str = _D.name, model: str = _D.model, gpus: int = _D.gpus, workload: str = _D.workload,
@@ -1123,10 +1161,10 @@ command -v vllm > /dev/null || { echo "no vllm command on PATH"; exit 1; }
             opts["secrets"] = [modal.Secret.from_name(hf_secret)]
         fn = run.with_options(**opts)
         if spawn:  # with `modal run --detach`: a dropped local connection cannot cancel the run
-            call = fn.spawn(asdict(p))
+            call = fn.spawn(asdict(p), source_version())
             print(f"spawned {call.object_id}; results go to runs/{p.name}/ on the volume (summary.json when done)")
             return
-        res = fn.remote(asdict(p))
+        res = fn.remote(asdict(p), source_version())
         for f in write_local(res):
             print(f"wrote {f}")
         print(tables(res))
