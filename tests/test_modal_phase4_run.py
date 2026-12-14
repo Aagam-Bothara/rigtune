@@ -399,6 +399,18 @@ def test_a_flood_that_hangs_is_killed_and_its_step_fails(tmp_path):
     assert ops.killed.count("/src/bench/background_flood.py") == 3  # one flood per scheduler run
 
 
+def test_nothing_is_served_from_a_calibration_that_failed(tmp_path):
+    """It still left a profile, as a calibration cut off at its limit can: not served as if it were the pick."""
+    mod = _script()
+    summary, ops, _ = _run(mod, tmp_path, calibrate_code=124)
+    assert summary["codes"]["calibrate"] == 124 and summary["profile"] is None
+    for label in ("sched-fifo", "sched-priority", "sched-priority-share1", "ramp-rigtune", "layout-8-1"):
+        assert summary["codes"][label] is None and summary["skipped"][label] == "calibration failed (code 124)"
+    assert not [c for c in ops.calls if c[0] == "server" and c[1] == "rigtune serve"]
+    assert summary["codes"]["ramp-stock-tp"] == 0  # stock vLLM needs no calibration
+    assert "Not run: sched-fifo (calibration failed (code 124)); sched-priority" in mod.tables(summary)
+
+
 def test_a_server_that_never_gets_ready_is_stopped_and_not_measured(tmp_path):
     mod = _script()
     summary, ops, _ = _run(mod, tmp_path, ready_state="exited with code 2")

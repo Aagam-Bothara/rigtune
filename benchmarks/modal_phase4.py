@@ -746,6 +746,9 @@ def tables(summary: Dict[str, Any]) -> str:
         out.append("")
     for label, why in (summary.get("cut_short") or {}).items():
         out += [f"{label} stopped measuring {why}.", ""]
+    others = {k: v for k, v in (summary.get("skipped") or {}).items() if k != "switch-check"}  # g says its own
+    if others:
+        out += ["Not run: " + "; ".join(f"{k} ({v})" for k, v in others.items()), ""]
     bad = [f"{k} (code {v})" for k, v in summary["codes"].items() if v not in (0, None)]
     if bad:
         out += ["Steps that did not finish: " + ", ".join(bad), ""]
@@ -1188,8 +1191,9 @@ class Runner:
         codes: Dict[str, Any] = {}
         skipped: Dict[str, str] = {}  # steps not run, and why
         profile, data = resolve_profile(pathlib.Path(p.profile)) if p.profile else (None, {})
-        if p.profile and profile is None:
-            print(f"=== --profile {p.profile}: no profile there; the rigtune steps will not run ===", flush=True)
+        unserved = f"--profile {p.profile} holds no --layout auto profile" if p.profile and profile is None else ""
+        if unserved:
+            print(f"=== {unserved}; the rigtune steps will not run ===", flush=True)
         try:
             for s in steps:
                 if s.kind == "trace":
@@ -1202,11 +1206,17 @@ class Runner:
                     print(f"=== {s.label}: not run, {skipped[s.label]} ===", flush=True)
                 elif s.kind in ("sleep", "switch", "calibrate"):
                     codes[s.label] = self.step(s)
-                    if s.kind == "calibrate":
+                    if s.kind == "calibrate" and codes[s.label] != 0:
+                        # A calibration cut off or failed may still have left a profile (an earlier stage's, or
+                        # the single-GPU search's): never served as if it were the pick, as modal_multigpu.py.
+                        profile, data = None, {}
+                        unserved = f"calibration failed (code {codes[s.label]})"
+                    elif s.kind == "calibrate":
                         profile, data = resolve_profile(self.home / "profiles")
+                        unserved = "" if profile is not None else "calibration left no --layout auto profile"
                 elif PROFILE in s.server and profile is None:  # sched, ramp and layout steps serve it
-                    print(f"=== {s.label}: no profile to serve; not measured ===", flush=True)
-                    codes[s.label] = None
+                    codes[s.label], skipped[s.label] = None, unserved or "no profile to serve"
+                    print(f"=== {s.label}: not measured, {skipped[s.label]} ===", flush=True)
                 else:
                     codes[s.label] = self.serve(s, [str(profile) if x == PROFILE else x for x in s.server])
                 if s.kind != "trace":
