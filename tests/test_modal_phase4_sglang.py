@@ -160,13 +160,16 @@ def test_the_image_check_passes_here_and_the_image_is_modal_calibrates():
 class SGLangOps(FakeOps):
     """FakeOps with the smoke test's chat request: `smoke` says how the stock server fares."""
 
-    def __init__(self, out, smoke="answers", **kw):
+    def __init__(self, out, smoke="answers", router="ready", **kw):
         super().__init__(out, **kw)
-        self.smoke = smoke
+        self.smoke, self.router, self.asked_workers = smoke, router, []
 
-    def ready(self, proc, deadline):
+    def ready(self, proc, deadline, workers=0):
+        self.asked_workers.append((proc.cmd[2] if proc.cmd[1] == "-m" else proc.cmd[1], workers))
         if "sglang.launch_server" in proc.cmd and self.smoke == "never ready" and not self.calls_after_smoke():
             return "exited with code 1"
+        if workers and self.router == "stuck":
+            return f"the router had 1 of {workers} workers healthy after 15 min"
         return super().ready(proc, deadline)
 
     def calls_after_smoke(self):
@@ -179,11 +182,11 @@ class SGLangOps(FakeOps):
         return True, "ready"
 
 
-def _run(tmp_path, smoke="answers"):
+def _run(tmp_path, smoke="answers", router="ready"):
     launcher = _load("modal_phase4_sglang")
     p = launcher.params()
     out = tmp_path / "runs" / p.name
-    ops = SGLangOps(out, smoke=smoke)
+    ops = SGLangOps(out, smoke=smoke, router=router)
     ops.facts = lambda params: {"levels": list(LEVELS), "needs": NEEDS}
     return launcher.phase4, launcher.phase4.Runner(p, out, ops).run(), ops, out
 
@@ -217,6 +220,56 @@ def test_a_failed_smoke_test_stops_the_run_and_says_why(tmp_path, smoke, reason)
         assert summary["codes"][label] is None and summary["skipped"][label].startswith("the smoke test failed: ")
     text = phase4.tables(summary)
     assert "## 1. Smoke test: failed" in text and reason in text
+
+
+def test_the_router_step_waits_for_every_worker_and_the_others_do_not(tmp_path):
+    _, steps = _plan()
+    assert {s.label: s.workers for s in steps if s.server} == {
+        "smoke": 0, "ramp-rigtune": 0, "ramp-stock-sglang-tp": 0, "ramp-stock-sglang-dp": 4}
+    phase4, summary, ops, _ = _run(tmp_path, router="stuck")
+    assert ("sglang_router.launch_server", 4) in ops.asked_workers and ("sglang.launch_server", 0) in ops.asked_workers
+    assert summary["codes"]["ramp-stock-sglang-dp"] == 3 and summary["codes"]["ramp-stock-sglang-tp"] == 0
+    assert not [c for c in ops.calls if c == ("measure", "ramp-stock-sglang-dp-p1-8")]  # never on fewer GPUs
+    assert summary["not_ready"]["ramp-stock-sglang-dp"].startswith("the router had 1 of 4 workers healthy")
+    assert "ramp-stock-sglang-dp was not measured: the router had 1 of 4 workers healthy" in phase4.tables(summary)
+
+
+@pytest.mark.parametrize("counts, expected", [
+    ([0, 1, 2, 3, 4], "ready"),
+    ([1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+     "the router had 1 of 4 workers healthy after 0.01 min"),
+])
+def test_ready_asks_the_router_how_many_workers_are_healthy(counts, expected):
+    """ContainerOps.ready against a fake router: /v1/models answers once one worker is in; /readiness counts them."""
+    import time
+
+    from fastapi import FastAPI
+
+    from tests.test_measure_and_proxy import _Server
+
+    phase4 = _load("modal_phase4")
+    app, seen = FastAPI(), list(counts)
+
+    @app.get("/v1/models")
+    async def models():
+        return {"data": [{"id": "m"}]}
+
+    @app.get("/readiness")
+    async def readiness():
+        n = seen.pop(0) if len(seen) > 1 else seen[0]
+        return {"healthy_workers": n, "total_workers": 4}
+
+    class Running:
+        returncode = None
+
+        def poll(self):
+            return None
+
+    with _Server(app) as server:
+        ops = phase4.ContainerOps(volume=None, env={}, py="py", ready_minutes=0.01, port=server.port, poll_s=0.02)
+        state = ops.ready(Running(), time.monotonic() + (5.0 if expected == "ready" else 0.6), workers=4)
+        assert state == expected
+        assert ops.ready(Running(), time.monotonic() + 5.0) == "ready"  # without workers: /v1/models alone
 
 
 def test_an_older_params_json_without_the_engine_resumes_as_vllm(tmp_path):

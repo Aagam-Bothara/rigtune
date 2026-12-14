@@ -266,6 +266,9 @@ class Step:
     measure_timeout_s: float = 0.0
     flood_stop: str = ""     # the flood's --stop-file, created once the measurements are done
     fetch: str = ""          # a path fetched from the server at the end, saved as fetched(label, fetch)
+    # Healthy workers the server must report at GET /readiness before it is measured: SGLang's router answers
+    # /v1/models once one worker is registered, and would otherwise be measured on fewer GPUs. 0: not asked.
+    workers: int = 0
 
 
 def fetched(label: str, path: str) -> str:
@@ -342,7 +345,8 @@ def _ramp_steps(p: Params, py: str, out: str, servers: Dict[str, List[str]], tra
                                                "one server throughout",
                           start + len(ramp) * est["phase"] + est["stop"],
                           p.ready_minutes + len(ramp) * p.phase_minutes + 3.0,
-                          server=servers[c], measures=measures, measure_timeout_s=p.phase_minutes * 60))
+                          server=servers[c], measures=measures, measure_timeout_s=p.phase_minutes * 60,
+                          workers=p.gpus if "sglang_router.launch_server" in servers[c] else 0))
     return steps
 
 
@@ -721,6 +725,12 @@ def summarize(out: pathlib.Path, p: Params, steps: Sequence[Step], codes: Dict[s
                                "switch": (switch_summary(_load(out / "switch.json"))
                                           if any(s.kind == "switch" for s in steps) else None),
                                "scheduler": {}, "ramp": {}, "layout": {}}
+    summary["not_ready"] = {}
+    for s in steps:
+        timing = (_load(out / f"{s.label}-timing.json") or {}) if s.server else {}
+        if timing.get("server") not in (None, "ready"):
+            summary["not_ready"][s.label] = timing["server"] + (f" ({timing['server_reason']})"
+                                                                 if timing.get("server_reason") else "")
     if any(s.kind == "smoke" for s in steps):
         summary["smoke"] = {"code": codes.get("smoke"), **(_load(out / "smoke-timing.json") or {})}
     summary["cut_short"] = {}
@@ -790,6 +800,8 @@ def sglang_tables(summary: Dict[str, Any]) -> str:
                      else "—" for r in (summary["ramp"][c] for c in contenders)]
             out.append(f"| {first['phase']} | {first['users']} | failed | " + " | ".join(cells) + " |")
         out.append("")
+    for label, why in (summary.get("not_ready") or {}).items():
+        out += [f"{label} was not measured: {why}.", ""]
     for label, why in (summary.get("cut_short") or {}).items():
         out += [f"{label} stopped measuring {why}.", ""]
     if summary.get("skipped"):
@@ -1158,8 +1170,10 @@ class ContainerOps:
     """What the run does to the machine it runs on: processes, GPUs, ports, HTTP and the volume. Runner drives the
     run through this, so the tests can drive it through a fake."""
 
-    def __init__(self, volume, env: Dict[str, str], py: str, ready_minutes: float):
+    def __init__(self, volume, env: Dict[str, str], py: str, ready_minutes: float, port: int = PORT,
+                 poll_s: float = 5.0):
         self.volume, self.env, self.py, self.ready_minutes = volume, env, py, ready_minutes
+        self.port, self.poll_s = port, poll_s
 
     def commit(self) -> None:
         self.volume.commit()
@@ -1242,19 +1256,30 @@ class ContainerOps:
             time.sleep(5)
         return False
 
-    def ready(self, proc, deadline: float) -> str:
+    def ready(self, proc, deadline: float, workers: int = 0) -> str:
+        """"ready" once the server answers /v1/models and, with `workers`, once GET /readiness reports that many
+        healthy workers (SGLang's router answers /v1/models with one); else why not, at the deadline."""
         import urllib.request
 
+        healthy = None
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 return f"exited with code {proc.returncode}"
             try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/v1/models", timeout=5) as r:
-                    if r.status == 200:
+                with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/v1/models", timeout=5) as r:
+                    models = r.status == 200
+                if models and not workers:
+                    return "ready"
+                if models:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/readiness", timeout=5) as r:
+                        healthy = json.loads(r.read() or b"{}").get("healthy_workers")
+                    if isinstance(healthy, int) and healthy >= workers:
                         return "ready"
-            except Exception:
+            except Exception:  # not up yet; /readiness answers 503 until a worker is healthy
                 pass
-            time.sleep(5)
+            time.sleep(self.poll_s)
+        if workers and healthy is not None:
+            return f"the router had {healthy} of {workers} workers healthy after {self.ready_minutes:g} min"
         return f"not ready after {self.ready_minutes:g} min"
 
     def chat(self, model: str) -> Tuple[bool, str]:
@@ -1435,7 +1460,8 @@ class Runner:
         timing: Dict[str, Any] = {}
         try:
             proc = self.ops.popen(server, self.out / f"{s.label}-server.log")
-            state = self.ops.ready(proc, time.monotonic() + self.p.ready_minutes * 60)
+            deadline = time.monotonic() + self.p.ready_minutes * 60
+            state = self.ops.ready(proc, deadline, workers=s.workers) if s.workers else self.ops.ready(proc, deadline)
             timing["server"] = state
             if state != "ready":
                 timing["server_reason"] = log_reason(self.out / f"{s.label}-server.log")
