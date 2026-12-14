@@ -1,0 +1,1104 @@
+/usr/local/lib/python3.12/site-packages/sglang/launch_server.py:71: UserWarning: 'python -m sglang.launch_server' is still supported, but 'sglang serve' is the recommended entrypoint.
+  Example: sglang serve --model-path <model> [options]
+  warnings.warn(
+[2026-12-14 11:19:17] Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+[2026-12-14 11:19:17] Attention backend not specified. Use flashinfer backend by default.
+[2026-12-14 11:19:20] server_args={'model_path': 'Qwen/Qwen3.5-9B', 'tokenizer_path': 'Qwen/Qwen3.5-9B', 'tokenizer_mode': 'auto', 'tokenizer_backend': 'huggingface', 'tokenizer_worker_num': 1, 'detokenizer_worker_num': 1, 'skip_tokenizer_init': False, 'load_format': 'auto', 'model_loader_extra_config': '{}', 'trust_remote_code': False, 'context_length': None, 'is_embedding': False, 'enable_multimodal': None, 'revision': None, 'model_impl': 'auto', 'model_config_parser': 'auto', 'json_model_override_args': '{}', 'dtype': 'auto', 'quantization': None, 'quantization_param_path': None, 'kv_cache_dtype': 'auto', 'enable_fp32_lm_head': False, 'modelopt_quant': None, 'modelopt_checkpoint_restore_path': None, 'modelopt_checkpoint_save_path': None, 'modelopt_export_path': None, 'quantize_and_serve': False, 'rl_quant_profile': None, 'enable_tf32_matmul': False, 'mem_fraction_static': 0.7573830468749999, 'max_running_requests': None, 'max_queued_requests': None, 'max_total_tokens': None, 'chunked_prefill_size': 8192, 'prefill_decode_interval': 0, 'enable_dynamic_chunking': False, 'max_prefill_tokens': 16384, 'prefill_max_requests': None, 'schedule_policy': 'fcfs', 'enable_priority_scheduling': False, 'disable_priority_preemption': False, 'default_priority_value': None, 'abort_on_priority_when_disabled': False, 'schedule_low_priority_values_first': False, 'priority_scheduling_preemption_threshold': 10, 'retraction_policy': 'length', 'schedule_conservativeness': 1.0, 'page_size': 1, 'c128_page_size': 16, 'swa_full_tokens_ratio': 0.8, 'disable_hybrid_swa_memory': False, 'radix_eviction_policy': 'lru', 'radix_eviction_policy_config': None, 'prefill_only_disable_kv_cache': False, 'disable_radix_cache': False, 'enable_page_major_kv_layout': False, 'enable_unified_memory': False, 'disable_chunked_prefix_cache': False, 'disable_overlap_schedule': False, 'num_continuous_decode_steps': 1, 'scheduler_recv_interval': 1, 'enable_mixed_chunk': False, 'nccl_port': None, 'dist_timeout': None, 'dist_init_addr': None, 'gated_launch_port': None, 'nnodes': 1, 'node_rank': 0, 'tp_size': 4, 'dcp_size': 1, 'pp_size': 1, 'pp_max_micro_batch_size': None, 'pp_async_batch_depth': 0, 'dp_size': 1, 'attn_dp_size': 1, 'load_balance_method': 'round_robin', 'attn_cp_size': 1, 'moe_dp_size': 1, 'dwdp_size': 1, 'dcp_comm_backend': 'ag_rs', 'dcp_replicate_q_proj': None, 'enable_prefill_cp': False, 'cp_strategy': None, 'enable_dsa_cache_layer_split': False, 'enable_cp_decode_attn_tp': False, 'enable_kv_cache_sharding': False, 'enable_dp_attention': False, 'enable_dp_attention_local_control_broadcast': False, 'enable_dp_lm_head': False, 'enable_tp_lm_head_all_to_all': False, 'enable_attn_tp_input_scattered': False, 'enable_shared_experts_attn_tp': False, 'shared_experts_tp_size': None, 'enable_dense_mlp_attn_tp': False, 'enable_layernorm_sp': False, 'disable_attn_tp_gather': False, 'enable_p2p_check': False, 'device': 'cuda', 'base_gpu_id': 0, 'gpu_id_step': 1, 'random_seed': 1072301824, 'mlx_enable_sampling': False, 'watchdog_timeout': 300, 'soft_watchdog_timeout': None, 'sleep_on_idle': False, 'use_ray': False, 'custom_sigquit_handler': None, 'numa_node': None, 'gc_threshold': None, 'host': '127.0.0.1', 'port': 9100, 'fastapi_root_path': '', 'smg_grpc_mode': False, 'grpc_mode': False, 'grpc_port': None, 'grpc_worker_threads': 4, 'sidecar': None, 'sidecar_args': None, 'skip_server_warmup': False, 'warmups': None, 'enable_http2': False, 'http2_max_concurrent_streams': 200, 'http2_initial_connection_window_size': 1048576, 'ssl_keyfile': None, 'ssl_certfile': None, 'ssl_ca_certs': None, 'ssl_keyfile_password': None, 'enable_ssl_refresh': False, 'api_key': None, 'admin_api_key': None, 'served_model_name': 'Qwen/Qwen3.5-9B', 'weight_version': 'default', 'chat_template': None, 'trust_request_chat_template': False, 'hf_chat_template_name': None, 'completion_template': None, 'file_storage_path': None, 'enable_cache_report': True, 'return_input_ids': False, 'return_output_ids': False, 'reasoning_parser': None, 'default_chat_template_kwargs': None, 'strip_thinking_cache': False, 'enable_strict_thinking': False, 'tool_call_parser': None, 'tool_server': None, 'sampling_defaults': 'model', 'asr_max_buffer_seconds': 60, 'asr_max_concurrent_sessions': 32, 'preferred_sampling_params': None, 'allow_auto_truncate': False, 'stream_interval': 1, 'batch_notify_size': 16, 'stream_response_default_include_usage': False, 'incremental_streaming_output': False, 'enable_streaming_session': False, 'enable_session_radix_cache': False, 'log_level': 'info', 'log_level_http': None, 'log_requests': False, 'log_requests_level': 2, 'log_requests_format': 'text', 'log_requests_target': None, 'uvicorn_access_log_exclude_prefixes': [], 'crash_dump_folder': None, 'show_time_cost': False, 'enable_metrics': False, 'smg_http_sidecar_port': None, 'enable_mfu_metrics': False, 'enable_metrics_for_all_schedulers': False, 'load_snapshot_publish_interval': 15, 'tokenizer_metrics_custom_labels_header': 'x-custom-labels', 'tokenizer_metrics_allowed_custom_labels': None, 'extra_metric_labels': None, 'bucket_time_to_first_token': None, 'bucket_inter_token_latency': None, 'bucket_e2e_request_latency': None, 'prompt_tokens_buckets': None, 'generation_tokens_buckets': None, 'gc_warning_threshold_secs': 0.0, 'decode_log_interval': 40, 'enable_request_time_stats_logging': False, 'kv_events_config': None, 'load_publish_endpoint': None, 'enable_forward_pass_metrics': False, 'forward_pass_metrics_worker_id': '', 'forward_pass_metrics_ipc_name': None, 'enable_trace': False, 'trace_modules': 'request', 'otlp_traces_endpoint': 'localhost:4317', 'export_metrics_to_file': False, 'export_metrics_to_file_dir': None, 'stat_loggers': None, 'constrained_json_whitespace_pattern': None, 'constrained_json_disable_any_whitespace': False, 'constrained_json_max_whitespace_cnt': None, 'attention_backend': 'flashinfer', 'decode_attention_backend': None, 'enable_lean_attention': None, 'prefill_attention_backend': None, 'sampling_backend': 'flashinfer', 'grammar_backend': 'xgrammar', 'radix_cache_backend': None, 'mm_attention_backend': None, 'fp8_gemm_runner_backend': 'auto', 'fp4_gemm_runner_backend': 'auto', 'bf16_gemm_backend': 'auto', 'dsa_prefill_backend': None, 'dsv4_prefill_backend': 'auto', 'dsa_decode_backend': None, 'dsa_paged_mqa_logits_backend': 'auto', 'dsa_topk_backend': 'sgl-kernel', 'disable_flashinfer_autotune': False, 'flashinfer_autotune_skip_ops': None, 'mamba_backend': 'triton', 'cuda_graph_config': {'decode': {'backend': 'full', 'max_bs': 512, 'bs': [1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256, 272, 288, 304, 320, 336, 352, 368, 384, 400, 416, 432, 448, 464, 480, 496, 512], 'tc_compiler': 'eager', 'max_context_size': None, 'full_prefill_max_req': None, 'full_prefill_prefix_chunk_tokens': None, 'max_seq_len': None}, 'prefill': {'backend': 'breakable', 'max_bs': 8192, 'bs': [4, 8, 12, 16, 20, 24, 28, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256, 288, 320, 352, 384, 416, 448, 480, 512, 576, 640, 704, 768, 832, 896, 960, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 2816, 3072, 3328, 3584, 3840, 4096, 4608, 5120, 5632, 6144, 6656, 7168, 7680, 8192], 'tc_compiler': 'eager', 'max_context_size': None, 'full_prefill_max_req': None, 'full_prefill_prefix_chunk_tokens': None, 'max_seq_len': None}}, 'cuda_graph_backend_decode': None, 'cuda_graph_backend_prefill': None, 'cuda_graph_max_bs_decode': None, 'cuda_graph_max_bs_prefill': None, 'cuda_graph_bs_decode': None, 'cuda_graph_bs_prefill': None, 'cuda_graph_prefill_max_context': None, 'disable_prefill_cuda_graph': False, 'disable_decode_cuda_graph': False, 'disable_cuda_graph': False, 'disable_cuda_graph_padding': False, 'enable_profile_cuda_graph': False, 'enable_cudagraph_gc': False, 'debug_cuda_graph': False, 'enable_layerwise_nvtx_marker': False, 'enable_nccl_nvls': False, 'enable_symm_mem': False, 'triton_attention_reduce_in_fp32': False, 'triton_attention_num_kv_splits': 8, 'triton_attention_split_tile_size': None, 'flashinfer_mla_disable_ragged': False, 'enable_fused_qk_norm_rope': None, 'enable_precise_embedding_interpolation': False, 'enable_fused_moe_sum_all_reduce': False, 'enable_deepseek_v4_fp4_indexer': False, 'disable_custom_all_reduce': False, 'enable_mscclpp': False, 'enable_torch_symm_mem': False, 'enable_scattered_sconv': False, 'pre_warm_nccl': False, 'boundary_reduction': 'rs+rsv', 'enable_quant_communications': False, 'enable_flashinfer_allreduce_fusion': False, 'enforce_disable_flashinfer_allreduce_fusion': False, 'flashinfer_allreduce_fusion_backend': None, 'enable_aiter_allreduce_fusion': False, 'enable_torch_compile': False, 'enable_torch_compile_debug_mode': False, 'torch_compile_max_bs': 32, 'speculative_algorithm': None, 'uno_lora_path': None, 'speculative_draft_model_path': None, 'speculative_draft_model_revision': None, 'speculative_draft_load_format': None, 'speculative_num_steps': None, 'speculative_eagle_topk': None, 'speculative_num_draft_tokens': None, 'speculative_dflash_block_size': None, 'speculative_dspark_block_size': None, 'speculative_dspark_sps_table_path': None, 'speculative_dspark_confidence_sts_path': None, 'speculative_dspark_align_verify_tokens_to_graph_tier': False, 'speculative_accept_threshold_single': 1.0, 'speculative_accept_threshold_acc': 1.0, 'speculative_use_rejection_sampling': False, 'speculative_token_map': None, 'speculative_attention_mode': 'prefill', 'speculative_draft_attention_backend': None, 'speculative_dsa_topk_backend': 'sgl-kernel', 'speculative_draft_kv_cache_dtype': None, 'speculative_draft_window_size': None, 'speculative_moe_runner_backend': 'auto', 'speculative_moe_a2a_backend': None, 'speculative_enable_w4a4_mxfp4_megamoe': None, 'speculative_draft_model_quantization': None, '_speculative_draft_quantization_explicitly_set': False, 'enable_multi_layer_eagle': False, 'speculative_adaptive': False, 'speculative_adaptive_config': None, 'decoupled_spec_bind_endpoint': None, 'decoupled_spec_connect_endpoints': None, 'decoupled_spec_rank': None, 'decoupled_spec_role': 'null', 'spec_trace_dir': None, 'speculative_ngram_min_bfs_breadth': 1, 'speculative_ngram_max_bfs_breadth': 10, 'speculative_ngram_match_type': 'BFS', 'speculative_ngram_max_trie_depth': 18, 'speculative_ngram_capacity': 10000000, 'speculative_ngram_external_corpus_path': None, 'speculative_ngram_external_sam_budget': 0, 'speculative_ngram_external_corpus_max_tokens': 10000000, 'ep_size': 1, 'moe_a2a_backend': 'none', 'enable_w4a4_mxfp4_megamoe': False, 'deepep_v2_mode': 'direct', 'moe_runner_backend': 'auto', 'flashinfer_mxfp4_moe_precision': 'default', 'deepep_mode': 'auto', 'fuseep_mode': 2, 'deepep_dispatcher_output_dtype': 'auto', 'ep_num_redundant_experts': 0, 'ep_dispatch_algorithm': None, 'init_expert_location': 'trivial', 'enable_eplb': False, 'eplb_algorithm': 'auto', 'eplb_rebalance_num_iterations': 1000, 'eplb_rebalance_layers_per_chunk': None, 'eplb_min_rebalancing_utilization_threshold': 1.0, 'expert_distribution_recorder_mode': None, 'expert_distribution_recorder_buffer_size': 1000, 'expert_balancedness_report_mode': 'off', 'deepep_config': None, 'moe_dense_tp_size': None, 'elastic_ep_backend': None, 'enable_elastic_expert_backup': False, 'mooncake_ib_device': None, 'enable_waterfill': False, 'ep_join_mode': None, 'ep_join_rank_offset': 0, 'elastic_ep_initial_size': None, 'max_ep_size': None, 'elastic_ep_scale_timeout': 600, 'disable_flashinfer_cutlass_moe_fp4_allgather': False, 'disable_shared_experts_fusion': False, 'enforce_shared_experts_fusion': False, 'max_mamba_cache_size': None, 'mamba_ssm_dtype': None, 'mamba_max_states_per_path': -1, 'enable_mamba_cache_stochastic_rounding': False, 'mamba_cache_philox_rounds': 0, 'mamba_full_memory_ratio': 0.9, 'mamba_radix_cache_strategy': 'extra_buffer', 'uses_mamba_radix_cache': True, 'mamba_track_interval': 256, 'enable_int8_mamba_checkpoint': False, 'int8_mamba_ckpt_size': None, 'linear_attn_backend': 'triton', 'linear_attn_decode_backend': None, 'linear_attn_prefill_backend': None, 'linear_attn_verify_backend': None, 'enable_linear_replayssm': False, 'linear_replayssm_cache_len': 16, 'enable_linear_replayssm_spec': False, 'enable_hierarchical_cache': False, 'hicache_host_memory_mode': 'cache', 'hicache_ratio': 2.0, 'hicache_size': 0, 'hicache_write_policy': 'write_through', 'hicache_io_backend': 'kernel', 'hicache_mem_layout': 'page_first', 'hicache_storage_backend': None, 'hicache_storage_prefetch_policy': 'timeout', 'hicache_storage_backend_extra_config': None, 'hicache_storage_prefetch_retry_poll_interval': 8, 'hicache_storage_prefetch_retry_max_attempts': 8, 'enable_unified_cache_external_linker': False, 'unified_cache_external_linker_backend': 'mooncake', 'enable_hisparse': False, 'hisparse_config': None, 'enable_broadcast_mm_inputs_process': False, 'enable_prefix_mm_cache': False, 'mm_enable_dp_encoder': False, 'mm_process_config': {}, 'mm_processor_worker_num': 0, 'mm_io_worker_num': 0, 'allowed_media_domains': [], 'media_url_max_file_size_mb': 64, 'mm_preprocess_cache_size_mb': None, 'trust_mm_content_hashes': False, 'limit_mm_data_per_request': None, 'enable_mm_global_cache': False, 'image_processor_backend': 'auto', 'mm_global_cache_backend': 'mooncake', 'disable_fast_image_processor': False, 'mm_feature_transport': 'cpu', 'enable_lora': None, 'enable_lora_overlap_loading': None, 'max_lora_rank': None, 'lora_target_modules': None, 'lora_paths': None, 'max_loaded_loras': None, 'max_loras_per_batch': 8, 'lora_eviction_policy': 'lru', 'lora_backend': 'csgmv', 'max_lora_chunk_size': 16, 'experts_shared_outer_loras': None, 'lora_use_virtual_experts': False, 'lora_strict_loading': False, 'lora_drain_wait_threshold': 0.0, 'enable_two_batch_overlap': False, 'enable_single_batch_overlap': False, 'tbo_token_distribution_threshold': 0.48, 'cpu_offload_gb': 0, 'offload_group_size': -1, 'offload_num_in_group': 1, 'offload_prefetch_step': 1, 'offload_mode': 'cpu', 'enable_lmcache': False, 'lmcache_config_file': None, 'enable_flexkv': False, 'flexkv_config_file': None, 'kt_weight_path': None, 'kt_method': 'AMXINT4', 'kt_cpuinfer': None, 'kt_threadpool_count': 2, 'kt_num_gpu_experts': None, 'kt_max_deferred_experts_per_token': None, 'dllm_algorithm': None, 'dllm_algorithm_config': None, 'dllm_fdfo': True, 'disaggregation_mode': 'null', 'disaggregation_transfer_backend': 'mooncake', 'disaggregation_bootstrap_port': 8998, 'disaggregation_ib_device': None, 'disaggregation_decode_enable_radix_cache': False, 'disaggregation_decode_enable_offload_kvcache': False, 'disaggregation_decode_retraction_backup': None, 'num_reserved_decode_tokens': 512, 'disaggregation_decode_extra_slots': None, 'disaggregation_decode_polling_interval': 1, 'optimistic_prefill_attempts': 0, 'encoder_only': False, 'language_only': False, 'language_model_only': False, 'encoder_transfer_backend': 'zmq_to_scheduler', 'encoder_urls': [], 'encoder_bootstrap_port': 8997, 'encoder_register_urls': [], 'enable_adaptive_dispatch_to_encoder': False, 'enable_pdmux': False, 'pdmux_config_path': None, 'sm_group_num': 8, 'startup_weight_load_mode': 'serial', 'custom_weight_loader': [], 'weight_loader_disable_mmap': False, 'weight_loader_prefetch_checkpoints': False, 'weight_loader_prefetch_num_threads': 4, 'weight_loader_drop_cache_after_load': False, 'remote_instance_weight_loader_seed_instance_ip': None, 'remote_instance_weight_loader_seed_instance_service_port': None, 'remote_instance_weight_loader_send_weights_group_ports': None, 'remote_instance_weight_loader_backend': 'nccl', 'remote_instance_weight_loader_start_seed_via_transfer_engine': False, 'engine_info_bootstrap_port': 6789, 'modelexpress_config': None, 'download_dir': None, 'model_checksum': None, 'delete_ckpt_after_loading': False, 'decrypted_config_file': None, 'decrypted_draft_config_file': None, 'checkpoint_engine_wait_weights_before_ready': False, 'enable_prefill_delayer': False, 'prefill_delayer_max_delay_passes': 30, 'prefill_delayer_token_usage_low_watermark': None, 'prefill_delayer_forward_passes_buckets': None, 'prefill_delayer_wait_seconds_buckets': None, 'prefill_delayer_queue_min_ratio': None, 'prefill_delayer_max_delay_ms': None, 'min_free_slots_delay': None, 'enable_deterministic_inference': False, 'rl_on_policy_target': None, 'kv_canary': 'none', 'kv_canary_real_data': 'none', 'kv_canary_sweep_interval': 0, 'enable_dynamic_batch_tokenizer': False, 'dynamic_batch_tokenizer_batch_size': 32, 'dynamic_batch_tokenizer_batch_timeout': 0.002, 'enable_tokenizer_batch_encode': False, 'disable_tokenizer_batch_decode': False, 'debug_tensor_dump_output_folder': None, 'debug_tensor_dump_layers': None, 'debug_tensor_dump_input_file': None, 'enable_memory_saver': False, 'enable_weights_cpu_backup': False, 'enable_draft_weights_cpu_backup': False, 'enable_custom_logit_processor': False, 'enable_return_hidden_states': False, 'return_hidden_states_mode': None, 'enable_return_routed_experts': False, 'enable_return_indexer_topk': False, 'sampling_mask_max_tokens': 4096, 'disable_outlines_disk_cache': False, 'enable_mis': False, 'weight_cache_mode': 'off', 'weight_cache_socket': None, 'weight_cache_timeout': 1800, 'forward_hooks': None, 'msprobe_dump_config': None, 'ple_offload_embedding': None, 'ple_offload_backend': 'pinned', 'ple_offload_dir': None, 'disaggregation_enable_kv_checksum': False, 'enable_pd_role_switch': False, 'speculative_domino_candidate_pool_size': 2048, 'flashinfer_a2a_dispatch_type': None, 'cuda_graph_max_seq_len_prefill': None, 'prefill_kv_cache_dequant_dtype': 'auto', 'dsv4_attn_backend': 'auto', 'otlp_service_name': None, '_radix_eviction_policy_explicitly_set': False, 'hicache_host_memory_fraction': 0.8, 'enable_linker_mla_dedup': False, '_swa_full_tokens_ratio_explicitly_set': False, 'swa_prefix_tails': None, 'enable_encoder_swa_bounded_replay': False, 'enable_decoder_swa_bounded_replay': None, 'enable_response_store': False, 'disaggregation_decode_host_receive_threshold': 1.0, 'qsa_indexer_dtype': 'auto', 'disaggregation_decode_allocation_policy': 'early', 'speculative_boundary_reduction': 'rs+rsv', 'speculative_use_block_verification': False, 'speculative_draft_sink_size': None, 'disable_aiter_allreduce_fusion_in_prefill': False, 'disable_aiter_allreduce_fusion_in_decode': False, 'enable_amd_monokernel': False, 'dsa_triton_union': 0, 'enable_dsa_fused_indexer': None, 'enable_cp_tp_group_sharing': False, 'enable_watermark': False, 'watermark_config': '<redacted>', 'watermark_key': '<redacted>', 'watermark_key_b': '<redacted>', 'watermark_context_window': 4, 'watermark_mixing_probability': 0.5, 'watermark_max_probability': 1.0, 'watermark_default_enabled': False, 'watermark_enforce_all': False, 'grpc_response_timeout_secs': 300, 'enable_paged_experts': False, 'paged_experts_num_resident': None, 'enable_nvidia_megakernel': False, 'enable_megamoe_for_layernorm_sp': False, 'enable_http_worker_reuseport': False, 'prefill_decode_interval_min_bs': 0, 'unified_cache_external_linker_config': None, 'enable_return_aux_hidden_states': False, 'aux_hidden_state_capture': None, 'return_aux_hidden_state_layer_ids': None}
+[2026-12-14 11:19:27] Multimodal data loading enabled with 16 worker threads (auto).
+[2026-12-14 11:19:27] Using default HuggingFace chat template with detected content format: openai
+[2026-12-14 11:19:27] Auto-detected template features: reasoning_config=ReasoningToggleConfig(toggle_param='enable_thinking', default_enabled=True, special_case=None, effort_kwarg=None), reasoning_parser=qwen3, tool_call_parser=qwen3_coder
+[2026-12-14 11:19:48 TP2] Init parallel begin.
+[2026-12-14 11:19:48 TP3] Init parallel begin.
+[2026-12-14 11:19:48 TP1] Init parallel begin.
+[2026-12-14 11:19:48 TP0] Init parallel begin.
+[2026-12-14 11:19:49 TP0] sglang is using nccl==2.30.7
+[2026-12-14 11:19:50 TP0] All Reduce config: symmetric_memory = 24.01 MB, local_buffer = 4.00 MB, multicast = False, pull = True
+[2026-12-14 11:19:50 TP2] Init parallel ends. elapsed=1.63 s
+[2026-12-14 11:19:50 TP3] Init parallel ends. elapsed=1.61 s
+[2026-12-14 11:19:50 TP0] Init parallel ends. elapsed=1.61 s
+[2026-12-14 11:19:50 TP1] Init parallel ends. elapsed=1.61 s
+[2026-12-14 11:19:56 TP3] Multimodal data loading enabled with 16 worker threads (auto).
+[2026-12-14 11:19:56 TP2] Multimodal data loading enabled with 16 worker threads (auto).
+[2026-12-14 11:19:56 TP1] Multimodal data loading enabled with 16 worker threads (auto).
+[2026-12-14 11:19:56 TP0] Multimodal data loading enabled with 16 worker threads (auto).
+[2026-12-14 11:19:56 TP0] Memory baseline taken. mem usage=0.00 GB
+[2026-12-14 11:19:56 TP3] Memory baseline taken. mem usage=0.00 GB
+[2026-12-14 11:19:56 TP2] Memory baseline taken. mem usage=0.00 GB
+[2026-12-14 11:19:56 TP1] Memory baseline taken. mem usage=0.00 GB
+[2026-12-14 11:19:56 TP2] Load weight begin. avail mem=77.79 GB
+[2026-12-14 11:19:56 TP1] Load weight begin. avail mem=77.67 GB
+[2026-12-14 11:19:56 TP3] Load weight begin. avail mem=77.94 GB
+[2026-12-14 11:19:56 TP0] Load weight begin. avail mem=77.94 GB
+[2026-12-14 11:19:57 TP1] Multimodal attention backend not set. Use triton_attn.
+[2026-12-14 11:19:57 TP1] Using triton_attn as multimodal attention backend.
+[2026-12-14 11:19:57 TP3] Multimodal attention backend not set. Use triton_attn.
+[2026-12-14 11:19:57 TP3] Using triton_attn as multimodal attention backend.
+[2026-12-14 11:19:57 TP2] Multimodal attention backend not set. Use triton_attn.
+[2026-12-14 11:19:57 TP2] Using triton_attn as multimodal attention backend.
+[2026-12-14 11:19:57 TP0] Multimodal attention backend not set. Use triton_attn.
+[2026-12-14 11:19:57 TP0] Using triton_attn as multimodal attention backend.
+[2026-12-14 11:19:57 TP3] using attn output gate!
+[2026-12-14 11:19:57 TP1] using attn output gate!
+[2026-12-14 11:19:57 TP2] using attn output gate!
+[2026-12-14 11:19:57 TP0] using attn output gate!
+[2026-12-14 11:19:57 TP0] Found local HF snapshot for Qwen/Qwen3.5-9B at /vol/hf/hub/models--Qwen--Qwen3.5-9B/snapshots/c202236235762e1c871ad0ccb60c8ee5ba337b9a; skipping download.
+Multi-thread loading shards:   0% Completed | 0/4 [00:00<?, ?it/s]Multi-thread loading shards:  25% Completed | 1/4 [00:00<00:00,  4.02it/s]Multi-thread loading shards:  50% Completed | 2/4 [00:00<00:00,  2.92it/s]Multi-thread loading shards:  75% Completed | 3/4 [00:01<00:00,  2.14it/s]Multi-thread loading shards: 100% Completed | 4/4 [00:01<00:00,  1.96it/s]Multi-thread loading shards: 100% Completed | 4/4 [00:01<00:00,  2.17it/s]
+[2026-12-14 11:19:59 TP3] Load weight end. elapsed=2.68 s, type=Qwen3_5ForConditionalGeneration, avail mem=73.43 GB, mem usage=4.51 GB.
+[2026-12-14 11:19:59 TP1] Load weight end. elapsed=2.71 s, type=Qwen3_5ForConditionalGeneration, avail mem=73.16 GB, mem usage=4.51 GB.
+[2026-12-14 11:19:59 TP0] Load weight end. elapsed=2.69 s, type=Qwen3_5ForConditionalGeneration, avail mem=73.43 GB, mem usage=4.51 GB.
+[2026-12-14 11:20:00 TP2] Load weight end. elapsed=2.92 s, type=Qwen3_5ForConditionalGeneration, avail mem=73.28 GB, mem usage=4.51 GB.
+[2026-12-14 11:20:03 TP0] Reserving 0.10 GB of the KV budget for post-sizing multimodal allocations (feature-transport pools + embedding cache).
+[2026-12-14 11:20:03 TP3] Reserving 0.10 GB of the KV budget for post-sizing multimodal allocations (feature-transport pools + embedding cache).
+[2026-12-14 11:20:03 TP2] Reserving 0.10 GB of the KV budget for post-sizing multimodal allocations (feature-transport pools + embedding cache).
+[2026-12-14 11:20:03 TP1] Reserving 0.10 GB of the KV budget for post-sizing multimodal allocations (feature-transport pools + embedding cache).
+[2026-12-14 11:20:03 TP3] max_running_requests is capped to 427 by the mamba state cache (max_mamba_cache_size=2138, 5 state slots per request). To raise it: increase --mamba-full-memory-ratio or --max-mamba-cache-size, or halve the state size with --mamba-ssm-dtype bfloat16.
+[2026-12-14 11:20:03 TP0] max_running_requests is capped to 427 by the mamba state cache (max_mamba_cache_size=2138, 5 state slots per request). To raise it: increase --mamba-full-memory-ratio or --max-mamba-cache-size, or halve the state size with --mamba-ssm-dtype bfloat16.
+[2026-12-14 11:20:03 TP2] max_running_requests is capped to 427 by the mamba state cache (max_mamba_cache_size=2138, 5 state slots per request). To raise it: increase --mamba-full-memory-ratio or --max-mamba-cache-size, or halve the state size with --mamba-ssm-dtype bfloat16.
+[2026-12-14 11:20:03 TP1] max_running_requests is capped to 427 by the mamba state cache (max_mamba_cache_size=2138, 5 state slots per request). To raise it: increase --mamba-full-memory-ratio or --max-mamba-cache-size, or halve the state size with --mamba-ssm-dtype bfloat16.
+[2026-12-14 11:20:03 TP3] Mamba Cache is allocated. max_mamba_cache_size: 2138, conv_state size: 0.59GB, ssm_state size: 25.07GB 
+[2026-12-14 11:20:03 TP0] Mamba Cache is allocated. max_mamba_cache_size: 2138, conv_state size: 0.59GB, ssm_state size: 25.07GB 
+[2026-12-14 11:20:03 TP2] Mamba Cache is allocated. max_mamba_cache_size: 2138, conv_state size: 0.59GB, ssm_state size: 25.07GB 
+[2026-12-14 11:20:03 TP1] Mamba Cache is allocated. max_mamba_cache_size: 2138, conv_state size: 0.59GB, ssm_state size: 25.07GB 
+[2026-12-14 11:20:03 TP1] Warmed fused Mamba slot copy kernel in 463.481 ms
+[2026-12-14 11:20:03 TP2] Warmed fused Mamba slot copy kernel in 463.627 ms
+[2026-12-14 11:20:03 TP3] Warmed fused Mamba slot copy kernel in 466.383 ms
+[2026-12-14 11:20:03 TP0] Warmed fused Mamba slot copy kernel in 464.396 ms
+[2026-12-14 11:20:03 TP1] KV Cache is allocated. dtype: torch.bfloat16, #tokens: 3739100, K size: 14.26 GB, V size: 14.26 GB
+[2026-12-14 11:20:03 TP1] Memory pool end. avail mem=18.49 GB
+[2026-12-14 11:20:03 TP2] KV Cache is allocated. dtype: torch.bfloat16, #tokens: 3739100, K size: 14.26 GB, V size: 14.26 GB
+[2026-12-14 11:20:03 TP3] KV Cache is allocated. dtype: torch.bfloat16, #tokens: 3739100, K size: 14.26 GB, V size: 14.26 GB
+[2026-12-14 11:20:03 TP2] Memory pool end. avail mem=18.60 GB
+[2026-12-14 11:20:03 TP3] Memory pool end. avail mem=18.75 GB
+[2026-12-14 11:20:03 TP0] KV Cache is allocated. dtype: torch.bfloat16, #tokens: 3739100, K size: 14.26 GB, V size: 14.26 GB
+[2026-12-14 11:20:03 TP0] Memory pool end. avail mem=18.75 GB
+[2026-12-14 11:20:03 TP3] Using hybrid linear attention backend for hybrid GDN models.
+[2026-12-14 11:20:03 TP0] Linear attention kernel backend: decode=triton, prefill=triton, verify=triton
+[2026-12-14 11:20:03 TP2] Using hybrid linear attention backend for hybrid GDN models.
+[2026-12-14 11:20:03 TP0] Using hybrid linear attention backend for hybrid GDN models.
+[2026-12-14 11:20:03 TP1] Using hybrid linear attention backend for hybrid GDN models.
+[2026-12-14 11:20:03 TP0] GDN kernel dispatcher: decode=TritonGDNKernel, extend=TritonGDNKernel, verify=TritonGDNKernel packed_decode=True
+[2026-12-14 11:20:03 TP3] Capture target prefill CUDA graph begin. backend=breakable, num_tokens=[4, 8, 12, 16, 20, 24, 28, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256, 288, 320, 352, 384, 416, 448, 480, 512, 576, 640, 704, 768, 832, 896, 960, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 2816, 3072, 3328, 3584, 3840, 4096, 4608, 5120, 5632, 6144, 6656, 7168, 7680, 8192], avail mem=18.15 GB
+[2026-12-14 11:20:03 TP1] Capture target prefill CUDA graph begin. backend=breakable, num_tokens=[4, 8, 12, 16, 20, 24, 28, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256, 288, 320, 352, 384, 416, 448, 480, 512, 576, 640, 704, 768, 832, 896, 960, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 2816, 3072, 3328, 3584, 3840, 4096, 4608, 5120, 5632, 6144, 6656, 7168, 7680, 8192], avail mem=17.89 GB
+[2026-12-14 11:20:03 TP2] Capture target prefill CUDA graph begin. backend=breakable, num_tokens=[4, 8, 12, 16, 20, 24, 28, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256, 288, 320, 352, 384, 416, 448, 480, 512, 576, 640, 704, 768, 832, 896, 960, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 2816, 3072, 3328, 3584, 3840, 4096, 4608, 5120, 5632, 6144, 6656, 7168, 7680, 8192], avail mem=18.00 GB
+[2026-12-14 11:20:03 TP0] Capture target prefill CUDA graph begin. backend=breakable, num_tokens=[4, 8, 12, 16, 20, 24, 28, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256, 288, 320, 352, 384, 416, 448, 480, 512, 576, 640, 704, 768, 832, 896, 960, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 2816, 3072, 3328, 3584, 3840, 4096, 4608, 5120, 5632, 6144, 6656, 7168, 7680, 8192], avail mem=18.15 GB
+  0%|          | 0/58 [00:00<?, ?it/s]Capturing prefill shape (num_tokens=8192 avail_mem=18.09 GB):   0%|          | 0/58 [00:00<?, ?it/s]Capturing prefill shape (num_tokens=8192 avail_mem=18.09 GB):   2%|▏         | 1/58 [00:02<01:56,  2.04s/it]Capturing prefill shape (num_tokens=7680 avail_mem=16.71 GB):   2%|▏         | 1/58 [00:02<01:56,  2.04s/it]Capturing prefill shape (num_tokens=7680 avail_mem=16.71 GB):   3%|▎         | 2/58 [00:02<01:01,  1.10s/it]Capturing prefill shape (num_tokens=7168 avail_mem=16.64 GB):   3%|▎         | 2/58 [00:02<01:01,  1.10s/it]Capturing prefill shape (num_tokens=7168 avail_mem=16.64 GB):   5%|▌         | 3/58 [00:02<00:43,  1.28it/s]Capturing prefill shape (num_tokens=6656 avail_mem=16.63 GB):   5%|▌         | 3/58 [00:02<00:43,  1.28it/s]Capturing prefill shape (num_tokens=6656 avail_mem=16.63 GB):   7%|▋         | 4/58 [00:03<00:33,  1.61it/s]Capturing prefill shape (num_tokens=6144 avail_mem=16.63 GB):   7%|▋         | 4/58 [00:03<00:33,  1.61it/s]Capturing prefill shape (num_tokens=6144 avail_mem=16.63 GB):   9%|▊         | 5/58 [00:03<00:27,  1.92it/s]Capturing prefill shape (num_tokens=5632 avail_mem=16.62 GB):   9%|▊         | 5/58 [00:03<00:27,  1.92it/s]Capturing prefill shape (num_tokens=5632 avail_mem=16.62 GB):  10%|█         | 6/58 [00:03<00:23,  2.21it/s]Capturing prefill shape (num_tokens=5120 avail_mem=16.61 GB):  10%|█         | 6/58 [00:03<00:23,  2.21it/s]Capturing prefill shape (num_tokens=5120 avail_mem=16.61 GB):  12%|█▏        | 7/58 [00:04<00:20,  2.51it/s]Capturing prefill shape (num_tokens=4608 avail_mem=16.60 GB):  12%|█▏        | 7/58 [00:04<00:20,  2.51it/s]Capturing prefill shape (num_tokens=4608 avail_mem=16.60 GB):  14%|█▍        | 8/58 [00:04<00:17,  2.83it/s]Capturing prefill shape (num_tokens=4096 avail_mem=16.59 GB):  14%|█▍        | 8/58 [00:04<00:17,  2.83it/s]Capturing prefill shape (num_tokens=4096 avail_mem=16.59 GB):  16%|█▌        | 9/58 [00:04<00:15,  3.13it/s]Capturing prefill shape (num_tokens=3840 avail_mem=16.58 GB):  16%|█▌        | 9/58 [00:04<00:15,  3.13it/s]Capturing prefill shape (num_tokens=3840 avail_mem=16.58 GB):  17%|█▋        | 10/58 [00:04<00:14,  3.43it/s]Capturing prefill shape (num_tokens=3584 avail_mem=16.57 GB):  17%|█▋        | 10/58 [00:04<00:14,  3.43it/s]Capturing prefill shape (num_tokens=3584 avail_mem=16.57 GB):  19%|█▉        | 11/58 [00:05<00:12,  3.63it/s]Capturing prefill shape (num_tokens=3328 avail_mem=16.57 GB):  19%|█▉        | 11/58 [00:05<00:12,  3.63it/s]Capturing prefill shape (num_tokens=3328 avail_mem=16.57 GB):  21%|██        | 12/58 [00:05<00:12,  3.75it/s]Capturing prefill shape (num_tokens=3072 avail_mem=16.56 GB):  21%|██        | 12/58 [00:05<00:12,  3.75it/s]Capturing prefill shape (num_tokens=3072 avail_mem=16.56 GB):  22%|██▏       | 13/58 [00:05<00:11,  3.89it/s]Capturing prefill shape (num_tokens=2816 avail_mem=16.55 GB):  22%|██▏       | 13/58 [00:05<00:11,  3.89it/s]Capturing prefill shape (num_tokens=2816 avail_mem=16.55 GB):  24%|██▍       | 14/58 [00:05<00:11,  3.99it/s]Capturing prefill shape (num_tokens=2560 avail_mem=16.54 GB):  24%|██▍       | 14/58 [00:05<00:11,  3.99it/s]Capturing prefill shape (num_tokens=2560 avail_mem=16.54 GB):  26%|██▌       | 15/58 [00:06<00:10,  3.97it/s]Capturing prefill shape (num_tokens=2304 avail_mem=16.53 GB):  26%|██▌       | 15/58 [00:06<00:10,  3.97it/s]Capturing prefill shape (num_tokens=2304 avail_mem=16.53 GB):  28%|██▊       | 16/58 [00:06<00:10,  3.99it/s]Capturing prefill shape (num_tokens=2048 avail_mem=16.52 GB):  28%|██▊       | 16/58 [00:06<00:10,  3.99it/s]Capturing prefill shape (num_tokens=2048 avail_mem=16.52 GB):  29%|██▉       | 17/58 [00:06<00:09,  4.15it/s]Capturing prefill shape (num_tokens=1792 avail_mem=16.52 GB):  29%|██▉       | 17/58 [00:06<00:09,  4.15it/s]Capturing prefill shape (num_tokens=1792 avail_mem=16.52 GB):  31%|███       | 18/58 [00:06<00:09,  4.31it/s]Capturing prefill shape (num_tokens=1536 avail_mem=16.51 GB):  31%|███       | 18/58 [00:06<00:09,  4.31it/s]Capturing prefill shape (num_tokens=1536 avail_mem=16.51 GB):  33%|███▎      | 19/58 [00:07<00:09,  4.30it/s]Capturing prefill shape (num_tokens=1280 avail_mem=16.51 GB):  33%|███▎      | 19/58 [00:07<00:09,  4.30it/s]Capturing prefill shape (num_tokens=1280 avail_mem=16.51 GB):  34%|███▍      | 20/58 [00:07<00:08,  4.52it/s]Capturing prefill shape (num_tokens=1024 avail_mem=16.50 GB):  34%|███▍      | 20/58 [00:07<00:08,  4.52it/s]Capturing prefill shape (num_tokens=1024 avail_mem=16.50 GB):  36%|███▌      | 21/58 [00:07<00:08,  4.62it/s]Capturing prefill shape (num_tokens=960 avail_mem=16.49 GB):  36%|███▌      | 21/58 [00:07<00:08,  4.62it/s] Capturing prefill shape (num_tokens=960 avail_mem=16.49 GB):  38%|███▊      | 22/58 [00:07<00:08,  4.46it/s]Capturing prefill shape (num_tokens=896 avail_mem=16.46 GB):  38%|███▊      | 22/58 [00:07<00:08,  4.46it/s]Capturing prefill shape (num_tokens=896 avail_mem=16.46 GB):  40%|███▉      | 23/58 [00:07<00:08,  4.22it/s]Capturing prefill shape (num_tokens=832 avail_mem=16.45 GB):  40%|███▉      | 23/58 [00:07<00:08,  4.22it/s]Capturing prefill shape (num_tokens=832 avail_mem=16.45 GB):  41%|████▏     | 24/58 [00:08<00:07,  4.26it/s]Capturing prefill shape (num_tokens=768 avail_mem=16.44 GB):  41%|████▏     | 24/58 [00:08<00:07,  4.26it/s]Capturing prefill shape (num_tokens=768 avail_mem=16.44 GB):  43%|████▎     | 25/58 [00:08<00:07,  4.21it/s]Capturing prefill shape (num_tokens=704 avail_mem=16.44 GB):  43%|████▎     | 25/58 [00:08<00:07,  4.21it/s]Capturing prefill shape (num_tokens=704 avail_mem=16.44 GB):  45%|████▍     | 26/58 [00:08<00:07,  4.33it/s]Capturing prefill shape (num_tokens=640 avail_mem=16.43 GB):  45%|████▍     | 26/58 [00:08<00:07,  4.33it/s]Capturing prefill shape (num_tokens=640 avail_mem=16.43 GB):  47%|████▋     | 27/58 [00:08<00:07,  4.41it/s]Capturing prefill shape (num_tokens=576 avail_mem=16.42 GB):  47%|████▋     | 27/58 [00:08<00:07,  4.41it/s]Capturing prefill shape (num_tokens=576 avail_mem=16.42 GB):  48%|████▊     | 28/58 [00:09<00:06,  4.56it/s]Capturing prefill shape (num_tokens=512 avail_mem=16.41 GB):  48%|████▊     | 28/58 [00:09<00:06,  4.56it/s]Capturing prefill shape (num_tokens=512 avail_mem=16.41 GB):  50%|█████     | 29/58 [00:09<00:06,  4.60it/s]Capturing prefill shape (num_tokens=480 avail_mem=16.40 GB):  50%|█████     | 29/58 [00:09<00:06,  4.60it/s]Capturing prefill shape (num_tokens=480 avail_mem=16.40 GB):  52%|█████▏    | 30/58 [00:09<00:06,  4.53it/s]Capturing prefill shape (num_tokens=448 avail_mem=16.39 GB):  52%|█████▏    | 30/58 [00:09<00:06,  4.53it/s]Capturing prefill shape (num_tokens=448 avail_mem=16.39 GB):  53%|█████▎    | 31/58 [00:09<00:05,  4.58it/s]Capturing prefill shape (num_tokens=416 avail_mem=16.38 GB):  53%|█████▎    | 31/58 [00:09<00:05,  4.58it/s]Capturing prefill shape (num_tokens=416 avail_mem=16.38 GB):  55%|█████▌    | 32/58 [00:09<00:05,  4.63it/s]Capturing prefill shape (num_tokens=384 avail_mem=16.38 GB):  55%|█████▌    | 32/58 [00:09<00:05,  4.63it/s]Capturing prefill shape (num_tokens=384 avail_mem=16.38 GB):  57%|█████▋    | 33/58 [00:10<00:05,  4.65it/s]Capturing prefill shape (num_tokens=352 avail_mem=16.37 GB):  57%|█████▋    | 33/58 [00:10<00:05,  4.65it/s]Capturing prefill shape (num_tokens=352 avail_mem=16.37 GB):  59%|█████▊    | 34/58 [00:10<00:05,  4.69it/s]Capturing prefill shape (num_tokens=320 avail_mem=16.36 GB):  59%|█████▊    | 34/58 [00:10<00:05,  4.69it/s]Capturing prefill shape (num_tokens=320 avail_mem=16.36 GB):  60%|██████    | 35/58 [00:10<00:04,  4.71it/s]Capturing prefill shape (num_tokens=288 avail_mem=16.35 GB):  60%|██████    | 35/58 [00:10<00:04,  4.71it/s]Capturing prefill shape (num_tokens=288 avail_mem=16.35 GB):  62%|██████▏   | 36/58 [00:10<00:04,  4.69it/s]Capturing prefill shape (num_tokens=256 avail_mem=16.34 GB):  62%|██████▏   | 36/58 [00:10<00:04,  4.69it/s]Capturing prefill shape (num_tokens=256 avail_mem=16.34 GB):  64%|██████▍   | 37/58 [00:10<00:04,  4.76it/s]Capturing prefill shape (num_tokens=240 avail_mem=16.33 GB):  64%|██████▍   | 37/58 [00:10<00:04,  4.76it/s]Capturing prefill shape (num_tokens=240 avail_mem=16.33 GB):  66%|██████▌   | 38/58 [00:11<00:04,  4.90it/s]Capturing prefill shape (num_tokens=224 avail_mem=16.33 GB):  66%|██████▌   | 38/58 [00:11<00:04,  4.90it/s]Capturing prefill shape (num_tokens=224 avail_mem=16.33 GB):  67%|██████▋   | 39/58 [00:11<00:03,  4.91it/s]Capturing prefill shape (num_tokens=208 avail_mem=16.32 GB):  67%|██████▋   | 39/58 [00:11<00:03,  4.91it/s]Capturing prefill shape (num_tokens=208 avail_mem=16.32 GB):  69%|██████▉   | 40/58 [00:11<00:03,  4.88it/s]Capturing prefill shape (num_tokens=192 avail_mem=16.31 GB):  69%|██████▉   | 40/58 [00:11<00:03,  4.88it/s]Capturing prefill shape (num_tokens=192 avail_mem=16.31 GB):  71%|███████   | 41/58 [00:11<00:03,  4.85it/s]Capturing prefill shape (num_tokens=176 avail_mem=16.30 GB):  71%|███████   | 41/58 [00:11<00:03,  4.85it/s]Capturing prefill shape (num_tokens=176 avail_mem=16.30 GB):  72%|███████▏  | 42/58 [00:12<00:03,  4.85it/s]Capturing prefill shape (num_tokens=160 avail_mem=16.30 GB):  72%|███████▏  | 42/58 [00:12<00:03,  4.85it/s]Capturing prefill shape (num_tokens=160 avail_mem=16.30 GB):  74%|███████▍  | 43/58 [00:12<00:03,  4.82it/s]Capturing prefill shape (num_tokens=144 avail_mem=16.29 GB):  74%|███████▍  | 43/58 [00:12<00:03,  4.82it/s]Capturing prefill shape (num_tokens=144 avail_mem=16.29 GB):  76%|███████▌  | 44/58 [00:12<00:02,  4.81it/s]Capturing prefill shape (num_tokens=128 avail_mem=16.28 GB):  76%|███████▌  | 44/58 [00:12<00:02,  4.81it/s]Capturing prefill shape (num_tokens=128 avail_mem=16.28 GB):  78%|███████▊  | 45/58 [00:12<00:02,  4.83it/s]Capturing prefill shape (num_tokens=112 avail_mem=16.27 GB):  78%|███████▊  | 45/58 [00:12<00:02,  4.83it/s]Capturing prefill shape (num_tokens=112 avail_mem=16.27 GB):  79%|███████▉  | 46/58 [00:12<00:02,  4.87it/s]Capturing prefill shape (num_tokens=96 avail_mem=16.26 GB):  79%|███████▉  | 46/58 [00:12<00:02,  4.87it/s] Capturing prefill shape (num_tokens=96 avail_mem=16.26 GB):  81%|████████  | 47/58 [00:13<00:02,  4.88it/s]Capturing prefill shape (num_tokens=80 avail_mem=16.26 GB):  81%|████████  | 47/58 [00:13<00:02,  4.88it/s]Capturing prefill shape (num_tokens=80 avail_mem=16.26 GB):  83%|████████▎ | 48/58 [00:13<00:02,  4.88it/s]Capturing prefill shape (num_tokens=64 avail_mem=16.25 GB):  83%|████████▎ | 48/58 [00:13<00:02,  4.88it/s]Capturing prefill shape (num_tokens=64 avail_mem=16.25 GB):  84%|████████▍ | 49/58 [00:13<00:01,  4.84it/s]Capturing prefill shape (num_tokens=48 avail_mem=16.24 GB):  84%|████████▍ | 49/58 [00:13<00:01,  4.84it/s]Capturing prefill shape (num_tokens=48 avail_mem=16.24 GB):  86%|████████▌ | 50/58 [00:13<00:01,  4.93it/s]Capturing prefill shape (num_tokens=32 avail_mem=16.23 GB):  86%|████████▌ | 50/58 [00:13<00:01,  4.93it/s]Capturing prefill shape (num_tokens=32 avail_mem=16.23 GB):  88%|████████▊ | 51/58 [00:13<00:01,  5.03it/s]Capturing prefill shape (num_tokens=28 avail_mem=16.22 GB):  88%|████████▊ | 51/58 [00:13<00:01,  5.03it/s]Capturing prefill shape (num_tokens=28 avail_mem=16.22 GB):  90%|████████▉ | 52/58 [00:14<00:01,  5.18it/s]Capturing prefill shape (num_tokens=24 avail_mem=16.22 GB):  90%|████████▉ | 52/58 [00:14<00:01,  5.18it/s]Capturing prefill shape (num_tokens=24 avail_mem=16.22 GB):  91%|█████████▏| 53/58 [00:14<00:00,  5.19it/s]Capturing prefill shape (num_tokens=20 avail_mem=16.21 GB):  91%|█████████▏| 53/58 [00:14<00:00,  5.19it/s]Capturing prefill shape (num_tokens=20 avail_mem=16.21 GB):  93%|█████████▎| 54/58 [00:14<00:00,  5.33it/s]Capturing prefill shape (num_tokens=16 avail_mem=16.20 GB):  93%|█████████▎| 54/58 [00:14<00:00,  5.33it/s]Capturing prefill shape (num_tokens=16 avail_mem=16.20 GB):  95%|█████████▍| 55/58 [00:14<00:00,  5.31it/s]Capturing prefill shape (num_tokens=12 avail_mem=16.19 GB):  95%|█████████▍| 55/58 [00:14<00:00,  5.31it/s]Capturing prefill shape (num_tokens=12 avail_mem=16.19 GB):  97%|█████████▋| 56/58 [00:14<00:00,  5.44it/s]Capturing prefill shape (num_tokens=8 avail_mem=16.18 GB):  97%|█████████▋| 56/58 [00:14<00:00,  5.44it/s] Capturing prefill shape (num_tokens=8 avail_mem=16.18 GB):  98%|█████████▊| 57/58 [00:14<00:00,  5.51it/s]Capturing prefill shape (num_tokens=4 avail_mem=16.18 GB):  98%|█████████▊| 57/58 [00:14<00:00,  5.51it/s]Capturing prefill shape (num_tokens=4 avail_mem=16.18 GB): 100%|██████████| 58/58 [00:15<00:00,  5.55it/s]Capturing prefill shape (num_tokens=4 avail_mem=16.18 GB): 100%|██████████| 58/58 [00:15<00:00,  3.84it/s]
+[2026-12-14 11:20:20 TP0] Capture target prefill CUDA graph end. elapsed=16.46 s, mem usage=1.39 GB, avail mem=16.76 GB.
+[2026-12-14 11:20:20 TP0] Capture target decode CUDA graph begin. backend=full, num_tokens_per_req=1, avail mem=16.76 GB
+[2026-12-14 11:20:20 TP1] Capture target prefill CUDA graph end. elapsed=16.48 s, mem usage=1.39 GB, avail mem=16.50 GB.
+[2026-12-14 11:20:20 TP1] Capture target decode CUDA graph begin. backend=full, num_tokens_per_req=1, avail mem=16.50 GB
+[2026-12-14 11:20:20 TP3] Capture target prefill CUDA graph end. elapsed=16.51 s, mem usage=1.39 GB, avail mem=16.76 GB.
+[2026-12-14 11:20:20 TP3] Capture target decode CUDA graph begin. backend=full, num_tokens_per_req=1, avail mem=16.76 GB
+[2026-12-14 11:20:20 TP2] Capture target prefill CUDA graph end. elapsed=16.77 s, mem usage=1.39 GB, avail mem=16.61 GB.
+[2026-12-14 11:20:20 TP2] Capture target decode CUDA graph begin. backend=full, num_tokens_per_req=1, avail mem=16.61 GB
+  0%|          | 0/47 [00:00<?, ?it/s]Capturing batches (bs=427 avail_mem=16.23 GB):   0%|          | 0/47 [00:00<?, ?it/s][2026-12-14 11:20:21 TP0] Using fused GDN decode QKVZ/BA unpack + indexed Conv1D.
+[2026-12-14 11:20:21 TP1] multimem all-gather disabled (no multicast for world_size=4)
+[2026-12-14 11:20:21 TP0] multimem all-gather disabled (no multicast for world_size=4)
+[2026-12-14 11:20:21 TP3] multimem all-gather disabled (no multicast for world_size=4)
+[2026-12-14 11:20:21 TP2] multimem all-gather disabled (no multicast for world_size=4)
+Capturing batches (bs=427 avail_mem=16.23 GB):   2%|▏         | 1/47 [00:00<00:21,  2.18it/s]Capturing batches (bs=416 avail_mem=15.83 GB):   2%|▏         | 1/47 [00:00<00:21,  2.18it/s]Capturing batches (bs=416 avail_mem=15.83 GB):   4%|▍         | 2/47 [00:00<00:11,  3.76it/s]Capturing batches (bs=400 avail_mem=15.81 GB):   4%|▍         | 2/47 [00:00<00:11,  3.76it/s]Capturing batches (bs=400 avail_mem=15.81 GB):   6%|▋         | 3/47 [00:00<00:08,  4.92it/s]Capturing batches (bs=384 avail_mem=15.80 GB):   6%|▋         | 3/47 [00:00<00:08,  4.92it/s]Capturing batches (bs=384 avail_mem=15.80 GB):   9%|▊         | 4/47 [00:00<00:07,  5.81it/s]Capturing batches (bs=368 avail_mem=15.78 GB):   9%|▊         | 4/47 [00:00<00:07,  5.81it/s]Capturing batches (bs=368 avail_mem=15.78 GB):  11%|█         | 5/47 [00:00<00:06,  6.47it/s]Capturing batches (bs=352 avail_mem=15.77 GB):  11%|█         | 5/47 [00:00<00:06,  6.47it/s]Capturing batches (bs=352 avail_mem=15.77 GB):  13%|█▎        | 6/47 [00:01<00:05,  6.89it/s]Capturing batches (bs=336 avail_mem=15.75 GB):  13%|█▎        | 6/47 [00:01<00:05,  6.89it/s]Capturing batches (bs=336 avail_mem=15.75 GB):  15%|█▍        | 7/47 [00:01<00:05,  7.20it/s]Capturing batches (bs=320 avail_mem=15.74 GB):  15%|█▍        | 7/47 [00:01<00:05,  7.20it/s]Capturing batches (bs=320 avail_mem=15.74 GB):  17%|█▋        | 8/47 [00:01<00:05,  7.36it/s]Capturing batches (bs=304 avail_mem=15.72 GB):  17%|█▋        | 8/47 [00:01<00:05,  7.36it/s]Capturing batches (bs=304 avail_mem=15.72 GB):  19%|█▉        | 9/47 [00:01<00:05,  7.16it/s]Capturing batches (bs=288 avail_mem=15.72 GB):  19%|█▉        | 9/47 [00:01<00:05,  7.16it/s]Capturing batches (bs=288 avail_mem=15.72 GB):  21%|██▏       | 10/47 [00:01<00:05,  7.36it/s]Capturing batches (bs=272 avail_mem=15.69 GB):  21%|██▏       | 10/47 [00:01<00:05,  7.36it/s]Capturing batches (bs=272 avail_mem=15.69 GB):  23%|██▎       | 11/47 [00:01<00:05,  6.61it/s]Capturing batches (bs=256 avail_mem=15.69 GB):  23%|██▎       | 11/47 [00:01<00:05,  6.61it/s]Capturing batches (bs=256 avail_mem=15.69 GB):  26%|██▌       | 12/47 [00:01<00:05,  6.81it/s]Capturing batches (bs=248 avail_mem=15.67 GB):  26%|██▌       | 12/47 [00:01<00:05,  6.81it/s]Capturing batches (bs=248 avail_mem=15.67 GB):  28%|██▊       | 13/47 [00:02<00:04,  7.07it/s]Capturing batches (bs=240 avail_mem=15.66 GB):  28%|██▊       | 13/47 [00:02<00:04,  7.07it/s]Capturing batches (bs=240 avail_mem=15.66 GB):  30%|██▉       | 14/47 [00:02<00:04,  7.28it/s]Capturing batches (bs=232 avail_mem=15.64 GB):  30%|██▉       | 14/47 [00:02<00:04,  7.28it/s]Capturing batches (bs=232 avail_mem=15.64 GB):  32%|███▏      | 15/47 [00:02<00:04,  7.40it/s]Capturing batches (bs=224 avail_mem=15.63 GB):  32%|███▏      | 15/47 [00:02<00:04,  7.40it/s]Capturing batches (bs=224 avail_mem=15.63 GB):  34%|███▍      | 16/47 [00:02<00:04,  7.46it/s]Capturing batches (bs=216 avail_mem=15.61 GB):  34%|███▍      | 16/47 [00:02<00:04,  7.46it/s]Capturing batches (bs=216 avail_mem=15.61 GB):  36%|███▌      | 17/47 [00:02<00:03,  7.63it/s]Capturing batches (bs=208 avail_mem=15.61 GB):  36%|███▌      | 17/47 [00:02<00:03,  7.63it/s]Capturing batches (bs=208 avail_mem=15.61 GB):  38%|███▊      | 18/47 [00:02<00:03,  7.75it/s]Capturing batches (bs=200 avail_mem=15.58 GB):  38%|███▊      | 18/47 [00:02<00:03,  7.75it/s]Capturing batches (bs=200 avail_mem=15.58 GB):  40%|████      | 19/47 [00:02<00:03,  7.74it/s]Capturing batches (bs=192 avail_mem=15.58 GB):  40%|████      | 19/47 [00:02<00:03,  7.74it/s]Capturing batches (bs=192 avail_mem=15.58 GB):  43%|████▎     | 20/47 [00:02<00:03,  7.78it/s]Capturing batches (bs=184 avail_mem=15.55 GB):  43%|████▎     | 20/47 [00:02<00:03,  7.78it/s]Capturing batches (bs=184 avail_mem=15.55 GB):  45%|████▍     | 21/47 [00:03<00:03,  7.83it/s]Capturing batches (bs=176 avail_mem=15.55 GB):  45%|████▍     | 21/47 [00:03<00:03,  7.83it/s]Capturing batches (bs=176 avail_mem=15.55 GB):  47%|████▋     | 22/47 [00:03<00:03,  7.83it/s]Capturing batches (bs=168 avail_mem=15.52 GB):  47%|████▋     | 22/47 [00:03<00:03,  7.83it/s]Capturing batches (bs=168 avail_mem=15.52 GB):  49%|████▉     | 23/47 [00:03<00:03,  7.91it/s]Capturing batches (bs=160 avail_mem=15.52 GB):  49%|████▉     | 23/47 [00:03<00:03,  7.91it/s]Capturing batches (bs=160 avail_mem=15.52 GB):  51%|█████     | 24/47 [00:03<00:02,  7.98it/s]Capturing batches (bs=152 avail_mem=15.50 GB):  51%|█████     | 24/47 [00:03<00:02,  7.98it/s]Capturing batches (bs=152 avail_mem=15.50 GB):  53%|█████▎    | 25/47 [00:03<00:02,  7.92it/s]Capturing batches (bs=144 avail_mem=15.49 GB):  53%|█████▎    | 25/47 [00:03<00:02,  7.92it/s]Capturing batches (bs=144 avail_mem=15.49 GB):  55%|█████▌    | 26/47 [00:03<00:02,  7.87it/s]Capturing batches (bs=136 avail_mem=15.47 GB):  55%|█████▌    | 26/47 [00:03<00:02,  7.87it/s]Capturing batches (bs=136 avail_mem=15.47 GB):  57%|█████▋    | 27/47 [00:03<00:02,  7.93it/s]Capturing batches (bs=128 avail_mem=15.46 GB):  57%|█████▋    | 27/47 [00:03<00:02,  7.93it/s]Capturing batches (bs=128 avail_mem=15.46 GB):  60%|█████▉    | 28/47 [00:03<00:02,  7.82it/s]Capturing batches (bs=120 avail_mem=15.44 GB):  60%|█████▉    | 28/47 [00:03<00:02,  7.82it/s]Capturing batches (bs=120 avail_mem=15.44 GB):  62%|██████▏   | 29/47 [00:04<00:02,  7.72it/s]Capturing batches (bs=112 avail_mem=15.43 GB):  62%|██████▏   | 29/47 [00:04<00:02,  7.72it/s]Capturing batches (bs=112 avail_mem=15.43 GB):  64%|██████▍   | 30/47 [00:04<00:02,  7.77it/s]Capturing batches (bs=104 avail_mem=15.41 GB):  64%|██████▍   | 30/47 [00:04<00:02,  7.77it/s]Capturing batches (bs=104 avail_mem=15.41 GB):  66%|██████▌   | 31/47 [00:04<00:02,  7.73it/s]Capturing batches (bs=96 avail_mem=15.41 GB):  66%|██████▌   | 31/47 [00:04<00:02,  7.73it/s] Capturing batches (bs=96 avail_mem=15.41 GB):  68%|██████▊   | 32/47 [00:04<00:01,  7.75it/s]Capturing batches (bs=88 avail_mem=15.38 GB):  68%|██████▊   | 32/47 [00:04<00:01,  7.75it/s]Capturing batches (bs=88 avail_mem=15.38 GB):  70%|███████   | 33/47 [00:04<00:01,  7.86it/s]Capturing batches (bs=80 avail_mem=15.38 GB):  70%|███████   | 33/47 [00:04<00:01,  7.86it/s]Capturing batches (bs=80 avail_mem=15.38 GB):  72%|███████▏  | 34/47 [00:04<00:01,  7.95it/s]Capturing batches (bs=72 avail_mem=15.36 GB):  72%|███████▏  | 34/47 [00:04<00:01,  7.95it/s]Capturing batches (bs=72 avail_mem=15.36 GB):  74%|███████▍  | 35/47 [00:04<00:01,  8.02it/s]Capturing batches (bs=64 avail_mem=15.35 GB):  74%|███████▍  | 35/47 [00:04<00:01,  8.02it/s]Capturing batches (bs=64 avail_mem=15.35 GB):  77%|███████▋  | 36/47 [00:04<00:01,  8.05it/s]Capturing batches (bs=56 avail_mem=15.33 GB):  77%|███████▋  | 36/47 [00:04<00:01,  8.05it/s]Capturing batches (bs=56 avail_mem=15.33 GB):  79%|███████▊  | 37/47 [00:05<00:01,  7.91it/s]Capturing batches (bs=48 avail_mem=15.32 GB):  79%|███████▊  | 37/47 [00:05<00:01,  7.91it/s]Capturing batches (bs=48 avail_mem=15.32 GB):  81%|████████  | 38/47 [00:05<00:01,  8.00it/s]Capturing batches (bs=40 avail_mem=15.30 GB):  81%|████████  | 38/47 [00:05<00:01,  8.00it/s]Capturing batches (bs=40 avail_mem=15.30 GB):  83%|████████▎ | 39/47 [00:05<00:00,  8.08it/s]Capturing batches (bs=32 avail_mem=15.29 GB):  83%|████████▎ | 39/47 [00:05<00:00,  8.08it/s]Capturing batches (bs=32 avail_mem=15.29 GB):  85%|████████▌ | 40/47 [00:05<00:00,  8.15it/s]Capturing batches (bs=24 avail_mem=15.27 GB):  85%|████████▌ | 40/47 [00:05<00:00,  8.15it/s]Capturing batches (bs=24 avail_mem=15.27 GB):  87%|████████▋ | 41/47 [00:05<00:00,  8.24it/s]Capturing batches (bs=16 avail_mem=15.27 GB):  87%|████████▋ | 41/47 [00:05<00:00,  8.24it/s]Capturing batches (bs=16 avail_mem=15.27 GB):  89%|████████▉ | 42/47 [00:05<00:00,  8.16it/s]Capturing batches (bs=12 avail_mem=15.24 GB):  89%|████████▉ | 42/47 [00:05<00:00,  8.16it/s]Capturing batches (bs=12 avail_mem=15.24 GB):  91%|█████████▏| 43/47 [00:05<00:00,  8.04it/s]Capturing batches (bs=8 avail_mem=15.24 GB):  91%|█████████▏| 43/47 [00:05<00:00,  8.04it/s] Capturing batches (bs=8 avail_mem=15.24 GB):  94%|█████████▎| 44/47 [00:05<00:00,  8.08it/s]Capturing batches (bs=4 avail_mem=15.21 GB):  94%|█████████▎| 44/47 [00:05<00:00,  8.08it/s]Capturing batches (bs=4 avail_mem=15.21 GB):  96%|█████████▌| 45/47 [00:06<00:00,  8.19it/s]Capturing batches (bs=2 avail_mem=15.21 GB):  96%|█████████▌| 45/47 [00:06<00:00,  8.19it/s]Capturing batches (bs=2 avail_mem=15.21 GB):  98%|█████████▊| 46/47 [00:06<00:00,  8.09it/s]Capturing batches (bs=1 avail_mem=15.19 GB):  98%|█████████▊| 46/47 [00:06<00:00,  8.09it/s]Capturing batches (bs=1 avail_mem=15.19 GB): 100%|██████████| 47/47 [00:06<00:00,  7.76it/s]Capturing batches (bs=1 avail_mem=15.19 GB): 100%|██████████| 47/47 [00:06<00:00,  7.38it/s]
+[2026-12-14 11:20:28 TP0] Capture target decode CUDA graph end. bs=[1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256, 272, 288, 304, 320, 336, 352, 368, 384, 400, 416, 427], elapsed=7.67 s, mem usage=1.58 GB, avail mem=15.18 GB.
+[2026-12-14 11:20:28 TP0] max_total_num_tokens=3739100, chunked_prefill_size=8192, max_prefill_tokens=16384, max_running_requests=427, context_len=262144, available_gpu_mem=15.18 GB
+[2026-12-14 11:20:28 TP2] Capture target decode CUDA graph end. bs=[1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256, 272, 288, 304, 320, 336, 352, 368, 384, 400, 416, 427], elapsed=7.37 s, mem usage=1.58 GB, avail mem=15.03 GB.
+[2026-12-14 11:20:28 TP0] Init Unified Radix Cache. Components: (<ComponentType.FULL: 0>, <ComponentType.MAMBA: 2>). Tree Core: RustUnifiedTreeCore
+[2026-12-14 11:20:28 TP2] Init Unified Radix Cache. Components: (<ComponentType.FULL: 0>, <ComponentType.MAMBA: 2>). Tree Core: RustUnifiedTreeCore
+[2026-12-14 11:20:28 TP0] Tree cache initialized: source=default impl=UnifiedRadixCache hybrid_swa=False hybrid_ssm=True hicache_attached=False
+[2026-12-14 11:20:28 TP2] Tree cache initialized: source=default impl=UnifiedRadixCache hybrid_swa=False hybrid_ssm=True hicache_attached=False
+[2026-12-14 11:20:28 TP1] Capture target decode CUDA graph end. bs=[1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256, 272, 288, 304, 320, 336, 352, 368, 384, 400, 416, 427], elapsed=7.83 s, mem usage=1.58 GB, avail mem=14.92 GB.
+[2026-12-14 11:20:28 TP1] Init Unified Radix Cache. Components: (<ComponentType.FULL: 0>, <ComponentType.MAMBA: 2>). Tree Core: RustUnifiedTreeCore
+[2026-12-14 11:20:28 TP1] Tree cache initialized: source=default impl=UnifiedRadixCache hybrid_swa=False hybrid_ssm=True hicache_attached=False
+[2026-12-14 11:20:28 TP3] Capture target decode CUDA graph end. bs=[1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256, 272, 288, 304, 320, 336, 352, 368, 384, 400, 416, 427], elapsed=7.87 s, mem usage=1.58 GB, avail mem=15.18 GB.
+[2026-12-14 11:20:28 TP3] Init Unified Radix Cache. Components: (<ComponentType.FULL: 0>, <ComponentType.MAMBA: 2>). Tree Core: RustUnifiedTreeCore
+[2026-12-14 11:20:28 TP3] Tree cache initialized: source=default impl=UnifiedRadixCache hybrid_swa=False hybrid_ssm=True hicache_attached=False
+[2026-12-14 11:20:29] Engine startup timings (s): load_weight=2.92, kv_cache_allocation=1.08, scheduler_e2e=42.16, cuda_graph={prefill=16.77, decode=7.87, target_verify=0.00, draft_prefill=0.00, draft_decode=0.00, draft_extend=0.00}, tokenizer_e2e=68.65
+[2026-12-14 11:20:29] INFO:     Started server process [10997]
+[2026-12-14 11:20:29] INFO:     Waiting for application startup.
+[2026-12-14 11:20:29] INFO:     Application startup complete.
+[2026-12-14 11:20:29] INFO:     Uvicorn running on http://127.0.0.1:9100 (Press CTRL+C to quit)
+/usr/local/lib/python3.12/site-packages/sglang/srt/entrypoints/http_server.py:489: FastAPIDeprecationWarning: ORJSONResponse is deprecated, FastAPI now serializes data directly to JSON bytes via Pydantic when a return type or response model is set, which is faster and doesn't need a custom response class. Read more in the FastAPI docs: https://fastapi.tiangolo.com/advanced/custom-response/#orjson-or-response-model and https://fastapi.tiangolo.com/tutorial/response-model/
+  return await original_handler(ORJSONRequest(request.scope, request.receive))
+[2026-12-14 11:20:30] INFO:     127.0.0.1:56277 - "GET /v1/models HTTP/1.1" 200 OK
+[2026-12-14 11:20:30] INFO:     127.0.0.1:21533 - "GET /model_info HTTP/1.1" 200 OK
+[2026-12-14 11:20:33 TP0] Prefill batch, #new-seq: 1, #new-token: 80, #cached-token: 0, full token usage: 0.00, mamba usage: 0.00, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 13.77
+[2026-12-14 11:20:33] INFO:     127.0.0.1:62576 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:34] INFO:     127.0.0.1:39916 - "POST /freeze_gc HTTP/1.1" 200 OK
+[2026-12-14 11:20:34] The server is fired up and ready to roll!
+[2026-12-14 11:20:46 TP0] Prefill batch, #new-seq: 1, #new-token: 1156, #cached-token: 0, full token usage: 0.00, mamba usage: 0.01, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 94.08
+[2026-12-14 11:20:46] INFO:     127.0.0.1:21164 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:46 TP0] Prefill batch, #new-seq: 7, #new-token: 8157, #cached-token: 0, full token usage: 0.00, mamba usage: 0.01, #running-req: 1, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 44865.48
+[2026-12-14 11:20:46] INFO:     127.0.0.1:25541 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:46] INFO:     127.0.0.1:31492 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:46] INFO:     127.0.0.1:56475 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:46] INFO:     127.0.0.1:34031 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:46] INFO:     127.0.0.1:23096 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:46] INFO:     127.0.0.1:35271 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:46] INFO:     127.0.0.1:29735 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:52 TP0] Prefill batch, #new-seq: 1, #new-token: 1341, #cached-token: 0, full token usage: 0.00, mamba usage: 0.01, #running-req: 0, #queue-req: 3, #pending-token: 0, cuda graph: True, input throughput (token/s): 224.37
+[2026-12-14 11:20:52] INFO:     127.0.0.1:62204 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:52 TP0] Prefill batch, #new-seq: 4, #new-token: 8192, #cached-token: 0, full token usage: 0.00, mamba usage: 0.01, #running-req: 1, #queue-req: 0, #pending-token: 10655, cuda graph: True, input throughput (token/s): 38903.46
+[2026-12-14 11:20:52] INFO:     127.0.0.1:28895 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:52] INFO:     127.0.0.1:20749 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:52] INFO:     127.0.0.1:42457 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:52 TP0] Prefill batch, #new-seq: 4, #new-token: 8159, #cached-token: 2496, full token usage: 0.00, mamba usage: 0.01, #running-req: 4, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 52975.04
+[2026-12-14 11:20:52] INFO:     127.0.0.1:45405 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:52] INFO:     127.0.0.1:24426 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:52] INFO:     127.0.0.1:49436 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:52] INFO:     127.0.0.1:63153 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:52 TP0] Decode batch, #running-req: 8, #full token: 14440, full token usage: 0.00, mamba num: 29, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 10.97, #queue-req: 0
+[2026-12-14 11:20:52 TP0] Decode batch, #running-req: 8, #full token: 14760, full token usage: 0.00, mamba num: 29, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1688.60, #queue-req: 0
+[2026-12-14 11:20:53 TP0] Decode batch, #running-req: 8, #full token: 15080, full token usage: 0.00, mamba num: 29, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1685.37, #queue-req: 0
+[2026-12-14 11:20:53 TP0] Decode batch, #running-req: 8, #full token: 15400, full token usage: 0.00, mamba num: 29, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1685.14, #queue-req: 0
+[2026-12-14 11:20:53 TP0] Prefill batch, #new-seq: 2, #new-token: 1237, #cached-token: 1664, full token usage: 0.00, mamba usage: 0.01, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 1421.28
+[2026-12-14 11:20:53] INFO:     127.0.0.1:62204 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:53] INFO:     127.0.0.1:20749 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:53 TP0] Prefill batch, #new-seq: 6, #new-token: 4407, #cached-token: 14380, full token usage: 0.00, mamba usage: 0.01, #running-req: 2, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 57922.22
+[2026-12-14 11:20:53] INFO:     127.0.0.1:28895 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:53] INFO:     127.0.0.1:42457 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:53] INFO:     127.0.0.1:45405 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:53] INFO:     127.0.0.1:49436 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:53] INFO:     127.0.0.1:24426 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:53] INFO:     127.0.0.1:63153 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:53 TP0] Decode batch, #running-req: 8, #full token: 15848, full token usage: 0.00, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 844.01, #queue-req: 0
+[2026-12-14 11:20:53 TP0] Decode batch, #running-req: 8, #full token: 16168, full token usage: 0.00, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1700.18, #queue-req: 0
+[2026-12-14 11:20:54 TP0] Decode batch, #running-req: 8, #full token: 16488, full token usage: 0.00, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1699.60, #queue-req: 0
+[2026-12-14 11:20:54 TP0] Decode batch, #running-req: 8, #full token: 16808, full token usage: 0.00, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1699.55, #queue-req: 0
+[2026-12-14 11:20:54 TP0] Prefill batch, #new-seq: 1, #new-token: 110, #cached-token: 1408, full token usage: 0.00, mamba usage: 0.01, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 128.66
+[2026-12-14 11:20:54] INFO:     127.0.0.1:20749 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:54 TP0] Prefill batch, #new-seq: 7, #new-token: 2177, #cached-token: 19756, full token usage: 0.00, mamba usage: 0.01, #running-req: 1, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 63306.30
+[2026-12-14 11:20:54] INFO:     127.0.0.1:62204 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:54] INFO:     127.0.0.1:42457 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:54] INFO:     127.0.0.1:28895 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:54] INFO:     127.0.0.1:24426 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:54] INFO:     127.0.0.1:45405 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:54] INFO:     127.0.0.1:49436 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:54] INFO:     127.0.0.1:63153 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:54 TP0] Decode batch, #running-req: 8, #full token: 17619, full token usage: 0.00, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 975.28, #queue-req: 0
+[2026-12-14 11:20:54 TP0] Decode batch, #running-req: 8, #full token: 17939, full token usage: 0.00, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1686.44, #queue-req: 0
+[2026-12-14 11:20:54 TP0] Decode batch, #running-req: 8, #full token: 18259, full token usage: 0.00, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1663.33, #queue-req: 0
+[2026-12-14 11:20:55 TP0] Decode batch, #running-req: 8, #full token: 18579, full token usage: 0.00, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1686.05, #queue-req: 0
+[2026-12-14 11:20:55 TP0] Prefill batch, #new-seq: 1, #new-token: 133, #cached-token: 1472, full token usage: 0.00, mamba usage: 0.01, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 154.09
+[2026-12-14 11:20:55] INFO:     127.0.0.1:20749 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:55 TP0] Prefill batch, #new-seq: 7, #new-token: 7549, #cached-token: 15276, full token usage: 0.00, mamba usage: 0.01, #running-req: 1, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 52862.84
+[2026-12-14 11:20:55] INFO:     127.0.0.1:62204 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:55] INFO:     127.0.0.1:28895 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:55] INFO:     127.0.0.1:24426 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:55] INFO:     127.0.0.1:42457 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:55] INFO:     127.0.0.1:45405 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:55] INFO:     127.0.0.1:63153 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:55] INFO:     127.0.0.1:49436 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:55 TP0] Decode batch, #running-req: 8, #full token: 18606, full token usage: 0.00, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 727.48, #queue-req: 0
+[2026-12-14 11:20:55 TP0] Decode batch, #running-req: 8, #full token: 18926, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1682.50, #queue-req: 0
+[2026-12-14 11:20:55 TP0] Decode batch, #running-req: 8, #full token: 19246, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1682.74, #queue-req: 0
+[2026-12-14 11:20:56 TP0] Decode batch, #running-req: 8, #full token: 19566, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1680.99, #queue-req: 0
+[2026-12-14 11:20:56 TP0] Prefill batch, #new-seq: 1, #new-token: 129, #cached-token: 1600, full token usage: 0.00, mamba usage: 0.01, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 89.46
+[2026-12-14 11:20:56] INFO:     127.0.0.1:20749 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:57 TP0] Prefill batch, #new-seq: 5, #new-token: 2953, #cached-token: 12396, full token usage: 0.01, mamba usage: 0.01, #running-req: 1, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 38525.09
+[2026-12-14 11:20:57] INFO:     127.0.0.1:62204 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:57] INFO:     127.0.0.1:28895 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:57] INFO:     127.0.0.1:42457 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:57] INFO:     127.0.0.1:45405 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:57] INFO:     127.0.0.1:24426 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:57 TP0] Prefill batch, #new-seq: 2, #new-token: 3899, #cached-token: 4736, full token usage: 0.01, mamba usage: 0.01, #running-req: 6, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 53471.98
+[2026-12-14 11:20:57] INFO:     127.0.0.1:49436 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:57] INFO:     127.0.0.1:63153 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:57 TP0] Decode batch, #running-req: 8, #full token: 19897, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 309.58, #queue-req: 0
+[2026-12-14 11:20:57 TP0] Decode batch, #running-req: 8, #full token: 20217, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1522.02, #queue-req: 0
+[2026-12-14 11:20:57 TP0] Decode batch, #running-req: 8, #full token: 20537, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1497.39, #queue-req: 0
+[2026-12-14 11:20:57 TP0] Decode batch, #running-req: 8, #full token: 20857, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1690.22, #queue-req: 0
+[2026-12-14 11:20:58 TP0] Prefill batch, #new-seq: 2, #new-token: 1316, #cached-token: 3008, full token usage: 0.01, mamba usage: 0.01, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 1438.07
+[2026-12-14 11:20:58] INFO:     127.0.0.1:20749 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:58] INFO:     127.0.0.1:62204 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:58 TP0] Prefill batch, #new-seq: 6, #new-token: 1301, #cached-token: 21484, full token usage: 0.01, mamba usage: 0.01, #running-req: 2, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 89934.47
+[2026-12-14 11:20:58] INFO:     127.0.0.1:28895 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:58] INFO:     127.0.0.1:24426 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:58] INFO:     127.0.0.1:42457 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:58] INFO:     127.0.0.1:45405 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:58] INFO:     127.0.0.1:49436 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:58] INFO:     127.0.0.1:63153 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:58 TP0] Decode batch, #running-req: 8, #full token: 21301, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1026.01, #queue-req: 0
+[2026-12-14 11:20:58 TP0] Decode batch, #running-req: 8, #full token: 21621, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1681.57, #queue-req: 0
+[2026-12-14 11:20:58 TP0] Decode batch, #running-req: 8, #full token: 21941, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1685.09, #queue-req: 0
+[2026-12-14 11:20:58 TP0] Decode batch, #running-req: 8, #full token: 22261, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1681.90, #queue-req: 0
+[2026-12-14 11:20:58 TP0] Prefill batch, #new-seq: 1, #new-token: 513, #cached-token: 832, full token usage: 0.01, mamba usage: 0.01, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 595.00
+[2026-12-14 11:20:58] INFO:     127.0.0.1:62204 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:59 TP0] Prefill batch, #new-seq: 7, #new-token: 8090, #cached-token: 17132, full token usage: 0.01, mamba usage: 0.01, #running-req: 1, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 52179.27
+[2026-12-14 11:20:59] INFO:     127.0.0.1:20749 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:59] INFO:     127.0.0.1:42457 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:59] INFO:     127.0.0.1:63153 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:59] INFO:     127.0.0.1:28895 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:59] INFO:     127.0.0.1:24426 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:59] INFO:     127.0.0.1:45405 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:59] INFO:     127.0.0.1:49436 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:59 TP0] Decode batch, #running-req: 8, #full token: 20767, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 705.58, #queue-req: 0
+[2026-12-14 11:20:59 TP0] Decode batch, #running-req: 8, #full token: 21087, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1677.71, #queue-req: 0
+[2026-12-14 11:20:59 TP0] Decode batch, #running-req: 8, #full token: 21407, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1671.60, #queue-req: 0
+[2026-12-14 11:20:59 TP0] Decode batch, #running-req: 8, #full token: 21727, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1649.96, #queue-req: 0
+[2026-12-14 11:20:59 TP0] Prefill batch, #new-seq: 1, #new-token: 3682, #cached-token: 1152, full token usage: 0.00, mamba usage: 0.00, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 3987.11
+[2026-12-14 11:20:59] INFO:     127.0.0.1:42457 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:20:59 TP0] Prefill batch, #new-seq: 1, #new-token: 647, #cached-token: 3264, full token usage: 0.00, mamba usage: 0.00, #running-req: 1, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 80506.65
+[2026-12-14 11:20:59] INFO:     127.0.0.1:24426 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:00 TP0] Decode batch, #running-req: 2, #full token: 7940, full token usage: 0.00, mamba num: 8, mamba usage: 0.00, cuda graph: True, gen throughput (token/s): 488.23, #queue-req: 0
+[2026-12-14 11:21:00 TP0] Decode batch, #running-req: 2, #full token: 8020, full token usage: 0.00, mamba num: 8, mamba usage: 0.00, cuda graph: True, gen throughput (token/s): 460.82, #queue-req: 0
+[2026-12-14 11:21:00 TP0] Decode batch, #running-req: 2, #full token: 8100, full token usage: 0.00, mamba num: 8, mamba usage: 0.00, cuda graph: True, gen throughput (token/s): 465.70, #queue-req: 0
+[2026-12-14 11:21:00 TP0] Decode batch, #running-req: 2, #full token: 8180, full token usage: 0.00, mamba num: 8, mamba usage: 0.00, cuda graph: True, gen throughput (token/s): 467.21, #queue-req: 0
+[2026-12-14 11:21:00 TP0] Prefill batch, #new-seq: 1, #new-token: 95, #cached-token: 3904, full token usage: 0.00, mamba usage: 0.00, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 122.93
+[2026-12-14 11:21:00] INFO:     127.0.0.1:24426 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:00 TP0] Prefill batch, #new-seq: 1, #new-token: 3147, #cached-token: 1152, full token usage: 0.00, mamba usage: 0.00, #running-req: 1, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 57124.75
+[2026-12-14 11:21:00] INFO:     127.0.0.1:42457 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:00 TP0] Decode batch, #running-req: 2, #full token: 7495, full token usage: 0.00, mamba num: 8, mamba usage: 0.00, cuda graph: True, gen throughput (token/s): 253.81, #queue-req: 0
+[2026-12-14 11:21:01 TP0] Decode batch, #running-req: 2, #full token: 7575, full token usage: 0.00, mamba num: 8, mamba usage: 0.00, cuda graph: True, gen throughput (token/s): 467.45, #queue-req: 0
+[2026-12-14 11:21:01 TP0] Decode batch, #running-req: 2, #full token: 7655, full token usage: 0.00, mamba num: 8, mamba usage: 0.00, cuda graph: True, gen throughput (token/s): 467.94, #queue-req: 0
+[2026-12-14 11:21:01 TP0] Decode batch, #running-req: 2, #full token: 7735, full token usage: 0.00, mamba num: 8, mamba usage: 0.00, cuda graph: True, gen throughput (token/s): 467.84, #queue-req: 0
+[2026-12-14 11:21:01 TP0] Prefill batch, #new-seq: 1, #new-token: 3819, #cached-token: 832, full token usage: 0.00, mamba usage: 0.00, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 4716.68
+[2026-12-14 11:21:01] INFO:     127.0.0.1:24426 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:01 TP0] Decode batch, #running-req: 1, #full token: 4679, full token usage: 0.00, mamba num: 4, mamba usage: 0.00, cuda graph: True, gen throughput (token/s): 179.02, #queue-req: 0
+[2026-12-14 11:21:01 TP0] Decode batch, #running-req: 1, #full token: 4719, full token usage: 0.00, mamba num: 4, mamba usage: 0.00, cuda graph: True, gen throughput (token/s): 243.42, #queue-req: 0
+[2026-12-14 11:21:02 TP0] Decode batch, #running-req: 1, #full token: 4759, full token usage: 0.00, mamba num: 4, mamba usage: 0.00, cuda graph: True, gen throughput (token/s): 243.77, #queue-req: 0
+[2026-12-14 11:21:02 TP0] Decode batch, #running-req: 1, #full token: 4799, full token usage: 0.00, mamba num: 4, mamba usage: 0.00, cuda graph: True, gen throughput (token/s): 243.69, #queue-req: 0
+[2026-12-14 11:21:02 TP0] Prefill batch, #new-seq: 1, #new-token: 3713, #cached-token: 1024, full token usage: 0.00, mamba usage: 0.00, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 4792.97
+[2026-12-14 11:21:02] INFO:     127.0.0.1:24426 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:02 TP0] Decode batch, #running-req: 1, #full token: 4766, full token usage: 0.00, mamba num: 4, mamba usage: 0.00, cuda graph: True, gen throughput (token/s): 139.81, #queue-req: 0
+[2026-12-14 11:21:02 TP0] Decode batch, #running-req: 1, #full token: 4806, full token usage: 0.00, mamba num: 4, mamba usage: 0.00, cuda graph: True, gen throughput (token/s): 243.93, #queue-req: 0
+[2026-12-14 11:21:02 TP0] Decode batch, #running-req: 1, #full token: 4846, full token usage: 0.00, mamba num: 4, mamba usage: 0.00, cuda graph: True, gen throughput (token/s): 243.71, #queue-req: 0
+[2026-12-14 11:21:02 TP0] Decode batch, #running-req: 1, #full token: 4886, full token usage: 0.00, mamba num: 4, mamba usage: 0.00, cuda graph: True, gen throughput (token/s): 243.69, #queue-req: 0
+[2026-12-14 11:21:17 TP0] Prefill batch, #new-seq: 1, #new-token: 1151, #cached-token: 0, full token usage: 0.00, mamba usage: 0.01, #running-req: 0, #queue-req: 43, #pending-token: 0, cuda graph: True, input throughput (token/s): 73.78
+[2026-12-14 11:21:17] INFO:     127.0.0.1:56283 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18 TP0] Prefill batch, #new-seq: 8, #new-token: 8192, #cached-token: 0, full token usage: 0.00, mamba usage: 0.03, #running-req: 1, #queue-req: 48, #pending-token: 50757, cuda graph: True, input throughput (token/s): 38748.88
+[2026-12-14 11:21:18] INFO:     127.0.0.1:33512 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:61974 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:64958 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:49253 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:57628 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:43578 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:61157 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18 TP0] Prefill batch, #new-seq: 8, #new-token: 8192, #cached-token: 448, full token usage: 0.00, mamba usage: 0.05, #running-req: 8, #queue-req: 33, #pending-token: 56009, cuda graph: True, input throughput (token/s): 42660.49
+[2026-12-14 11:21:18] INFO:     127.0.0.1:21805 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:27013 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:57194 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:24019 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:39200 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:64368 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:26427 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18 TP0] Prefill batch, #new-seq: 16, #new-token: 8192, #cached-token: 9600, full token usage: 0.01, mamba usage: 0.09, #running-req: 15, #queue-req: 7, #pending-token: 38217, cuda graph: True, input throughput (token/s): 43443.82
+[2026-12-14 11:21:18] INFO:     127.0.0.1:64161 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:55175 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:22133 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:44735 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:19020 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:35905 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:27627 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:59113 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:24878 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:42189 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:26933 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:62079 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:61708 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:39523 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:28240 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18 TP0] Prefill batch, #new-seq: 27, #new-token: 8192, #cached-token: 21632, full token usage: 0.01, mamba usage: 0.11, #running-req: 30, #queue-req: 0, #pending-token: 8393, cuda graph: True, input throughput (token/s): 43416.45
+[2026-12-14 11:21:18] INFO:     127.0.0.1:34482 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:48334 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:56955 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:26329 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:28627 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:60207 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:58663 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:61375 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:23044 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:46633 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:58713 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:52575 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:35382 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:59616 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:20616 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:60005 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:18561 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:58975 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:28560 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:62492 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:16499 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:55041 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:31451 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:18257 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:27274 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:35153 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18 TP0] Prefill batch, #new-seq: 8, #new-token: 2569, #cached-token: 5824, full token usage: 0.01, mamba usage: 0.11, #running-req: 56, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 15470.63
+[2026-12-14 11:21:18] INFO:     127.0.0.1:57853 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:50533 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:63253 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:57903 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:24415 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:61673 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:52686 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:18] INFO:     127.0.0.1:44743 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:24 TP0] Prefill batch, #new-seq: 1, #new-token: 1945, #cached-token: 832, full token usage: 0.00, mamba usage: 0.01, #running-req: 0, #queue-req: 8, #pending-token: 0, cuda graph: True, input throughput (token/s): 338.39
+[2026-12-14 11:21:24] INFO:     127.0.0.1:46783 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:24 TP0] Prefill batch, #new-seq: 7, #new-token: 8192, #cached-token: 5824, full token usage: 0.01, mamba usage: 0.03, #running-req: 1, #queue-req: 21, #pending-token: 17059, cuda graph: True, input throughput (token/s): 38630.67
+[2026-12-14 11:21:24] INFO:     127.0.0.1:29235 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:24] INFO:     127.0.0.1:46442 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:24] INFO:     127.0.0.1:59417 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:24] INFO:     127.0.0.1:33117 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:24] INFO:     127.0.0.1:38297 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:24] INFO:     127.0.0.1:43143 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:25 TP0] Prefill batch, #new-seq: 9, #new-token: 8192, #cached-token: 6656, full token usage: 0.01, mamba usage: 0.03, #running-req: 7, #queue-req: 45, #pending-token: 64561, cuda graph: True, input throughput (token/s): 44641.64
+[2026-12-14 11:21:25] INFO:     127.0.0.1:23514 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:25] INFO:     127.0.0.1:18858 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:25] INFO:     127.0.0.1:21404 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:25] INFO:     127.0.0.1:59139 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:25] INFO:     127.0.0.1:48814 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:25] INFO:     127.0.0.1:18668 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:25] INFO:     127.0.0.1:60305 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:25] INFO:     127.0.0.1:45221 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:25 TP0] Prefill batch, #new-seq: 4, #new-token: 8192, #cached-token: 2496, full token usage: 0.01, mamba usage: 0.04, #running-req: 15, #queue-req: 39, #pending-token: 135390, cuda graph: True, input throughput (token/s): 44971.55
+[2026-12-14 11:21:25] INFO:     127.0.0.1:52240 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:25] INFO:     127.0.0.1:52470 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:25] INFO:     127.0.0.1:55318 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:25 TP0] Prefill batch, #new-seq: 7, #new-token: 8192, #cached-token: 4992, full token usage: 0.01, mamba usage: 0.05, #running-req: 18, #queue-req: 34, #pending-token: 122206, cuda graph: True, input throughput (token/s): 44318.15
+[2026-12-14 11:21:25] INFO:     127.0.0.1:24644 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:25] INFO:     127.0.0.1:21263 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:25] INFO:     127.0.0.1:64521 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:25] INFO:     127.0.0.1:28314 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:25] INFO:     127.0.0.1:53028 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:25] INFO:     127.0.0.1:46756 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:25 TP0] Prefill batch, #new-seq: 6, #new-token: 8192, #cached-token: 4160, full token usage: 0.01, mamba usage: 0.06, #running-req: 24, #queue-req: 32, #pending-token: 109854, cuda graph: True, input throughput (token/s): 44519.20
+[2026-12-14 11:21:25] INFO:     127.0.0.1:35738 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:25] INFO:     127.0.0.1:54449 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:25] INFO:     127.0.0.1:58123 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:25] INFO:     127.0.0.1:36450 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:25] INFO:     127.0.0.1:42655 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:25 TP0] Prefill batch, #new-seq: 3, #new-token: 8192, #cached-token: 1664, full token usage: 0.02, mamba usage: 0.06, #running-req: 29, #queue-req: 29, #pending-token: 99998, cuda graph: True, input throughput (token/s): 44740.36
+[2026-12-14 11:21:25] INFO:     127.0.0.1:47313 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:25] INFO:     127.0.0.1:56703 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:26 TP0] Prefill batch, #new-seq: 4, #new-token: 8192, #cached-token: 2496, full token usage: 0.02, mamba usage: 0.07, #running-req: 31, #queue-req: 26, #pending-token: 89310, cuda graph: True, input throughput (token/s): 43711.66
+[2026-12-14 11:21:26] INFO:     127.0.0.1:17967 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:26] INFO:     127.0.0.1:16145 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:26] INFO:     127.0.0.1:22577 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:26 TP0] Prefill batch, #new-seq: 4, #new-token: 8192, #cached-token: 2496, full token usage: 0.02, mamba usage: 0.08, #running-req: 34, #queue-req: 21, #pending-token: 78622, cuda graph: True, input throughput (token/s): 44415.98
+[2026-12-14 11:21:26] INFO:     127.0.0.1:35457 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:26] INFO:     127.0.0.1:50626 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:26] INFO:     127.0.0.1:20650 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:26 TP0] Prefill batch, #new-seq: 6, #new-token: 8192, #cached-token: 4160, full token usage: 0.02, mamba usage: 0.09, #running-req: 37, #queue-req: 18, #pending-token: 66270, cuda graph: True, input throughput (token/s): 44310.94
+[2026-12-14 11:21:26] INFO:     127.0.0.1:51338 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:26] INFO:     127.0.0.1:52430 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:26] INFO:     127.0.0.1:34379 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:26] INFO:     127.0.0.1:34095 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:26] INFO:     127.0.0.1:30706 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:26 TP0] Prefill batch, #new-seq: 4, #new-token: 8192, #cached-token: 2496, full token usage: 0.02, mamba usage: 0.09, #running-req: 42, #queue-req: 14, #pending-token: 55582, cuda graph: True, input throughput (token/s): 44035.03
+[2026-12-14 11:21:26] INFO:     127.0.0.1:25659 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:26] INFO:     127.0.0.1:47416 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:26] INFO:     127.0.0.1:52042 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:26 TP0] Prefill batch, #new-seq: 5, #new-token: 8192, #cached-token: 3328, full token usage: 0.03, mamba usage: 0.10, #running-req: 45, #queue-req: 9, #pending-token: 44062, cuda graph: True, input throughput (token/s): 44330.06
+[2026-12-14 11:21:26] INFO:     127.0.0.1:25141 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:26] INFO:     127.0.0.1:45349 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:26] INFO:     127.0.0.1:16327 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:26] INFO:     127.0.0.1:53215 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:26 TP0] Prefill batch, #new-seq: 6, #new-token: 8192, #cached-token: 4160, full token usage: 0.03, mamba usage: 0.11, #running-req: 49, #queue-req: 6, #pending-token: 31710, cuda graph: True, input throughput (token/s): 44428.46
+[2026-12-14 11:21:26] INFO:     127.0.0.1:35575 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:26] INFO:     127.0.0.1:50536 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:26] INFO:     127.0.0.1:36336 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:26] INFO:     127.0.0.1:24707 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:26] INFO:     127.0.0.1:38217 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:27 TP0] Prefill batch, #new-seq: 4, #new-token: 8192, #cached-token: 2496, full token usage: 0.03, mamba usage: 0.11, #running-req: 54, #queue-req: 2, #pending-token: 21022, cuda graph: True, input throughput (token/s): 44560.70
+[2026-12-14 11:21:27] INFO:     127.0.0.1:42235 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:27] INFO:     127.0.0.1:28711 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:27] INFO:     127.0.0.1:25147 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:27 TP0] Prefill batch, #new-seq: 5, #new-token: 8192, #cached-token: 3328, full token usage: 0.03, mamba usage: 0.12, #running-req: 57, #queue-req: 0, #pending-token: 9502, cuda graph: True, input throughput (token/s): 43930.21
+[2026-12-14 11:21:27] INFO:     127.0.0.1:52768 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:27] INFO:     127.0.0.1:20001 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:27] INFO:     127.0.0.1:20185 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:27] INFO:     127.0.0.1:62283 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:27 TP0] Prefill batch, #new-seq: 3, #new-token: 7838, #cached-token: 1664, full token usage: 0.03, mamba usage: 0.12, #running-req: 61, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 50705.86
+[2026-12-14 11:21:27] INFO:     127.0.0.1:19462 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:27] INFO:     127.0.0.1:25300 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:27] INFO:     127.0.0.1:48907 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:27 TP0] Decode batch, #running-req: 64, #full token: 125225, full token usage: 0.03, mamba num: 256, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 76.02, #queue-req: 0
+[2026-12-14 11:21:27 TP0] Decode batch, #running-req: 64, #full token: 127785, full token usage: 0.03, mamba num: 256, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 8525.26, #queue-req: 0
+[2026-12-14 11:21:28 TP0] Decode batch, #running-req: 64, #full token: 130345, full token usage: 0.03, mamba num: 256, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 8470.28, #queue-req: 0
+[2026-12-14 11:21:28 TP0] Decode batch, #running-req: 64, #full token: 132905, full token usage: 0.04, mamba num: 256, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 8464.26, #queue-req: 0
+[2026-12-14 11:21:29 TP0] Prefill batch, #new-seq: 1, #new-token: 181, #cached-token: 1280, full token usage: 0.00, mamba usage: 0.02, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 101.35
+[2026-12-14 11:21:29] INFO:     127.0.0.1:46442 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:29 TP0] Prefill batch, #new-seq: 8, #new-token: 4997, #cached-token: 13623, full token usage: 0.01, mamba usage: 0.04, #running-req: 1, #queue-req: 43, #pending-token: 0, cuda graph: True, input throughput (token/s): 10229.04
+[2026-12-14 11:21:29] INFO:     127.0.0.1:46783 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:29] INFO:     127.0.0.1:29235 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:29] INFO:     127.0.0.1:21404 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:29] INFO:     127.0.0.1:23514 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:29] INFO:     127.0.0.1:59139 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:29] INFO:     127.0.0.1:18858 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:29] INFO:     127.0.0.1:59417 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:29] INFO:     127.0.0.1:60305 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:29 TP0] Prefill batch, #new-seq: 12, #new-token: 8192, #cached-token: 26476, full token usage: 0.02, mamba usage: 0.07, #running-req: 9, #queue-req: 29, #pending-token: 137862, cuda graph: True, input throughput (token/s): 44135.95
+[2026-12-14 11:21:29] INFO:     127.0.0.1:48814 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:29] INFO:     127.0.0.1:45221 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:29] INFO:     127.0.0.1:52240 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:29] INFO:     127.0.0.1:28314 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:29] INFO:     127.0.0.1:46756 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:29] INFO:     127.0.0.1:33117 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:29] INFO:     127.0.0.1:18668 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:29] INFO:     127.0.0.1:52470 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:29] INFO:     127.0.0.1:55318 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:29] INFO:     127.0.0.1:21263 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:29] INFO:     127.0.0.1:24644 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30 TP0] Prefill batch, #new-seq: 15, #new-token: 8192, #cached-token: 32624, full token usage: 0.02, mamba usage: 0.08, #running-req: 20, #queue-req: 23, #pending-token: 97046, cuda graph: True, input throughput (token/s): 43850.15
+[2026-12-14 11:21:30] INFO:     127.0.0.1:35738 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:58123 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:56703 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:36450 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:43143 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:42655 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:38297 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:47313 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:53028 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:22577 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:17967 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:64521 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:30706 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:52430 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30 TP0] Prefill batch, #new-seq: 7, #new-token: 8192, #cached-token: 12416, full token usage: 0.03, mamba usage: 0.10, #running-req: 34, #queue-req: 8, #pending-token: 76438, cuda graph: True, input throughput (token/s): 44149.36
+[2026-12-14 11:21:30] INFO:     127.0.0.1:54449 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:50626 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:16145 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:34379 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:20650 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:35457 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30 TP0] Prefill batch, #new-seq: 16, #new-token: 8192, #cached-token: 35152, full token usage: 0.04, mamba usage: 0.12, #running-req: 40, #queue-req: 0, #pending-token: 33094, cuda graph: True, input throughput (token/s): 42987.92
+[2026-12-14 11:21:30] INFO:     127.0.0.1:34095 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:45349 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:25659 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:52042 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:47416 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:16327 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:51338 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:25141 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:53215 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:50536 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:36336 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:24707 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:28711 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:20001 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:35575 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30 TP0] Prefill batch, #new-seq: 9, #new-token: 6705, #cached-token: 26389, full token usage: 0.04, mamba usage: 0.12, #running-req: 55, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 50877.86
+[2026-12-14 11:21:30] INFO:     127.0.0.1:19462 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:42235 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:38217 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:52768 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:48907 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:20185 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:25147 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:62283 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30] INFO:     127.0.0.1:25300 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:30 TP0] Decode batch, #running-req: 64, #full token: 140183, full token usage: 0.04, mamba num: 256, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 1134.39, #queue-req: 0
+[2026-12-14 11:21:31 TP0] Decode batch, #running-req: 64, #full token: 142743, full token usage: 0.04, mamba num: 256, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 8437.82, #queue-req: 0
+[2026-12-14 11:21:31 TP0] Decode batch, #running-req: 64, #full token: 145303, full token usage: 0.04, mamba num: 256, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 8381.60, #queue-req: 0
+[2026-12-14 11:21:31 TP0] Prefill batch, #new-seq: 1, #new-token: 3756, #cached-token: 832, full token usage: 0.04, mamba usage: 0.12, #running-req: 63, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 3031.40
+[2026-12-14 11:21:31] INFO:     127.0.0.1:19462 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:31 TP0] Decode batch, #running-req: 64, #full token: 147776, full token usage: 0.04, mamba num: 256, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 4593.75, #queue-req: 0
+[2026-12-14 11:21:32 TP0] Decode batch, #running-req: 1, #full token: 4634, full token usage: 0.00, mamba num: 4, mamba usage: 0.00, cuda graph: True, gen throughput (token/s): 5844.21, #queue-req: 0
+[2026-12-14 11:21:32 TP0] Prefill batch, #new-seq: 1, #new-token: 137, #cached-token: 1408, full token usage: 0.00, mamba usage: 0.01, #running-req: 1, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 311.42
+[2026-12-14 11:21:32] INFO:     127.0.0.1:59139 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32 TP0] Prefill batch, #new-seq: 6, #new-token: 3847, #cached-token: 12032, full token usage: 0.01, mamba usage: 0.03, #running-req: 2, #queue-req: 19, #pending-token: 0, cuda graph: True, input throughput (token/s): 37394.39
+[2026-12-14 11:21:32] INFO:     127.0.0.1:46783 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32] INFO:     127.0.0.1:60305 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32] INFO:     127.0.0.1:59417 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32] INFO:     127.0.0.1:18858 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32] INFO:     127.0.0.1:21404 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32] INFO:     127.0.0.1:28314 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32 TP0] Prefill batch, #new-seq: 8, #new-token: 8192, #cached-token: 15243, full token usage: 0.01, mamba usage: 0.04, #running-req: 8, #queue-req: 40, #pending-token: 55071, cuda graph: True, input throughput (token/s): 44078.73
+[2026-12-14 11:21:32] INFO:     127.0.0.1:46756 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32] INFO:     127.0.0.1:18668 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32] INFO:     127.0.0.1:46442 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32] INFO:     127.0.0.1:52240 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32] INFO:     127.0.0.1:29235 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32] INFO:     127.0.0.1:23514 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32] INFO:     127.0.0.1:58123 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32 TP0] Prefill batch, #new-seq: 9, #new-token: 8192, #cached-token: 14455, full token usage: 0.02, mamba usage: 0.06, #running-req: 15, #queue-req: 31, #pending-token: 132266, cuda graph: True, input throughput (token/s): 44026.68
+[2026-12-14 11:21:32] INFO:     127.0.0.1:56703 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32] INFO:     127.0.0.1:52470 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32] INFO:     127.0.0.1:45221 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32] INFO:     127.0.0.1:21263 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32] INFO:     127.0.0.1:42655 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32] INFO:     127.0.0.1:55318 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32] INFO:     127.0.0.1:48814 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32] INFO:     127.0.0.1:33117 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32 TP0] Prefill batch, #new-seq: 10, #new-token: 8192, #cached-token: 19041, full token usage: 0.02, mamba usage: 0.07, #running-req: 23, #queue-req: 27, #pending-token: 105033, cuda graph: True, input throughput (token/s): 43842.14
+[2026-12-14 11:21:32] INFO:     127.0.0.1:35738 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32] INFO:     127.0.0.1:24644 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32] INFO:     127.0.0.1:36450 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32] INFO:     127.0.0.1:47313 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32] INFO:     127.0.0.1:43143 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32] INFO:     127.0.0.1:22577 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32] INFO:     127.0.0.1:17967 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32] INFO:     127.0.0.1:38297 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:32] INFO:     127.0.0.1:53028 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33 TP0] Prefill batch, #new-seq: 5, #new-token: 8192, #cached-token: 5145, full token usage: 0.03, mamba usage: 0.08, #running-req: 32, #queue-req: 21, #pending-token: 91696, cuda graph: True, input throughput (token/s): 44080.78
+[2026-12-14 11:21:33] INFO:     127.0.0.1:64521 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33] INFO:     127.0.0.1:54449 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33] INFO:     127.0.0.1:30706 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33] INFO:     127.0.0.1:50626 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33 TP0] Prefill batch, #new-seq: 7, #new-token: 8192, #cached-token: 12227, full token usage: 0.03, mamba usage: 0.10, #running-req: 36, #queue-req: 12, #pending-token: 71277, cuda graph: True, input throughput (token/s): 43311.32
+[2026-12-14 11:21:33] INFO:     127.0.0.1:52430 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33] INFO:     127.0.0.1:34379 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33] INFO:     127.0.0.1:20650 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33] INFO:     127.0.0.1:45349 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33] INFO:     127.0.0.1:16145 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33] INFO:     127.0.0.1:34095 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33 TP0] Prefill batch, #new-seq: 10, #new-token: 8192, #cached-token: 19692, full token usage: 0.04, mamba usage: 0.11, #running-req: 42, #queue-req: 4, #pending-token: 43393, cuda graph: True, input throughput (token/s): 43236.38
+[2026-12-14 11:21:33] INFO:     127.0.0.1:52042 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33] INFO:     127.0.0.1:25659 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33] INFO:     127.0.0.1:16327 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33] INFO:     127.0.0.1:35457 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33] INFO:     127.0.0.1:51338 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33] INFO:     127.0.0.1:47416 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33] INFO:     127.0.0.1:25141 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33] INFO:     127.0.0.1:50536 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33] INFO:     127.0.0.1:53215 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33 TP0] Prefill batch, #new-seq: 9, #new-token: 8192, #cached-token: 20213, full token usage: 0.04, mamba usage: 0.12, #running-req: 51, #queue-req: 0, #pending-token: 14988, cuda graph: True, input throughput (token/s): 44081.57
+[2026-12-14 11:21:33] INFO:     127.0.0.1:36336 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33] INFO:     127.0.0.1:28711 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33] INFO:     127.0.0.1:24707 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33] INFO:     127.0.0.1:48907 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33] INFO:     127.0.0.1:25147 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33] INFO:     127.0.0.1:38217 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33] INFO:     127.0.0.1:20185 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33] INFO:     127.0.0.1:35575 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33 TP0] Prefill batch, #new-seq: 5, #new-token: 1947, #cached-token: 13041, full token usage: 0.04, mamba usage: 0.12, #running-req: 59, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 83819.71
+[2026-12-14 11:21:33] INFO:     127.0.0.1:52768 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33] INFO:     127.0.0.1:42235 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33] INFO:     127.0.0.1:20001 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33] INFO:     127.0.0.1:62283 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33] INFO:     127.0.0.1:25300 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:33 TP0] Decode batch, #running-req: 64, #full token: 148507, full token usage: 0.04, mamba num: 256, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 853.11, #queue-req: 0
+[2026-12-14 11:21:34 TP0] Decode batch, #running-req: 64, #full token: 151067, full token usage: 0.04, mamba num: 256, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 8399.45, #queue-req: 0
+[2026-12-14 11:21:34 TP0] Prefill batch, #new-seq: 1, #new-token: 172, #cached-token: 4544, full token usage: 0.04, mamba usage: 0.12, #running-req: 63, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 212.47
+[2026-12-14 11:21:34] INFO:     127.0.0.1:19462 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:34 TP0] Decode batch, #running-req: 64, #full token: 153591, full token usage: 0.04, mamba num: 256, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 7528.72, #queue-req: 0
+[2026-12-14 11:21:34 TP0] Decode batch, #running-req: 64, #full token: 156151, full token usage: 0.04, mamba num: 256, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 8449.39, #queue-req: 0
+[2026-12-14 11:21:35 TP0] Decode batch, #running-req: 1, #full token: 4798, full token usage: 0.00, mamba num: 4, mamba usage: 0.00, cuda graph: True, gen throughput (token/s): 4413.61, #queue-req: 0
+[2026-12-14 11:21:35 TP0] Prefill batch, #new-seq: 1, #new-token: 97, #cached-token: 1536, full token usage: 0.01, mamba usage: 0.02, #running-req: 1, #queue-req: 5, #pending-token: 0, cuda graph: True, input throughput (token/s): 140.26
+[2026-12-14 11:21:35] INFO:     127.0.0.1:59139 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35 TP0] Prefill batch, #new-seq: 10, #new-token: 8192, #cached-token: 22802, full token usage: 0.01, mamba usage: 0.04, #running-req: 2, #queue-req: 19, #pending-token: 18340, cuda graph: True, input throughput (token/s): 43237.56
+[2026-12-14 11:21:35] INFO:     127.0.0.1:46783 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:60305 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:18858 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:59417 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:21404 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:18668 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:58123 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:46756 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:56703 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35 TP0] Prefill batch, #new-seq: 9, #new-token: 8192, #cached-token: 20427, full token usage: 0.02, mamba usage: 0.06, #running-req: 11, #queue-req: 34, #pending-token: 56734, cuda graph: True, input throughput (token/s): 43790.70
+[2026-12-14 11:21:35] INFO:     127.0.0.1:28314 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:52240 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:42655 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:21263 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:46442 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:55318 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:17967 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:33117 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35 TP0] Prefill batch, #new-seq: 11, #new-token: 8192, #cached-token: 19911, full token usage: 0.02, mamba usage: 0.07, #running-req: 19, #queue-req: 27, #pending-token: 115786, cuda graph: True, input throughput (token/s): 42088.78
+[2026-12-14 11:21:35] INFO:     127.0.0.1:47313 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:23514 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:35738 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:45221 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:29235 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:36450 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:22577 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:24644 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:48814 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:52470 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35 TP0] Prefill batch, #new-seq: 8, #new-token: 8192, #cached-token: 13345, full token usage: 0.03, mamba usage: 0.09, #running-req: 29, #queue-req: 15, #pending-token: 94249, cuda graph: True, input throughput (token/s): 44910.06
+[2026-12-14 11:21:35] INFO:     127.0.0.1:43143 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:38297 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:30706 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:53028 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:64521 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:50626 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:35] INFO:     127.0.0.1:54449 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36 TP0] Prefill batch, #new-seq: 13, #new-token: 8192, #cached-token: 33895, full token usage: 0.03, mamba usage: 0.10, #running-req: 36, #queue-req: 8, #pending-token: 52162, cuda graph: True, input throughput (token/s): 41891.60
+[2026-12-14 11:21:36] INFO:     127.0.0.1:20650 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36] INFO:     127.0.0.1:45349 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36] INFO:     127.0.0.1:34095 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36] INFO:     127.0.0.1:34379 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36] INFO:     127.0.0.1:52042 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36] INFO:     127.0.0.1:25659 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36] INFO:     127.0.0.1:52430 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36] INFO:     127.0.0.1:16145 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36] INFO:     127.0.0.1:16327 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36] INFO:     127.0.0.1:51338 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36] INFO:     127.0.0.1:47416 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36] INFO:     127.0.0.1:35457 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36 TP0] Prefill batch, #new-seq: 8, #new-token: 8192, #cached-token: 11138, full token usage: 0.04, mamba usage: 0.12, #running-req: 48, #queue-req: 2, #pending-token: 32832, cuda graph: True, input throughput (token/s): 42826.63
+[2026-12-14 11:21:36] INFO:     127.0.0.1:25141 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36] INFO:     127.0.0.1:50536 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36] INFO:     127.0.0.1:53215 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36] INFO:     127.0.0.1:24707 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36] INFO:     127.0.0.1:28711 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36] INFO:     127.0.0.1:36336 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36] INFO:     127.0.0.1:38217 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36 TP0] Prefill batch, #new-seq: 7, #new-token: 8192, #cached-token: 14805, full token usage: 0.04, mamba usage: 0.12, #running-req: 55, #queue-req: 0, #pending-token: 9835, cuda graph: True, input throughput (token/s): 45529.43
+[2026-12-14 11:21:36] INFO:     127.0.0.1:20001 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36] INFO:     127.0.0.1:52768 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36] INFO:     127.0.0.1:48907 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36] INFO:     127.0.0.1:42235 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36] INFO:     127.0.0.1:35575 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36] INFO:     127.0.0.1:20185 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36 TP0] Prefill batch, #new-seq: 3, #new-token: 711, #cached-token: 9124, full token usage: 0.04, mamba usage: 0.12, #running-req: 61, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 136627.56
+[2026-12-14 11:21:36] INFO:     127.0.0.1:25300 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36] INFO:     127.0.0.1:25147 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36] INFO:     127.0.0.1:62283 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:36 TP0] Decode batch, #running-req: 64, #full token: 158034, full token usage: 0.04, mamba num: 256, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 906.52, #queue-req: 0
+[2026-12-14 11:21:37 TP0] Decode batch, #running-req: 63, #full token: 156565, full token usage: 0.04, mamba num: 252, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 8347.03, #queue-req: 0
+[2026-12-14 11:21:37 TP0] Prefill batch, #new-seq: 1, #new-token: 4070, #cached-token: 832, full token usage: 0.04, mamba usage: 0.12, #running-req: 63, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 6699.47
+[2026-12-14 11:21:37] INFO:     127.0.0.1:19462 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:37 TP0] Decode batch, #running-req: 64, #full token: 163176, full token usage: 0.04, mamba num: 256, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 6227.59, #queue-req: 0
+[2026-12-14 11:21:37 TP0] Decode batch, #running-req: 64, #full token: 165736, full token usage: 0.04, mamba num: 256, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 8337.82, #queue-req: 0
+[2026-12-14 11:21:37 TP0] Decode batch, #running-req: 1, #full token: 5020, full token usage: 0.00, mamba num: 4, mamba usage: 0.00, cuda graph: True, gen throughput (token/s): 4288.04, #queue-req: 0
+[2026-12-14 11:21:38 TP0] Prefill batch, #new-seq: 7, #new-token: 5089, #cached-token: 16768, full token usage: 0.01, mamba usage: 0.02, #running-req: 1, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 4941.29
+[2026-12-14 11:21:38] INFO:     127.0.0.1:59139 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:46783 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:60305 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:18858 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:21404 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:59417 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:58123 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38 TP0] Prefill batch, #new-seq: 4, #new-token: 3151, #cached-token: 8089, full token usage: 0.01, mamba usage: 0.04, #running-req: 8, #queue-req: 43, #pending-token: 0, cuda graph: True, input throughput (token/s): 37704.97
+[2026-12-14 11:21:38] INFO:     127.0.0.1:18668 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:42655 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:52240 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:56703 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38 TP0] Prefill batch, #new-seq: 9, #new-token: 8192, #cached-token: 21513, full token usage: 0.02, mamba usage: 0.06, #running-req: 12, #queue-req: 34, #pending-token: 153365, cuda graph: True, input throughput (token/s): 43387.01
+[2026-12-14 11:21:38] INFO:     127.0.0.1:46756 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:28314 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:46442 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:55318 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:23514 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:33117 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:21263 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:22577 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38 TP0] Prefill batch, #new-seq: 10, #new-token: 8192, #cached-token: 21459, full token usage: 0.02, mamba usage: 0.06, #running-req: 20, #queue-req: 29, #pending-token: 123714, cuda graph: True, input throughput (token/s): 43510.11
+[2026-12-14 11:21:38] INFO:     127.0.0.1:35738 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:52470 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:36450 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:30706 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:47313 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:24644 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:17967 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:45221 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:29235 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38 TP0] Prefill batch, #new-seq: 6, #new-token: 8192, #cached-token: 7176, full token usage: 0.03, mamba usage: 0.07, #running-req: 29, #queue-req: 24, #pending-token: 108346, cuda graph: True, input throughput (token/s): 44446.40
+[2026-12-14 11:21:38] INFO:     127.0.0.1:43143 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:48814 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:38297 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:64521 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:38] INFO:     127.0.0.1:53028 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39 TP0] Prefill batch, #new-seq: 6, #new-token: 8192, #cached-token: 10678, full token usage: 0.03, mamba usage: 0.09, #running-req: 34, #queue-req: 17, #pending-token: 89476, cuda graph: True, input throughput (token/s): 43543.43
+[2026-12-14 11:21:39] INFO:     127.0.0.1:52042 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39] INFO:     127.0.0.1:34379 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39] INFO:     127.0.0.1:50626 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39] INFO:     127.0.0.1:25659 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39] INFO:     127.0.0.1:54449 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39 TP0] Prefill batch, #new-seq: 8, #new-token: 8192, #cached-token: 19370, full token usage: 0.04, mamba usage: 0.11, #running-req: 39, #queue-req: 5, #pending-token: 61914, cuda graph: True, input throughput (token/s): 43237.99
+[2026-12-14 11:21:39] INFO:     127.0.0.1:51338 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39] INFO:     127.0.0.1:47416 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39] INFO:     127.0.0.1:35457 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39] INFO:     127.0.0.1:20650 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39] INFO:     127.0.0.1:34095 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39] INFO:     127.0.0.1:52430 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39] INFO:     127.0.0.1:16327 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39 TP0] Prefill batch, #new-seq: 13, #new-token: 8192, #cached-token: 33583, full token usage: 0.04, mamba usage: 0.12, #running-req: 46, #queue-req: 0, #pending-token: 20139, cuda graph: True, input throughput (token/s): 42721.42
+[2026-12-14 11:21:39] INFO:     127.0.0.1:16145 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39] INFO:     127.0.0.1:45349 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39] INFO:     127.0.0.1:25141 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39] INFO:     127.0.0.1:50536 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39] INFO:     127.0.0.1:24707 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39] INFO:     127.0.0.1:53215 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39] INFO:     127.0.0.1:28711 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39] INFO:     127.0.0.1:20001 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39] INFO:     127.0.0.1:38217 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39] INFO:     127.0.0.1:36336 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39] INFO:     127.0.0.1:42235 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39] INFO:     127.0.0.1:52768 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39 TP0] Prefill batch, #new-seq: 6, #new-token: 8192, #cached-token: 9724, full token usage: 0.04, mamba usage: 0.12, #running-req: 58, #queue-req: 0, #pending-token: 2223, cuda graph: True, input throughput (token/s): 44557.39
+[2026-12-14 11:21:39] INFO:     127.0.0.1:20185 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39] INFO:     127.0.0.1:62283 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39] INFO:     127.0.0.1:25147 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39] INFO:     127.0.0.1:25300 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39] INFO:     127.0.0.1:35575 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39 TP0] Prefill batch, #new-seq: 1, #new-token: 2223, #cached-token: 0, full token usage: 0.04, mamba usage: 0.12, #running-req: 63, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 74448.40
+[2026-12-14 11:21:39] INFO:     127.0.0.1:48907 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:39 TP0] Decode batch, #running-req: 64, #full token: 169790, full token usage: 0.05, mamba num: 256, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 1070.46, #queue-req: 0
+[2026-12-14 11:21:40 TP0] Prefill batch, #new-seq: 1, #new-token: 4256, #cached-token: 832, full token usage: 0.05, mamba usage: 0.12, #running-req: 63, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 10553.51
+[2026-12-14 11:21:40] INFO:     127.0.0.1:19462 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:40 TP0] Decode batch, #running-req: 64, #full token: 172372, full token usage: 0.05, mamba num: 256, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 6113.56, #queue-req: 0
+[2026-12-14 11:21:40 TP0] Decode batch, #running-req: 64, #full token: 174932, full token usage: 0.05, mamba num: 256, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 8291.03, #queue-req: 0
+[2026-12-14 11:21:40 TP0] Decode batch, #running-req: 63, #full token: 177363, full token usage: 0.05, mamba num: 256, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 6249.96, #queue-req: 0
+[2026-12-14 11:21:40 TP0] Prefill batch, #new-seq: 1, #new-token: 114, #cached-token: 3584, full token usage: 0.05, mamba usage: 0.12, #running-req: 63, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 116.86
+[2026-12-14 11:21:40] INFO:     127.0.0.1:52240 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41 TP0] Prefill batch, #new-seq: 1, #new-token: 185, #cached-token: 2304, full token usage: 0.00, mamba usage: 0.01, #running-req: 2, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 692.40
+[2026-12-14 11:21:41 TP0] Prefill batch, #new-seq: 2, #new-token: 1283, #cached-token: 2496, full token usage: 0.01, mamba usage: 0.01, #running-req: 3, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 28040.87
+[2026-12-14 11:21:41] INFO:     127.0.0.1:46783 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41] INFO:     127.0.0.1:59139 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41] INFO:     127.0.0.1:18858 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41 TP0] Prefill batch, #new-seq: 3, #new-token: 3451, #cached-token: 8640, full token usage: 0.01, mamba usage: 0.02, #running-req: 5, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 36268.47
+[2026-12-14 11:21:41] INFO:     127.0.0.1:21404 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41] INFO:     127.0.0.1:60305 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41] INFO:     127.0.0.1:59417 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41 TP0] Prefill batch, #new-seq: 4, #new-token: 4567, #cached-token: 10944, full token usage: 0.01, mamba usage: 0.03, #running-req: 8, #queue-req: 46, #pending-token: 0, cuda graph: True, input throughput (token/s): 41279.20
+[2026-12-14 11:21:41] INFO:     127.0.0.1:58123 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41] INFO:     127.0.0.1:55318 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41] INFO:     127.0.0.1:42655 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41] INFO:     127.0.0.1:46442 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41 TP0] Prefill batch, #new-seq: 6, #new-token: 8192, #cached-token: 11289, full token usage: 0.02, mamba usage: 0.06, #running-req: 12, #queue-req: 33, #pending-token: 167717, cuda graph: True, input throughput (token/s): 43942.52
+[2026-12-14 11:21:41] INFO:     127.0.0.1:33117 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41] INFO:     127.0.0.1:18668 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41] INFO:     127.0.0.1:46756 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41] INFO:     127.0.0.1:28314 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41] INFO:     127.0.0.1:23514 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41 TP0] Prefill batch, #new-seq: 14, #new-token: 8192, #cached-token: 34763, full token usage: 0.03, mamba usage: 0.07, #running-req: 17, #queue-req: 24, #pending-token: 124762, cuda graph: True, input throughput (token/s): 42506.18
+[2026-12-14 11:21:41] INFO:     127.0.0.1:47313 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41] INFO:     127.0.0.1:52470 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41] INFO:     127.0.0.1:56703 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41] INFO:     127.0.0.1:24644 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41] INFO:     127.0.0.1:35738 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41] INFO:     127.0.0.1:29235 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41] INFO:     127.0.0.1:21263 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41] INFO:     127.0.0.1:22577 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41] INFO:     127.0.0.1:36450 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41] INFO:     127.0.0.1:45221 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41] INFO:     127.0.0.1:30706 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41] INFO:     127.0.0.1:43143 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:41] INFO:     127.0.0.1:17967 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42 TP0] Prefill batch, #new-seq: 10, #new-token: 8192, #cached-token: 23812, full token usage: 0.04, mamba usage: 0.10, #running-req: 30, #queue-req: 8, #pending-token: 92758, cuda graph: True, input throughput (token/s): 44133.08
+[2026-12-14 11:21:42] INFO:     127.0.0.1:48814 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:38297 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:53028 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:64521 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:34379 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:52042 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:50626 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:54449 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:47416 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42 TP0] Prefill batch, #new-seq: 17, #new-token: 8192, #cached-token: 52665, full token usage: 0.05, mamba usage: 0.12, #running-req: 39, #queue-req: 2, #pending-token: 31901, cuda graph: True, input throughput (token/s): 42144.27
+[2026-12-14 11:21:42] INFO:     127.0.0.1:34095 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:52430 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:25659 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:35457 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:50536 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:45349 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:51338 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:25141 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:16145 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:20650 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:16327 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:24707 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:53215 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:28711 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:52768 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:20001 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42 TP0] Prefill batch, #new-seq: 7, #new-token: 8192, #cached-token: 14584, full token usage: 0.05, mamba usage: 0.12, #running-req: 55, #queue-req: 0, #pending-token: 9125, cuda graph: True, input throughput (token/s): 44520.96
+[2026-12-14 11:21:42] INFO:     127.0.0.1:36336 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:25300 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:42235 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:25147 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:38217 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:20185 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42 TP0] Prefill batch, #new-seq: 3, #new-token: 4305, #cached-token: 4820, full token usage: 0.05, mamba usage: 0.12, #running-req: 61, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 55385.90
+[2026-12-14 11:21:42] INFO:     127.0.0.1:35575 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:62283 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42] INFO:     127.0.0.1:48907 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42 TP0] Decode batch, #running-req: 64, #full token: 177032, full token usage: 0.05, mamba num: 256, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 596.31, #queue-req: 0
+[2026-12-14 11:21:42 TP0] Prefill batch, #new-seq: 1, #new-token: 4212, #cached-token: 960, full token usage: 0.05, mamba usage: 0.12, #running-req: 63, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 16380.62
+[2026-12-14 11:21:42] INFO:     127.0.0.1:19462 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:42 TP0] Decode batch, #running-req: 64, #full token: 179510, full token usage: 0.05, mamba num: 256, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 6089.79, #queue-req: 0
+[2026-12-14 11:21:43 TP0] Decode batch, #running-req: 64, #full token: 182070, full token usage: 0.05, mamba num: 256, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 8258.03, #queue-req: 0
+[2026-12-14 11:21:43 TP0] Decode batch, #running-req: 63, #full token: 181620, full token usage: 0.05, mamba num: 252, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 8249.91, #queue-req: 0
+[2026-12-14 11:21:43 TP0] Prefill batch, #new-seq: 1, #new-token: 179, #cached-token: 3648, full token usage: 0.05, mamba usage: 0.12, #running-req: 63, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 168.27
+[2026-12-14 11:21:43] INFO:     127.0.0.1:52240 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:44 TP0] Prefill batch, #new-seq: 1, #new-token: 1673, #cached-token: 832, full token usage: 0.00, mamba usage: 0.01, #running-req: 2, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 5534.39
+[2026-12-14 11:21:44 TP0] Decode batch, #running-req: 3, #full token: 9999, full token usage: 0.00, mamba num: 12, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 3755.73, #queue-req: 0
+[2026-12-14 11:21:44] INFO:     127.0.0.1:59139 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:44 TP0] Prefill batch, #new-seq: 1, #new-token: 145, #cached-token: 2432, full token usage: 0.01, mamba usage: 0.02, #running-req: 2, #queue-req: 23, #pending-token: 0, cuda graph: True, input throughput (token/s): 589.36
+[2026-12-14 11:21:44] INFO:     127.0.0.1:46783 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:44 TP0] Prefill batch, #new-seq: 10, #new-token: 8192, #cached-token: 26048, full token usage: 0.01, mamba usage: 0.03, #running-req: 3, #queue-req: 46, #pending-token: 82687, cuda graph: True, input throughput (token/s): 42930.96
+[2026-12-14 11:21:44] INFO:     127.0.0.1:18858 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:44] INFO:     127.0.0.1:21404 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:44] INFO:     127.0.0.1:60305 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:44] INFO:     127.0.0.1:46442 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:44] INFO:     127.0.0.1:42655 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:44] INFO:     127.0.0.1:59417 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:44] INFO:     127.0.0.1:33117 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:44] INFO:     127.0.0.1:18668 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:44] INFO:     127.0.0.1:28314 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:44 TP0] Prefill batch, #new-seq: 5, #new-token: 8192, #cached-token: 5888, full token usage: 0.02, mamba usage: 0.04, #running-req: 12, #queue-req: 43, #pending-token: 175637, cuda graph: True, input throughput (token/s): 44127.35
+[2026-12-14 11:21:44] INFO:     127.0.0.1:55318 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:44] INFO:     127.0.0.1:56703 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:44] INFO:     127.0.0.1:46756 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:44] INFO:     127.0.0.1:29235 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:44 TP0] Prefill batch, #new-seq: 5, #new-token: 8192, #cached-token: 8975, full token usage: 0.02, mamba usage: 0.05, #running-req: 16, #queue-req: 39, #pending-token: 162556, cuda graph: True, input throughput (token/s): 43090.20
+[2026-12-14 11:21:44] INFO:     127.0.0.1:52470 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:44] INFO:     127.0.0.1:47313 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:44] INFO:     127.0.0.1:45221 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:44] INFO:     127.0.0.1:24644 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45 TP0] Prefill batch, #new-seq: 5, #new-token: 8192, #cached-token: 6400, full token usage: 0.03, mamba usage: 0.07, #running-req: 20, #queue-req: 27, #pending-token: 147964, cuda graph: True, input throughput (token/s): 44196.27
+[2026-12-14 11:21:45] INFO:     127.0.0.1:35738 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:23514 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:58123 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:34379 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45 TP0] Prefill batch, #new-seq: 13, #new-token: 8192, #cached-token: 31028, full token usage: 0.03, mamba usage: 0.08, #running-req: 24, #queue-req: 21, #pending-token: 108744, cuda graph: True, input throughput (token/s): 41693.21
+[2026-12-14 11:21:45] INFO:     127.0.0.1:43143 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:21263 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:22577 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:17967 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:36450 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:30706 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:48814 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:38297 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:53028 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:50626 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:54449 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:64521 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45 TP0] Prefill batch, #new-seq: 7, #new-token: 8192, #cached-token: 17795, full token usage: 0.04, mamba usage: 0.09, #running-req: 36, #queue-req: 14, #pending-token: 82757, cuda graph: True, input throughput (token/s): 44271.57
+[2026-12-14 11:21:45] INFO:     127.0.0.1:34095 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:52042 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:52430 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:47416 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:35457 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:45349 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45 TP0] Prefill batch, #new-seq: 8, #new-token: 8192, #cached-token: 18942, full token usage: 0.05, mamba usage: 0.11, #running-req: 42, #queue-req: 3, #pending-token: 55623, cuda graph: True, input throughput (token/s): 43289.94
+[2026-12-14 11:21:45] INFO:     127.0.0.1:25141 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:50536 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:25659 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:51338 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:16145 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:24707 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:20650 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45 TP0] Prefill batch, #new-seq: 12, #new-token: 8192, #cached-token: 34066, full token usage: 0.05, mamba usage: 0.12, #running-req: 49, #queue-req: 0, #pending-token: 13365, cuda graph: True, input throughput (token/s): 43073.10
+[2026-12-14 11:21:45] INFO:     127.0.0.1:16327 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:28711 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:53215 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:52768 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:20001 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:36336 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:25300 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:42235 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:48907 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:38217 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:25147 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45 TP0] Prefill batch, #new-seq: 4, #new-token: 4416, #cached-token: 8949, full token usage: 0.05, mamba usage: 0.12, #running-req: 60, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 56742.63
+[2026-12-14 11:21:45] INFO:     127.0.0.1:62283 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:35575 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:20185 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:45] INFO:     127.0.0.1:19462 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:46 TP0] Decode batch, #running-req: 64, #full token: 184181, full token usage: 0.05, mamba num: 256, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 314.44, #queue-req: 0
+[2026-12-14 11:21:46 TP0] Decode batch, #running-req: 64, #full token: 186741, full token usage: 0.05, mamba num: 256, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 8270.70, #queue-req: 0
+[2026-12-14 11:21:46 TP0] Decode batch, #running-req: 64, #full token: 189301, full token usage: 0.05, mamba num: 256, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 8204.61, #queue-req: 0
+[2026-12-14 11:21:46 TP0] Decode batch, #running-req: 62, #full token: 186863, full token usage: 0.05, mamba num: 248, mamba usage: 0.12, cuda graph: True, gen throughput (token/s): 8086.73, #queue-req: 0
+[2026-12-14 11:21:47 TP0] Prefill batch, #new-seq: 1, #new-token: 120, #cached-token: 4180, full token usage: 0.00, mamba usage: 0.01, #running-req: 0, #queue-req: 2, #pending-token: 0, cuda graph: True, input throughput (token/s): 80.49
+[2026-12-14 11:21:47] INFO:     127.0.0.1:59139 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:47 TP0] Prefill batch, #new-seq: 5, #new-token: 8192, #cached-token: 8640, full token usage: 0.01, mamba usage: 0.03, #running-req: 1, #queue-req: 6, #pending-token: 7064, cuda graph: True, input throughput (token/s): 43412.95
+[2026-12-14 11:21:47] INFO:     127.0.0.1:42655 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:47] INFO:     127.0.0.1:21404 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:47] INFO:     127.0.0.1:18858 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:47] INFO:     127.0.0.1:46783 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:47 TP0] Prefill batch, #new-seq: 11, #new-token: 8192, #cached-token: 22611, full token usage: 0.01, mamba usage: 0.04, #running-req: 5, #queue-req: 13, #pending-token: 23559, cuda graph: True, input throughput (token/s): 42252.91
+[2026-12-14 11:21:47] INFO:     127.0.0.1:59417 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:47] INFO:     127.0.0.1:33117 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:47] INFO:     127.0.0.1:28314 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:47] INFO:     127.0.0.1:60305 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:47] INFO:     127.0.0.1:55318 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:47] INFO:     127.0.0.1:52470 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:47] INFO:     127.0.0.1:21263 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:47] INFO:     127.0.0.1:58123 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:47] INFO:     127.0.0.1:50626 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:47] INFO:     127.0.0.1:23514 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:48 TP0] Prefill batch, #new-seq: 4, #new-token: 8192, #cached-token: 4352, full token usage: 0.02, mamba usage: 0.05, #running-req: 15, #queue-req: 4, #pending-token: 56763, cuda graph: True, input throughput (token/s): 43686.56
+[2026-12-14 11:21:48] INFO:     127.0.0.1:18668 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:48] INFO:     127.0.0.1:43143 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:48] INFO:     127.0.0.1:46756 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:48 TP0] Prefill batch, #new-seq: 10, #new-token: 8192, #cached-token: 29509, full token usage: 0.03, mamba usage: 0.06, #running-req: 18, #queue-req: 0, #pending-token: 19062, cuda graph: True, input throughput (token/s): 43041.81
+[2026-12-14 11:21:48] INFO:     127.0.0.1:34379 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:48] INFO:     127.0.0.1:34095 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:48] INFO:     127.0.0.1:50536 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:48] INFO:     127.0.0.1:24644 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:48] INFO:     127.0.0.1:47416 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:48] INFO:     127.0.0.1:52240 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:48] INFO:     127.0.0.1:35738 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:48] INFO:     127.0.0.1:17967 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:48] INFO:     127.0.0.1:22577 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:48 TP0] Prefill batch, #new-seq: 5, #new-token: 5833, #cached-token: 13229, full token usage: 0.03, mamba usage: 0.06, #running-req: 27, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 52225.34
+[2026-12-14 11:21:48] INFO:     127.0.0.1:16145 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:48] INFO:     127.0.0.1:25141 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:48] INFO:     127.0.0.1:25300 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:48] INFO:     127.0.0.1:52768 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:48] INFO:     127.0.0.1:38217 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:48 TP0] Decode batch, #running-req: 32, #full token: 95267, full token usage: 0.03, mamba num: 128, mamba usage: 0.06, cuda graph: True, gen throughput (token/s): 1551.36, #queue-req: 0
+[2026-12-14 11:21:48 TP0] Decode batch, #running-req: 32, #full token: 96547, full token usage: 0.03, mamba num: 128, mamba usage: 0.06, cuda graph: True, gen throughput (token/s): 5180.59, #queue-req: 0
+[2026-12-14 11:21:48 TP0] Decode batch, #running-req: 32, #full token: 97827, full token usage: 0.03, mamba num: 128, mamba usage: 0.06, cuda graph: True, gen throughput (token/s): 5105.21, #queue-req: 0
+[2026-12-14 11:21:49 TP0] Decode batch, #running-req: 32, #full token: 99107, full token usage: 0.03, mamba num: 128, mamba usage: 0.06, cuda graph: True, gen throughput (token/s): 5082.87, #queue-req: 0
+[2026-12-14 11:21:49 TP0] Prefill batch, #new-seq: 1, #new-token: 119, #cached-token: 2368, full token usage: 0.03, mamba usage: 0.06, #running-req: 31, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 117.52
+[2026-12-14 11:21:49] INFO:     127.0.0.1:60305 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:49 TP0] Decode batch, #running-req: 1, #full token: 2502, full token usage: 0.00, mamba num: 4, mamba usage: 0.00, cuda graph: True, gen throughput (token/s): 3340.46, #queue-req: 0
+[2026-12-14 11:21:49 TP0] Prefill batch, #new-seq: 2, #new-token: 1701, #cached-token: 2816, full token usage: 0.00, mamba usage: 0.01, #running-req: 1, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 9880.03
+[2026-12-14 11:21:49] INFO:     127.0.0.1:18858 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:49] INFO:     127.0.0.1:21404 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:49 TP0] Prefill batch, #new-seq: 2, #new-token: 258, #cached-token: 4640, full token usage: 0.01, mamba usage: 0.02, #running-req: 3, #queue-req: 3, #pending-token: 0, cuda graph: True, input throughput (token/s): 5513.21
+[2026-12-14 11:21:49] INFO:     127.0.0.1:46783 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:49] INFO:     127.0.0.1:50626 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:49 TP0] Prefill batch, #new-seq: 6, #new-token: 8192, #cached-token: 12595, full token usage: 0.01, mamba usage: 0.03, #running-req: 5, #queue-req: 0, #pending-token: 17712, cuda graph: True, input throughput (token/s): 43893.34
+[2026-12-14 11:21:49] INFO:     127.0.0.1:59417 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:49] INFO:     127.0.0.1:33117 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:49] INFO:     127.0.0.1:18668 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:49] INFO:     127.0.0.1:28314 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:49] INFO:     127.0.0.1:59139 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:49 TP0] Prefill batch, #new-seq: 4, #new-token: 2898, #cached-token: 14814, full token usage: 0.01, mamba usage: 0.03, #running-req: 10, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 56142.56
+[2026-12-14 11:21:49] INFO:     127.0.0.1:52240 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:49] INFO:     127.0.0.1:47416 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:49] INFO:     127.0.0.1:34095 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:49] INFO:     127.0.0.1:52768 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:50 TP0] Decode batch, #running-req: 14, #full token: 39950, full token usage: 0.01, mamba num: 56, mamba usage: 0.03, cuda graph: True, gen throughput (token/s): 940.11, #queue-req: 0
+[2026-12-14 11:21:50 TP0] Decode batch, #running-req: 14, #full token: 40510, full token usage: 0.01, mamba num: 56, mamba usage: 0.03, cuda graph: True, gen throughput (token/s): 2645.17, #queue-req: 0
+[2026-12-14 11:21:50 TP0] Decode batch, #running-req: 14, #full token: 41070, full token usage: 0.01, mamba num: 56, mamba usage: 0.03, cuda graph: True, gen throughput (token/s): 2641.74, #queue-req: 0
+[2026-12-14 11:21:50 TP0] Decode batch, #running-req: 13, #full token: 0, full token usage: 0.00, mamba num: 0, mamba usage: 0.00, cuda graph: True, gen throughput (token/s): 2553.70, #queue-req: 0
+[2026-12-14 11:21:50 TP0] Prefill batch, #new-seq: 1, #new-token: 89, #cached-token: 2112, full token usage: 0.00, mamba usage: 0.01, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 93.93
+[2026-12-14 11:21:50] INFO:     127.0.0.1:21404 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:50 TP0] Prefill batch, #new-seq: 5, #new-token: 7854, #cached-token: 12019, full token usage: 0.00, mamba usage: 0.01, #running-req: 1, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 51724.48
+[2026-12-14 11:21:50] INFO:     127.0.0.1:46783 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:50] INFO:     127.0.0.1:50626 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:50] INFO:     127.0.0.1:59417 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:50] INFO:     127.0.0.1:59139 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:50] INFO:     127.0.0.1:34095 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:51 TP0] Decode batch, #running-req: 6, #full token: 18080, full token usage: 0.00, mamba num: 24, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 531.68, #queue-req: 0
+[2026-12-14 11:21:51 TP0] Decode batch, #running-req: 6, #full token: 18320, full token usage: 0.00, mamba num: 24, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1243.63, #queue-req: 0
+[2026-12-14 11:21:51 TP0] Decode batch, #running-req: 6, #full token: 18560, full token usage: 0.00, mamba num: 24, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1196.65, #queue-req: 0
+[2026-12-14 11:21:51 TP0] Prefill batch, #new-seq: 1, #new-token: 113, #cached-token: 2176, full token usage: 0.00, mamba usage: 0.00, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 133.40
+[2026-12-14 11:21:51] INFO:     127.0.0.1:21404 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:21:51 TP0] Decode batch, #running-req: 1, #full token: 2291, full token usage: 0.00, mamba num: 4, mamba usage: 0.00, cuda graph: True, gen throughput (token/s): 885.91, #queue-req: 0
+[2026-12-14 11:21:51 TP0] Decode batch, #running-req: 1, #full token: 2331, full token usage: 0.00, mamba num: 4, mamba usage: 0.00, cuda graph: True, gen throughput (token/s): 237.33, #queue-req: 0
+[2026-12-14 11:21:52 TP0] Decode batch, #running-req: 1, #full token: 2371, full token usage: 0.00, mamba num: 4, mamba usage: 0.00, cuda graph: True, gen throughput (token/s): 240.77, #queue-req: 0
+[2026-12-14 11:21:52 TP0] Decode batch, #running-req: 1, #full token: 2411, full token usage: 0.00, mamba num: 4, mamba usage: 0.00, cuda graph: True, gen throughput (token/s): 225.89, #queue-req: 0
+[2026-12-14 11:22:06 TP0] Prefill batch, #new-seq: 3, #new-token: 3475, #cached-token: 0, full token usage: 0.00, mamba usage: 0.01, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 238.18
+[2026-12-14 11:22:06] INFO:     127.0.0.1:22992 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:06] INFO:     127.0.0.1:48496 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:06] INFO:     127.0.0.1:31546 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:06 TP0] Prefill batch, #new-seq: 5, #new-token: 5782, #cached-token: 0, full token usage: 0.00, mamba usage: 0.01, #running-req: 3, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 44597.12
+[2026-12-14 11:22:06] INFO:     127.0.0.1:40351 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:06] INFO:     127.0.0.1:36984 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:06] INFO:     127.0.0.1:29170 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:06] INFO:     127.0.0.1:36317 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:06] INFO:     127.0.0.1:60631 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:06 TP0] Decode batch, #running-req: 8, #full token: 3289, full token usage: 0.00, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 3.80, #queue-req: 0
+[2026-12-14 11:22:12 TP0] Prefill batch, #new-seq: 1, #new-token: 1464, #cached-token: 0, full token usage: 0.00, mamba usage: 0.01, #running-req: 0, #queue-req: 2, #pending-token: 0, cuda graph: True, input throughput (token/s): 253.22
+[2026-12-14 11:22:12] INFO:     127.0.0.1:30574 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:12 TP0] Prefill batch, #new-seq: 5, #new-token: 8192, #cached-token: 0, full token usage: 0.00, mamba usage: 0.01, #running-req: 1, #queue-req: 0, #pending-token: 10946, cuda graph: True, input throughput (token/s): 39744.07
+[2026-12-14 11:22:12] INFO:     127.0.0.1:17217 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:12] INFO:     127.0.0.1:65201 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:12] INFO:     127.0.0.1:25085 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:12] INFO:     127.0.0.1:46582 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:12 TP0] Prefill batch, #new-seq: 3, #new-token: 8192, #cached-token: 1664, full token usage: 0.00, mamba usage: 0.01, #running-req: 5, #queue-req: 0, #pending-token: 1090, cuda graph: True, input throughput (token/s): 44367.51
+[2026-12-14 11:22:12] INFO:     127.0.0.1:57108 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:12] INFO:     127.0.0.1:30672 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:12 TP0] Prefill batch, #new-seq: 1, #new-token: 1090, #cached-token: 0, full token usage: 0.00, mamba usage: 0.01, #running-req: 7, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 152282.21
+[2026-12-14 11:22:12] INFO:     127.0.0.1:17158 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:12 TP0] Decode batch, #running-req: 8, #full token: 14966, full token usage: 0.00, mamba num: 28, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 50.83, #queue-req: 0
+[2026-12-14 11:22:12 TP0] Decode batch, #running-req: 8, #full token: 15286, full token usage: 0.00, mamba num: 28, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1665.27, #queue-req: 0
+[2026-12-14 11:22:13 TP0] Decode batch, #running-req: 8, #full token: 15606, full token usage: 0.00, mamba num: 28, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1699.53, #queue-req: 0
+[2026-12-14 11:22:13 TP0] Decode batch, #running-req: 8, #full token: 15926, full token usage: 0.00, mamba num: 28, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1631.51, #queue-req: 0
+[2026-12-14 11:22:13 TP0] Prefill batch, #new-seq: 1, #new-token: 1118, #cached-token: 832, full token usage: 0.00, mamba usage: 0.01, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 1294.95
+[2026-12-14 11:22:13] INFO:     127.0.0.1:17217 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:13 TP0] Prefill batch, #new-seq: 7, #new-token: 6215, #cached-token: 14462, full token usage: 0.00, mamba usage: 0.01, #running-req: 1, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 51006.82
+[2026-12-14 11:22:13] INFO:     127.0.0.1:25085 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:13] INFO:     127.0.0.1:46582 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:13] INFO:     127.0.0.1:65201 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:13] INFO:     127.0.0.1:30672 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:13] INFO:     127.0.0.1:30574 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:13] INFO:     127.0.0.1:57108 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:13] INFO:     127.0.0.1:17158 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:13 TP0] Decode batch, #running-req: 8, #full token: 16907, full token usage: 0.00, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 761.01, #queue-req: 0
+[2026-12-14 11:22:13 TP0] Decode batch, #running-req: 8, #full token: 17227, full token usage: 0.00, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1604.55, #queue-req: 0
+[2026-12-14 11:22:14 TP0] Decode batch, #running-req: 8, #full token: 17547, full token usage: 0.00, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1581.57, #queue-req: 0
+[2026-12-14 11:22:14 TP0] Decode batch, #running-req: 8, #full token: 17867, full token usage: 0.00, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1612.19, #queue-req: 0
+[2026-12-14 11:22:14 TP0] Prefill batch, #new-seq: 2, #new-token: 337, #cached-token: 3392, full token usage: 0.00, mamba usage: 0.01, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 373.83
+[2026-12-14 11:22:14] INFO:     127.0.0.1:17217 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:14] INFO:     127.0.0.1:25085 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:14 TP0] Prefill batch, #new-seq: 6, #new-token: 4850, #cached-token: 15001, full token usage: 0.00, mamba usage: 0.01, #running-req: 2, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 54086.43
+[2026-12-14 11:22:14] INFO:     127.0.0.1:46582 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:14] INFO:     127.0.0.1:65201 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:14] INFO:     127.0.0.1:30574 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:14] INFO:     127.0.0.1:30672 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:14] INFO:     127.0.0.1:17158 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:14] INFO:     127.0.0.1:57108 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:14 TP0] Decode batch, #running-req: 8, #full token: 17868, full token usage: 0.00, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 819.80, #queue-req: 0
+[2026-12-14 11:22:14 TP0] Decode batch, #running-req: 8, #full token: 18188, full token usage: 0.00, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1523.44, #queue-req: 0
+[2026-12-14 11:22:15 TP0] Decode batch, #running-req: 8, #full token: 18508, full token usage: 0.00, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1681.83, #queue-req: 0
+[2026-12-14 11:22:15 TP0] Decode batch, #running-req: 8, #full token: 18828, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1655.61, #queue-req: 0
+[2026-12-14 11:22:15 TP0] Prefill batch, #new-seq: 1, #new-token: 137, #cached-token: 1600, full token usage: 0.01, mamba usage: 0.01, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 155.59
+[2026-12-14 11:22:15] INFO:     127.0.0.1:25085 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:15 TP0] Prefill batch, #new-seq: 7, #new-token: 4950, #cached-token: 18329, full token usage: 0.01, mamba usage: 0.01, #running-req: 1, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 54166.32
+[2026-12-14 11:22:15] INFO:     127.0.0.1:17217 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:15] INFO:     127.0.0.1:46582 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:15] INFO:     127.0.0.1:30574 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:15] INFO:     127.0.0.1:65201 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:15] INFO:     127.0.0.1:30672 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:15] INFO:     127.0.0.1:17158 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:15] INFO:     127.0.0.1:57108 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:15 TP0] Decode batch, #running-req: 8, #full token: 19312, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 839.57, #queue-req: 0
+[2026-12-14 11:22:15 TP0] Decode batch, #running-req: 8, #full token: 19632, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1608.83, #queue-req: 0
+[2026-12-14 11:22:16 TP0] Decode batch, #running-req: 8, #full token: 19952, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1616.45, #queue-req: 0
+[2026-12-14 11:22:16 TP0] Decode batch, #running-req: 8, #full token: 20272, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1614.47, #queue-req: 0
+[2026-12-14 11:22:16 TP0] Prefill batch, #new-seq: 1, #new-token: 97, #cached-token: 1728, full token usage: 0.01, mamba usage: 0.01, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 109.36
+[2026-12-14 11:22:16] INFO:     127.0.0.1:25085 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:16 TP0] Prefill batch, #new-seq: 7, #new-token: 4235, #cached-token: 20313, full token usage: 0.01, mamba usage: 0.01, #running-req: 1, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 53286.03
+[2026-12-14 11:22:16] INFO:     127.0.0.1:17217 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:16] INFO:     127.0.0.1:46582 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:16] INFO:     127.0.0.1:65201 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:16] INFO:     127.0.0.1:30574 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:16] INFO:     127.0.0.1:30672 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:16] INFO:     127.0.0.1:17158 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:16] INFO:     127.0.0.1:57108 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:16 TP0] Decode batch, #running-req: 8, #full token: 20678, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 829.46, #queue-req: 0
+[2026-12-14 11:22:16 TP0] Decode batch, #running-req: 8, #full token: 20998, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1678.82, #queue-req: 0
+[2026-12-14 11:22:17 TP0] Decode batch, #running-req: 8, #full token: 21318, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1650.85, #queue-req: 0
+[2026-12-14 11:22:17 TP0] Decode batch, #running-req: 8, #full token: 21638, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1664.38, #queue-req: 0
+[2026-12-14 11:22:17 TP0] Prefill batch, #new-seq: 1, #new-token: 1136, #cached-token: 832, full token usage: 0.01, mamba usage: 0.01, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 1294.84
+[2026-12-14 11:22:17] INFO:     127.0.0.1:25085 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:17 TP0] Prefill batch, #new-seq: 7, #new-token: 6002, #cached-token: 18560, full token usage: 0.01, mamba usage: 0.01, #running-req: 1, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 53284.71
+[2026-12-14 11:22:17] INFO:     127.0.0.1:17217 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:17] INFO:     127.0.0.1:46582 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:17] INFO:     127.0.0.1:30574 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:17] INFO:     127.0.0.1:57108 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:17] INFO:     127.0.0.1:65201 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:17] INFO:     127.0.0.1:30672 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:17] INFO:     127.0.0.1:17158 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:17 TP0] Decode batch, #running-req: 8, #full token: 20843, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 772.88, #queue-req: 0
+[2026-12-14 11:22:17 TP0] Decode batch, #running-req: 8, #full token: 21163, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1623.96, #queue-req: 0
+[2026-12-14 11:22:18 TP0] Decode batch, #running-req: 8, #full token: 21483, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1634.08, #queue-req: 0
+[2026-12-14 11:22:18 TP0] Decode batch, #running-req: 8, #full token: 21803, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1651.32, #queue-req: 0
+[2026-12-14 11:22:18 TP0] Prefill batch, #new-seq: 1, #new-token: 516, #cached-token: 832, full token usage: 0.00, mamba usage: 0.01, #running-req: 0, #queue-req: 2, #pending-token: 0, cuda graph: True, input throughput (token/s): 587.07
+[2026-12-14 11:22:18] INFO:     127.0.0.1:46582 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:18 TP0] Prefill batch, #new-seq: 5, #new-token: 8192, #cached-token: 6144, full token usage: 0.01, mamba usage: 0.01, #running-req: 1, #queue-req: 0, #pending-token: 11235, cuda graph: True, input throughput (token/s): 44463.37
+[2026-12-14 11:22:18] INFO:     127.0.0.1:25085 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:18] INFO:     127.0.0.1:17217 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:18] INFO:     127.0.0.1:30574 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:18] INFO:     127.0.0.1:65201 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:18 TP0] Prefill batch, #new-seq: 3, #new-token: 5987, #cached-token: 5248, full token usage: 0.01, mamba usage: 0.01, #running-req: 5, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 53673.89
+[2026-12-14 11:22:18] INFO:     127.0.0.1:30672 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:18] INFO:     127.0.0.1:57108 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:18] INFO:     127.0.0.1:17158 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:18 TP0] Decode batch, #running-req: 8, #full token: 21240, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 539.35, #queue-req: 0
+[2026-12-14 11:22:19 TP0] Decode batch, #running-req: 8, #full token: 21560, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1656.36, #queue-req: 0
+[2026-12-14 11:22:19 TP0] Decode batch, #running-req: 8, #full token: 21880, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1661.11, #queue-req: 0
+[2026-12-14 11:22:19 TP0] Decode batch, #running-req: 8, #full token: 22200, full token usage: 0.01, mamba num: 32, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 1663.79, #queue-req: 0
+[2026-12-14 11:22:19 TP0] Prefill batch, #new-seq: 2, #new-token: 353, #cached-token: 3264, full token usage: 0.00, mamba usage: 0.01, #running-req: 0, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 404.46
+[2026-12-14 11:22:19] INFO:     127.0.0.1:46582 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:19] INFO:     127.0.0.1:25085 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:19 TP0] Prefill batch, #new-seq: 2, #new-token: 3871, #cached-token: 5764, full token usage: 0.00, mamba usage: 0.01, #running-req: 2, #queue-req: 0, #pending-token: 0, cuda graph: True, input throughput (token/s): 53555.11
+[2026-12-14 11:22:19] INFO:     127.0.0.1:57108 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:19] INFO:     127.0.0.1:30672 - "POST /v1/chat/completions HTTP/1.1" 200 OK
+[2026-12-14 11:22:19 TP0] Decode batch, #running-req: 4, #full token: 10842, full token usage: 0.00, mamba num: 16, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 507.49, #queue-req: 0
+[2026-12-14 11:22:20 TP0] Decode batch, #running-req: 4, #full token: 11002, full token usage: 0.00, mamba num: 16, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 892.51, #queue-req: 0
+[2026-12-14 11:22:20 TP0] Decode batch, #running-req: 4, #full token: 11162, full token usage: 0.00, mamba num: 16, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 900.57, #queue-req: 0
+[2026-12-14 11:22:20 TP0] Decode batch, #running-req: 4, #full token: 11322, full token usage: 0.00, mamba num: 16, mamba usage: 0.01, cuda graph: True, gen throughput (token/s): 905.46, #queue-req: 0
+[2026-12-14 11:22:21] SIGTERM received. signum=None frame=None. Draining requests and shutting down...
+[2026-12-14 11:22:22] Subprocess detokenizer (pid=11018) crashed with exit code -15. Triggering SIGQUIT for cleanup...
+[2026-12-14 11:22:22] SIGQUIT received. signum=None, frame=None. It usually means one child failed.
+[2026-12-14 11:22:22] Sleeping 5 seconds before crash diagnostics to let GPU activity settle.
+[2026-12-14 11:22:27] No live scheduler processes found; skipping py-spy and CUDA coredump.
+[2026-12-14 11:22:27] kill_process_tree called: parent_pid=10997, include_parent=True, pid=10997

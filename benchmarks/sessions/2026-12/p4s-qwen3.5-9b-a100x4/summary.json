@@ -1,0 +1,266 @@
+{
+  "name": "p4s-qwen3.5-9b-a100x4",
+  "model": "Qwen/Qwen3.5-9B",
+  "gpus": 4,
+  "params": {
+    "name": "p4s-qwen3.5-9b-a100x4",
+    "model": "Qwen/Qwen3.5-9B",
+    "gpus": 4,
+    "workload": "long-concurrent",
+    "budget": "30m",
+    "profile": "",
+    "sleep_tp": "",
+    "max_in_flight": 48,
+    "sched_level": 64,
+    "sched_traces": 3,
+    "flood_users": 32,
+    "flood_prompt_words": 3000,
+    "flood_max_tokens": 256,
+    "sched_measure_minutes": 20.0,
+    "sched_queue_timeout": 600.0,
+    "ramp": "8,64,8",
+    "contenders": "rigtune,stock-sglang-tp,stock-sglang-dp,expert-sglang-dp",
+    "ready_minutes": 15.0,
+    "phase_minutes": 8.0,
+    "layout_mixes": "",
+    "layout_levels": "8,32,64",
+    "layout_repeats": 3,
+    "layout_measure_minutes": 20.0,
+    "switch_cycles": 0,
+    "switch_load_seconds": 60.0,
+    "engine": "sglang"
+  },
+  "warnings": [],
+  "codes": {
+    "smoke": 0,
+    "calibrate": 0,
+    "ramp-rigtune": 0,
+    "ramp-stock-sglang-tp": 0,
+    "ramp-stock-sglang-dp": 0,
+    "ramp-expert-sglang-dp": 0
+  },
+  "skipped": {},
+  "profile": "/vol/runs/p4s-qwen3.5-9b-a100x4/rigtune-home/profiles/58b63286688e66a6/Qwen__Qwen3.5-9B/balanced-file-agent-s0-n480-da939b15-sessions-explicit-budget-1800s-layout-auto-ttft-p95.json",
+  "rigtune_pick": {
+    "profile": "/vol/runs/p4s-qwen3.5-9b-a100x4/rigtune-home/profiles/58b63286688e66a6/Qwen__Qwen3.5-9B/balanced-file-agent-s0-n480-da939b15-sessions-explicit-budget-1800s-layout-auto-ttft-p95.json",
+    "layout": "auto",
+    "replicas": 2,
+    "tp": 2,
+    "batch": 128,
+    "disagg": false,
+    "served_concurrency": 64
+  },
+  "sleep_wake": {
+    "verdict": null,
+    "reason": "the check left no result",
+    "per_tp": {}
+  },
+  "switch": null,
+  "scheduler": {},
+  "ramp": {
+    "rigtune": [
+      {
+        "users": 8,
+        "measured": true,
+        "tok_s": 682.1842872032925,
+        "ttft_ms": 112.18043849999049,
+        "ttft_p95_ms": 783.166878999964,
+        "prefix_reuse": 0.7908,
+        "failed": 0,
+        "requests": 62,
+        "task_p50_s": 8.39,
+        "task_p95_s": 12.935,
+        "phase": 1
+      },
+      {
+        "users": 64,
+        "measured": true,
+        "tok_s": 3027.081777537608,
+        "ttft_ms": 597.1231089999947,
+        "ttft_p95_ms": 1305.041226999947,
+        "prefix_reuse": 0.7611,
+        "failed": 0,
+        "requests": 502,
+        "task_p50_s": 18.715,
+        "task_p95_s": 22.374,
+        "phase": 2
+      },
+      {
+        "users": 8,
+        "measured": true,
+        "tok_s": 911.4409349954698,
+        "ttft_ms": 133.19971800024177,
+        "ttft_p95_ms": 272.1917420003592,
+        "prefix_reuse": 0.7626,
+        "failed": 0,
+        "requests": 60,
+        "task_p50_s": 8.166,
+        "task_p95_s": 8.85,
+        "phase": 3
+      }
+    ],
+    "stock-sglang-tp": [
+      {
+        "users": 8,
+        "measured": true,
+        "tok_s": 895.5155761643887,
+        "ttft_ms": 185.44685049982945,
+        "ttft_p95_ms": 761.4636369999062,
+        "prefix_reuse": 0.7102,
+        "failed": 0,
+        "requests": 62,
+        "task_p50_s": 6.56,
+        "task_p95_s": 9.612,
+        "phase": 1
+      },
+      {
+        "users": 64,
+        "measured": true,
+        "tok_s": 2864.9800058182273,
+        "ttft_ms": 1024.8506754999198,
+        "ttft_p95_ms": 1746.8179200000122,
+        "prefix_reuse": 0.7147,
+        "failed": 0,
+        "requests": 502,
+        "task_p50_s": 20.654,
+        "task_p95_s": 24.856,
+        "phase": 2
+      },
+      {
+        "users": 8,
+        "measured": true,
+        "tok_s": 1144.195220322982,
+        "ttft_ms": 192.0704525000474,
+        "ttft_p95_ms": 360.2856930001508,
+        "prefix_reuse": 0.6965,
+        "failed": 0,
+        "requests": 60,
+        "task_p50_s": 6.603,
+        "task_p95_s": 7.4,
+        "phase": 3
+      }
+    ],
+    "stock-sglang-dp": [
+      {
+        "users": 8,
+        "measured": true,
+        "tok_s": 389.50809925278526,
+        "ttft_ms": 303.5541349995583,
+        "ttft_p95_ms": 730.3055749998748,
+        "prefix_reuse": 0.7097,
+        "failed": 0,
+        "requests": 62,
+        "task_p50_s": 13.862,
+        "task_p95_s": 22.403,
+        "phase": 1
+      },
+      {
+        "users": 64,
+        "measured": true,
+        "tok_s": 2473.2711343765573,
+        "ttft_ms": 739.7023739995348,
+        "ttft_p95_ms": 1568.4924399993179,
+        "prefix_reuse": 0.7084,
+        "failed": 0,
+        "requests": 515,
+        "task_p50_s": 20.962,
+        "task_p95_s": 29.151,
+        "phase": 2
+      },
+      {
+        "users": 8,
+        "measured": true,
+        "tok_s": 581.0340361717718,
+        "ttft_ms": 185.76111950005725,
+        "ttft_p95_ms": 372.37036999977136,
+        "prefix_reuse": 0.6443,
+        "failed": 0,
+        "requests": 60,
+        "task_p50_s": 13.031,
+        "task_p95_s": 14.408,
+        "phase": 3
+      }
+    ],
+    "expert-sglang-dp": [
+      {
+        "users": 8,
+        "measured": true,
+        "tok_s": 431.0540674892122,
+        "ttft_ms": 222.4886545004665,
+        "ttft_p95_ms": 435.93176800004585,
+        "prefix_reuse": 0.66,
+        "failed": 0,
+        "requests": 62,
+        "task_p50_s": 12.669,
+        "task_p95_s": 20.288,
+        "phase": 1
+      },
+      {
+        "users": 64,
+        "measured": true,
+        "tok_s": 2480.1750915256976,
+        "ttft_ms": 715.632435999396,
+        "ttft_p95_ms": 1425.2417719999357,
+        "prefix_reuse": 0.7029,
+        "failed": 0,
+        "requests": 500,
+        "task_p50_s": 22.121,
+        "task_p95_s": 27.087,
+        "phase": 2
+      },
+      {
+        "users": 8,
+        "measured": true,
+        "tok_s": 562.3439228610571,
+        "ttft_ms": 248.41639199985366,
+        "ttft_p95_ms": 440.59930200000963,
+        "prefix_reuse": 0.6397,
+        "failed": 0,
+        "requests": 60,
+        "task_p50_s": 13.379,
+        "task_p95_s": 15.077,
+        "phase": 3
+      }
+    ]
+  },
+  "layout": {},
+  "not_ready": {},
+  "dp_spread": {
+    "stock-sglang-dp": {
+      "counts": {
+        "DP0": 101,
+        "DP1": 115,
+        "DP2": 142,
+        "DP3": 178
+      },
+      "ranks_seen": [
+        "DP0",
+        "DP1",
+        "DP2",
+        "DP3"
+      ],
+      "counted": "the scheduler's log lines (prefill and decode batches) with #running-req above 0, per DP rank"
+    },
+    "expert-sglang-dp": {
+      "counts": {
+        "DP0": 142,
+        "DP1": 124,
+        "DP2": 179,
+        "DP3": 137
+      },
+      "ranks_seen": [
+        "DP0",
+        "DP1",
+        "DP2",
+        "DP3"
+      ],
+      "counted": "the scheduler's log lines (prefill and decode batches) with #running-req above 0, per DP rank"
+    }
+  },
+  "smoke": {
+    "code": 0,
+    "server": "ready",
+    "answer": "Thinking Process:\n\n1.  **Analyze the Request:**\n    *   Input: \"Reply with one word: ready.\"\n    *   Constraint"
+  },
+  "cut_short": {}
+}
