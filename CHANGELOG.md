@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Bulk background load for benchmarks** (`benchmarks/background_flood.py`): closed-loop users sending long,
+  never-repeated prompts marked `X-Rigtune-Priority: background`, for a time or until a stop file appears,
+  reporting what they got (tok/s, latency, refusals). The paid run's scheduler arm runs it beside the agents being
+  measured, once in arrival order and once by class, at the same `--max-in-flight`.
 - **A simulation of the admission queue** (`benchmarks/sim_admission.py`): the real queue on a simulated clock
   under open-loop agent tasks, free to run. In it, serving follow-ups first cut agent task p95 by 6-9% near the
   slots' capacity and 15-18% past it, while a new task's first step waited up to about 19 s at p95 (2-9 s in
