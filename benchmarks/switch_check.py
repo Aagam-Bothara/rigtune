@@ -235,6 +235,7 @@ class SwitchCheck:
                                                                                  port + 1)],
             "light": [Engine("light", "light", self.gpus, port + 2)]}
         self.host_peak: Dict[str, Any] = {"source": None, "bytes": 0}
+        self.res: Dict[str, Any] = {"switches": [], "phases": [], "verdict": "switch failed", "reason": "not started"}
 
     # -- readings -------------------------------------------------------------------------------------------------
 
@@ -470,7 +471,9 @@ class SwitchCheck:
                                   cycle=cycle, layout=layout, after="setup" if not res["phases"] else "switch",
                                   error=load.error))
 
-    def run(self) -> Dict[str, Any]:
+    def run(self, progress: Optional[Callable[[Dict[str, Any]], None]] = None) -> Dict[str, Any]:
+        """Every cycle; `progress` is given the result so far after each switch. self.res is what a caller writes
+        if this is cut off: until the end it says "switch failed", interrupted."""
         res: Dict[str, Any] = {
             "model": self.model, "gpus": self.gpus, "cycles": self.cycles, "vllm": swc._vllm_version(),
             "started": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -480,7 +483,8 @@ class SwitchCheck:
                          "margin_mib": self.margin_mib, "max_gap_s": self.max_gap_s,
                          "drain_poll_s": self.drain_poll_s, "extra_args": self.extra_args},
             "memory_mib": {}, "light_sizing": {}, "switches": [], "phases": [], "verdict": "switch failed",
-            "reason": "", "failed_at": None}
+            "reason": "interrupted before every cycle was run", "failed_at": None}
+        self.res = res
         load: Optional[LoadRun] = None
         try:
             res["failed_at"] = "setup"
@@ -492,6 +496,9 @@ class SwitchCheck:
                     res["failed_at"] = f"cycle {cycle}, {src}->{dst}"
                     self.switch(res, cycle, src, dst, load)
                     load = None
+                    if progress is not None:
+                        self.finish(res)
+                        progress(res)
             # One more phase on the layout the last switch woke, for the first tokens after it.
             res["failed_at"] = "the last load"
             load = self.run_load("light")
@@ -614,9 +621,20 @@ def main(argv: Optional[List[str]] = None, **inject: Any) -> int:
                     max_gap_s=a.max_gap, drain_poll_s=a.drain_poll_s, start_timeout_s=a.start_timeout,
                     extra_args=shlex.split(a.vllm_args))
     settings.update(inject)
-    res = SwitchCheck(a.model, a.gpu_list, a.out.parent, **settings).run()
-    a.out.parent.mkdir(parents=True, exist_ok=True)
-    a.out.write_text(json.dumps(res, indent=1), encoding="utf-8")
+    check = SwitchCheck(a.model, a.gpu_list, a.out.parent, **settings)
+
+    def write(res: Dict[str, Any]) -> None:
+        a.out.parent.mkdir(parents=True, exist_ok=True)
+        a.out.write_text(json.dumps(res, indent=1), encoding="utf-8")
+
+    try:
+        res = check.run(progress=write)
+    finally:  # also when a SIGTERM cut it short (SystemExit): what was measured is kept, marked interrupted
+        try:
+            check.finish(check.res)
+        except Exception:  # a result too partial to summarise is still written
+            pass
+        write(check.res)
     print(summary_line(res), flush=True)
     return 0 if res["verdict"] == "switch ok" else 1
 

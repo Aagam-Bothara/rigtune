@@ -267,6 +267,7 @@ class SleepWakeCheck:
         self.launcher, self.http, self.memory = launcher, http, memory or default_memory_reader()
         self.sleep, self.base_env = sleep, base_env
         self.launched: List[Tuple[int, str, Proc]] = []  # (tp, engine, process): every engine started, in order
+        self.result: Dict[str, Any] = {"runs": {}, "verdict": "restart", "reason": "not started"}
 
     # -- readings -------------------------------------------------------------------------------------------------
 
@@ -365,7 +366,9 @@ class SleepWakeCheck:
     def check_tp(self, tp: int, port: int) -> Dict[str, Any]:
         gpus = self.gpus[:tp]
         rec: Dict[str, Any] = {"tp": tp, "gpus": gpus, "ports": [port, port + 1], "timings_s": {}, "memory_mib": {},
-                               "verdict": "restart", "reason": "", "failed_step": None}
+                               "verdict": "restart", "reason": "interrupted before this size was checked",
+                               "failed_step": None}
+        self.result["runs"][str(tp)] = rec  # in the result from the start: a run cut off keeps what it measured
         t, mem = rec["timings_s"], rec["memory_mib"]
         first = second = None
         mine = len(self.launched)  # the engines this size starts are self.launched[mine:]
@@ -454,15 +457,20 @@ class SleepWakeCheck:
                         rec["verdict"], rec["reason"] = "restart", f"after stopping: {exc}"
         return rec
 
-    def run(self, tps: Sequence[int]) -> Dict[str, Any]:
+    def run(self, tps: Sequence[int], progress: Optional[Callable[[Dict[str, Any]], None]] = None) -> Dict[str, Any]:
+        """Every size in turn; `progress` is given the result so far after each one. Until the last is done, the
+        result says "restart", interrupted: self.result is what a caller writes if this is cut off."""
         result: Dict[str, Any] = {
             "model": self.model, "gpus": self.gpus, "tp": list(tps), "vllm": _vllm_version(), "level": 1,
             "started": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "settings": {"margin_mib": self.margin_mib, "min_util": self.min_util, "max_util": self.max_util,
                          "start_timeout_s": self.start_timeout_s, "extra_args": self.extra_args},
-            "runs": {}}
+            "runs": {}, "verdict": "restart", "reason": "interrupted before every size was checked"}
+        self.result = result
         for i, tp in enumerate(tps):
             result["runs"][str(tp)] = self.check_tp(tp, self.port + 2 * i)  # ports of its own: none in TIME_WAIT
+            if progress is not None:
+                progress(result)
         bad = [r for r in result["runs"].values() if r["verdict"] != "sleep"]
         result["verdict"] = "restart" if bad or not tps else "sleep"
         result["reason"] = (f"tp {bad[0]['tp']}, {bad[0]['failed_step'] or 'cleanup'}: {bad[0]['reason']}" if bad
@@ -532,9 +540,14 @@ def main(argv: Optional[List[str]] = None, **inject: Any) -> int:
     check = SleepWakeCheck(a.model, a.gpu_list, a.out.parent, port=a.port, margin_mib=a.margin_gb * 1024,
                            min_util=a.min_util, max_util=a.max_util, start_timeout_s=a.start_timeout,
                            extra_args=shlex.split(a.vllm_args), **inject)
-    result = check.run(a.tp_list)
-    a.out.parent.mkdir(parents=True, exist_ok=True)
-    a.out.write_text(json.dumps(result, indent=1), encoding="utf-8")
+    def write(result: Dict[str, Any]) -> None:
+        a.out.parent.mkdir(parents=True, exist_ok=True)
+        a.out.write_text(json.dumps(result, indent=1), encoding="utf-8")
+
+    try:
+        result = check.run(a.tp_list, progress=write)
+    finally:  # also when a SIGTERM cut it short (SystemExit): what was measured is kept, marked interrupted
+        write(check.result)
     print(summary_line(result), flush=True)
     return 0 if result["verdict"] == "sleep" else 1
 

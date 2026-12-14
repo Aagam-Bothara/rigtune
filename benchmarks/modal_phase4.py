@@ -995,6 +995,16 @@ class Runner:
         self.mark(s.label, code)
         return code
 
+    def write_summary(self, steps: Sequence[Step], codes: Dict[str, Any], profile: Optional[pathlib.Path],
+                      data: dict, skipped: Dict[str, str]) -> Dict[str, Any]:
+        """summary.json and summary.md as they stand: rewritten after every step, so a run cut off has them too."""
+        summary = summarize(self.out, self.p, steps, codes, str(profile) if profile else None, pick_of(profile, data),
+                            skipped)
+        (self.out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        (self.out / "summary.md").write_text(tables(summary), encoding="utf-8")
+        self.ops.commit()
+        return summary
+
     def run(self) -> Dict[str, Any]:
         import threading
 
@@ -1048,13 +1058,11 @@ class Runner:
                     codes[s.label] = None
                 else:
                     codes[s.label] = self.serve(s, [str(profile) if x == PROFILE else x for x in s.server])
+                if s.kind != "trace":
+                    self.write_summary(steps, codes, profile, data, skipped)
         finally:
             stop.set()
-        summary = summarize(out, p, steps, codes, str(profile) if profile else None, pick_of(profile, data), skipped)
-        (out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-        (out / "summary.md").write_text(tables(summary), encoding="utf-8")
-        self.ops.commit()
-        return summary
+        return self.write_summary(steps, codes, profile, data, skipped)
 
 
 def source_version(repo: pathlib.Path = REPO) -> str:

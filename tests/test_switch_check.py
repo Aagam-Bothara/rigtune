@@ -12,6 +12,7 @@ import socket
 import threading
 from pathlib import Path
 
+import pytest
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
@@ -356,6 +357,30 @@ def test_vllm_refusing_the_light_layouts_flags_gives_a_verdict_that_names_them(t
     assert res["reason"] == (f"setup: the light layout did not start with --gpu-memory-utilization 0.90 "
                              f"--kv-cache-memory-bytes {kv}: light exited with code 2 before it was ready: {said} "
                              "(see switch-light.log)")
+    assert all(p.stops == 1 for p in launcher.procs) and gpus.used == {g: BASE for g in range(4)}
+
+
+def test_a_check_cut_off_keeps_every_switch_it_made_and_stops_its_engines(tmp_path):
+    """A SIGTERM arrives as SystemExit (main's handler) during the third switch: the first two are in the file."""
+    gpus = FakeGpus()
+    launcher = FakeLauncher(gpus)
+    calls = {"n": 0}
+
+    def host(pids):
+        calls["n"] += 1
+        if calls["n"] == 2 + 2 * 6 + 1:  # setup's two readings, two switches of six steps, then the third's first
+            raise SystemExit(143)
+        return {"source": "rss", "bytes": 1}
+
+    out = tmp_path / "switch.json"
+    with pytest.raises(SystemExit):
+        _script().main(["--model", "m", "--gpus", "0,1,2,3", "--cycles", "2", "--load-seconds", "0.3",
+                        "--light-users", "2", "--heavy-users", "2", "--max-tokens", "4", "--drain-poll-s", "0.05",
+                        "--port", str(_free_base()), "--out", str(out)],
+                       launcher=launcher, memory=gpus.read, **{**FAST, "host": host})
+    res = json.loads(out.read_text(encoding="utf-8"))
+    assert [s["ok"] for s in res["switches"][:2]] == [True, True] and len(res["switches"]) == 3
+    assert res["verdict"] == "switch failed" and res["reason"] == "interrupted before every cycle was run"
     assert all(p.stops == 1 for p in launcher.procs) and gpus.used == {g: BASE for g in range(4)}
 
 

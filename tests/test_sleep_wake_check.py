@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 import psutil
+import pytest
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
@@ -320,6 +321,30 @@ def test_engines_are_stopped_when_a_step_breaks_and_the_next_size_still_runs(tmp
     assert code == 1 and res["runs"]["2"]["failed_step"] == "sleep"
     assert "RuntimeError: NVML went away" in res["runs"]["2"]["reason"]
     assert res["runs"]["4"]["verdict"] == "sleep"
+    assert all(p.stops == 1 for p in launcher.procs) and gpus.used == {g: BASE for g in range(4)}
+
+
+def test_a_check_cut_off_keeps_what_it_measured_and_stops_its_engines(tmp_path):
+    """A SIGTERM arrives as SystemExit (main's handler): the size checked is kept, the one under way is marked
+    interrupted, and every engine is stopped."""
+    gpus = FakeGpus()
+    launcher = FakeLauncher(gpus)
+    wide = {"n": 0}
+
+    def reader(devices):
+        if len(devices) == 4:
+            wide["n"] += 1
+            if wide["n"] == 3:  # total, baseline, then the read after its first engine started
+                raise SystemExit(143)
+        return gpus.read(devices)
+
+    out = tmp_path / "sleep-wake.json"
+    with pytest.raises(SystemExit):
+        _script().main(["--model", "m", "--gpus", "0,1,2,3", "--tp", "2,4", "--port", str(_free_base()), "--out",
+                        str(out)], launcher=launcher, memory=reader, **FAST)
+    res = json.loads(out.read_text(encoding="utf-8"))
+    assert res["runs"]["2"]["verdict"] == "sleep" and res["runs"]["4"]["reason"].startswith("interrupted")
+    assert res["verdict"] == "restart" and res["reason"] == "interrupted before every size was checked"
     assert all(p.stops == 1 for p in launcher.procs) and gpus.used == {g: BASE for g in range(4)}
 
 

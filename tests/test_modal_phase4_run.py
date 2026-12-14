@@ -112,6 +112,8 @@ class FakeOps:
             return 0
         if cmd[:2] == ["rigtune", "recalibrate"]:
             self.calls.append(("calibrate",))
+            summary = self.out / "summary.json"  # none yet when calibration is the first step
+            self.summary_before_calibrate = json.loads(summary.read_text(encoding="utf-8")) if summary.exists() else None
             profiles = self.out / "rigtune-home" / "profiles"
             profiles.mkdir(parents=True, exist_ok=True)
             (profiles / "auto.json").write_text(json.dumps({"layout": "auto", "replicas": 2, "config": {"tp": 2}}),
@@ -192,6 +194,12 @@ def test_the_facts_script_gives_the_presets_levels(capsys):
     spec.loader.exec_module(facts)
     assert facts.main(["--workload", "long-concurrent"]) == 0
     assert json.loads(capsys.readouterr().out) == {"levels": [8, 32, 64]}
+
+
+def test_the_summary_is_written_after_every_step_not_only_at_the_end(tmp_path):
+    mod = _script()
+    _, ops, _ = _run(mod, tmp_path)
+    assert ops.summary_before_calibrate["codes"] == {"sleep-wake": 0, "switch-check": 0}  # a run cut off keeps them
 
 
 def test_a_run_started_again_picks_up_where_it_stopped(tmp_path):
