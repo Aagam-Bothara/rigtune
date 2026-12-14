@@ -78,6 +78,13 @@ SCHED_READING = ("fifo against priority-share1: the queue order alone (neither c
                  "priority-share1 against priority: the background cap alone (the default share, 0.5, of the slots). "
                  "fifo against priority: both together, as rigtune serves by default.")
 CONTENDERS = ("rigtune", "stock-tp", "stock-dp")
+# --engine sglang: the same model, traces and ramp on SGLang 0.5.23 (benchmarks/modal_phase4_sglang.py has its image).
+ENGINES = ("vllm", "sglang")
+SGLANG_CONTENDERS = ("rigtune", "stock-sglang-tp", "stock-sglang-dp")
+# stock-sglang-dp: data parallel behind SGLang's router, sglang-router 0.3.2 (module sglang_router), the router that
+# SGLang 0.5.23's own tests launch (python -m sglang_router.launch_router --policy cache_aware). Its combined launcher
+# starts the workers and the router in one command; cache_aware is its default policy, given here to be seen.
+ROUTER_POLICY = "cache_aware"
 HOURS = 6.0  # the Modal function's timeout: the most the run can cost, whatever its steps' limits add up to
 USD_PER_GPU_HOUR = 2.69  # Modal's A100 80 GB list price, GPU only, as benchmarks/modal_overflow.py prices it
 HF_SECRET = ""  # no Modal secret: the default model is public
@@ -145,6 +152,7 @@ class Params:
     layout_measure_minutes: float = 20.0
     switch_cycles: int = 5
     switch_load_seconds: float = 60.0
+    engine: str = "vllm"  # last: a params.json written before it existed reads as vllm (Runner.run)
 
 
 HELP = {
@@ -171,6 +179,8 @@ HELP = {
     "layout_measure_minutes": "the most the layout arm's measurement of one server may take",
     "switch_cycles": "light -> heavy -> light switches the switch check makes; 0 skips it",
     "switch_load_seconds": "the load each layout serves before the switch check switches it away",
+    "engine": "vllm (this file's image), or sglang: the smoke test, calibration and ramp only, on SGLang "
+              "(benchmarks/modal_phase4_sglang.py launches it)",
 }
 
 _MIX = re.compile(r"^\d+=\d+(\.\d+)?(,\d+=\d+(\.\d+)?)*$")
@@ -197,9 +207,12 @@ def budget_minutes(budget: str) -> float:
 
 
 def validate(p: Params) -> None:
-    unknown = [c for c in _names(p.contenders) if c not in CONTENDERS]
+    if p.engine not in ENGINES:
+        raise ValueError(f"unknown engine {p.engine!r}: choose from {', '.join(ENGINES)}")
+    allowed = SGLANG_CONTENDERS if p.engine == "sglang" else CONTENDERS
+    unknown = [c for c in _names(p.contenders) if c not in allowed]
     if unknown:
-        raise ValueError(f"unknown contender {unknown[0]!r}: choose from {', '.join(CONTENDERS)}")
+        raise ValueError(f"unknown contender {unknown[0]!r} for {p.engine}: choose from {', '.join(allowed)}")
     tps, ramp = _ints(p.sleep_tp), _ints(p.ramp)
     if tps and (min(tps) < 1 or max(tps) > p.gpus):
         raise ValueError(f"--sleep-tp {p.sleep_tp} needs sizes from 1 to --gpus {p.gpus}")
@@ -267,7 +280,10 @@ def _key(levels: Sequence[int], finish: bool) -> str:
 
 def measurement_groups(p: Params) -> List[Tuple[Tuple[int, ...], bool]]:
     """Each measurement's levels, and whether it runs in finish mode: what its trace is sized for."""
-    groups = [((p.sched_level,), True)] + [((c,), False) for c in dict.fromkeys(_ints(p.ramp))]
+    ramp = [((c,), False) for c in dict.fromkeys(_ints(p.ramp))]
+    if p.engine == "sglang":  # the ramp only
+        return ramp
+    groups = [((p.sched_level,), True)] + ramp
     if _mixes(p.layout_mixes):
         groups.append((tuple(_ints(p.layout_levels)), True))
     return groups
@@ -330,6 +346,55 @@ def _ramp_steps(p: Params, py: str, out: str, servers: Dict[str, List[str]], tra
     return steps
 
 
+# SGLang's start-up is slower than vLLM's (its CUDA graphs are captured for more batch sizes), and so are its
+# calibration's trials: the same estimates otherwise.
+SGLANG_EST = {**EST, "engine_start": 3.5, "rigtune_start": 5.0, "calibrate_per_budget": 2.5, "smoke_request": 1.0}
+
+
+def sglang_servers(p: Params, py: str) -> Dict[str, List[str]]:
+    """The SGLang ramp's servers. Stock SGLang runs with --enable-cache-report, which only adds the cached-token count
+    to each response (as vLLM's --enable-prompt-tokens-details does), so prefix reuse is measured for every row."""
+    stock = ["--host", "127.0.0.1", "--port", str(PORT), "--enable-cache-report"]
+    return {
+        "rigtune": ["rigtune", "serve", p.model, "--profile", PROFILE, "--port", str(PORT)],
+        "stock-sglang-tp": [py, "-m", "sglang.launch_server", "--model-path", p.model, "--tp-size", str(p.gpus),
+                            *stock],
+        "stock-sglang-dp": [py, "-m", "sglang_router.launch_server", "--model-path", p.model, "--dp-size",
+                            str(p.gpus), *stock, "--router-policy", ROUTER_POLICY],
+    }
+
+
+def _sglang_plan(p: Params, py: str, out: str, levels: Optional[Sequence[int]],
+                 needs: Dict[str, int]) -> List[Step]:
+    """--engine sglang: a smoke test, the vLLM run's own traces (the same seeds and sizes), a calibration on SGLang
+    and the load ramp, rigtune against stock SGLang with tensor and with data parallelism."""
+    ramp = _ints(p.ramp)
+    servers = sglang_servers(p, py)
+    # 1. Stock SGLang across every GPU starts and answers one chat request, or the run stops: nothing after it is
+    # worth paying for if SGLang cannot serve this model on this image.
+    steps = [Step("smoke", "smoke", f"1. smoke test: stock SGLang at --tp-size {p.gpus} starts and answers one chat "
+                                    "request; if it does not, the run stops here",
+                  SGLANG_EST["engine_start"] + SGLANG_EST["smoke_request"], p.ready_minutes + 3.0,
+                  server=servers["stock-sglang-tp"])]
+    # 2. The traces, seeded as the vLLM run seeds them: 0 to calibrate on, and the ramp's after the scheduler
+    # repeats' seeds (which this run does not use), so each ramp phase replays the same sessions on both engines.
+    seeds: List[Tuple[str, int, int, str]] = []
+    if not p.profile:
+        lv = tuple(levels or ())
+        seeds.append(("calibrate", 0, int(2 * len(lv) * max(lv) * 1.25), "to calibrate on"))
+    seeds += [(f"ramp-{i + 1}", 1 + p.sched_traces + i, needs[_key((c,), False)], f"ramp phase {i + 1}")
+              for i, c in enumerate(ramp)]
+    trace: Dict[str, str] = {}
+    steps += _trace_steps(seeds, py, out, trace)
+    if not p.profile:
+        steps.append(Step("calibrate", "calibrate", f"3. calibrate --layout auto on SGLang, trace 0, budget {p.budget}",
+                          SGLANG_EST["calibrate_per_budget"] * budget_minutes(p.budget), 100.0,
+                          cmd=["rigtune", "recalibrate", p.model, "--backend", "sglang", "--layout", "auto",
+                               "--workload", p.workload, "--workload-file", trace["calibrate"], "--budget", p.budget]))
+    steps += _ramp_steps(p, py, out, servers, trace, "4. ", SGLANG_EST)
+    return steps
+
+
 def build_plan(p: Params, py: str = "python3", out: Optional[str] = None, levels: Optional[Sequence[int]] = None,
                needs: Optional[Dict[str, int]] = None) -> List[Step]:
     """Every step of the run, in order, with the commands the container runs: the dry run prints this, and the
@@ -340,6 +405,8 @@ def build_plan(p: Params, py: str = "python3", out: Optional[str] = None, levels
         got = local_facts(p)
         levels, needs = levels or got["levels"], needs or got["needs"]
     out = out or f"/vol/runs/{p.name}"
+    if p.engine == "sglang":
+        return _sglang_plan(p, py, out, levels, needs)
     gpus = ",".join(str(i) for i in range(p.gpus))
     clients = str(2 * p.gpus)  # two load-generator processes per GPU, as on 13 Dec
     url = f"http://127.0.0.1:{PORT}"
@@ -479,7 +546,7 @@ def render_plan(p: Params, steps: Sequence[Step], usd_per_gpu_hour: float = USD_
                 hours: float = HOURS, needs: Optional[Dict[str, int]] = None) -> str:
     profile_text = (shlex.quote(p.profile) if p.profile.endswith(".json") else
                     f"<the newest --layout auto profile under {p.profile}>" if p.profile else
-                    "<the profile step b calibrates>")
+                    "<the profile step 3 calibrates>" if p.engine == "sglang" else "<the profile step b calibrates>")
     lines = [f"Phase 4 plan {p.name!r}: {p.model} on {p.gpus}x {gpu}, results in /vol/runs/{p.name}/", ""]
     loud = warnings(p)
     for w in loud:
@@ -598,7 +665,7 @@ def phase_summary(measure: Optional[dict], level: int) -> Dict[str, Any]:
     m = got[0] if got else {}
     return {"users": level, "measured": bool(got), "tok_s": m.get("tok_s"), "ttft_ms": m.get("ttft_ms"),
             "ttft_p95_ms": m.get("ttft_p95_ms"), "prefix_reuse": m.get("prefix_reuse"), "failed": m.get("failed"),
-            "requests": m.get("requests")}
+            "requests": m.get("requests"), "task_p50_s": m.get("task_p50_s"), "task_p95_s": m.get("task_p95_s")}
 
 
 def served_layout(profile: Optional[dict]) -> Dict[str, Any]:
@@ -652,6 +719,8 @@ def summarize(out: pathlib.Path, p: Params, steps: Sequence[Step], codes: Dict[s
                                "switch": (switch_summary(_load(out / "switch.json"))
                                           if any(s.kind == "switch" for s in steps) else None),
                                "scheduler": {}, "ramp": {}, "layout": {}}
+    if any(s.kind == "smoke" for s in steps):
+        summary["smoke"] = {"code": codes.get("smoke"), **(_load(out / "smoke-timing.json") or {})}
     summary["cut_short"] = {}
     for s in steps:
         cut = (_load(out / f"{s.label}-timing.json") or {}).get("skipped") if s.measures else None
@@ -687,7 +756,51 @@ def _f(v: Any, digits: int = 0) -> str:
     return f"{v:,}" if isinstance(v, int) else str(v)
 
 
+def sglang_tables(summary: Dict[str, Any]) -> str:
+    """--engine sglang's tables: the smoke test, the pick, and each ramp phase's figures with the three contenders
+    side by side."""
+    p = summary["params"]
+    smoke = summary.get("smoke") or {}
+    passed = smoke.get("code") == 0
+    out = [f"# Phase 4 on SGLang: {summary['model']} on {summary['gpus']} GPUs", ""]
+    out += [f"**{w}**\n" for w in summary.get("warnings") or []]
+    out += [f"## 1. Smoke test: {'passed' if passed else 'failed' if smoke.get('code') is not None else 'not run'}",
+            "", str(smoke.get("answer") or smoke.get("reason") or ""), ""]
+    pick = summary.get("rigtune_pick") or {}
+    if pick:
+        out += [f"rigtune's pick: {pick.get('replicas') or 1} x tp{pick.get('tp')}, batch {pick.get('batch')}", ""]
+    if summary["ramp"]:
+        contenders = list(summary["ramp"])
+        out += [f"## 4. Load ramp {p['ramp'].replace(',', ' -> ')} users, one server per contender", "",
+                "Stock SGLang ran with --enable-cache-report: it only adds the cached-token count to each response, so "
+                "that prefix reuse can be read; it changes nothing SGLang does. stock-sglang-dp is data parallel "
+                f"behind sglang-router 0.3.2's cache-aware policy (--router-policy {ROUTER_POLICY}).", "",
+                "| phase | users | figure | " + " | ".join(contenders) + " |",
+                "|---|---|---|" + "---|" * len(contenders)]
+        figures = (("tok/s", "tok_s", 0), ("TTFT p50 ms", "ttft_ms", 0), ("TTFT p95 ms", "ttft_p95_ms", 0),
+                   ("task p50 s", "task_p50_s", 1), ("task p95 s", "task_p95_s", 1), ("prefix reuse", "prefix_reuse", 2))
+        for i, first in enumerate(summary["ramp"][contenders[0]]):
+            for name, key, digits in figures:
+                cells = [_f(summary["ramp"][c][i].get(key), digits) if i < len(summary["ramp"][c]) else "—"
+                         for c in contenders]
+                out.append(f"| {first['phase']} | {first['users']} | {name} | " + " | ".join(cells) + " |")
+            cells = [f"{_f(r[i]['failed'])}/{_f(r[i]['requests'])}" if i < len(r) and r[i]["requests"] is not None
+                     else "—" for r in (summary["ramp"][c] for c in contenders)]
+            out.append(f"| {first['phase']} | {first['users']} | failed | " + " | ".join(cells) + " |")
+        out.append("")
+    for label, why in (summary.get("cut_short") or {}).items():
+        out += [f"{label} stopped measuring {why}.", ""]
+    if summary.get("skipped"):
+        out += ["Not run: " + "; ".join(f"{k} ({v})" for k, v in summary["skipped"].items()), ""]
+    bad = [f"{k} (code {v})" for k, v in summary["codes"].items() if v not in (0, None)]
+    if bad:
+        out += ["Steps that did not finish: " + ", ".join(bad), ""]
+    return "\n".join(out)
+
+
 def tables(summary: Dict[str, Any]) -> str:
+    if summary["params"].get("engine") == "sglang":
+        return sglang_tables(summary)
     p = summary["params"]
     sw = summary["sleep_wake"]
     out = [f"# Phase 4: {summary['model']} on {summary['gpus']} GPUs", ""]
@@ -921,6 +1034,18 @@ def log_reason(log: pathlib.Path) -> Optional[str]:
     return hits[-1][:300] if hits else None
 
 
+def answered(data: Any) -> Tuple[bool, str]:
+    """Whether a chat completion holds an answer (text, reasoning, or tokens counted), and what it said."""
+    if not isinstance(data, dict):
+        return False, f"not a chat completion: {str(data)[:200]}"
+    message = ((data.get("choices") or [{}])[0].get("message") or {})
+    text = (message.get("content") or "") + (message.get("reasoning_content") or message.get("reasoning") or "")
+    tokens = (data.get("usage") or {}).get("completion_tokens") or 0
+    if not (text or tokens):
+        return False, f"an empty answer: {str(data)[:200]}"
+    return True, text[:200] or f"{tokens} tokens"
+
+
 def resolve_profile(path: pathlib.Path) -> Tuple[Optional[pathlib.Path], dict]:
     """A profile file, or the newest --layout auto profile under a directory (a run's, or a rigtune home's)."""
     if path.is_file():
@@ -1130,6 +1255,24 @@ class ContainerOps:
             time.sleep(5)
         return f"not ready after {self.ready_minutes:g} min"
 
+    def chat(self, model: str) -> Tuple[bool, str]:
+        """One short chat request to the server on PORT: whether it answered, and its answer or why not."""
+        import urllib.error
+        import urllib.request
+
+        body = json.dumps({"model": model, "messages": [{"role": "user", "content": "Reply with one word: ready."}],
+                           "max_tokens": 32, "temperature": 0.0}).encode()
+        req = urllib.request.Request(f"http://127.0.0.1:{PORT}/v1/chat/completions", data=body,
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=300) as r:
+                data = json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as exc:
+            return False, f"HTTP {exc.code}: {exc.read().decode(errors='replace')[:300]}"
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"[:300]
+        return answered(data)
+
     def fetch(self, path: str, dest: pathlib.Path) -> None:
         import urllib.request
 
@@ -1213,6 +1356,41 @@ class Runner:
             self.tail(self.out / f"{s.label}-flood.log", 600)
         return bad
 
+    def smoke(self, s: Step) -> int:
+        """The smoke test: the server started and asked one chat request. 0 if it answered; else 3 (never ready) or
+        8 (no answer), with why in <label>-timing.json."""
+        code = self.done_code(s.label)
+        if code is not None:
+            print(f"=== {s.label}: already done before a restart ===", flush=True)
+            return code
+        self.ops.kill_gpu_processes()
+        if not self.ops.gpus_free(self.ports):
+            print(f"=== {s.label}: GPUs or ports still busy after a cleanup; not run ===", flush=True)
+            return 5
+        print(f"=== {s.label}: {shlex.join(s.server)} ===", flush=True)
+        proc, timing = None, {}
+        log = self.out / f"{s.label}-server.log"
+        try:
+            proc = self.ops.popen(s.server, log)
+            state = timing["server"] = self.ops.ready(proc, time.monotonic() + self.p.ready_minutes * 60)
+            if state != "ready":
+                timing["reason"] = f"the server {state}: {log_reason(log) or 'see ' + log.name}"
+                code = 3
+            else:
+                ok, detail = self.ops.chat(self.p.model)
+                timing["answer" if ok else "reason"] = detail if ok else f"no answer to a chat request: {detail}"
+                code = 0 if ok else 8
+        except Exception as exc:
+            timing["reason"], code = f"{type(exc).__name__}: {exc}", 6
+        finally:
+            if proc is not None:
+                self.ops.kill_group(proc, 90.0)
+            self.ops.kill_gpu_processes()
+            (self.out / f"{s.label}-timing.json").write_text(json.dumps(timing, indent=1), encoding="utf-8")
+        print(f"=== {s.label}: {timing.get('answer') or timing.get('reason')} ===", flush=True)
+        self.mark(s.label, code)
+        return code
+
     def explain(self, s: Step, profile: pathlib.Path) -> int:
         """rigtune explain PROFILE --traffic-mix MIX: no GPU, so no cleanup around it."""
         code = self.done_code(s.label)
@@ -1295,7 +1473,7 @@ class Runner:
         recorded = out / "params.json"
         before = json.loads(recorded.read_text(encoding="utf-8")) if recorded.exists() else None
         sources = list((before or {}).pop("sources", []))  # the code each start ran: not a setting
-        if before is not None:  # a setting added since it was written reads as its default
+        if before is not None:  # a setting added since it was written (engine) reads as its default
             before = {**asdict(Params()), **before}
         if before is not None and before != asdict(p):
             raise RuntimeError(f"runs/{p.name} holds a run with other settings ({before}); use another --name")
@@ -1323,8 +1501,17 @@ class Runner:
         if unserved:
             print(f"=== {unserved}; the rigtune steps will not run ===", flush=True)
         try:
-            for s in steps:
-                if s.kind == "trace":
+            for i, s in enumerate(steps):
+                if s.kind == "smoke":
+                    codes[s.label] = self.smoke(s)
+                    if codes[s.label] != 0:  # nothing after it is worth paying for
+                        why = (_load(out / f"{s.label}-timing.json") or {}).get("reason") or f"code {codes[s.label]}"
+                        for rest in steps[i + 1:]:
+                            if rest.kind != "trace":
+                                codes[rest.label], skipped[rest.label] = None, f"the smoke test failed: {why}"
+                        print(f"=== the smoke test failed, so the run stops: {why} ===", flush=True)
+                        break
+                elif s.kind == "trace":
                     if not pathlib.Path(s.creates).exists():  # written whole or not at all, never half after a restart
                         self.ops.run_trace(s.cmd)
                         pathlib.Path(s.creates + ".part").rename(s.creates)
@@ -1486,9 +1673,12 @@ PYEOF
              layout_mixes: str = _D.layout_mixes, layout_levels: str = _D.layout_levels,
              layout_repeats: int = _D.layout_repeats, layout_measure_minutes: float = _D.layout_measure_minutes,
              switch_cycles: int = _D.switch_cycles, switch_load_seconds: float = _D.switch_load_seconds,
+             engine: str = _D.engine,
              gpu: str = "A100-80GB", hf_secret: str = HF_SECRET, usd_per_gpu_hour: float = USD_PER_GPU_HOUR,
              hours: float = HOURS, retry_failed: bool = False, dry_run: bool = False, spawn: bool = False) -> None:
         values = dict(locals())
+        if engine != "vllm":  # this file's image has vLLM only
+            raise SystemExit(f"--engine {engine}: run benchmarks/modal_phase4_sglang.py, whose image has SGLang")
         _this_repo_first()
         p = Params(**{f.name: values[f.name] for f in fields(Params)})
         steps = build_plan(p)
