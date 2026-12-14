@@ -1,0 +1,239 @@
+"""benchmarks/modal_phase4.py: the paid run's plan and commands, its dry run, and the tables it builds from the files
+its commands write. Nothing here starts Modal, a GPU or a server."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+LEVELS = (8, 32, 64)  # long-concurrent's, given so the plan does not depend on the preset table
+
+
+def _script():
+    spec = importlib.util.spec_from_file_location("modal_phase4", ROOT / "benchmarks" / "modal_phase4.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod  # its dataclasses look their module up there
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _flag(cmd, name):
+    return cmd[cmd.index(name) + 1]
+
+
+def _files(cmd):
+    return [cmd[i + 1] for i, x in enumerate(cmd) if x == "--workload-file"]
+
+
+def test_the_plan_runs_every_step_in_order_with_the_agreed_commands():
+    mod = _script()
+    steps = mod.build_plan(mod.Params(), py="py", out="/o", levels=LEVELS)
+    labels = [s.label for s in steps]
+    assert labels == [f"trace-s{k}" for k in range(12)] + [
+        "sleep-wake", "calibrate", "sched-fifo", "sched-priority", "ramp-rigtune", "ramp-stock-tp", "ramp-stock-dp"]
+    by = {s.label: s for s in steps}
+
+    sleep = by["sleep-wake"].cmd
+    assert sleep[:2] == ["py", "/src/bench/sleep_wake_check.py"] and _flag(sleep, "--tp") == "2,4"
+    assert _flag(sleep, "--gpus") == "0,1,2,3" and _flag(sleep, "--out") == "/o/sleep-wake.json"
+
+    cal = by["calibrate"].cmd
+    assert cal[:3] == ["rigtune", "recalibrate", "Qwen/Qwen3-8B"] and _flag(cal, "--layout") == "auto"
+    assert _flag(cal, "--workload-file") == "/o/agent-s0-n480.jsonl"  # 2 x 3 levels x 64 x 1.25, as on 13 Dec
+
+    for order in ("fifo", "priority"):
+        s = by[f"sched-{order}"]
+        assert s.server == ["rigtune", "serve", "Qwen/Qwen3-8B", "--profile", mod.PROFILE, "--port", "9100",
+                            "--max-in-flight", "64", "--queue-order", order]
+        assert "--background-share" not in s.server  # left at its default
+        assert s.flood == ["py", "/src/bench/background_flood.py", "--url", "http://127.0.0.1:9100", "--model",
+                           "Qwen/Qwen3-8B", "--users", "16", "--prompt-words", "3000", "--max-tokens", "256",
+                           "--duration", "600", "--priority", "background", "--out", f"/o/sched-{order}-flood.json"]
+        (label, level, cmd), = s.measures
+        assert level == 64 and _flag(cmd, "--levels") == "64" and "--finish-sessions" in cmd
+        assert _flag(cmd, "--label") == label == f"sched-{order}" and _flag(cmd, "--clients") == "8"
+        assert len(_files(cmd)) == 8 and s.fetch == "/rigtune/scheduler"
+        assert s.measure_timeout_s == 600 - 30 - 30  # the agents stop before the flood does
+    assert _files(by["sched-fifo"].measures[0][2]) == _files(by["sched-priority"].measures[0][2])
+
+    for contender in ("rigtune", "stock-tp", "stock-dp"):
+        s = by[f"ramp-{contender}"]
+        assert [lv for _, lv, _ in s.measures] == [8, 64, 8]
+        labels = [_flag(cmd, "--label") for _, _, cmd in s.measures]
+        assert labels == [f"ramp-{contender}-p1-8", f"ramp-{contender}-p2-64", f"ramp-{contender}-p3-8"]
+        assert len({_flag(cmd, "--out") for _, _, cmd in s.measures}) == 3  # no phase overwrites another
+        assert all(len(_files(cmd)) == 1 and "--finish-sessions" not in cmd for _, _, cmd in s.measures)
+    assert by["ramp-stock-tp"].server[3:5] == ["--tensor-parallel-size", "4"]
+    assert by["ramp-stock-dp"].server[3:5] == ["--data-parallel-size", "4"]
+    assert "--enable-prompt-tokens-details" in by["ramp-stock-dp"].server
+    assert by["ramp-rigtune"].server == ["rigtune", "serve", "Qwen/Qwen3-8B", "--profile", mod.PROFILE, "--port",
+                                         "9100"]
+
+    # Calibration's trace is never measured, and no two measurements share a trace.
+    sched = _files(by["sched-fifo"].measures[0][2])
+    ramp = [_files(cmd)[0] for _, _, cmd in by["ramp-rigtune"].measures]
+    assert len(set(sched + ramp)) == len(sched) + len(ramp) and "/o/agent-s0-n480.jsonl" not in sched + ramp
+    assert {s.creates for s in steps if s.kind == "trace"} == set(sched + ramp + ["/o/agent-s0-n480.jsonl"])
+
+
+def test_a_profile_given_skips_calibration_and_its_trace():
+    mod = _script()
+    steps = mod.build_plan(mod.Params(profile="/vol/runs/mgpu-qwen3-8b-a100x4", contenders="stock-tp"), out="/o")
+    labels = [s.label for s in steps]
+    assert "calibrate" not in labels and "trace-s0" not in labels and labels[-1] == "ramp-stock-tp"
+    assert mod.resolve_profile.__doc__  # how a directory is searched is said where it is done
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"contenders": "rigtune,sglang"}, "unknown contender 'sglang'"),
+    ({"sleep_tp": "2,8"}, "--sleep-tp"),
+    ({"ramp": "8,0"}, "levels of 1 or more"),
+    ({"flood_seconds": 100.0}, "--flood-seconds"),
+    ({"budget": "soon"}, "--budget takes 90s, 10m or 1h"),
+])
+def test_settings_that_cannot_run_are_refused_before_anything_starts(change, message):
+    mod = _script()
+    with pytest.raises(ValueError, match=message):
+        mod.build_plan(mod.Params(**change), levels=LEVELS)
+
+
+def test_the_dry_run_prints_every_command_and_the_cost_and_runs_nothing(monkeypatch, capsys):
+    mod = _script()
+
+    def refuse(*a, **k):
+        raise AssertionError("the dry run ran something")
+
+    monkeypatch.setattr("subprocess.run", refuse)
+    monkeypatch.setattr("subprocess.Popen", refuse)
+    monkeypatch.setenv("HF_TOKEN", "hf_not_to_be_printed")
+    assert mod.cli(["--dry-run", "--usd-per-gpu-hour", "3"]) == 0
+    text = capsys.readouterr().out
+
+    steps = mod.build_plan(mod.Params())
+    for s in steps:
+        for cmd in [s.cmd, s.server, s.flood] + [c for _, _, c in s.measures]:
+            if cmd:
+                assert mod._show(cmd, "<the profile step b calibrates>") in text
+    assert "rigtune serve Qwen/Qwen3-8B --profile <the profile step b calibrates>" in text
+    assert "GET http://127.0.0.1:9100/rigtune/scheduler" in text
+    c = mod.cost(mod.Params(), steps, 3.0)
+    assert c["usd"] == round(c["minutes"] / 60 * 4 * 3.0, 2) and c["limit_usd"] > c["usd"] > 0
+    assert f"{c['gpu_hours']:.1f} GPU-hours" in text and f"${c['usd']:.0f} at $3 per GPU-hour" in text
+    assert "the Modal secret 'huggingface'" in text and "hf_not_to_be_printed" not in text
+    assert "Nothing was run" not in text
+
+
+def test_the_cost_estimate_and_the_modal_timeout():
+    mod = _script()
+    steps = mod.build_plan(mod.Params(), levels=LEVELS)
+    c = mod.cost(mod.Params(), steps)
+    # Traces 1 + sleep 2 x 6 + calibrate 2 x 30 + scheduler 2 x (4 + 10 + 1) + ramp (4 + 4.5 + 1) + 2 x (2.5 + 4.5 + 1)
+    assert c["minutes"] == pytest.approx(1 + 12 + 60 + 30 + 9.5 + 16, abs=0.05)
+    assert c["usd"] == pytest.approx(c["minutes"] / 60 * 4 * 2.69, abs=0.01)
+    reused = mod.build_plan(mod.Params(profile="/vol/p.json"))
+    assert mod.cost(mod.Params(), reused)["minutes"] < c["minutes"] - 59  # no calibration
+    assert mod.modal_timeout_s(steps) % 1800 == 0 and mod.modal_timeout_s(steps) >= c["limit_hours"] * 3600
+    assert mod.budget_minutes("90s") == 1.5 and mod.budget_minutes("1h") == 60 and mod.budget_minutes("30m") == 30
+
+
+def _measure(label, level, repeats):
+    return {"label": label, "levels": [level], "runs": [
+        {"repeat": k + 1, "metrics": {"tok_s": 0.0, "by_concurrency": {str(level): m}}} for k, m in enumerate(repeats)]}
+
+
+def _row(tok_s, p50=None, p95=None, done=None, unfinished=None, ttft=200.0, failed=0, requests=450):
+    return {"tok_s": tok_s, "ttft_ms": ttft, "ttft_p95_ms": ttft * 3, "prefix_reuse": 0.8, "failed": failed,
+            "requests": requests, "task_p50_s": p50, "task_p95_s": p95, "tasks_done": done,
+            "tasks_unfinished": unfinished}
+
+
+def _write(path: Path, data) -> None:
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_the_tables_are_built_from_the_files_the_commands_write(tmp_path):
+    mod = _script()
+    p = mod.Params(contenders="rigtune,stock-tp")
+    steps = mod.build_plan(p, out=str(tmp_path), levels=LEVELS)
+    _write(tmp_path / "sleep-wake.json", {
+        "verdict": "sleep", "reason": "every step worked at every size, and the second engine fitted", "vllm": "0.33.0",
+        "runs": {"2": {"verdict": "sleep", "failed_step": None, "wake_form": "plain", "second_util": 0.88,
+                       "timings_s": {"first_start": 80.0, "sleep": 2.4, "wake": 3.1, "second_start": 75.0},
+                       "memory_mib": {"residue": {"0": 1800.0, "1": 2100.0}, "freed": {"0": 70000.0, "1": 69800.0}}},
+                 "4": {"verdict": "sleep", "failed_step": None, "wake_form": "tags", "second_util": 0.87,
+                       "timings_s": {"first_start": 90.0, "sleep": 3.0, "wake": 4.2, "second_start": 82.0},
+                       "memory_mib": {"residue": {"0": 2048.0}, "freed": {"0": 69000.0}}}}})
+    _write(tmp_path / "sched-fifo.json", _measure("sched-fifo", 64, [
+        _row(2500.0, 38.0, 80.0, 150, 1), _row(2600.0, 42.0, 100.0, 150, 1, failed=2)]))
+    _write(tmp_path / "sched-priority.json", _measure("sched-priority", 64, [
+        _row(2700.0, 30.0, 60.0, 160, 0), _row(2650.0, 31.0, 61.0, 158, 0), _row(2690.0, 29.0, 70.0, 161, 0)]))
+    _write(tmp_path / "sched-fifo-flood.json", {"tok_s": 1500.4, "latency_p95_s": 61.25, "ok": 300, "failed": 0,
+                                                "refused_429": 3})
+    _write(tmp_path / "sched-priority-flood.json", {"tok_s": 1210.0, "latency_p95_s": 95.0, "ok": 250, "failed": 0,
+                                                    "refused_429": 40})
+    _write(tmp_path / "sched-fifo-timing.json", {"flood_alone_s": 45.2})
+    for i, (level, tok) in enumerate([(8, 960.0), (64, 3010.0), (8, 940.0)]):
+        _write(tmp_path / f"ramp-rigtune-p{i + 1}-{level}.json", _measure("x", level, [_row(tok)]))
+    _write(tmp_path / "ramp-stock-tp-p1-8.json", _measure("x", 8, [_row(966.0)]))  # its later phases never ran
+
+    codes = {"sleep-wake": 0, "calibrate": 0, "sched-fifo": 0, "sched-priority": 0, "ramp-rigtune": 0,
+             "ramp-stock-tp": 3}
+    summary = mod.summarize(tmp_path, p, steps, codes, "/vol/p.json", {"replicas": 2, "tp": 2})
+    fifo, prio = summary["scheduler"]["fifo"], summary["scheduler"]["priority"]
+    assert fifo["repeats"] == 2 and fifo["task_p50_s"] == 40.0 and fifo["task_p95_s"] == 90.0
+    assert fifo["tasks_done"] == 300 and fifo["tasks_unfinished"] == 2 and fifo["failed"] == 2
+    assert prio["repeats"] == 3 and prio["task_p50_s"] == 30.0 and prio["flood_alone_s"] is None
+    assert [r["tok_s"] for r in summary["ramp"]["rigtune"]] == [960.0, 3010.0, 940.0]
+    assert [r["measured"] for r in summary["ramp"]["stock-tp"]] == [True, False, False]
+    assert summary["sleep_wake"]["per_tp"]["2"]["residue_mib_max"] == 2100.0
+
+    text = mod.tables(summary)
+    assert "## a. Sleep/wake check: sleep" in text
+    assert "| 2 | sleep | 2.4 | 3.1 | 2.1 | 0.88 | 75 |" in text
+    assert "| fifo | 2 | 40.0 | 90.0 | 300 | 2 | 2/900 | 1,500 | 61.2 | 3 | 45 |" in text
+    assert "| priority | 3 | 30.0 | 61.0 | 479 | 0 | 0/1,350 | 1,210 | 95.0 | 40 | — |" in text
+    assert "| rigtune | 2 | 64 | 3,010 | 200 | 600 | 0.80 | 0/450 |" in text
+    assert "| stock-tp | 2 | 64 | — | — | — | — | — |" in text
+    assert "Steps that did not finish: ramp-stock-tp (code 3)" in text
+
+
+def test_a_run_with_nothing_measured_still_gets_its_tables(tmp_path):
+    mod = _script()
+    p = mod.Params()
+    steps = mod.build_plan(p, out=str(tmp_path), levels=LEVELS)
+    summary = mod.summarize(tmp_path, p, steps, {"sleep-wake": 124, "calibrate": 1, "sched-fifo": None})
+    text = mod.tables(summary)
+    assert "## a. Sleep/wake check: not run" in text and "the check left no result" in text
+    assert "| fifo | 0 | — | — | — | — | — | — | — | — | — |" in text
+    assert "sleep-wake (code 124), calibrate (code 1)" in text and "sched-fifo (code" not in text
+
+
+def test_a_profile_is_found_in_a_file_or_under_a_run_directory(tmp_path):
+    mod = _script()
+    profiles = tmp_path / "run" / "rigtune-home" / "profiles" / "vllm"
+    profiles.mkdir(parents=True)
+    _write(profiles / "single.json", {"layout": None, "config": {"tp": 1}})
+    _write(profiles / "auto.json", {"layout": "auto", "replicas": 2, "config": {"tp": 2, "batch": 128}})
+    _write(tmp_path / "run" / "rigtune.json", {"layout": "auto"})  # a result, not under profiles/: never taken
+
+    path, data = mod.resolve_profile(tmp_path / "run")
+    assert path == profiles / "auto.json" and mod.pick_of(path, data)["replicas"] == 2
+    assert mod.resolve_profile(profiles / "single.json")[0] == profiles / "single.json"
+    assert mod.resolve_profile(tmp_path / "nowhere") == (None, {})
+    assert mod.pick_of(None, {}) == {}
+
+
+def test_results_are_written_beside_the_other_sessions(tmp_path):
+    mod = _script()
+    p = mod.Params(name="p4-test")
+    summary = mod.summarize(tmp_path, p, mod.build_plan(p, levels=LEVELS), {})
+    files = mod.write_local(summary, repo=tmp_path)
+    assert files[0] == tmp_path / "modal_p4-test.json"
+    assert files[1] == tmp_path / "benchmarks" / "sessions" / "2026-12" / "p4-test" / "summary.json"
+    assert json.loads(files[1].read_text(encoding="utf-8"))["name"] == "p4-test"
+    assert files[2].read_text(encoding="utf-8").startswith("# Phase 4: Qwen/Qwen3-8B on 4 GPUs")

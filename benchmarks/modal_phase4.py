@@ -1,0 +1,825 @@
+"""Phase 4 on Modal: one paid run on 4x A100 80 GB. It checks whether a vLLM engine can sleep beside another on the
+same GPUs, measures rigtune's priority scheduler against FIFO under a background flood, and ramps the load
+8 -> 64 -> 8 on rigtune and on stock vLLM's two multi-GPU modes.
+
+  python benchmarks/modal_phase4.py --dry-run          # the plan, every command and its cost; nothing is run
+  modal run --detach benchmarks/modal_phase4.py --name p4-qwen3-8b-a100x4 --spawn
+  modal run benchmarks/modal_phase4.py --profile /vol/runs/mgpu-qwen3-8b-a100x4   # serve 13 Dec's calibration
+
+A new file beside benchmarks/modal_multigpu.py, which stays as it ran on 13 Dec. As there, each server runs alone on
+the same GPUs and is measured by benchmarks/measure_endpoint.py on agent traces (benchmarks/make_agent_trace.py)
+that calibration never saw. Every finished step is kept on the volume, so a preempted run picks up where it stopped.
+In order:
+  a. benchmarks/sleep_wake_check.py at tensor-parallel 2 and 4: can an engine sleep while a second one runs on the
+     same GPUs, and wake again? Its verdict, "sleep" or "restart", is recorded.
+  b. `rigtune recalibrate MODEL --backend vllm --layout auto` on trace 0, as modal_multigpu.py runs it, unless
+     --profile names a profile on the volume (or a run directory holding one) to serve instead.
+  c. The scheduler arm: `rigtune serve MODEL --profile P --max-in-flight N --queue-order fifo`, then the same with
+     `--queue-order priority`. Each run starts benchmarks/background_flood.py (long prompts marked background) and,
+     once it has filled the queue, measures the agents with measure_endpoint.py --finish-sessions at one level: one
+     repeat per held-out trace, until the traces run out or the flood is about to end. The flood writes its result
+     only at its deadline, so the agents' measurement fills the flood's window rather than leave it running alone,
+     which would mix unloaded requests into the flood's figures. GET /rigtune/scheduler is saved at the end.
+  d. A load ramp, 8 -> 64 -> 8 users, against one server per contender (rigtune, stock vLLM TP=4, stock vLLM DP=4)
+     with no restart between phases: measure_endpoint.py once per phase, back to back, each with a label and a
+     trace of its own. One call with --levels 8,64,8 would not do: it keys its results by level, so the second 8
+     would overwrite the first.
+Saves every log and result, summary.json and summary.md under /vol/runs/<name>/; the local entrypoint writes
+modal_<name>.json and benchmarks/sessions/2026-12/<name>/summary.{json,md}. The rest comes down with
+`modal volume get rigtune-triton-cache runs/<name> benchmarks/sessions/2026-12/<name>`.
+
+The Hugging Face token comes from the Modal secret --hf-secret (it sets HF_TOKEN; `--hf-secret ""` runs without one,
+for a public model). It is never printed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import math
+import pathlib
+import shlex
+import statistics
+import sys
+from dataclasses import asdict, dataclass, field, fields
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+try:
+    import modal
+except ImportError:  # the plan, the dry run and the tables need no Modal: the tests and CI import this without it
+    modal = None
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+SESSIONS = REPO / "benchmarks" / "sessions" / "2026-12"
+BENCH = "/src/bench"  # where the image puts the benchmark scripts
+PORT = 9100           # every server measured
+SLEEP_PORT = 9200     # the sleep/wake check's engines, two per size
+ORDERS = ("fifo", "priority")
+CONTENDERS = ("rigtune", "stock-tp", "stock-dp")
+USD_PER_GPU_HOUR = 2.69  # Modal's A100 80 GB list price, GPU only, as benchmarks/modal_overflow.py prices it
+HF_SECRET = "huggingface"
+FLOOD_LEAD_S = 30.0  # the flood runs alone this long first, so the agents arrive at a full queue
+FLOOD_TAIL_S = 30.0  # and the agents' measurement is stopped this long before the flood's deadline
+PROFILE = "{profile}"  # in a server's command: the profile step b calibrated, or --profile; filled in the container
+
+# The dry run's cost, in minutes of the whole machine, from the 13 Dec run on these GPUs: a vLLM engine ready in
+# 67-96 s (rigtune's two, started in turn, about 3 min), a level of agent traffic measured in about a minute, and a
+# 30 min calibration budget taking about an hour in all.
+EST = {"traces": 1.0, "engine_start": 2.5, "rigtune_start": 4.0, "phase": 1.5, "stop": 1.0,
+       "calibrate_per_budget": 2.0, "sleep_per_size": 6.0}
+
+
+@dataclass(frozen=True)
+class Params:
+    name: str = "p4-qwen3-8b-a100x4"
+    model: str = "Qwen/Qwen3-8B"
+    gpus: int = 4
+    workload: str = "long-concurrent"
+    budget: str = "30m"
+    profile: str = ""
+    sleep_tp: str = "2,4"
+    max_in_flight: int = 64
+    sched_level: int = 64
+    sched_traces: int = 8
+    flood_users: int = 16
+    flood_prompt_words: int = 3000
+    flood_max_tokens: int = 256
+    flood_seconds: float = 600.0
+    ramp: str = "8,64,8"
+    contenders: str = ",".join(CONTENDERS)
+    ready_minutes: float = 15.0
+    phase_minutes: float = 20.0
+
+
+HELP = {
+    "name": "the run's directory on the volume, runs/<name>/; a rerun with the same name resumes it",
+    "workload": "the preset calibration scores and measure_endpoint reads the traces with",
+    "budget": "rigtune recalibrate --budget (90s, 10m, 1h)",
+    "profile": "a profile on the volume, or a run directory holding one (the newest --layout auto profile in it), "
+               "to serve instead of calibrating",
+    "sleep_tp": "tensor-parallel sizes the sleep/wake check tries, comma-separated",
+    "max_in_flight": "the scheduler arm's rigtune serve --max-in-flight, the same for FIFO and priority",
+    "sched_level": "agent users in the scheduler arm",
+    "sched_traces": "held-out traces the scheduler arm may measure, one repeat each, until the flood ends",
+    "flood_seconds": "background_flood.py --duration: the window the agents are measured in, and its cost",
+    "ramp": "the load ramp's levels, in order, against one server",
+    "contenders": "the ramp's servers, comma-separated: rigtune, stock-tp, stock-dp",
+    "ready_minutes": "the most a server may take to answer /v1/models",
+    "phase_minutes": "the most one ramp phase's measurement may take",
+}
+
+
+def _ints(text: str) -> List[int]:
+    return [int(x) for x in str(text).split(",") if x.strip()]
+
+
+def _names(text: str) -> List[str]:
+    return [x.strip() for x in str(text).split(",") if x.strip()]
+
+
+def budget_minutes(budget: str) -> float:
+    """rigtune's --budget: 90s, 10m or 1h."""
+    b = budget.strip().lower()
+    try:
+        for suffix, scale in (("h", 60.0), ("m", 1.0), ("s", 1 / 60)):
+            if b.endswith(suffix):
+                return float(b[:-1]) * scale
+        return float(b) / 60  # a bare number is seconds
+    except ValueError:
+        raise ValueError(f"--budget takes 90s, 10m or 1h, not {budget!r}") from None
+
+
+def validate(p: Params) -> None:
+    unknown = [c for c in _names(p.contenders) if c not in CONTENDERS]
+    if unknown:
+        raise ValueError(f"unknown contender {unknown[0]!r}: choose from {', '.join(CONTENDERS)}")
+    tps, ramp = _ints(p.sleep_tp), _ints(p.ramp)
+    if tps and (min(tps) < 1 or max(tps) > p.gpus):
+        raise ValueError(f"--sleep-tp {p.sleep_tp} needs sizes from 1 to --gpus {p.gpus}")
+    if not ramp or min(ramp) < 1 or p.sched_level < 1 or p.max_in_flight < 1:
+        raise ValueError("--ramp, --sched-level and --max-in-flight need levels of 1 or more")
+    if p.sched_traces < 1:
+        raise ValueError("--sched-traces must be 1 or more")
+    if p.flood_seconds < FLOOD_LEAD_S + FLOOD_TAIL_S + 60:
+        raise ValueError(f"--flood-seconds must leave the agents a minute: at least "
+                         f"{FLOOD_LEAD_S + FLOOD_TAIL_S + 60:g}")
+    budget_minutes(p.budget)
+
+
+def preset_levels(workload: str) -> Tuple[int, ...]:
+    from rigtune.calibrate.workload import get_workload
+
+    return tuple(get_workload(workload).concurrencies)
+
+
+@dataclass
+class Step:
+    label: str
+    kind: str                # trace | sleep | calibrate | sched | ramp
+    title: str
+    minutes: float           # expected
+    limit_minutes: float     # the most it may take, by its timeouts
+    cmd: List[str] = field(default_factory=list)  # run to its end (trace, sleep, calibrate)
+    creates: str = ""        # a trace: written at creates + ".part", renamed when whole
+    server: List[str] = field(default_factory=list)  # started for the step and stopped at its end (sched, ramp)
+    flood: List[str] = field(default_factory=list)   # run beside the measurements (sched)
+    measures: List[Tuple[str, int, List[str]]] = field(default_factory=list)  # (label, level, command), in turn
+    measure_timeout_s: float = 0.0
+    fetch: str = ""          # a path fetched from the server at the end, saved as <label>-scheduler.json
+
+
+def build_plan(p: Params, py: str = "python3", out: Optional[str] = None,
+               levels: Optional[Sequence[int]] = None) -> List[Step]:
+    """Every step of the run, in order, with the commands the container runs: the dry run prints this, and the
+    container executes it."""
+    validate(p)
+    out = out or f"/vol/runs/{p.name}"
+    gpus = ",".join(str(i) for i in range(p.gpus))
+    clients = str(2 * p.gpus)  # two load-generator processes per GPU, as on 13 Dec
+    url = f"http://127.0.0.1:{PORT}"
+    ramp = _ints(p.ramp)
+    steps: List[Step] = []
+
+    # Traces: seed 0 to calibrate on (only when calibrating), then one per scheduler repeat and one per ramp phase,
+    # so no measurement meets the cache another left. A single-level measurement gets half a file's sessions, as
+    # each of 13 Dec's levels did: 2 x users x 1.25.
+    per_measure = int(2 * max(p.sched_level, *ramp) * 1.25)
+    seeds: List[Tuple[str, int, int, str]] = []
+    if not p.profile:
+        lv = tuple(levels) if levels else preset_levels(p.workload)
+        seeds.append(("calibrate", 0, int(2 * len(lv) * max(lv) * 1.25), "to calibrate on"))
+    seeds += [(f"sched-{k + 1}", 1 + k, per_measure, f"scheduler repeat {k + 1}") for k in range(p.sched_traces)]
+    seeds += [(f"ramp-{i + 1}", 1 + p.sched_traces + i, per_measure, f"ramp phase {i + 1}") for i in range(len(ramp))]
+    trace: Dict[str, str] = {}
+    for key, seed, n, why in seeds:
+        path = trace[key] = f"{out}/agent-s{seed}-n{n}.jsonl"
+        steps.append(Step(f"trace-s{seed}", "trace", f"agent trace, seed {seed}, {n} sessions ({why})",
+                          EST["traces"] / len(seeds), 5.0 / len(seeds) + 1,
+                          cmd=[py, f"{BENCH}/make_agent_trace.py", "-n", str(n), "--seed", str(seed), "--out",
+                               path + ".part"], creates=path))
+
+    tps = _ints(p.sleep_tp)
+    if tps:
+        steps.append(Step("sleep-wake", "sleep", f"a. sleep/wake check at tensor-parallel {p.sleep_tp}",
+                          EST["sleep_per_size"] * len(tps), 25.0 * len(tps),
+                          cmd=[py, f"{BENCH}/sleep_wake_check.py", "--model", p.model, "--gpus", gpus, "--tp",
+                               p.sleep_tp, "--port", str(SLEEP_PORT), "--start-timeout", "600", "--out",
+                               f"{out}/sleep-wake.json"]))
+    if not p.profile:
+        steps.append(Step("calibrate", "calibrate", f"b. calibrate --layout auto on trace 0, budget {p.budget}",
+                          EST["calibrate_per_budget"] * budget_minutes(p.budget), 120.0,
+                          cmd=["rigtune", "recalibrate", p.model, "--backend", "vllm", "--layout", "auto",
+                               "--workload", p.workload, "--workload-file", trace["calibrate"], "--budget", p.budget]))
+
+    window = p.flood_seconds - FLOOD_LEAD_S - FLOOD_TAIL_S
+    for order in ORDERS:
+        label = f"sched-{order}"
+        measure = [py, f"{BENCH}/measure_endpoint.py", "--label", label, "--url", url, "--model", p.model,
+                   "--workload", p.workload, "--levels", str(p.sched_level), "--finish-sessions", "--gpus", gpus,
+                   "--clients", clients, "--out", f"{out}/{label}.json"]
+        for k in range(p.sched_traces):
+            measure += ["--workload-file", trace[f"sched-{k + 1}"]]
+        steps.append(Step(
+            label, "sched", f"c. scheduler arm, {order}: {p.sched_level} agent users beside {p.flood_users} "
+                            f"background users, --max-in-flight {p.max_in_flight}",
+            EST["rigtune_start"] + p.flood_seconds / 60 + EST["stop"],
+            p.ready_minutes + p.flood_seconds / 60 + 17.0,
+            server=["rigtune", "serve", p.model, "--profile", PROFILE, "--port", str(PORT), "--max-in-flight",
+                    str(p.max_in_flight), "--queue-order", order],
+            flood=[py, f"{BENCH}/background_flood.py", "--url", url, "--model", p.model, "--users", str(p.flood_users),
+                   "--prompt-words", str(p.flood_prompt_words), "--max-tokens", str(p.flood_max_tokens),
+                   "--duration", f"{p.flood_seconds:g}", "--priority", "background", "--out",
+                   f"{out}/{label}-flood.json"],
+            measures=[(label, p.sched_level, measure)], measure_timeout_s=window, fetch="/rigtune/scheduler"))
+
+    servers = {
+        "rigtune": ["rigtune", "serve", p.model, "--profile", PROFILE, "--port", str(PORT)],
+        "stock-tp": ["vllm", "serve", p.model, "--tensor-parallel-size", str(p.gpus), "--port", str(PORT),
+                     "--enable-prompt-tokens-details"],
+        "stock-dp": ["vllm", "serve", p.model, "--data-parallel-size", str(p.gpus), "--port", str(PORT),
+                     "--enable-prompt-tokens-details"],
+    }
+    for c in _names(p.contenders):
+        measures = []
+        for i, level in enumerate(ramp):
+            label = f"ramp-{c}-p{i + 1}-{level}"
+            measures.append((label, level, [py, f"{BENCH}/measure_endpoint.py", "--label", label, "--url", url,
+                                            "--model", p.model, "--workload", p.workload, "--levels", str(level),
+                                            "--workload-file", trace[f"ramp-{i + 1}"], "--gpus", gpus, "--clients",
+                                            clients, "--out", f"{out}/{label}.json"]))
+        start = EST["rigtune_start"] if c == "rigtune" else EST["engine_start"]
+        steps.append(Step(f"ramp-{c}", "ramp", f"d. load ramp {' -> '.join(map(str, ramp))} users on {c}, "
+                                               "one server throughout",
+                          start + len(ramp) * EST["phase"] + EST["stop"],
+                          p.ready_minutes + len(ramp) * p.phase_minutes + 3.0,
+                          server=servers[c], measures=measures, measure_timeout_s=p.phase_minutes * 60))
+    return steps
+
+
+def cost(p: Params, steps: Sequence[Step], usd_per_gpu_hour: float = USD_PER_GPU_HOUR) -> Dict[str, float]:
+    minutes = sum(s.minutes for s in steps)
+    limit = sum(s.limit_minutes for s in steps)
+    return {"minutes": round(minutes, 1), "gpu_hours": round(minutes / 60 * p.gpus, 2),
+            "usd": round(minutes / 60 * p.gpus * usd_per_gpu_hour, 2), "limit_hours": round(limit / 60, 2),
+            "limit_usd": round(limit / 60 * p.gpus * usd_per_gpu_hour, 2)}
+
+
+def modal_timeout_s(steps: Sequence[Step]) -> int:
+    """The Modal function's timeout: every step at its limit, in whole half hours, within Modal's 24 h."""
+    hours = math.ceil(sum(s.limit_minutes for s in steps) / 30) / 2
+    return int(min(24.0, max(1.0, hours)) * 3600)
+
+
+def _show(cmd: Sequence[str], profile_text: str) -> str:
+    return " ".join(profile_text if x == PROFILE else shlex.quote(x) for x in cmd)
+
+
+def render_plan(p: Params, steps: Sequence[Step], usd_per_gpu_hour: float = USD_PER_GPU_HOUR,
+                hf_secret: str = HF_SECRET, gpu: str = "A100-80GB") -> str:
+    profile_text = (shlex.quote(p.profile) if p.profile.endswith(".json") else
+                    f"<the newest --layout auto profile under {p.profile}>" if p.profile else
+                    "<the profile step b calibrates>")
+    lines = [f"Phase 4 plan {p.name!r}: {p.model} on {p.gpus}x {gpu}, results in /vol/runs/{p.name}/", ""]
+    for s in steps:
+        lines.append(f"[{s.minutes:5.1f} min] {s.label}: {s.title}")
+        if s.cmd:
+            lines.append("    " + _show(s.cmd, profile_text))
+        if s.server:
+            lines.append("    server   " + _show(s.server, profile_text))
+        if s.flood:
+            lines.append("    flood    " + _show(s.flood, profile_text))
+            lines.append(f"    then, {FLOOD_LEAD_S:g} s later, until its traces run out or {FLOOD_TAIL_S:g} s before "
+                         f"the flood's deadline ({s.measure_timeout_s:g} s at most):")
+        for label, _, cmd in s.measures:
+            lines.append("    measure  " + _show(cmd, profile_text))
+        if s.fetch:
+            lines.append(f"    fetch    GET http://127.0.0.1:{PORT}{s.fetch} -> {s.label}-scheduler.json")
+    c = cost(p, steps, usd_per_gpu_hour)
+    lines += ["",
+              f"Hugging Face token: {'from the Modal secret ' + repr(hf_secret) if hf_secret else 'none'}; "
+              "never printed.",
+              f"Expected: about {c['minutes']:.0f} min on {p.gpus} GPUs = {c['gpu_hours']:.1f} GPU-hours, about "
+              f"${c['usd']:.0f} at ${usd_per_gpu_hour:g} per GPU-hour (GPU only; Modal bills CPU and memory on top).",
+              f"At most: {c['limit_hours']:.1f} h if every step ran to its limit (${c['limit_usd']:.0f}); the Modal "
+              f"timeout is {modal_timeout_s(steps) / 3600:g} h."]
+    return "\n".join(lines)
+
+
+# -- results ----------------------------------------------------------------------------------------------------------
+
+def _load(path: pathlib.Path) -> Optional[Any]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _median(values) -> Optional[float]:
+    got = [v for v in values if v is not None]
+    return round(statistics.median(got), 3) if got else None
+
+
+def _sum(values) -> Optional[int]:
+    got = [v for v in values if v is not None]
+    return sum(got) if got else None
+
+
+def sleep_summary(res: Optional[dict]) -> Dict[str, Any]:
+    if not isinstance(res, dict):
+        return {"verdict": None, "reason": "the check left no result", "per_tp": {}}
+    per_tp = {}
+    for tp, r in (res.get("runs") or {}).items():
+        t, mem = r.get("timings_s") or {}, r.get("memory_mib") or {}
+        per_tp[tp] = {"verdict": r.get("verdict"), "failed_step": r.get("failed_step"), "reason": r.get("reason"),
+                      "first_start_s": t.get("first_start"), "sleep_s": t.get("sleep"), "wake_s": t.get("wake"),
+                      "wake_form": r.get("wake_form"),
+                      "residue_mib_max": max(mem["residue"].values()) if mem.get("residue") else None,
+                      "freed_mib_min": min(mem["freed"].values()) if mem.get("freed") else None,
+                      "second_util": r.get("second_util"), "second_start_s": t.get("second_start")}
+    return {"verdict": res.get("verdict"), "reason": res.get("reason"), "vllm": res.get("vllm"), "per_tp": per_tp}
+
+
+def level_rows(measure: Optional[dict], level: int) -> List[dict]:
+    """Each repeat's metrics at `level` (measure_endpoint's runs[i].metrics.by_concurrency[str(level)])."""
+    if not isinstance(measure, dict):
+        return []
+    rows = [((r.get("metrics") or {}).get("by_concurrency") or {}).get(str(level)) for r in measure.get("runs", [])]
+    return [m for m in rows if m]
+
+
+def sched_summary(measure: Optional[dict], flood: Optional[dict], timing: Optional[dict], level: int) -> Dict:
+    got = level_rows(measure, level)
+    flood = flood if isinstance(flood, dict) else {}
+    timing = timing if isinstance(timing, dict) else {}
+    return {"repeats": len(got), "task_p50_s": _median(m.get("task_p50_s") for m in got),
+            "task_p95_s": _median(m.get("task_p95_s") for m in got),
+            "tasks_done": _sum(m.get("tasks_done") for m in got),
+            "tasks_unfinished": _sum(m.get("tasks_unfinished") for m in got),
+            "agent_tok_s": _median(m.get("tok_s") for m in got), "ttft_ms": _median(m.get("ttft_ms") for m in got),
+            "failed": _sum(m.get("failed") for m in got), "requests": _sum(m.get("requests") for m in got),
+            "flood_tok_s": flood.get("tok_s"), "flood_latency_p95_s": flood.get("latency_p95_s"),
+            "flood_ok": flood.get("ok"), "flood_failed": flood.get("failed"),
+            "flood_refused_429": flood.get("refused_429"), "flood_alone_s": timing.get("flood_alone_s")}
+
+
+def phase_summary(measure: Optional[dict], level: int) -> Dict[str, Any]:
+    got = level_rows(measure, level)
+    m = got[0] if got else {}
+    return {"users": level, "measured": bool(got), "tok_s": m.get("tok_s"), "ttft_ms": m.get("ttft_ms"),
+            "ttft_p95_ms": m.get("ttft_p95_ms"), "prefix_reuse": m.get("prefix_reuse"), "failed": m.get("failed"),
+            "requests": m.get("requests")}
+
+
+def summarize(out: pathlib.Path, p: Params, steps: Sequence[Step], codes: Dict[str, Any],
+              profile: Optional[str] = None, pick: Optional[dict] = None) -> Dict[str, Any]:
+    """Everything the run measured, read back from the files the plan's commands write."""
+    summary: Dict[str, Any] = {"name": p.name, "model": p.model, "gpus": p.gpus, "params": asdict(p),
+                               "codes": codes, "profile": profile, "rigtune_pick": pick or {},
+                               "sleep_wake": sleep_summary(_load(out / "sleep-wake.json")),
+                               "scheduler": {}, "ramp": {}}
+    for s in steps:
+        if s.kind == "sched":
+            label, level, _ = s.measures[0]
+            summary["scheduler"][s.label.split("-", 1)[1]] = sched_summary(
+                _load(out / f"{label}.json"), _load(out / f"{s.label}-flood.json"),
+                _load(out / f"{s.label}-timing.json"), level)
+        elif s.kind == "ramp":
+            summary["ramp"][s.label.split("-", 1)[1]] = [
+                dict(phase_summary(_load(out / f"{label}.json"), level), phase=i + 1)
+                for i, (label, level, _) in enumerate(s.measures)]
+    return summary
+
+
+def _f(v: Any, digits: int = 0) -> str:
+    if v is None:
+        return "—"
+    if isinstance(v, float):
+        return f"{v:,.{digits}f}"
+    return f"{v:,}" if isinstance(v, int) else str(v)
+
+
+def tables(summary: Dict[str, Any]) -> str:
+    p = summary["params"]
+    sw = summary["sleep_wake"]
+    out = [f"# Phase 4: {summary['model']} on {summary['gpus']} GPUs", "",
+           f"## a. Sleep/wake check: {sw['verdict'] or 'not run'}", "", str(sw.get("reason") or ""), ""]
+    if sw["per_tp"]:
+        out += ["| TP | verdict | sleep s | wake s | residue GiB/GPU (max) | second engine util | second ready s |",
+                "|---|---|---|---|---|---|---|"]
+        for tp, r in sw["per_tp"].items():
+            residue = None if r["residue_mib_max"] is None else r["residue_mib_max"] / 1024
+            out.append(f"| {tp} | {r['verdict']} | {_f(r['sleep_s'], 1)} | {_f(r['wake_s'], 1)} | {_f(residue, 1)} | "
+                       f"{_f(r['second_util'], 2)} | {_f(r['second_start_s'], 0)} |")
+        out.append("")
+    if summary["scheduler"]:
+        out += [f"## c. Scheduler arm: {p['sched_level']} agent users beside {p['flood_users']} background users, "
+                f"--max-in-flight {p['max_in_flight']}", "",
+                "| queue order | repeats | task p50 s | task p95 s | tasks done | not finished | agent failed | "
+                "flood tok/s | flood latency p95 s | flood 429s | flood alone s |",
+                "|---|---|---|---|---|---|---|---|---|---|---|"]
+        for order, r in summary["scheduler"].items():
+            failed = "—" if r["requests"] is None else f"{_f(r['failed'])}/{_f(r['requests'])}"
+            out.append(f"| {order} | {r['repeats']} | {_f(r['task_p50_s'], 1)} | {_f(r['task_p95_s'], 1)} | "
+                       f"{_f(r['tasks_done'])} | {_f(r['tasks_unfinished'])} | {failed} | {_f(r['flood_tok_s'])} | "
+                       f"{_f(r['flood_latency_p95_s'], 1)} | {_f(r['flood_refused_429'])} | "
+                       f"{_f(r['flood_alone_s'], 0)} |")
+        out.append("")
+    if summary["ramp"]:
+        out += [f"## d. Load ramp {p['ramp'].replace(',', ' -> ')}, one server per contender", "",
+                "| contender | phase | users | tok/s | TTFT p50 ms | TTFT p95 ms | prefix reuse | failed |",
+                "|---|---|---|---|---|---|---|---|"]
+        for contender, phases in summary["ramp"].items():
+            for r in phases:
+                failed = "—" if r["requests"] is None else f"{_f(r['failed'])}/{_f(r['requests'])}"
+                out.append(f"| {contender} | {r['phase']} | {r['users']} | {_f(r['tok_s'])} | {_f(r['ttft_ms'])} | "
+                           f"{_f(r['ttft_p95_ms'])} | {_f(r['prefix_reuse'], 2)} | {failed} |")
+        out.append("")
+    bad = [f"{k} (code {v})" for k, v in summary["codes"].items() if v not in (0, None)]
+    if bad:
+        out += ["Steps that did not finish: " + ", ".join(bad), ""]
+    return "\n".join(out)
+
+
+# -- the run, in the container ----------------------------------------------------------------------------------------
+
+def resolve_profile(path: pathlib.Path) -> Tuple[Optional[pathlib.Path], dict]:
+    """A profile file, or the newest --layout auto profile under a directory (a run's, or a rigtune home's)."""
+    if path.is_file():
+        data = _load(path)
+        return (path, data) if isinstance(data, dict) else (None, {})
+    found: Tuple[Optional[pathlib.Path], dict] = (None, {})
+    if path.is_dir():
+        for f in sorted((f for f in path.rglob("*.json") if "profiles" in f.parts), key=lambda f: f.stat().st_mtime):
+            data = _load(f)
+            if isinstance(data, dict) and data.get("layout") == "auto":
+                found = (f, data)
+    return found
+
+
+def pick_of(profile: Optional[pathlib.Path], data: dict) -> Dict[str, Any]:
+    if profile is None:
+        return {}
+    cfg = data.get("config") or {}
+    return {"profile": str(profile), "layout": data.get("layout"), "replicas": data.get("replicas"),
+            "tp": cfg.get("tp"), "batch": cfg.get("batch"), "disagg": data.get("disagg") is not None,
+            "served_concurrency": data.get("served_concurrency")}
+
+
+def _run_impl(params: dict, volume) -> dict:
+    import os
+    import signal
+    import socket
+    import subprocess
+    import threading
+    import time
+    import urllib.request
+
+    p = Params(**params)
+    out = pathlib.Path("/vol/runs") / p.name
+    out.mkdir(parents=True, exist_ok=True)
+    recorded = out / "params.json"
+    if recorded.exists() and json.loads(recorded.read_text(encoding="utf-8")) != asdict(p):
+        raise RuntimeError(f"runs/{p.name} holds a run with other settings ({recorded.read_text()}); use another --name")
+    recorded.write_text(json.dumps(asdict(p)), encoding="utf-8")
+    home = out / "rigtune-home"
+    env = {**os.environ, "RIGTUNE_HOME": str(home), "HF_HOME": "/vol/hf", "COLUMNS": "200",
+           "CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
+    py = pathlib.Path("/usr/local/bin/rigtune-python").read_text().strip()
+    steps = build_plan(p, py=py, out=str(out))
+    print(render_plan(p, steps), flush=True)
+
+    stop = threading.Event()
+
+    def every_five_minutes() -> None:  # a run cut off keeps what it had measured
+        while not stop.wait(300):
+            try:
+                volume.commit()
+            except Exception as exc:
+                print("commit failed:", exc, flush=True)
+
+    threading.Thread(target=every_five_minutes, daemon=True).start()
+
+    def done_code(label: str):
+        done = out / f"{label}.done"
+        return int(done.read_text() or 0) if done.exists() else None
+
+    def mark(label: str, code: int) -> None:
+        (out / f"{label}.done").write_text(str(code))
+        volume.commit()
+
+    def kill_group(proc: subprocess.Popen, grace_s: float = 30.0) -> None:
+        """The process and everything it started: each is started in a session of its own."""
+        for sig, wait in ((signal.SIGTERM, grace_s), (signal.SIGKILL, 10.0)):
+            try:
+                os.killpg(proc.pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                proc.wait(timeout=wait)
+                if sig == signal.SIGTERM:
+                    try:  # the leader is gone: anything left of its group goes too
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                return
+            except subprocess.TimeoutExpired:
+                continue
+
+    def run_group(cmd: List[str], timeout_s: float, log_path: pathlib.Path, grace_s: float = 30.0) -> int:
+        with open(log_path, "w", encoding="utf-8") as log:
+            proc = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                return proc.wait(timeout=max(1.0, timeout_s))
+            except subprocess.TimeoutExpired:
+                kill_group(proc, grace_s)
+                return 124
+
+    def kill_gpu_processes() -> None:
+        """Every engine and server left from a step: by the ids nvidia-smi lists, and by name, since in a container
+        nvidia-smi often lists none (rigtune starts its engines in sessions of their own)."""
+        q = subprocess.run(["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"], capture_output=True,
+                           text=True)
+        for pid in (int(x) for x in q.stdout.split() if x.strip().isdigit()):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except Exception:
+                pass
+        for pattern in ("vllm serve", "vllm.entrypoints", "EngineCore", "rigtune serve", "rigtune recalibrate"):
+            subprocess.run(["pkill", "-9", "-f", pattern], capture_output=True)
+
+    def gpus_free(timeout_s: float = 180.0) -> bool:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            q = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                               capture_output=True, text=True)
+            used = [int(x) for x in q.stdout.split() if x.strip().isdigit()]
+            ports_free = True
+            for port in (PORT, SLEEP_PORT, SLEEP_PORT + 1):
+                with socket.socket() as s:
+                    ports_free = ports_free and s.connect_ex(("127.0.0.1", port)) != 0
+            if used and max(used) < 1024 and ports_free:
+                return True
+            time.sleep(5)
+        return False
+
+    def ready(proc: subprocess.Popen, deadline: float) -> str:
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                return f"exited with code {proc.returncode}"
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/v1/models", timeout=5) as r:
+                    if r.status == 200:
+                        return "ready"
+            except Exception:
+                pass
+            time.sleep(5)
+        return f"not ready after {p.ready_minutes:g} min"
+
+    def tail(path: pathlib.Path, n: int = 3000) -> None:
+        if path.exists():
+            print(path.read_text(encoding="utf-8", errors="replace")[-n:], flush=True)
+
+    def step(s: Step) -> int:
+        code = done_code(s.label)
+        if code is not None:
+            print(f"=== {s.label}: already done before a restart ===", flush=True)
+            return code
+        kill_gpu_processes()
+        if not gpus_free():  # not marked done: a restart tries it again
+            print(f"=== {s.label}: GPUs or ports still busy after a cleanup; not run ===", flush=True)
+            return 5
+        print(f"=== {s.label}: {shlex.join(s.cmd)} ===", flush=True)
+        # The sleep/wake check stops its own engines on SIGTERM; two minutes lets it.
+        code = run_group(s.cmd, s.limit_minutes * 60, out / f"{s.label}.log", grace_s=120.0)
+        tail(out / f"{s.label}.log")
+        kill_gpu_processes()  # whatever a step cut off at its limit left running
+        mark(s.label, code)
+        return code
+
+    def finished_repeats(path: pathlib.Path) -> int:
+        data = _load(path)
+        return len(data.get("runs", [])) if isinstance(data, dict) else 0
+
+    def measure_all(s: Step, timing: Dict[str, Any]) -> int:
+        t0 = time.time()
+        flood = flood_log = None
+        deadline = None
+        if s.flood:
+            print(f"=== {s.label} flood: {shlex.join(s.flood)} ===", flush=True)
+            flood_log = open(out / f"{s.label}-flood.log", "w", encoding="utf-8")
+            flood = subprocess.Popen(s.flood, env=env, stdout=flood_log, stderr=subprocess.STDOUT,
+                                     start_new_session=True)
+            timing.update(flood_started=t0, flood_seconds=p.flood_seconds, lead_s=FLOOD_LEAD_S)
+            time.sleep(FLOOD_LEAD_S)
+            deadline = t0 + p.flood_seconds - FLOOD_TAIL_S
+        bad = 0
+        for label, level, cmd in s.measures:
+            start = time.time()
+            limit = s.measure_timeout_s if deadline is None else deadline - start
+            print(f"=== {label}: {shlex.join(cmd)} ===", flush=True)
+            code = run_group(cmd, limit, out / f"{label}.log")
+            tail(out / f"{label}.log", 1500)
+            timing.setdefault("measures", {})[label] = {
+                "level": level, "start_s": round(start - t0, 1), "end_s": round(time.time() - t0, 1), "code": code,
+                "stopped_at_flood_end": code == 124 and deadline is not None,
+                "repeats": finished_repeats(out / f"{label}.json")}
+            # 1: some requests failed, which the results show; 124 beside a flood: stopped at its end, as planned,
+            # with every finished repeat kept.
+            planned = code in (0, 1) or (code == 124 and deadline is not None and finished_repeats(
+                out / f"{label}.json") > 0)
+            bad = bad or (0 if planned else code)
+        if flood is not None:
+            try:
+                fc = flood.wait(timeout=max(0.0, t0 + p.flood_seconds - time.time()) + 900)
+            except subprocess.TimeoutExpired:
+                kill_group(flood)
+                fc = 124
+            flood_log.close()
+            timing["flood_end_s"] = round(time.time() - t0, 1)
+            timing["flood_code"] = fc
+            last = max((m["end_s"] for m in timing.get("measures", {}).values()), default=FLOOD_LEAD_S)
+            timing["flood_alone_s"] = round(FLOOD_LEAD_S + timing["flood_end_s"] - last, 1)
+            tail(out / f"{s.label}-flood.log", 600)
+        return bad
+
+    def fetch(path: str, dest: pathlib.Path) -> None:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{PORT}{path}", timeout=30) as r:
+                dest.write_text(json.dumps({"status": r.status, "body": json.loads(r.read() or b"null")}, indent=1),
+                                encoding="utf-8")
+        except Exception as exc:
+            dest.write_text(json.dumps({"error": f"{type(exc).__name__}: {exc}"}), encoding="utf-8")
+
+    def serve(s: Step, server: List[str]) -> int:
+        code = done_code(s.label)
+        if code is not None:
+            print(f"=== {s.label}: already measured before a restart ===", flush=True)
+            return code
+        kill_gpu_processes()  # nothing of an earlier step may hold a GPU or the port
+        if not gpus_free():
+            print(f"=== {s.label}: GPUs or port {PORT} still busy after a cleanup; not measured ===", flush=True)
+            return 5
+        print(f"=== {s.label}: {shlex.join(server)} ===", flush=True)
+        log = open(out / f"{s.label}-server.log", "w", encoding="utf-8")
+        proc = None
+        timing: Dict[str, Any] = {}
+        try:
+            proc = subprocess.Popen(server, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            state = ready(proc, time.monotonic() + p.ready_minutes * 60)
+            timing["server"] = state
+            if state != "ready":
+                print(f"=== {s.label}: {state} ===", flush=True)
+                code = 3
+            else:
+                code = measure_all(s, timing)
+                if s.fetch:
+                    fetch(s.fetch, out / f"{s.label}-scheduler.json")
+        except Exception as exc:
+            print(f"=== {s.label}: {type(exc).__name__}: {exc} ===", flush=True)
+            code = 6
+        finally:
+            if proc is not None:
+                kill_group(proc, 90.0)
+            kill_gpu_processes()  # engines a server started in process groups of their own
+            log.close()
+            (out / f"{s.label}-timing.json").write_text(json.dumps(timing, indent=1), encoding="utf-8")
+        tail(out / f"{s.label}-server.log", 2000)
+        mark(s.label, code)
+        return code
+
+    codes: Dict[str, Any] = {}
+    profile, data = resolve_profile(pathlib.Path(p.profile)) if p.profile else (None, {})
+    if p.profile and profile is None:
+        print(f"=== --profile {p.profile}: no profile there; the rigtune steps will not run ===", flush=True)
+    for s in steps:
+        if s.kind == "trace":
+            if not pathlib.Path(s.creates).exists():  # written whole or not at all: never half a file after a restart
+                subprocess.run(s.cmd, env=env, check=True)
+                pathlib.Path(s.creates + ".part").rename(s.creates)
+                volume.commit()
+        elif s.kind in ("sleep", "calibrate"):
+            codes[s.label] = step(s)
+            if s.kind == "calibrate":
+                profile, data = resolve_profile(home / "profiles")
+        elif PROFILE in s.server and profile is None:
+            print(f"=== {s.label}: no profile to serve; not measured ===", flush=True)
+            codes[s.label] = None
+        else:
+            codes[s.label] = serve(s, [str(profile) if x == PROFILE else x for x in s.server])
+    stop.set()
+    summary = summarize(out, p, steps, codes, str(profile) if profile else None, pick_of(profile, data))
+    (out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    (out / "summary.md").write_text(tables(summary), encoding="utf-8")
+    volume.commit()
+    return summary
+
+
+def write_local(summary: Dict[str, Any], repo: pathlib.Path = REPO) -> List[pathlib.Path]:
+    """modal_<name>.json at the top of the repo, as the other harnesses write, and the summary and tables in this
+    month's sessions directory, beside where the volume's files go."""
+    session = repo / "benchmarks" / "sessions" / SESSIONS.name / summary["name"]
+    session.mkdir(parents=True, exist_ok=True)
+    files = [repo / f"modal_{summary['name']}.json", session / "summary.json", session / "summary.md"]
+    for f, text in zip(files, (json.dumps(summary, indent=2), json.dumps(summary, indent=2), tables(summary))):
+        f.write_text(text, encoding="utf-8")
+    return files
+
+
+def parse(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    for f in fields(Params):
+        ap.add_argument("--" + f.name.replace("_", "-"), type=type(f.default), default=f.default,
+                        help=HELP.get(f.name, ""))
+    ap.add_argument("--gpu", default="A100-80GB", help="Modal's GPU type")
+    ap.add_argument("--hf-secret", default=HF_SECRET, help="the Modal secret holding HF_TOKEN; empty for none")
+    ap.add_argument("--usd-per-gpu-hour", type=float, default=USD_PER_GPU_HOUR)
+    ap.add_argument("--dry-run", action="store_true", help="print the plan and its cost (all this command ever does)")
+    return ap.parse_args(argv)
+
+
+def cli(argv: Optional[List[str]] = None) -> int:
+    """`python benchmarks/modal_phase4.py`: the dry run, without Modal. `modal run` starts the real one."""
+    a = parse(argv)
+    if str(REPO) not in sys.path:  # this repo's presets, not those of another rigtune installed
+        sys.path.insert(0, str(REPO))
+    p = Params(**{f.name: getattr(a, f.name) for f in fields(Params)})
+    try:
+        steps = build_plan(p)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    print(render_plan(p, steps, a.usd_per_gpu_hour, a.hf_secret, a.gpu))
+    if not a.dry_run:
+        print("\nNothing was run: python only prints the plan. `modal run benchmarks/modal_phase4.py` runs it.")
+    return 0
+
+
+if modal is not None:
+    _D = Params()
+    app = modal.App("rigtune-phase4")
+    INSTALL = r'''
+set -e
+PY=""
+for p in /usr/bin/python3 /usr/bin/python3.12 /usr/local/bin/python3 /usr/local/bin/python3.12 /opt/venv/bin/python3 "$(command -v python3 2>/dev/null || true)"; do
+  if [ -n "$p" ] && [ -x "$p" ] && "$p" -c "import vllm" 2>/dev/null; then PY="$p"; break; fi
+done
+[ -n "$PY" ] || { echo "no Python here imports vllm"; exit 1; }
+"$PY" -m pip install --no-cache-dir /src/rigtune \
+  || "$PY" -m pip install --no-cache-dir --break-system-packages /src/rigtune \
+  || uv pip install --system --python "$PY" /src/rigtune
+cat > /usr/local/bin/rigtune <<EOF
+#!/bin/sh
+exec "$PY" -c "import sys; sys.argv[0] = 'rigtune'; from rigtune.cli import main; main()" "\$@"
+EOF
+chmod +x /usr/local/bin/rigtune
+echo "$PY" > /usr/local/bin/rigtune-python
+rigtune --help > /dev/null
+command -v vllm > /dev/null || { echo "no vllm command on PATH"; exit 1; }
+'''
+    image = modal.Image.from_registry("vllm/vllm-openai:v0.33.0", add_python="3.12").entrypoint([]).add_local_dir(
+        REPO, "/src/rigtune", copy=True, ignore=[".git", ".claude", "**/__pycache__", "benchmarks", "tests",
+                                                 "research_notes", "reports", "*.egg-info", "build", "dist"])
+    for _script in ("measure_endpoint.py", "make_agent_trace.py", "sleep_wake_check.py", "background_flood.py"):
+        image = image.add_local_file(REPO / "benchmarks" / _script, f"{BENCH}/{_script}", copy=True)
+    image = image.run_commands(f"echo {base64.b64encode(INSTALL.encode()).decode()} | base64 -d > /tmp/install.sh "
+                               "&& bash /tmp/install.sh")
+    volume = modal.Volume.from_name("rigtune-triton-cache", create_if_missing=True)
+
+    @app.function(image=image, volumes={"/vol": volume}, gpu="A100-80GB:4", memory=131072, timeout=8 * 3600)
+    def run(params: dict) -> dict:
+        return _run_impl(params, volume)
+
+    @app.local_entrypoint()
+    def main(name: str = _D.name, model: str = _D.model, gpus: int = _D.gpus, workload: str = _D.workload,
+             budget: str = _D.budget, profile: str = _D.profile, sleep_tp: str = _D.sleep_tp,
+             max_in_flight: int = _D.max_in_flight, sched_level: int = _D.sched_level,
+             sched_traces: int = _D.sched_traces, flood_users: int = _D.flood_users,
+             flood_prompt_words: int = _D.flood_prompt_words, flood_max_tokens: int = _D.flood_max_tokens,
+             flood_seconds: float = _D.flood_seconds, ramp: str = _D.ramp, contenders: str = _D.contenders,
+             ready_minutes: float = _D.ready_minutes, phase_minutes: float = _D.phase_minutes,
+             gpu: str = "A100-80GB", hf_secret: str = HF_SECRET, usd_per_gpu_hour: float = USD_PER_GPU_HOUR,
+             hours: float = 0.0, dry_run: bool = False, spawn: bool = False) -> None:
+        values = dict(locals())
+        p = Params(**{f.name: values[f.name] for f in fields(Params)})
+        steps = build_plan(p)
+        print(render_plan(p, steps, usd_per_gpu_hour, hf_secret, gpu), flush=True)
+        if dry_run:
+            return
+        opts: Dict[str, Any] = {"gpu": f"{gpu}:{p.gpus}",
+                                "timeout": int(hours * 3600) if hours > 0 else modal_timeout_s(steps)}
+        if hf_secret:
+            opts["secrets"] = [modal.Secret.from_name(hf_secret)]
+        fn = run.with_options(**opts)
+        if spawn:  # with `modal run --detach`: a dropped local connection cannot cancel the run
+            call = fn.spawn(asdict(p))
+            print(f"spawned {call.object_id}; results go to runs/{p.name}/ on the volume (summary.json when done)")
+            return
+        res = fn.remote(asdict(p))
+        for f in write_local(res):
+            print(f"wrote {f}")
+        print(tables(res))
+
+
+if __name__ == "__main__":
+    sys.exit(cli())
