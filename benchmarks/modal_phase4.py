@@ -37,8 +37,8 @@ Saves every log and result, summary.json and summary.md under /vol/runs/<name>/;
 modal_<name>.json and benchmarks/sessions/2026-12/<name>/summary.{json,md}. The rest comes down with
 `modal volume get rigtune-triton-cache runs/<name> benchmarks/sessions/2026-12/<name>`.
 
-The Hugging Face token comes from the Modal secret --hf-secret (it sets HF_TOKEN; `--hf-secret ""` runs without one,
-for a public model). It is never printed.
+No Hugging Face token by default: Qwen3-8B is public, and the 13 Dec run went without one. For a gated model,
+--hf-secret names a Modal secret that sets HF_TOKEN; the token stays on Modal and is never printed.
 """
 
 from __future__ import annotations
@@ -69,7 +69,7 @@ SWITCH_PORT = 9300    # the switch check's engines: the heavy layout's two, then
 ORDERS = ("fifo", "priority")
 CONTENDERS = ("rigtune", "stock-tp", "stock-dp")
 USD_PER_GPU_HOUR = 2.69  # Modal's A100 80 GB list price, GPU only, as benchmarks/modal_overflow.py prices it
-HF_SECRET = "huggingface"
+HF_SECRET = ""  # no Modal secret: the default model is public
 FLOOD_LEAD_S = 30.0  # the flood runs alone this long first, so the agents arrive at a full queue
 FLOOD_TAIL_S = 30.0  # and the agents' measurement is stopped this long before the flood's deadline
 PROFILE = "{profile}"  # in a server's command: the profile step b calibrated, or --profile; filled in the container
@@ -387,8 +387,8 @@ def render_plan(p: Params, steps: Sequence[Step], usd_per_gpu_hour: float = USD_
             lines.append(f"    fetch    GET http://127.0.0.1:{PORT}{s.fetch} -> {fetched(s.label, s.fetch)}")
     c = cost(p, steps, usd_per_gpu_hour)
     lines += ["",
-              f"Hugging Face token: {'from the Modal secret ' + repr(hf_secret) if hf_secret else 'none'}; "
-              "never printed.",
+              (f"Hugging Face token: from the Modal secret {hf_secret!r}; never printed." if hf_secret else
+               "Hugging Face token: none (--hf-secret names a Modal secret, for a gated model)."),
               f"Expected: about {c['minutes']:.0f} min on {p.gpus} GPUs = {c['gpu_hours']:.1f} GPU-hours, about "
               f"${c['usd']:.0f} at ${usd_per_gpu_hour:g} per GPU-hour (GPU only; Modal bills CPU and memory on top).",
               f"At most: {c['limit_hours']:.1f} h if every step ran to its limit (${c['limit_usd']:.0f}); the Modal "
@@ -911,7 +911,8 @@ def parse(argv: Optional[List[str]] = None) -> argparse.Namespace:
         ap.add_argument("--" + f.name.replace("_", "-"), type=type(f.default), default=f.default,
                         help=HELP.get(f.name, ""))
     ap.add_argument("--gpu", default="A100-80GB", help="Modal's GPU type")
-    ap.add_argument("--hf-secret", default=HF_SECRET, help="the Modal secret holding HF_TOKEN; empty for none")
+    ap.add_argument("--hf-secret", default=HF_SECRET,
+                    help="a Modal secret that sets HF_TOKEN, for a gated model (default: none)")
     ap.add_argument("--usd-per-gpu-hour", type=float, default=USD_PER_GPU_HOUR)
     ap.add_argument("--dry-run", action="store_true", help="print the plan and its cost (all this command ever does)")
     return ap.parse_args(argv)

@@ -146,8 +146,12 @@ def test_the_dry_run_prints_every_command_and_the_cost_and_runs_nothing(monkeypa
     c = mod.cost(mod.Params(), steps, 3.0)
     assert c["usd"] == round(c["minutes"] / 60 * 4 * 3.0, 2) and c["limit_usd"] > c["usd"] > 0
     assert f"{c['gpu_hours']:.1f} GPU-hours" in text and f"${c['usd']:.0f} at $3 per GPU-hour" in text
-    assert "the Modal secret 'huggingface'" in text and "hf_not_to_be_printed" not in text
+    assert "Hugging Face token: none" in text and "hf_not_to_be_printed" not in text
     assert "Nothing was run" not in text
+
+    assert mod.cli(["--dry-run", "--hf-secret", "hf-gated"]) == 0  # for a gated model: named, its value never shown
+    text = capsys.readouterr().out
+    assert "from the Modal secret 'hf-gated'" in text and "hf_not_to_be_printed" not in text
 
 
 def test_the_modal_entrypoint_takes_every_setting_the_plan_has():
