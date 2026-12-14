@@ -123,6 +123,10 @@ class Params:
     flood_prompt_words: int = 3000
     flood_max_tokens: int = 256
     sched_measure_minutes: float = 30.0
+    # Long enough that no agent request is refused for waiting: a refused agent's session drops out of the task
+    # times (measure._task_stats), which would flatter whichever order refuses more. Refusals and timeouts are still
+    # counted per class, from /rigtune/scheduler.
+    sched_queue_timeout: float = 600.0
     ramp: str = "8,64,8"
     contenders: str = ",".join(CONTENDERS)
     ready_minutes: float = 15.0
@@ -148,6 +152,7 @@ HELP = {
     "sched_traces": "held-out traces the scheduler arm measures, one repeat each, the same for both queue orders",
     "sched_measure_minutes": "the most the agents' measurement may take in each scheduler run; the flood's "
                              "--duration is capped a little past it",
+    "sched_queue_timeout": "rigtune serve --queue-timeout in the scheduler arm: seconds a request may wait for a slot",
     "ramp": "the load ramp's levels, in order, against one server",
     "contenders": "the ramp's servers, comma-separated: rigtune, stock-tp, stock-dp",
     "ready_minutes": "the most a server may take to answer /v1/models",
@@ -330,7 +335,7 @@ def build_plan(p: Params, py: str = "python3", out: Optional[str] = None,
             EST["rigtune_start"] + FLOOD_LEAD_S / 60 + p.sched_traces * EST["sched_repeat"] + 2 * EST["stop"],
             p.ready_minutes + FLOOD_LEAD_S / 60 + p.sched_measure_minutes + FLOOD_EXIT_S / 60 + 3.0,
             server=["rigtune", "serve", p.model, "--profile", PROFILE, "--port", str(PORT), "--max-in-flight",
-                    str(p.max_in_flight), "--queue-order", order],
+                    str(p.max_in_flight), "--queue-order", order, "--queue-timeout", f"{p.sched_queue_timeout:g}"],
             flood=[py, f"{BENCH}/background_flood.py", "--url", url, "--model", p.model, "--users", str(p.flood_users),
                    "--prompt-words", str(p.flood_prompt_words), "--max-tokens", str(p.flood_max_tokens),
                    "--duration", f"{flood_cap_s:g}", "--stop-file", f"{out}/{label}-flood.stop", "--priority",
@@ -491,7 +496,23 @@ def level_rows(measure: Optional[dict], level: int) -> List[dict]:
     return [m for m in rows if m]
 
 
-def sched_summary(measure: Optional[dict], flood: Optional[dict], timing: Optional[dict], level: int) -> Dict:
+SCHED_CLASSES = ("followup", "interactive", "background")  # rigtune.serve.limits.CLASSES
+
+
+def class_counts(snapshot: Optional[dict]) -> Dict[str, Dict[str, Any]]:
+    """Per class, from GET /rigtune/scheduler as the run saved it ({"status", "body"}): what was admitted, and what
+    was turned away (the queue full), gave up waiting (--queue-timeout) or was pushed out by a request ranked above
+    it. A refused agent drops out of the task times, so these say what the task times cannot."""
+    body = snapshot.get("body") if isinstance(snapshot, dict) else None
+    classes = body.get("classes") if isinstance(body, dict) else None
+    if not isinstance(classes, dict):
+        return {}
+    keys = ("admitted", "refused_full", "timed_out", "evicted", "queue_wait_p95_s")
+    return {c: {k: (classes.get(c) or {}).get(k) for k in keys} for c in SCHED_CLASSES if c in classes}
+
+
+def sched_summary(measure: Optional[dict], flood: Optional[dict], timing: Optional[dict], level: int,
+                  snapshot: Optional[dict] = None) -> Dict:
     got = level_rows(measure, level)
     flood = flood if isinstance(flood, dict) else {}
     timing = timing if isinstance(timing, dict) else {}
@@ -504,7 +525,7 @@ def sched_summary(measure: Optional[dict], flood: Optional[dict], timing: Option
             "flood_tok_s": flood.get("tok_s"), "flood_latency_p95_s": flood.get("latency_p95_s"),
             "flood_ok": flood.get("ok"), "flood_failed": flood.get("failed"),
             "flood_refused_429": flood.get("refused_429"), "flood_stopped_by_file": flood.get("stopped_by_file"),
-            "flood_alone_s": timing.get("flood_alone_s")}
+            "flood_alone_s": timing.get("flood_alone_s"), "classes": class_counts(snapshot)}
 
 
 def phase_summary(measure: Optional[dict], level: int) -> Dict[str, Any]:
@@ -571,7 +592,7 @@ def summarize(out: pathlib.Path, p: Params, steps: Sequence[Step], codes: Dict[s
             label, levels, _ = s.measures[0]
             summary["scheduler"][s.label.split("-", 1)[1]] = sched_summary(
                 _load(out / f"{label}.json"), _load(out / f"{s.label}-flood.json"),
-                _load(out / f"{s.label}-timing.json"), levels[0])
+                _load(out / f"{s.label}-timing.json"), levels[0], _load(out / fetched(s.label, s.fetch)))
         elif s.kind == "ramp":
             summary["ramp"][s.label.split("-", 1)[1]] = [
                 dict(phase_summary(_load(out / f"{label}.json"), levels[0]), phase=i + 1)
@@ -637,6 +658,15 @@ def tables(summary: Dict[str, Any]) -> str:
                        f"{_f(r['tasks_done'])} | {_f(r['tasks_unfinished'])} | {failed} | {_f(r['flood_tok_s'])} | "
                        f"{_f(r['flood_latency_p95_s'], 1)} | {_f(r['flood_refused_429'])} | "
                        f"{_f(r['flood_alone_s'], 0)} |")
+        if any(r.get("classes") for r in summary["scheduler"].values()):
+            out += ["", f"Per class, from /rigtune/scheduler (--queue-timeout {_f(p.get('sched_queue_timeout'), 0)} s); "
+                        "a refused agent's session is not in the task times above:", "",
+                    "| queue order | class | admitted | refused (queue full) | timed out | evicted | queue wait p95 s |",
+                    "|---|---|---|---|---|---|---|"]
+            for order, r in summary["scheduler"].items():
+                for cls, c in (r.get("classes") or {}).items():
+                    out.append(f"| {order} | {cls} | {_f(c['admitted'])} | {_f(c['refused_full'])} | "
+                               f"{_f(c['timed_out'])} | {_f(c['evicted'])} | {_f(c['queue_wait_p95_s'], 1)} |")
         capped = [o for o, r in summary["scheduler"].items() if r.get("flood_stopped_by_file") is False]
         if capped:
             out += ["", f"The flood beside {' and '.join(capped)} ended at its --duration cap, not at its stop file: "
@@ -1140,7 +1170,8 @@ PYEOF
              max_in_flight: int = _D.max_in_flight, sched_level: int = _D.sched_level,
              sched_traces: int = _D.sched_traces, flood_users: int = _D.flood_users,
              flood_prompt_words: int = _D.flood_prompt_words, flood_max_tokens: int = _D.flood_max_tokens,
-             sched_measure_minutes: float = _D.sched_measure_minutes, ramp: str = _D.ramp,
+             sched_measure_minutes: float = _D.sched_measure_minutes,
+             sched_queue_timeout: float = _D.sched_queue_timeout, ramp: str = _D.ramp,
              contenders: str = _D.contenders,
              ready_minutes: float = _D.ready_minutes, phase_minutes: float = _D.phase_minutes,
              layout_mixes: str = _D.layout_mixes, layout_levels: str = _D.layout_levels,

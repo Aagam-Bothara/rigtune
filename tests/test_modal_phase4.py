@@ -55,8 +55,7 @@ def test_the_plan_runs_every_step_in_order_with_the_agreed_commands():
     for order in ("fifo", "priority"):
         s = by[f"sched-{order}"]
         assert s.server == ["rigtune", "serve", "Qwen/Qwen3-8B", "--profile", mod.PROFILE, "--port", "9100",
-                            "--max-in-flight", "48", "--queue-order", order]
-        assert "--queue-timeout" not in s.server  # its 30 s default: the 429s it gives are measured
+                            "--max-in-flight", "48", "--queue-order", order, "--queue-timeout", "600"]
         assert "--background-share" not in s.server  # left at its default
         assert s.flood == ["py", "/src/bench/background_flood.py", "--url", "http://127.0.0.1:9100", "--model",
                            "Qwen/Qwen3-8B", "--users", "32", "--prompt-words", "3000", "--max-tokens", "256",
@@ -333,6 +332,11 @@ def test_the_tables_are_built_from_the_files_the_commands_write(tmp_path):
     _write(tmp_path / "sched-priority-flood.json", {"tok_s": 1210.0, "latency_p95_s": 95.0, "ok": 250, "failed": 0,
                                                     "refused_429": 40, "stopped_by_file": False})
     _write(tmp_path / "sched-fifo-timing.json", {"flood_alone_s": 45.2})
+    cls = lambda adm, full, out, ev, p95: {"admitted": adm, "refused_full": full, "timed_out": out,  # noqa: E731
+                                           "evicted": ev, "queue_wait_p95_s": p95, "in_flight": 0}
+    _write(tmp_path / "sched-fifo-scheduler.json", {"status": 200, "body": {"order": "fifo", "classes": {
+        "followup": cls(800, 0, 3, 0, 12.5), "interactive": cls(100, 0, 0, 0, 9.0), "background": cls(300, 0, 0, 0, 14.0)}}})
+    _write(tmp_path / "sched-priority-scheduler.json", {"error": "ConnectionRefusedError: [Errno 111]"})
     for i, (level, tok) in enumerate([(8, 960.0), (64, 3010.0), (8, 940.0)]):
         _write(tmp_path / f"ramp-rigtune-p{i + 1}-{level}.json", _measure("x", level, [_row(tok)]))
     _write(tmp_path / "ramp-stock-tp-p1-8.json", _measure("x", 8, [_row(966.0)]))  # its later phases never ran
@@ -357,6 +361,9 @@ def test_the_tables_are_built_from_the_files_the_commands_write(tmp_path):
     assert "| stock-tp | 2 | 64 | — | — | — | — | — |" in text
     assert "Steps that did not finish: ramp-stock-tp (code 3)" in text
     assert "The flood beside priority ended at its --duration cap, not at its stop file" in text
+    assert "Per class, from /rigtune/scheduler (--queue-timeout 600 s)" in text
+    assert "| fifo | followup | 800 | 0 | 3 | 0 | 12.5 |" in text and "| fifo | background | 300 |" in text
+    assert summary["scheduler"]["priority"]["classes"] == {}  # the snapshot could not be fetched: no rows
     assert fifo["flood_stopped_by_file"] is True
 
 
