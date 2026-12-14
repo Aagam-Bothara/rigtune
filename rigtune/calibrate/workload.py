@@ -111,6 +111,12 @@ class Workload:
     # What a later turn carries as the earlier answers: "generated" | "recorded", or "explicit" for a file that gives
     # every request's messages whole.
     history: str = "generated"
+    # Session files: once a level's turn budget is spent, let the sessions already started run to their end instead of
+    # truncating them, with new sessions (fillers, not counted) keeping the concurrency up meanwhile. Task completion
+    # time (TrialMetrics.task_p50_s) then counts every session started within the budget, not only those that
+    # happened to finish before it: truncation drops the latest-started, slowest ones. A level runs longer, sending
+    # more requests than its budget, and draws more sessions for the fillers (level_requests); off for calibration.
+    finish_sessions: bool = False
     session_pool: int = 0  # sessions live at once per level (0: one per concurrency slot)
     turns_per_slot: int = TURNS_PER_SLOT
     level_turns: int = 0  # a fixed turn budget in place of turn_budget's: one load-generator process's share
@@ -135,7 +141,11 @@ class Workload:
         if self.sessions:
             turns = (sum(s.turns for s in self.session_list) / len(self.session_list) if self.session_list
                      else float(self.turns_cap))
-            return min(len(self.prompts), sessions_for(self.turn_budget(concurrency), turns, self.pool_at(concurrency)))
+            n = sessions_for(self.turn_budget(concurrency), turns, self.pool_at(concurrency))
+            if self.finish_sessions:  # fillers hold the users while the last counted sessions run their course
+                longest = max((s.turns for s in self.session_list), default=self.turns_cap)
+                n += max(concurrency, self.pool_at(concurrency)) * (-(-longest // max(1, int(turns))) + 1)
+            return min(len(self.prompts), n)
         if not self.requests_per_slot:
             return len(self.prompts)
         return min(len(self.prompts), max(MIN_LEVEL_REQUESTS, concurrency * self.requests_per_slot))
@@ -348,6 +358,8 @@ class Workload:
     def _session_spec(self, served: Optional[object] = None) -> Dict[str, object]:
         out: Dict[str, object] = {"sessions": True, "turns_cap": self.turns_cap, "history": self.history,
                                   "session_pool": self.session_pool, "turns_per_slot": self.turns_per_slot}
+        if self.finish_sessions:  # only when set, so every workload measured without it is described as before
+            out["finish_sessions"] = True
         if served is not None:
             if getattr(served, "prompt_tokens_seen", None):  # replaces the first-turn counts
                 out["prompt_tokens_seen"] = dict(served.prompt_tokens_seen)

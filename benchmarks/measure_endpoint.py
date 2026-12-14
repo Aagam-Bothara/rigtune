@@ -37,6 +37,9 @@ def parse(argv: Optional[List[str]] = None) -> argparse.Namespace:
                         "repeat each")
     p.add_argument("--sessions", action="store_true", help="replay the file as sessions")
     p.add_argument("--session-pool", type=int)
+    p.add_argument("--finish-sessions", action="store_true",
+                   help="let sessions already started run to their end once a level's turn budget is spent, so agent "
+                        "task completion time counts every session started (Workload.finish_sessions)")
     p.add_argument("--levels", required=True, help="concurrency levels, comma-separated")
     p.add_argument("--gpus", default="", help="NVML indices of the GPUs whose power to sample, comma-separated")
     p.add_argument("--clients", type=int, default=1,
@@ -69,8 +72,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     def workload_for(k: int):
         if not files:
             return template
-        return workload_from_file(files[(k - 1) % len(files)], template=template, session_pool=a.session_pool,
-                                  sessions=a.sessions)
+        wl = workload_from_file(files[(k - 1) % len(files)], template=template, session_pool=a.session_pool,
+                                sessions=a.sessions)
+        return replace(wl, finish_sessions=True) if a.finish_sessions else wl
 
     tokenizer = None if a.tokenizer == "none" else (a.tokenizer or a.model)
     hooks = LlmtraceHooks(model_name=a.model, tokenizer_id=tokenizer,
@@ -82,7 +86,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         m = run_trial(a.url.rstrip("/"), hooks, wl, request_timeout=a.timeout, clients=a.clients)
         runs.append({"repeat": k, "started": started, "file": str(files[(k - 1) % len(files)]) if files else None,
                      "metrics": m.model_dump(mode="json")})
-        print(f"{a.label} repeat {k}: {m.tok_s:.0f} tok/s at its best level, {m.failed}/{m.requests} failed",
+        tasks = (f", agent tasks p50 {m.task_p50_s:.1f} s / p95 {m.task_p95_s:.1f} s ({m.tasks_done} finished, "
+                 f"{m.tasks_unfinished} not)" if m.task_p50_s is not None else "")
+        print(f"{a.label} repeat {k}: {m.tok_s:.0f} tok/s at its best level, {m.failed}/{m.requests} failed{tasks}",
               flush=True)
         a.out.parent.mkdir(parents=True, exist_ok=True)  # written after every repeat: a lost run keeps the rest
         a.out.write_text(json.dumps({"label": a.label, "url": a.url, "model": a.model, "levels": list(levels),

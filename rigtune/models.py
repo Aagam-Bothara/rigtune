@@ -603,12 +603,21 @@ class TrialMetrics(BaseModel):
     client_lag_max_ms: Optional[float] = None
     client_bound: bool = False
     remeasured: Optional[Remeasured] = None  # a level the doctor measured again, and which run it kept
+    # Agent task completion time (session replay, calibrate/measure.py _task_stats): a session's first measured step
+    # sent to its last answer, p50 and p95 in seconds over the sessions that finished; how many did and did not. Run
+    # with Workload.finish_sessions so a level's turn budget does not cut its slowest sessions off. On a trial, the
+    # reported level's.
+    task_p50_s: Optional[float] = None
+    task_p95_s: Optional[float] = None
+    tasks_done: Optional[int] = None
+    tasks_unfinished: Optional[int] = None
 
     @model_serializer(mode="wrap")
     def _omit_unset_answers(self, handler) -> Dict[str, Any]:
         data = handler(self)
         for name in ("answers", "spec_acceptance", "hw_slowdown_share", "sw_thermal_share", "host",
-                     "client_lag_p99_ms", "client_lag_max_ms", "client_busy_share", "remeasured"):
+                     "client_lag_p99_ms", "client_lag_max_ms", "client_busy_share", "remeasured",
+                     "task_p50_s", "task_p95_s", "tasks_done", "tasks_unfinished"):
             if data.get(name) is None:
                 data.pop(name, None)
         if not data.get("client_bound"):

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Agent task completion time:** session replay now records, at each level, how long each agent task took from
+  its first measured step sent to its last answer (`task_p50_s`, `task_p95_s`, over the sessions that finished with
+  no step failed, cut or truncated; `tasks_done`, `tasks_unfinished`), the metric the scheduler work aims at. A
+  workload's `finish_sessions` (`benchmarks/measure_endpoint.py --finish-sessions`) lets the sessions a level started
+  within its turn budget run to their end, instead of truncating them, so the slowest are not cut off the count;
+  meanwhile new sessions, not counted as tasks, keep the concurrency up, across every load-generator process
+  (`--clients`), so the level does not drain: in simulation a drain took about a third of the level and lowered mean
+  task time by up to 13% (p50 and p95 by 3-4%) or tok/s by up to about 30%, depending on how latency grows with
+  load. Off for calibration, which measures exactly as before.
 - **A launch waits for the last engine to let go, and a start-up the machine killed is not blamed on the
   configuration:** before every launch (one engine, a power sweep, a layout's replicas, a phases pair) each GPU's
   memory is read and the launch waits, a second at a time and at most 60 s, until every GPU is back within 512 MiB of

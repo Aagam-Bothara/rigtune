@@ -511,6 +511,9 @@ class RequestOutcome:
     tag: str = ""  # Step.tag
     chained: bool = False  # sent the moment the step before it finished (Step.chain), ahead of the queue
     primer: bool = False  # a window's primer (Step.primer): it loads the GPU like any request, but is not measured
+    # Finish mode (Workload.finish_sessions): a step of a session started past the budget to hold the concurrency
+    # while the counted ones finish. Measured like any request; its session is not an agent task.
+    filler: bool = False
     lcp: Optional[float] = None  # an explicit step's Step.lcp and Step.new, from the file
     new: Optional[float] = None
     started_s: Optional[float] = None  # perf_counter when it was sent (session replay): for a chain's latency
@@ -695,11 +698,12 @@ async def _drive(
     timeout: float,
     counter: Optional[TokenCounter] = None,
     keep_text: bool = False,
+    shared_open: Any = None,
 ) -> List[RequestOutcome]:
     counter = counter or TokenCounter()
     if workload.sessions:
         return await _drive_sessions(base_url, hooks, workload, concurrency, timeout, counter,
-                                     body_hook=_tier_body_hook(hooks))
+                                     body_hook=_tier_body_hook(hooks), shared_open=shared_open)
     sem = asyncio.Semaphore(concurrency)
     url = base_url.rstrip("/") + hooks.completions_path
     results: List[RequestOutcome] = []
@@ -829,6 +833,7 @@ class _LiveSession:
     last_seq: Optional[int] = None
     done_at: Optional[int] = None  # requests dispatched in the level when its last step finished
     footprint: int = 0  # its last prompt and answer, in tokens: what it holds in the cache while live
+    counted: Optional[bool] = None  # set at its first step: started before the budget was spent (an agent task)
 
     @property
     def chained(self) -> bool:
@@ -885,14 +890,25 @@ class _SessionScheduler:
     at c = 8). Once the budget is spent no new step is issued, except to finish an open chain; sessions with steps
     left are counted truncated. The budget should give a pool's sessions several steps each (turn_budget).
 
+    `finish` (Workload.finish_sessions): past the budget, the sessions started before it (counted) run to their end,
+    and new sessions are still admitted, as fillers, to keep the concurrency up until the counted ones have ended;
+    then the level stops as it would at the budget. A level that instead stopped admitting drained: in simulation
+    the drain took about a third of the level, and lowered mean task time by up to 13% (p50 and p95 by 3-4%) or
+    tok/s by up to about 30%, depending on how latency grows with load. A filler's steps are marked (filler) and its
+    session is not an agent task. With several load-generator processes, `shared_open` (a multiprocessing Value)
+    counts every process's open counted sessions, so none stops filling while another's counted sessions run.
+
     A step whose prompt `fits` rejects stops its session and is recorded as cut rather than sent to fail; a failed
     step ends its session too, since the next one would carry no answer to it. `shared_system`, a system prompt
     several sessions share (and the warm-up sent), is what a session's first step can reuse."""
 
     def __init__(self, sessions: List[Session], concurrency: int, pool: int, budget: int,
                  fits: Callable[[_LiveSession, Messages], bool], history: str = "generated",
-                 counter: Optional[TokenCounter] = None, shared_system: str = ""):
+                 counter: Optional[TokenCounter] = None, shared_system: str = "", finish: bool = False,
+                 shared_open: Any = None):
         self.waiting = list(reversed(sessions))  # pop() from the end, in the order the sessions were drawn
+        self.finish = finish  # past the budget, started sessions still run to their end (Workload.finish_sessions)
+        self.shared_open = shared_open  # open counted sessions over every load-generator process, when several
         self.pool = max(concurrency, pool or 0)
         self.budget = budget
         self.fits = fits
@@ -904,23 +920,42 @@ class _SessionScheduler:
         self.in_flight = 0
         self.dispatched = 0
         self.working_set = 0  # tokens the live sessions' last prompts and answers make up
+        self.open_counted = 0  # counted sessions not yet ended
         self.skipped: List[RequestOutcome] = []
         self._admit()
 
+    @property
+    def _going(self) -> bool:
+        """Whether sessions are still admitted and queued: within the budget, or past it while counted ones run on
+        (in any process)."""
+        if self.dispatched < self.budget:
+            return True
+        if not self.finish:
+            return False
+        return (self.shared_open.value if self.shared_open is not None else self.open_counted) > 0
+
+    def _count_open(self, delta: int) -> None:
+        self.open_counted += delta
+        if self.shared_open is not None:
+            with self.shared_open.get_lock():
+                self.shared_open.value += delta
+
     def _admit(self) -> None:
-        while self.waiting and self.live < self.pool and self.dispatched < self.budget:
+        while self.waiting and self.live < self.pool and self._going:
             self.ready.append(_LiveSession(self.waiting.pop()))
             self.live += 1
 
     def _retire(self, state: _LiveSession) -> None:
         self.live -= 1
         self.working_set -= state.footprint
+        if state.counted:
+            self._count_open(-1)
         self._admit()
 
     def next(self) -> Optional[Tuple[_LiveSession, Messages, RequestOutcome]]:
         """The next step to dispatch, with its messages and its outcome's bookkeeping filled in; None when no
         session is ready (all live ones are in flight) or the budget is spent and no chain is open."""
-        while self.ready and (self.dispatched < self.budget or self.ready[0].chained):
+        while self.ready and (self._going or self.ready[0].chained):
             state = self.ready.pop(0)
             messages = state.request()
             if not self.fits(state, messages):
@@ -933,12 +968,16 @@ class _SessionScheduler:
             reusable = _common_prefix(state.seen, rendered) if state.seen else (
                 len(self.shared) if self.shared and rendered.startswith(self.shared) else 0)
             step = state.session.steps[state.step]
+            if state.counted is None:  # its first step
+                state.counted = self.dispatched < self.budget
+                if state.counted:
+                    self._count_open(1)
             meta = RequestOutcome(ok=False, session=state.session.id, turn=state.step + 1, seq=self.dispatched,
                                   distance=None if state.last_seq is None else self.dispatched - state.last_seq - 1,
                                   idle_gap=None if state.done_at is None else self.dispatched - state.done_at,
                                   live=self.live, request_chars=len(rendered), reusable_chars=reusable,
                                   working_set=self.working_set, tag=step.tag, chained=state.chained,
-                                  primer=step.primer, lcp=step.lcp, new=step.new)
+                                  primer=step.primer, lcp=step.lcp, new=step.new, filler=not state.counted)
             self.dispatched += 1
             self.in_flight += 1
             return state, messages, meta
@@ -958,14 +997,15 @@ class _SessionScheduler:
         state.footprint, state.done_at = footprint, self.dispatched
         if state.chained:
             self.ready.insert(0, state)
-        elif self.dispatched < self.budget:
+        elif self._going:
             self.ready.append(state)
         else:
             self._truncate(state)
 
     def _truncate(self, state: _LiveSession) -> None:
         self.skipped.append(RequestOutcome(ok=False, skipped="truncated", session=state.session.id,
-                                           turn=state.step + 1, error="turn budget spent"))
+                                           turn=state.step + 1, error="turn budget spent",
+                                           filler=self.finish and not state.counted))
         self._retire(state)
 
     def close(self) -> List[RequestOutcome]:
@@ -1009,11 +1049,12 @@ def _tier_body_hook(hooks: LlmtraceHooks) -> Optional[BodyHook]:
 
 async def _drive_sessions(base_url: str, hooks: LlmtraceHooks, workload: Workload, concurrency: int,
                           timeout: float, counter: TokenCounter,
-                          body_hook: Optional[BodyHook] = None) -> List[RequestOutcome]:
+                          body_hook: Optional[BodyHook] = None, shared_open: Any = None) -> List[RequestOutcome]:
     """Replay a level of a session file through the chat endpoint, `concurrency` steps in flight (_SessionScheduler
     decides which). A step's messages are the conversation so far, so the prefix the engine can reuse is exactly
     what it rendered before. Returns one outcome per step sent, then markers for sessions cut or truncated.
-    `body_hook(body, state, messages)` may add fields to each request (an engine's cache-detail switch, say)."""
+    `body_hook(body, state, messages)` may add fields to each request (an engine's cache-detail switch, say).
+    `shared_open`: see _SessionScheduler."""
     url = base_url.rstrip("/") + hooks.chat_path
 
     def fits(state: _LiveSession, messages: Messages) -> bool:
@@ -1021,7 +1062,7 @@ async def _drive_sessions(base_url: str, hooks: LlmtraceHooks, workload: Workloa
 
     sched = _SessionScheduler(workload.session_list, concurrency, workload.pool_at(concurrency),
                               workload.turn_budget(concurrency), fits, workload.history, counter,
-                              _shared_system(workload))
+                              _shared_system(workload), finish=workload.finish_sessions, shared_open=shared_open)
     results: List[RequestOutcome] = []
 
     async with _client(concurrency, headers=hooks.headers) as client:
@@ -1059,7 +1100,7 @@ async def _drive_sessions(base_url: str, hooks: LlmtraceHooks, workload: Workloa
                 state, messages, meta = pending.pop(fut)
                 out = fut.result()
                 for name in ("session", "turn", "seq", "distance", "idle_gap", "live", "request_chars",
-                             "reusable_chars", "working_set", "tag", "chained", "primer", "lcp", "new"):
+                             "reusable_chars", "working_set", "tag", "chained", "primer", "lcp", "new", "filler"):
                     setattr(out, name, getattr(meta, name))
                 sched.done(state, messages, out)
                 out.text = ""  # the history keeps the answer; the outcome need not
@@ -1067,9 +1108,39 @@ async def _drive_sessions(base_url: str, hooks: LlmtraceHooks, workload: Workloa
     return results + sched.close()
 
 
+def _task_stats(outcomes: List[RequestOutcome]) -> Dict[str, Any]:
+    """Agent task completion time over a level's sessions: from a session's first measured step sent (a window's
+    primer loads the engine and is not counted) to its last answer received, for every task that finished with no
+    step failed, cut or truncated; and how many did not finish. A task is a session that sent a measured step and
+    was no filler (_SessionScheduler); one that never got that far was never begun, and is neither. Each session
+    runs in one process, so its own clock times it. Nothing for a level without sessions."""
+    by_session: Dict[str, List[RequestOutcome]] = {}
+    for o in outcomes:
+        if o.session is not None:
+            by_session.setdefault(o.session, []).append(o)
+    if not by_session:
+        return {}
+    times, unfinished = [], 0
+    for steps in by_session.values():
+        sent = [o for o in steps if o.skipped is None]
+        if not any(not o.primer for o in sent) or any(o.filler or o.started_s is None for o in sent):
+            continue
+        measured = [o for o in sent if not o.primer]
+        if len(sent) < len(steps) or not all(o.ok for o in sent):
+            unfinished += 1
+            continue
+        times.append(max(o.started_s + o.duration_s for o in sent) - min(o.started_s for o in measured))
+    out: Dict[str, Any] = {"tasks_done": len(times), "tasks_unfinished": unfinished}
+    if times:
+        ordered = sorted(times)
+        out["task_p50_s"] = round(statistics.median(ordered), 3)
+        out["task_p95_s"] = round(ordered[min(len(ordered) - 1, int(round(0.95 * (len(ordered) - 1))))], 3)
+    return out
+
+
 def _metrics_from(outcomes: List[RequestOutcome], wall_s: float, concurrency: int,
                   tier: bool = False) -> TrialMetrics:
-    sessions = _session_stats(outcomes, wall_s)
+    sessions = {**_session_stats(outcomes, wall_s), **_task_stats(outcomes)}
     tiers = _tier_stats(outcomes) if tier else {}  # a tier trial only (LlmtraceHooks.tier_report)
     outcomes = [o for o in outcomes if o.skipped is None]  # a session stopped early sent nothing for its rest
     ok = [o for o in outcomes if o.ok]
@@ -1121,7 +1192,8 @@ def _session_stats(outcomes: List[RequestOutcome], wall_s: float) -> Dict[str, A
     sent = [o for o in steps if o.skipped is None]
     out: Dict[str, Any] = {"sessions": len({o.session for o in steps}),
                            "sessions_cut": sum(o.skipped == "cut" for o in steps),
-                           "sessions_truncated": sum(o.skipped == "truncated" for o in steps)}
+                           # a finish-mode filler stopped at the level's end is not a session cut short
+                           "sessions_truncated": sum(o.skipped == "truncated" and not o.filler for o in steps)}
     if sent and wall_s > 0:
         out["mean_in_flight"] = round(sum(o.duration_s for o in sent) / wall_s, 2)  # time-weighted, by Little's law
     sent = [o for o in sent if not o.primer] or sent  # the rest describes measured requests, not windows' primers
@@ -1439,11 +1511,14 @@ async def _watched(work: Any) -> Tuple[Any, List[float], float]:
 
 
 def _client_main(index: int, base_url: str, hooks: LlmtraceHooks, workload: Workload, concurrency: int,
-                 timeout: float, ready: Any, go: Any, out: Any, keep_text: bool = False) -> None:
+                 timeout: float, ready: Any, go: Any, out: Any, keep_text: bool = False,
+                 shared_open: Any = None) -> None:
     """One load-generator process (see _drive_clients). Module level so it pickles under spawn."""
     ready.put(index)
     go.wait()
-    texts = {"keep_text": True} if keep_text else {}  # the call is unchanged unless answers are kept
+    texts: Dict[str, Any] = {"keep_text": True} if keep_text else {}  # the call is unchanged unless answers are kept
+    if shared_open is not None:
+        texts["shared_open"] = shared_open
     outcomes, lags, busy = asyncio.run(_watched(_drive(base_url, hooks, workload, concurrency, timeout, **texts)))
     out.put((index, outcomes, lags, busy))
 
@@ -1473,9 +1548,12 @@ def _drive_clients(base_url: str, hooks: LlmtraceHooks, workload: Workload, conc
                for i, (s, _) in enumerate(parts)]
     ctx = mp.get_context("spawn")
     ready, out, go = ctx.Queue(), ctx.Queue(), ctx.Event()
+    # Finish mode: one count of open counted sessions for every process, so each keeps its users busy with
+    # fillers until the last counted session anywhere has ended (each stopping at its own drained the level).
+    shared = ({"shared_open": ctx.Value("i", 0)} if workload.sessions and workload.finish_sessions else {})
     procs = [ctx.Process(target=_client_main, daemon=True,
-                         args=(i, base_url, hooks, sharded[i], u, timeout, ready, go, out,
-                               *([True] if keep_text else [])))
+                         args=(i, base_url, hooks, sharded[i], u, timeout, ready, go, out, keep_text),
+                         kwargs=shared)
              for i, (s, u) in enumerate(parts)]
     for p in procs:
         p.start()
@@ -1897,6 +1975,8 @@ def run_trial(
         # The doctor's doubts about any level, the level the summary reports first; the worst share of any level.
         suspect=doctor.merge_suspects([best.suspect] + [x.suspect for x in per_level.values()]),
         host=_worst_host(x.host for x in per_level.values()),
+        task_p50_s=best.task_p50_s, task_p95_s=best.task_p95_s, tasks_done=best.tasks_done,
+        tasks_unfinished=best.tasks_unfinished,  # the agent task times of the level the trial reports
         # The generators of the level the trial reports, whose tok/s is the trial's: a floor when they were bound.
         client_lag_p99_ms=best.client_lag_p99_ms, client_lag_max_ms=best.client_lag_max_ms,
         client_busy_share=best.client_busy_share, client_bound=best.client_bound,
