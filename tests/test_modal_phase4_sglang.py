@@ -149,6 +149,12 @@ def test_the_image_check_passes_here_and_the_image_is_modal_calibrates():
     assert launcher.SGLANG_BASE in text and '"sglang==0.5.23", "nvidia-ml-py"' in text
     assert "assert v == ('0.5.23', '0.3.2')" in launcher.INSTALL and launcher.FLAGS_CHECK.strip() in launcher.INSTALL
     assert "rigtune-python" in launcher.INSTALL and "from rigtune.cli import main" in launcher.INSTALL
+    probe = next(line for line in launcher.INSTALL.splitlines() if "import sglang, sglang_router\";" in line)
+    assert "2>/dev/null" not in probe  # a build that finds no Python with SGLang shows each import's error
+    lines = launcher.INSTALL.splitlines()
+    help_line = lines.index('"$PY" -m sglang_router.launch_server --help > /dev/null')
+    assert any("assert v ==" in x for x in lines[:help_line])  # the versions checked first, then the launcher
+    assert help_line < next(i for i, x in enumerate(lines) if "pip install --no-cache-dir /src/rigtune" in x)
 
 
 class SGLangOps(FakeOps):

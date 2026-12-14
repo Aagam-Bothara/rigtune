@@ -82,15 +82,18 @@ if missing:
 print("rigtune has every flag the SGLang run needs")
 """
 # The Python pip_install used (Modal's, which sglang and the router went into), found as modal_phase4's install finds
-# the one with vLLM; rigtune goes into it too, with the same `rigtune` wrapper, so the cleanup recognises it.
+# the one with vLLM, and every failed import shown, so a build that finds none says why; rigtune goes into it too,
+# with the same `rigtune` wrapper, so the cleanup recognises it. The router's January 2026 launcher is run once
+# (--help) against SGLang 0.5.23: it imports SGLang's server arguments and server, which may have moved since.
 INSTALL = r'''
 set -e
 PY=""
 for p in /usr/local/bin/python /usr/local/bin/python3 /usr/local/bin/python3.12 /usr/bin/python3 "$(command -v python3 2>/dev/null || true)"; do
-  if [ -n "$p" ] && [ -x "$p" ] && "$p" -c "import sglang, sglang_router" 2>/dev/null; then PY="$p"; break; fi
+  if [ -n "$p" ] && [ -x "$p" ] && "$p" -c "import sglang, sglang_router"; then PY="$p"; break; fi
 done
 [ -n "$PY" ] || { echo "no Python here imports sglang and sglang_router"; exit 1; }
 "$PY" -c "import sglang, sglang_router; v = (sglang.__version__, sglang_router.__version__); print('sglang', v[0], 'sglang_router', v[1]); assert v == ('SGLANG_VERSION', 'ROUTER_VERSION'), v"
+"$PY" -m sglang_router.launch_server --help > /dev/null
 "$PY" -m pip install --no-cache-dir /src/rigtune
 cat > /usr/local/bin/rigtune <<EOF
 #!/bin/sh
