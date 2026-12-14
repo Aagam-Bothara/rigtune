@@ -208,6 +208,10 @@ def mix_label(mix: str) -> str:
 
 
 def preset_levels(workload: str) -> Tuple[int, ...]:
+    """The preset's levels, from this repo's rigtune: only the dry run and the local entrypoint call this. The
+    container's run is given them by benchmarks/phase4_facts.py instead (Runner.run), since Modal's own Python,
+    which runs this file there, has no rigtune."""
+    _this_repo_first()
     from rigtune.calibrate.workload import get_workload
 
     return tuple(get_workload(workload).concurrencies)
@@ -735,6 +739,14 @@ class ContainerOps:
     def commit(self) -> None:
         self.volume.commit()
 
+    def levels(self, workload: str) -> Tuple[int, ...]:
+        """The preset's levels, asked of the Python that has rigtune: this one has not."""
+        import subprocess
+
+        q = subprocess.run([self.py, f"{BENCH}/phase4_facts.py", "--workload", workload], env=self.env,
+                           capture_output=True, text=True, check=True, timeout=300)
+        return tuple(json.loads(q.stdout.strip().splitlines()[-1])["levels"])
+
     def sleep(self, s: float) -> None:
         time.sleep(s)
 
@@ -946,8 +958,9 @@ class Runner:
             raise RuntimeError(f"runs/{p.name} holds a run with other settings ({recorded.read_text()}); use another "
                                "--name")
         recorded.write_text(json.dumps(asdict(p)), encoding="utf-8")
-        steps = build_plan(p, py=self.ops.py, out=str(out))
-        print(render_plan(p, steps), flush=True)
+        levels = self.ops.levels(p.workload)  # never from an import here: this Python has no rigtune
+        steps = build_plan(p, py=self.ops.py, out=str(out), levels=levels)
+        print(render_plan(p, steps, levels=levels), flush=True)
 
         stop = threading.Event()
 
@@ -1073,7 +1086,7 @@ command -v vllm > /dev/null || { echo "no vllm command on PATH"; exit 1; }
         REPO, "/src/rigtune", copy=True, ignore=[".git", ".claude", "**/__pycache__", "benchmarks", "tests",
                                                  "research_notes", "reports", "*.egg-info", "build", "dist"])
     for _script in ("measure_endpoint.py", "make_agent_trace.py", "sleep_wake_check.py", "switch_check.py",
-                    "background_flood.py"):
+                    "background_flood.py", "phase4_facts.py"):
         image = image.add_local_file(REPO / "benchmarks" / _script, f"{BENCH}/{_script}", copy=True)
     image = image.run_commands(f"echo {base64.b64encode(INSTALL.encode()).decode()} | base64 -d > /tmp/install.sh "
                                "&& bash /tmp/install.sh")

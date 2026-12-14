@@ -66,6 +66,10 @@ class FakeOps:
     def commit(self):
         self.commits += 1
 
+    def levels(self, workload):
+        self.calls.append(("levels", workload))
+        return LEVELS
+
     def sleep(self, s):
         pass
 
@@ -147,7 +151,7 @@ def test_a_whole_run_writes_every_result_and_its_summary(tmp_path, capsys):
     mod = _script()
     summary, ops, out = _run(mod, tmp_path)
 
-    kinds = [c[0] for c in ops.calls if c[0] not in ("cleanup", "trace")]
+    kinds = [c[0] for c in ops.calls if c[0] not in ("cleanup", "trace", "levels")]
     assert kinds[:3] == ["sleep-wake", "switch", "calibrate"]  # a and g need no calibration, so they come first
     assert ("server", "rigtune serve", "fifo") in ops.calls and ("server", "rigtune serve", "priority") in ops.calls
     assert summary["codes"] == {"sleep-wake": 0, "switch-check": 0, "calibrate": 0, "sched-fifo": 0,
@@ -165,13 +169,39 @@ def test_a_whole_run_writes_every_result_and_its_summary(tmp_path, capsys):
     assert ops.commits >= len(summary["codes"])
 
 
+def test_the_run_never_imports_rigtune_where_modals_python_has_none(tmp_path, monkeypatch):
+    """In the container the harness runs on Modal's own Python, which has no rigtune: the plan, its rendering with
+    the reused-profile warning (which prices a calibration) and the summary must do without it."""
+    mod = _script()
+    for name in [n for n in sys.modules if n == "rigtune" or n.startswith("rigtune.")]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setitem(sys.modules, "rigtune", None)  # any import of it now fails
+
+    summary, ops, _ = _run(mod, tmp_path / "a")
+    assert summary["codes"]["calibrate"] == 0 and ("levels", "long-concurrent") in ops.calls
+    profiles = tmp_path / "reused" / "rigtune-home" / "profiles"
+    profiles.mkdir(parents=True)
+    (profiles / "p.json").write_text(json.dumps({"layout": "auto", "config": {"tp": 2}}), encoding="utf-8")
+    summary, _, _ = _run(mod, tmp_path / "b", params={"profile": str(tmp_path / "reused")})
+    assert summary["warnings"] and summary["codes"]["layout-8-1"] == 0 and "calibrate" not in summary["codes"]
+
+
+def test_the_facts_script_gives_the_presets_levels(capsys):
+    spec = importlib.util.spec_from_file_location("phase4_facts", ROOT / "benchmarks" / "phase4_facts.py")
+    facts = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(facts)
+    assert facts.main(["--workload", "long-concurrent"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"levels": [8, 32, 64]}
+
+
 def test_a_run_started_again_picks_up_where_it_stopped(tmp_path):
     mod = _script()
     first, _, out = _run(mod, tmp_path)
     p = mod.Params(**SMALL)
     again = FakeOps(out)
     second = mod.Runner(p, out, again).run()
-    assert [c for c in again.calls if c[0] != "cleanup"] == []  # nothing run twice: traces, checks, servers
+    # Nothing is run twice (traces, checks, servers); only the preset's levels are asked again, which is cheap.
+    assert [c for c in again.calls if c[0] != "cleanup"] == [("levels", "long-concurrent")]
     assert second["codes"] == first["codes"] and second["scheduler"] == first["scheduler"]
 
 
