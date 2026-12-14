@@ -31,6 +31,9 @@ def parse(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--model", required=True, help="the model name the server serves")
     p.add_argument("--tokenizer", help="Hugging Face id of its tokenizer (default: --model); `none` counts tokens "
                                        "from the stream's usage or its chunks")
+    p.add_argument("--trust-remote-code", action="store_true",
+                   help="let the tokenizer's repository run its own code (Qwen4's needs it), as rigtune's "
+                        "--trust-remote-code does, so prompts are counted and fitted as calibration counted them")
     p.add_argument("--workload", default="default", help="a workload preset, or the template for --workload-file")
     p.add_argument("--workload-file", type=Path, action="append", default=[],
                    help="prompts, sessions or explicit requests, as rigtune takes them; given several times, one "
@@ -77,7 +80,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     tokenizer = None if a.tokenizer == "none" else (a.tokenizer or a.model)
     hooks = LlmtraceHooks(model_name=a.model, tokenizer_id=tokenizer,
-                          gpu_ids=[int(g) for g in a.gpus.split(",") if g.strip()])
+                          gpu_ids=[int(g) for g in a.gpus.split(",") if g.strip()],
+                          trust_remote_code=a.trust_remote_code)
     runs = []
     for k in range(1, repeats + 1):
         wl = workload_for(k)
