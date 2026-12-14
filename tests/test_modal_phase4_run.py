@@ -63,6 +63,8 @@ class FakeOps:
         self.out, self.sleep_verdict, self.calibrate_code = out, sleep_verdict, calibrate_code
         self.ready_state, self.flood_hangs = ready_state, flood_hangs
         self.dead = set()  # measurements whose every request fails
+        self.serves = {"8=1": "1 x tp4", "64=1": "2 x tp2"}  # what explain says each mix serves
+        self.refused = {}  # mix -> the reason rigtune serve --traffic-mix gives as it exits with code 2
         self.calls, self.commits, self.killed = [], 0, []
 
     def commit(self):
@@ -93,6 +95,15 @@ class FakeOps:
 
             return FakeProc(cmd, finish, hang=self.flood_hangs)
         self.calls.append(("server", " ".join(cmd[:2]), _flag(cmd, "--queue-order") or _flag(cmd, "--traffic-mix")))
+        mix = _flag(cmd, "--traffic-mix")
+        if mix in self.refused:  # typer's refusal, as rigtune serve prints it before it exits with code 2
+            log_path.write_text("Usage: rigtune serve [OPTIONS] MODEL\nTry 'rigtune serve --help' for help.\n"
+                                "+- Error --------------------------------+\n"
+                                f"| Invalid value for '--traffic-mix': {self.refused[mix]} |\n"
+                                "+----------------------------------------+\n", encoding="utf-8")
+            proc = FakeProc(cmd)
+            proc.returncode = 2
+            return proc
         return FakeProc(cmd)
 
     def kill_group(self, proc, grace_s=30.0):
@@ -121,6 +132,12 @@ class FakeOps:
             (profiles / "auto.json").write_text(json.dumps({"layout": "auto", "replicas": 2, "config": {"tp": 2}}),
                                                 encoding="utf-8")
             return self.calibrate_code
+        if cmd[:2] == ["rigtune", "explain"]:
+            mix = _flag(cmd, "--traffic-mix")
+            self.calls.append(("explain", mix))
+            log_path.write_text(f"layouts measured:\n  {self.serves[mix]}: 2,500 tok/s at 64 users  <- served for "
+                                "this mix\n  other: 2,000 tok/s\n", encoding="utf-8")
+            return 0
         if script.endswith("measure_endpoint.py"):
             label = _flag(cmd, "--label")
             self.calls.append(("measure", label))
@@ -139,7 +156,7 @@ class FakeOps:
         return True
 
     def ready(self, proc, deadline):
-        return self.ready_state
+        return f"exited with code {proc.returncode}" if proc.returncode is not None else self.ready_state
 
     def fetch(self, path, dest):
         self.calls.append(("fetch", path))
@@ -165,7 +182,7 @@ def test_a_whole_run_writes_every_result_and_its_summary(tmp_path, capsys):
     assert ("server", "rigtune serve", "fifo") in ops.calls and ("server", "rigtune serve", "priority") in ops.calls
     assert summary["codes"] == {"sleep-wake": 0, "switch-check": 0, "calibrate": 0, "sched-fifo": 0,
                                 "sched-priority": 0, "sched-priority-share1": 0, "ramp-rigtune": 0, "ramp-stock-tp": 0,
-                                "layout-8-1": 0}
+                                "explain-layout-8-1": 0, "layout-8-1": 0}
     assert summary["scheduler"]["fifo"]["flood_tok_s"] == 900.0 and summary["scheduler"]["fifo"]["repeats"] == 1
     assert summary["switch"]["verdict"] == "switch ok" and summary["rigtune_pick"]["replicas"] == 2
     assert json.loads((out / "summary.json").read_text(encoding="utf-8"))["codes"] == summary["codes"]
@@ -425,6 +442,36 @@ def test_retry_failed_runs_again_only_the_steps_that_timed_out_or_never_got_read
     second = mod.Runner(p, out, again, retry_failed=True).run()
     assert all(second["codes"][label] == 0 for label in ("sched-fifo", "ramp-stock-tp", "layout-8-1"))
     assert ("calibrate",) not in again.calls and ("sleep-wake",) not in again.calls  # code 0: not run again
+
+
+def test_a_mix_that_serves_a_layout_already_measured_is_measured_once(tmp_path):
+    mod = _script()
+    p = mod.Params(**{**SMALL, "layout_mixes": "8=1;64=1"})
+    out = tmp_path / "runs" / p.name
+    ops = FakeOps(out)
+    ops.serves = {"8=1": "2 x tp2", "64=1": "2 x tp2"}
+    summary = mod.Runner(p, out, ops).run()
+
+    assert [c for c in ops.calls if c[0] == "explain"] == [("explain", "8=1"), ("explain", "64=1")]
+    assert ("measure", "layout-8-1") in ops.calls and ("measure", "layout-64-1") not in ops.calls
+    assert summary["codes"]["layout-64-1"] is None and summary["skipped"]["layout-64-1"] == (
+        "--traffic-mix 8=1 serves the same layout (2 x tp2: 2,500 tok/s at 64 users  <- served for this mix): "
+        "measured once, there")
+    assert "- --traffic-mix 64=1, explain: 2 x tp2" in mod.tables(summary)
+
+
+def test_a_mix_rigtune_serve_refuses_is_the_arms_result_not_a_crash(tmp_path):
+    mod = _script()
+    p = mod.Params(**{**SMALL, "layout_mixes": "8=1;64=1"})
+    out = tmp_path / "runs" / p.name
+    ops = FakeOps(out)
+    ops.refused = {"8=1": "calibration's pick has no level 8 of the mix"}
+    summary = mod.Runner(p, out, ops).run()
+
+    assert summary["codes"]["layout-8-1"] == 3 and summary["codes"]["layout-64-1"] == 0
+    assert summary["layout"]["8=1"]["not_served"] == ("Invalid value for '--traffic-mix': calibration's pick has no "
+                                                      "level 8 of the mix")
+    assert "- --traffic-mix 8=1 was not served: Invalid value for '--traffic-mix'" in mod.tables(summary)
 
 
 def test_a_server_that_never_gets_ready_is_stopped_and_not_measured(tmp_path):

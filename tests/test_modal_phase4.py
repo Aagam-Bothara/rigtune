@@ -38,7 +38,8 @@ def test_the_plan_runs_every_step_in_order_with_the_agreed_commands():
     labels = [s.label for s in steps]
     assert labels == [f"trace-s{k}" for k in range(10)] + [
         "sleep-wake", "switch-check", "calibrate", "sched-fifo", "sched-priority", "sched-priority-share1",
-        "ramp-rigtune", "ramp-stock-tp", "ramp-stock-dp", "layout-8-1", "layout-64-1"]
+        "ramp-rigtune", "ramp-stock-tp", "ramp-stock-dp", "explain-layout-8-1", "explain-layout-64-1", "layout-8-1",
+        "layout-64-1"]
     by = {s.label: s for s in steps}
 
     sleep = by["sleep-wake"].cmd
@@ -116,7 +117,7 @@ def test_a_profile_given_skips_calibration_and_its_trace():
                            needs=NEEDS)
     labels = [s.label for s in steps]
     assert "calibrate" not in labels and "trace-s0" not in labels
-    assert labels[-3:] == ["ramp-stock-tp", "layout-8-1", "layout-64-1"]
+    assert labels[-5:] == ["ramp-stock-tp", "explain-layout-8-1", "explain-layout-64-1", "layout-8-1", "layout-64-1"]
 
 
 @pytest.mark.parametrize("change, message", [
@@ -299,8 +300,8 @@ def test_the_cost_estimate_and_the_modal_timeout():
     # Traces, 30 s per 1000 sessions: (480 + 3 x 640 + 32 + 256 + 32 + 3 x 1920) / 1000 x 0.5 = 4.24
     # + sleep 2 x 6 + calibrate 2 x 30 + scheduler 3 x (4 + 0.5 lead + 3 repeats x 2 + 2)
     # + ramp (4 + 4.5 + 1) + 2 x (2.5 + 4.5 + 1) + layout 2 x (4 + 3 repeats x 3 levels x 1.5 + 1)
-    # + switch 2 x 2.5 + 11 loads x (1 + 0.25) + 1
-    assert c["minutes"] == pytest.approx(4.24 + 12 + 60 + 37.5 + 9.5 + 16 + 37 + 19.75, abs=0.05)
+    # + switch 2 x 2.5 + 11 loads x (1 + 0.25) + 1, + 2 explains x 0.2
+    assert c["minutes"] == pytest.approx(4.24 + 12 + 60 + 37.5 + 9.5 + 16 + 0.4 + 37 + 19.75, abs=0.05)
     assert c["usd"] == pytest.approx(c["minutes"] / 60 * 4 * 2.69, abs=0.01)
     reused = mod.build_plan(mod.Params(profile="/vol/p.json"), needs=NEEDS)
     assert mod.cost(mod.Params(), reused)["minutes"] < c["minutes"] - 59  # no calibration

@@ -238,7 +238,7 @@ def mix_label(mix: str) -> str:
 @dataclass
 class Step:
     label: str
-    kind: str                # trace | sleep | switch | calibrate | sched | ramp | layout
+    kind: str                # trace | sleep | switch | calibrate | sched | ramp | explain | layout
     title: str
     minutes: float           # expected
     limit_minutes: float     # the most it may take, by its timeouts
@@ -400,6 +400,11 @@ def build_plan(p: Params, py: str = "python3", out: Optional[str] = None, levels
                           p.ready_minutes + len(ramp) * p.phase_minutes + 3.0,
                           server=servers[c], measures=measures, measure_timeout_s=p.phase_minutes * 60))
 
+    # Which layout each mix serves, asked first (no GPU): a mix that serves a layout already measured is measured once.
+    for mix in mixes:
+        steps.append(Step(f"explain-{mix_label(mix)}", "explain", f"f. which layout {TRAFFIC_MIX} {mix} serves "
+                                                                  "(rigtune explain; no GPU)", 0.2, 3.0,
+                          cmd=["rigtune", "explain", PROFILE, TRAFFIC_MIX, mix]))
     for mix in mixes:
         label = mix_label(mix)
         measure = [py, f"{BENCH}/measure_endpoint.py", "--label", label, "--url", url, "--model", p.model,
@@ -640,8 +645,13 @@ def summarize(out: pathlib.Path, p: Params, steps: Sequence[Step], codes: Dict[s
                 for i, (label, levels, _) in enumerate(s.measures)]
         elif s.kind == "layout":
             label, levels, _ = s.measures[0]
-            summary["layout"][s.server[-1]] = layout_summary(_load(out / f"{label}.json"),
-                                                             _load(out / fetched(s.label, s.fetch)), levels)
+            mix = s.server[-1]
+            summary["layout"][mix] = layout_summary(_load(out / f"{label}.json"),
+                                                    _load(out / fetched(s.label, s.fetch)), levels)
+            timing = _load(out / f"{s.label}-timing.json") or {}
+            summary["layout"][mix].update(explain=served_line(out / f"explain-{s.label}.log"),
+                                          not_served=timing.get("server_reason") if timing.get("server") not in
+                                          (None, "ready") else None)
     return summary
 
 
@@ -727,6 +737,13 @@ def tables(summary: Dict[str, Any]) -> str:
         out.append("")
     if summary.get("layout"):
         out += ["## f. Layout arm: one profile, served for each traffic mix", ""]
+        for mix, r in summary["layout"].items():
+            if r.get("explain"):
+                out.append(f"- {TRAFFIC_MIX} {mix}, explain: {r['explain']}")
+            if r.get("not_served"):
+                out.append(f"- {TRAFFIC_MIX} {mix} was not served: {r['not_served']}")
+        if any(r.get("explain") or r.get("not_served") for r in summary["layout"].values()):
+            out.append("")
         if (summary.get("params") or {}).get("profile"):
             out += ["**Served from a reused profile, not a fresh calibration: see the warning at the top.**", ""]
         out += ["| users | traffic mix | layout served | repeats | tok/s | TTFT p50 ms | TTFT p95 ms | task p50 s | "
@@ -835,6 +852,41 @@ def ports_used(p: Params) -> List[int]:
     sleep/wake check's two per size, and the switch check's three."""
     sizes = len(_ints(p.sleep_tp))
     return [PORT, *range(SLEEP_PORT, SLEEP_PORT + 2 * sizes), SWITCH_PORT, SWITCH_PORT + 1, SWITCH_PORT + 2]
+
+
+SERVED = "served for this mix"  # rigtune explain --traffic-mix marks the layout serve would pick with this
+_BOX = "+-|\u2502\u256d\u256e\u2570\u256f\u2500 "  # what rich draws a box with, plain or not
+
+
+def served_line(log: pathlib.Path) -> Optional[str]:
+    """The layout `rigtune explain --traffic-mix` says serve would pick: its line marked SERVED, or None."""
+    try:
+        lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    hits = [ln.strip(_BOX) for ln in lines if SERVED in ln]
+    return hits[-1] if hits else None
+
+
+def log_reason(log: pathlib.Path) -> Optional[str]:
+    """Why a command stopped, from its log: the text of the last error box typer drew (a refused option, such as
+    --traffic-mix for a mix calibration did not measure), else the last line that reads as an error."""
+    try:
+        lines = log.read_text(encoding="utf-8", errors="replace")[-64_000:].splitlines()
+    except OSError:
+        return None
+    for i in range(len(lines) - 1, -1, -1):
+        if lines[i].strip(_BOX) == "Error":
+            body = []
+            for ln in lines[i + 1:]:
+                if ln.strip().startswith(("+-", "\u2570")):
+                    break
+                body.append(ln.strip(_BOX))
+            if any(body):
+                return " ".join(b for b in body if b)[:300]
+    hits = [ln.strip() for ln in lines if re.search(r"Error|Exception|error:|refus", ln)
+            and not ln.lstrip().startswith(("File ", "Traceback"))]
+    return hits[-1][:300] if hits else None
 
 
 def resolve_profile(path: pathlib.Path) -> Tuple[Optional[pathlib.Path], dict]:
@@ -1126,6 +1178,33 @@ class Runner:
             self.tail(self.out / f"{s.label}-flood.log", 600)
         return bad
 
+    def explain(self, s: Step, profile: pathlib.Path) -> int:
+        """rigtune explain PROFILE --traffic-mix MIX: no GPU, so no cleanup around it."""
+        code = self.done_code(s.label)
+        if code is not None:
+            return code
+        cmd = [str(profile) if x == PROFILE else x for x in s.cmd]
+        print(f"=== {s.label}: {shlex.join(cmd)} ===", flush=True)
+        code = self.ops.run_group(cmd, s.limit_minutes * 60, self.out / f"{s.label}.log")
+        print(f"=== {s.label}: {served_line(self.out / f'{s.label}.log') or log_reason(self.out / f'{s.label}.log')} "
+              "===", flush=True)
+        self.mark(s.label, code)
+        return code
+
+    def same_layout(self, s: Step, steps: Sequence[Step], codes: Dict[str, Any]) -> str:
+        """Why a layout step need not run (a mix measured before it serves the same layout, as explain says), or
+        "". Without a line from explain for both, each is measured."""
+        mine = served_line(self.out / f"explain-{s.label}.log")
+        if mine is None:
+            return ""
+        for other in steps:
+            if other is s:
+                return ""
+            if other.kind == "layout" and codes.get(other.label) == 0 and \
+                    served_line(self.out / f"explain-{other.label}.log") == mine:
+                return f"{TRAFFIC_MIX} {other.server[-1]} serves the same layout ({mine}): measured once, there"
+        return ""
+
     def serve(self, s: Step, server: List[str]) -> int:
         code = self.done_code(s.label)
         if code is not None:
@@ -1143,7 +1222,8 @@ class Runner:
             state = self.ops.ready(proc, time.monotonic() + self.p.ready_minutes * 60)
             timing["server"] = state
             if state != "ready":
-                print(f"=== {s.label}: {state} ===", flush=True)
+                timing["server_reason"] = log_reason(self.out / f"{s.label}-server.log")
+                print(f"=== {s.label}: {state}: {timing['server_reason']} ===", flush=True)
                 code = 3
             else:
                 code = self.measure_all(s, timing)
@@ -1224,9 +1304,14 @@ class Runner:
                     elif s.kind == "calibrate":
                         profile, data = resolve_profile(self.home / "profiles")
                         unserved = "" if profile is not None else "calibration left no --layout auto profile"
-                elif PROFILE in s.server and profile is None:  # sched, ramp and layout steps serve it
+                elif PROFILE in (s.server or s.cmd) and profile is None:  # every step that serves or reads it
                     codes[s.label], skipped[s.label] = None, unserved or "no profile to serve"
-                    print(f"=== {s.label}: not measured, {skipped[s.label]} ===", flush=True)
+                    print(f"=== {s.label}: not run, {skipped[s.label]} ===", flush=True)
+                elif s.kind == "explain":
+                    codes[s.label] = self.explain(s, profile)
+                elif s.kind == "layout" and self.same_layout(s, steps, codes):
+                    codes[s.label], skipped[s.label] = None, self.same_layout(s, steps, codes)
+                    print(f"=== {s.label}: not run, {skipped[s.label]} ===", flush=True)
                 else:
                     codes[s.label] = self.serve(s, [str(profile) if x == PROFILE else x for x in s.server])
                 if s.kind != "trace":
