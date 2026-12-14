@@ -45,9 +45,11 @@ class FakeGpus:
 
 
 def fake_engine(name: str, gpus: FakeGpus, devices, held: float, modes: set) -> FastAPI:
-    """modes: "stale" keeps the prefix cache through a reset and a sleep, "wrong" answers the canary differently once woken,
-    "busy" always reports a running request, "reset_fails" refuses /reset_prefix_cache, "creep" leaves 300 MiB
-    more behind at each sleep."""
+    """Like vLLM: the prefix cache holds whole 16-token blocks (a repeated prompt recomputes its last token), and
+    /metrics counts a finished request a moment after its stream ends. modes: "stale" keeps the prefix cache through
+    a reset and a sleep, "wrong" answers differently once woken, "second_differs" answers a cached prompt a token
+    differently once woken, "no_count" reports no cached tokens, "no_cache" never caches, "busy" always reports a
+    running request, "reset_fails" refuses /reset_prefix_cache, "creep" leaves 300 MiB more behind at each sleep."""
     app = FastAPI()
     st = app.state
     st.holding, st.sleeping, st.woken, st.seen, st.running, st.calls, st.sleeps = held, False, 0, set(), 0, [], 0
@@ -75,13 +77,14 @@ def fake_engine(name: str, gpus: FakeGpus, devices, held: float, modes: set) -> 
             return JSONResponse({"error": "asleep"}, status_code=503)
         prompt = json.dumps(body["messages"])
         tokens = len(prompt) // 4
-        cached = tokens if prompt in st.seen else 0
+        cached = (tokens - 1) // 16 * 16 if prompt in st.seen and "no_cache" not in modes else 0
         st.seen.add(prompt)
-        text = f"{name}: 2, 3, 5, 7, 11, 13, 17, 19, 23, 29"
-        if "wrong" in modes and st.woken:
-            text = f"{name}: 2, 3, 5, 7, 11, 13, 17, 19, 23, 31"
-        usage = {"prompt_tokens": tokens, "completion_tokens": body["max_tokens"],
-                 "prompt_tokens_details": {"cached_tokens": cached}}
+        text = f"{name}: shelf 21 holds the most boxes, and 6 crates."
+        if st.woken and ("wrong" in modes or ("second_differs" in modes and cached)):
+            text = f"{name}: shelf 21 holds the most boxes, and 7 crates."
+        usage = {"prompt_tokens": tokens, "completion_tokens": body["max_tokens"]}
+        if "no_count" not in modes:
+            usage["prompt_tokens_details"] = {"cached_tokens": cached}
         if not body.get("stream"):
             return {"choices": [{"message": {"role": "assistant", "content": text}}], "usage": usage}
 
@@ -93,8 +96,8 @@ def fake_engine(name: str, gpus: FakeGpus, devices, held: float, modes: set) -> 
                     yield f"data: {json.dumps({'choices': [{'delta': {'content': 'x '}}]})}\n\n"
                 yield f"data: {json.dumps({'choices': [], 'usage': usage})}\n\n"
                 yield "data: [DONE]\n\n"
-            finally:
-                st.running -= 1
+            finally:  # the engine's count drops a moment after the stream ends
+                asyncio.get_running_loop().call_later(0.1, lambda: setattr(st, "running", st.running - 1))
 
         return StreamingResponse(gen(), media_type="text/event-stream")
 
@@ -272,10 +275,30 @@ def test_a_prefix_cache_that_outlives_the_sleep_fails_the_canary(tmp_path):
     assert all(p.stops == 1 for p in launcher.procs) and gpus.used == {g: BASE for g in range(4)}
 
 
+def test_a_second_answer_served_from_the_cache_may_differ_by_a_token(tmp_path):
+    gpus = FakeGpus()
+    code, res = _run(tmp_path, FakeLauncher(gpus, {"heavy-a": {"second_differs"}}), gpus)
+    assert code == 0, res["reason"]
+    c = res["switches"][0]["canary"]["heavy-a"]
+    assert c["first_matches"] and not c["second_matches"] and c["first_cached_tokens"] == 0
+
+
+def test_an_engine_that_reports_no_cached_tokens_cannot_pass_the_canary(tmp_path):
+    gpus = FakeGpus()
+    code, res = _run(tmp_path, FakeLauncher(gpus, {"heavy-b": {"no_count"}}), gpus)
+    assert code == 1 and "heavy-b reported no cached-token count" in res["reason"]
+
+
+def test_an_engine_whose_prefix_cache_does_not_work_fails_the_self_test(tmp_path):
+    gpus = FakeGpus()
+    code, res = _run(tmp_path, FakeLauncher(gpus, {"heavy-a": {"no_cache"}}), gpus)
+    assert code == 1 and "its prefix cache is not working, so the check cannot see a stale one" in res["reason"]
+
+
 def test_an_answer_that_changes_after_waking_fails_the_canary(tmp_path):
     gpus = FakeGpus()
     code, res = _run(tmp_path, FakeLauncher(gpus, {"heavy-b": {"wrong"}}), gpus)
-    assert code == 1 and "heavy-b's canary answer after waking differs" in res["reason"]
+    assert code == 1 and "heavy-b's first canary answer after waking differs" in res["reason"]
 
 
 def test_an_engine_that_never_drains_fails_the_switch(tmp_path):

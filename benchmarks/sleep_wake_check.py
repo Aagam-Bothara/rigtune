@@ -220,6 +220,25 @@ def exited(name: str, code: int, log_path: Path) -> str:
             + f" (see {log_path.name})")
 
 
+def _canary() -> str:
+    """A prompt of a few hundred tokens: an engine woken with a stale prefix cache would serve several 16-token KV
+    blocks of it from memory that no longer holds them, and answer it differently."""
+    colours = ("red", "blue", "green", "grey")
+    lines = [f"Shelf {k}: {(k * 7) % 13 + 2} {colours[k % 4]} boxes, {(k * 5) % 11 + 1} crates, label {k * 37 % 101}."
+             for k in range(1, 25)]
+    return ("Read these inventory notes, then answer the question after them.\n" + "\n".join(lines)
+            + "\nQuestion: which shelf holds the most boxes, and how many crates does it hold? Answer in one sentence.")
+
+
+CANARY = _canary()
+
+
+def answer_text(data: Any) -> str:
+    """A chat completion's answer: its text, or the reasoning field an engine fills in its place."""
+    message = (((data or {}).get("choices") or [{}])[0].get("message") or {}) if isinstance(data, dict) else {}
+    return (message.get("content") or "") + (message.get("reasoning_content") or message.get("reasoning") or "")
+
+
 class Failed(Exception):
     """A step that did not work: its message is the verdict's reason."""
 
@@ -296,10 +315,11 @@ class SleepWakeCheck:
                 raise Failed(f"the {name} engine was not ready after {self.start_timeout_s:g} s")
             self.sleep(self.poll_s)
 
-    def ask(self, port: int, name: str) -> float:
-        """One short chat request; seconds it took. Answered means a 200 with text, or tokens counted."""
-        body = {"model": self.model, "messages": [{"role": "user", "content": "Reply with the word ready."}],
-                "max_tokens": 16, "temperature": 0.0}
+    def ask(self, port: int, name: str) -> Tuple[float, str]:
+        """The canary prompt at temperature 0: seconds it took, and the answer. Answered means a 200 with text, or
+        tokens counted."""
+        body = {"model": self.model, "messages": [{"role": "user", "content": CANARY}], "max_tokens": 32,
+                "temperature": 0.0, "seed": 0}
         url = f"http://127.0.0.1:{port}/v1/chat/completions"
         t0 = time.monotonic()
         status, data = self.http("POST", url, body, self.request_timeout_s)
@@ -309,12 +329,11 @@ class SleepWakeCheck:
         took = round(time.monotonic() - t0, 3)
         if status != 200 or not isinstance(data, dict):
             raise Failed(f"the {name} engine did not answer a request: HTTP {status} {str(data)[:200]}")
-        choice = (data.get("choices") or [{}])[0]
-        message = choice.get("message") or {}
+        text = answer_text(data)
         tokens = (data.get("usage") or {}).get("completion_tokens") or 0
-        if not (message.get("content") or message.get("reasoning_content") or message.get("reasoning") or tokens):
+        if not (text or tokens):
             raise Failed(f"the {name} engine answered with nothing: {str(data)[:200]}")
-        return took
+        return took, text
 
     def is_sleeping(self, port: int) -> Optional[bool]:
         status, data = self.http("GET", f"http://127.0.0.1:{port}/is_sleeping", None, 30.0)
@@ -358,7 +377,8 @@ class SleepWakeCheck:
             step = "first engine start"
             first, t["first_start"] = self.start("first", tp, gpus, port, None)
             step = "first engine request"
-            t["first_request"] = self.ask(port, "first")
+            t["first_request"], before = self.ask(port, "first")
+            rec["answer_before_sleep"] = before
             mem["awake"] = self.read(gpus)
 
             step = "sleep"
@@ -388,7 +408,7 @@ class SleepWakeCheck:
                 raise Failed(f"the sleeping engine exited with code {first.poll()} while the second started")
             mem["both"] = self.read(gpus)
             step = "second engine request"
-            t["second_request"] = self.ask(port + 1, "second")
+            t["second_request"], _ = self.ask(port + 1, "second")
             step = "second engine stop"
             t0 = time.monotonic()
             code = second.stop()
@@ -403,7 +423,11 @@ class SleepWakeCheck:
             woke = self.wake(port)
             t["wake"], rec["wake_form"], rec["wake_attempts"] = woke["wake_s"], woke["form"], woke["attempts"]
             step = "request after wake"
-            t["request_after_wake"] = self.ask(port, "woken")
+            t["request_after_wake"], after = self.ask(port, "woken")
+            rec["answer_after_wake"] = after
+            if after != before:  # the same prompt at temperature 0, alone on the engine both times
+                raise Failed(f"the answer after waking differs from the one before the sleep: {before[:80]!r} "
+                             f"then {after[:80]!r}")
             mem["awake_again"] = self.read(gpus)
             rec["verdict"], rec["reason"] = "sleep", "every step worked"
         except Failed as exc:

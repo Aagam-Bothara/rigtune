@@ -60,7 +60,7 @@ def _sibling(name: str):
 swc = _sibling("sleep_wake_check")
 Failed = swc.Failed
 MIB = swc.MIB
-CANARY = "List the first ten prime numbers, separated by commas, and nothing else."
+CANARY = swc.CANARY  # a few hundred tokens: a stale prefix cache would span several KV blocks of it
 TOPICS = ("tides", "bridges", "bees", "glaciers", "printing presses", "lighthouses", "volcanoes", "railways",
           "coral reefs", "windmills", "comets", "libraries")
 
@@ -291,10 +291,9 @@ class SwitchCheck:
         status, data = self.http("POST", e.url + "/v1/chat/completions", body, self.request_timeout_s)
         if status != 200 or not isinstance(data, dict):
             raise Failed(f"{e.name} did not answer the canary: HTTP {status} {str(data)[:200]}")
-        message = ((data.get("choices") or [{}])[0].get("message") or {})
-        text = (message.get("content") or "") + (message.get("reasoning_content") or message.get("reasoning") or "")
         details = (data.get("usage") or {}).get("prompt_tokens_details") or {}
-        return {"text": text, "cached_tokens": details.get("cached_tokens")}
+        cached = details.get("cached_tokens")
+        return {"text": swc.answer_text(data), "cached_tokens": cached if isinstance(cached, int) else None}
 
     def post_all(self, engines: Sequence[Engine], path: str, what: str) -> Dict[str, Any]:
         """The same call to every engine at once; each one's time and the wall time. Any but a 2xx fails."""
@@ -437,11 +436,18 @@ class SwitchCheck:
         rec["failed_step"] = "canary"
         for e in news:
             c = rec["canary"][e.name]
-            if c["first_cached_tokens"]:
+            if c["first_cached_tokens"] is None:  # unknown is not clean: the check could not see a stale cache
+                raise Failed(f"{e.name} reported no cached-token count (usage.prompt_tokens_details): whether its "
+                             "prefix cache outlived the sleep cannot be told")
+            if c["first_cached_tokens"] != 0:
                 raise Failed(f"{e.name}'s first answer after waking reused {c['first_cached_tokens']} cached prompt "
                              "tokens: its prefix cache outlived the sleep")
-            if not (c["first_matches"] and c["second_matches"]):
-                raise Failed(f"{e.name}'s canary answer after waking differs from the one before it first slept")
+            if not c["first_matches"]:
+                raise Failed(f"{e.name}'s first canary answer after waking differs from the one before it first slept")
+            if not c["second_cached_tokens"]:  # the self-test: without caching, a stale cache could never show
+                raise Failed(f"{e.name} served the repeated canary with {c['second_cached_tokens']} cached tokens: its "
+                             "prefix cache is not working, so the check cannot see a stale one")
+            # The second answer is not compared: served from the cache, it may differ by a token from the first.
         rec["failed_step"] = None
         if rec["gap_s"] > self.max_gap_s:
             rec["reason"] = f"the gap was {rec['gap_s']:.1f} s, over {self.max_gap_s:g} s"

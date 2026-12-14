@@ -51,7 +51,8 @@ class FakeGpus:
 
 def fake_engine(gpus: FakeGpus, devices, held: float, residue: float, wake: str) -> FastAPI:
     """An engine holding `held` MiB on each of its GPUs; asleep it keeps `residue`. `wake`: "plain" wakes on
-    /wake_up, "tags" only on ?tags=weights then ?tags=kv_cache, "never" not at all."""
+    /wake_up, "tags" only on ?tags=weights then ?tags=kv_cache, "never" not at all, "drift" wakes but answers
+    differently after."""
     app = FastAPI()
     app.state.holding, app.state.sleeping, app.state.woken = held, False, set()
 
@@ -69,8 +70,9 @@ def fake_engine(gpus: FakeGpus, devices, held: float, residue: float, wake: str)
         assert body["messages"][0]["role"] == "user" and body["max_tokens"] > 0
         if app.state.sleeping:
             return JSONResponse({"error": "asleep"}, status_code=503)
-        return {"choices": [{"message": {"role": "assistant", "content": "ready"}}],
-                "usage": {"completion_tokens": 2}}
+        drifted = wake == "drift" and app.state.woken
+        content = "Shelf 21 holds the most boxes, and 7 crates." if drifted else "Shelf 21 holds the most boxes."
+        return {"choices": [{"message": {"role": "assistant", "content": content}}], "usage": {"completion_tokens": 9}}
 
     @app.post("/sleep")
     async def sleep(req: Request):
@@ -267,6 +269,15 @@ def test_the_last_error_line_of_an_engine_log_is_found(tmp_path):
     assert mod.failure_line(log).startswith("(EngineCore_DP0 pid=4570) ValueError: To serve at least one request")
     log.write_text("INFO all well\n", encoding="utf-8")
     assert mod.failure_line(log) is None
+
+
+def test_an_answer_after_waking_that_differs_from_before_the_sleep_gives_the_restart_verdict(tmp_path):
+    gpus = FakeGpus()
+    code, res = _run(tmp_path, FakeLauncher(gpus, wake="drift"), gpus, tp="2")
+    r = res["runs"]["2"]
+    assert code == 1 and r["failed_step"] == "request after wake"
+    assert "the answer after waking differs from the one before the sleep" in r["reason"]
+    assert r["answer_before_sleep"] == "Shelf 21 holds the most boxes." != r["answer_after_wake"]
 
 
 def test_a_wake_that_fails_in_both_forms_gives_the_restart_verdict(tmp_path):
