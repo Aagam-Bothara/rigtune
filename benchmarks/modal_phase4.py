@@ -1390,16 +1390,22 @@ def cli(argv: Optional[List[str]] = None) -> int:
     return 0
 
 
-if modal is not None:
-    _D = Params()
-    app = modal.App("rigtune-phase4")
-    INSTALL = r'''
+# The engine image: vLLM's own, and the way the install finds the Python that has vLLM. benchmarks/modal_precheck.py
+# builds its image the same way (a test holds it to these values), so what it finds out holds for this run.
+VLLM_IMAGE = "vllm/vllm-openai:v0.33.0"
+IMAGE_PYTHON = "3.12"
+FIND_ENGINE_PYTHON = r'''
 set -e
 PY=""
 for p in /usr/bin/python3 /usr/bin/python3.12 /usr/local/bin/python3 /usr/local/bin/python3.12 /opt/venv/bin/python3 "$(command -v python3 2>/dev/null || true)"; do
   if [ -n "$p" ] && [ -x "$p" ] && "$p" -c "import vllm" 2>/dev/null; then PY="$p"; break; fi
 done
-[ -n "$PY" ] || { echo "no Python here imports vllm"; exit 1; }
+[ -n "$PY" ] || { echo "no Python here imports vllm"; exit 1; }'''
+
+if modal is not None:
+    _D = Params()
+    app = modal.App("rigtune-phase4")
+    INSTALL = FIND_ENGINE_PYTHON + r'''
 "$PY" -m pip install --no-cache-dir /src/rigtune \
   || "$PY" -m pip install --no-cache-dir --break-system-packages /src/rigtune \
   || uv pip install --system --python "$PY" /src/rigtune
@@ -1415,7 +1421,7 @@ command -v vllm > /dev/null || { echo "no vllm command on PATH"; exit 1; }
 SERVE_FLAGS_CHECK
 PYEOF
 '''.replace("SERVE_FLAGS_CHECK", SERVE_FLAGS_CHECK.strip())
-    image = modal.Image.from_registry("vllm/vllm-openai:v0.33.0", add_python="3.12").entrypoint([]).add_local_dir(
+    image = modal.Image.from_registry(VLLM_IMAGE, add_python=IMAGE_PYTHON).entrypoint([]).add_local_dir(
         REPO, "/src/rigtune", copy=True, ignore=[".git", ".claude", "**/__pycache__", "benchmarks", "tests",
                                                  "research_notes", "reports", "*.egg-info", "build", "dist"])
     for _script in ("measure_endpoint.py", "make_agent_trace.py", "sleep_wake_check.py", "switch_check.py",
