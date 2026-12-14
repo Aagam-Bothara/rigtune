@@ -69,9 +69,15 @@ def test_a_stop_file_ends_the_flood_before_its_deadline(tmp_path):
     import time
 
     seen, stop = [], tmp_path / "stop"
-    timer = threading.Timer(0.5, stop.touch)
+
+    def stop_once_answering():  # not on a timer: making the client can take a second on Windows
+        deadline = time.monotonic() + 30
+        while not seen and time.monotonic() < deadline:
+            time.sleep(0.01)
+        stop.touch()
+
     with _Server(_engine(seen)) as s:
-        timer.start()
+        threading.Thread(target=stop_once_answering, daemon=True).start()
         t0 = time.monotonic()
         _script().main(["--url", s.url, "--model", "m", "--users", "2", "--prompt-words", "5", "--max-tokens", "4",
                         "--duration", "60", "--stop-file", str(stop), "--out", str(tmp_path / "f.json")])
