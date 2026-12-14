@@ -137,16 +137,22 @@ def _ok(meta):
 def test_processes_share_the_open_count_so_none_stops_filling_while_another_runs_on():
     import multiprocessing
 
-    shared = multiprocessing.Value("i", 0)
+    shared = multiprocessing.Value("i", 2)  # two processes, each counted until its budget is spent
     quick = M._SessionScheduler(_sessions(10, turns=2), concurrency=1, pool=0, budget=2, fits=_always, finish=True,
                                 shared_open=shared)
     slow = M._SessionScheduler(_sessions(10, turns=4), concurrency=1, pool=0, budget=2, fits=_always, finish=True,
                                shared_open=shared)
-    held = slow.next()  # the slow process's counted session is under way
-    for _ in range(2):  # the quick one's counted session runs to its end
+    for _ in range(2):  # the quick one's counted session runs to its end before the slow one has sent anything
         state, messages, meta = quick.next()
         quick.done(state, messages, _ok(meta))
-    assert (quick.open_counted, slow.open_counted, shared.value) == (0, 1, 1)
+    assert (quick.open_counted, slow.open_counted, shared.value) == (0, 0, 1)  # the slow one, not yet started
+    state, messages, meta = quick.next()
+    assert meta.filler  # still filling: the slow process has its whole budget to measure
+    quick.done(state, messages, _ok(meta))
+    first = slow.next()  # the slow process starts: its counted session is under way
+    slow.done(first[0], first[1], _ok(first[2]))
+    held = slow.next()  # its second step spends its budget
+    assert (slow.open_counted, shared.value) == (1, 1)
     state, messages, meta = quick.next()
     assert meta.filler  # its users stay busy while the other process's counted session runs
     quick.done(state, messages, _ok(meta))
@@ -155,6 +161,27 @@ def test_processes_share_the_open_count_so_none_stops_filling_while_another_runs
         slow.done(item[0], item[1], _ok(item[2]))
         item = slow.next()
     assert shared.value == 0 and quick.next() is None  # the last counted session anywhere has ended
+
+
+def test_every_process_is_counted_from_the_start():
+    import multiprocessing
+    from dataclasses import replace
+
+    from tests.test_session_replay import _level
+
+    ctx = multiprocessing.get_context("spawn")
+    assert M._finish_count(ctx, replace(_level(), finish_sessions=True), 3).value == 3
+    assert M._finish_count(ctx, _level(), 3) is None
+
+
+def test_a_process_that_runs_out_of_sessions_before_its_budget_gives_back_its_place():
+    import multiprocessing
+
+    shared = multiprocessing.Value("i", 1)
+    short = M._SessionScheduler(_sessions(1, turns=2), concurrency=1, pool=0, budget=10, fits=_always, finish=True,
+                                shared_open=shared)
+    simulate(short, 1)  # one session of two steps, then nothing left: close() runs
+    assert shared.value == 0
 
 
 def test_several_processes_hold_the_level_until_every_counted_session_has_ended():

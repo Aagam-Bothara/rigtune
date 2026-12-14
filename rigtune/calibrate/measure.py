@@ -896,7 +896,9 @@ class _SessionScheduler:
     the drain took about a third of the level, and lowered mean task time by up to 13% (p50 and p95 by 3-4%) or
     tok/s by up to about 30%, depending on how latency grows with load. A filler's steps are marked (filler) and its
     session is not an agent task. With several load-generator processes, `shared_open` (a multiprocessing Value)
-    counts every process's open counted sessions, so none stops filling while another's counted sessions run.
+    counts every process's open counted sessions and every process still within its budget (it starts at the number
+    of processes, each giving back its own one when its budget is spent or it ends), so none stops filling while
+    another is still measuring, however late that one started.
 
     A step whose prompt `fits` rejects stops its session and is recorded as cut rather than sent to fail; a failed
     step ends its session too, since the next one would carry no answer to it. `shared_system`, a system prompt
@@ -909,6 +911,7 @@ class _SessionScheduler:
         self.waiting = list(reversed(sessions))  # pop() from the end, in the order the sessions were drawn
         self.finish = finish  # past the budget, started sessions still run to their end (Workload.finish_sessions)
         self.shared_open = shared_open  # open counted sessions over every load-generator process, when several
+        self._present = shared_open is not None  # this process's own place in shared_open, until its budget is spent
         self.pool = max(concurrency, pool or 0)
         self.budget = budget
         self.fits = fits
@@ -934,8 +937,15 @@ class _SessionScheduler:
             return False
         return (self.shared_open.value if self.shared_open is not None else self.open_counted) > 0
 
-    def _count_open(self, delta: int) -> None:
-        self.open_counted += delta
+    def _budget_spent(self) -> None:
+        """Give back this process's place in the shared count, once: its budget is spent, or it has ended."""
+        if self._present:
+            self._present = False
+            self._count_open(-1, local=False)
+
+    def _count_open(self, delta: int, local: bool = True) -> None:
+        if local:
+            self.open_counted += delta
         if self.shared_open is not None:
             with self.shared_open.get_lock():
                 self.shared_open.value += delta
@@ -980,6 +990,8 @@ class _SessionScheduler:
                                   primer=step.primer, lcp=step.lcp, new=step.new, filler=not state.counted)
             self.dispatched += 1
             self.in_flight += 1
+            if self.dispatched >= self.budget:
+                self._budget_spent()
             return state, messages, meta
 
         return None
@@ -1010,6 +1022,7 @@ class _SessionScheduler:
 
     def close(self) -> List[RequestOutcome]:
         """Markers for every session stopped early, once nothing is in flight."""
+        self._budget_spent()  # a process that ran out of sessions before its budget is done measuring too
         while self.ready:
             self._truncate(self.ready.pop(0))
         return self.skipped
@@ -1548,9 +1561,8 @@ def _drive_clients(base_url: str, hooks: LlmtraceHooks, workload: Workload, conc
                for i, (s, _) in enumerate(parts)]
     ctx = mp.get_context("spawn")
     ready, out, go = ctx.Queue(), ctx.Queue(), ctx.Event()
-    # Finish mode: one count of open counted sessions for every process, so each keeps its users busy with
-    # fillers until the last counted session anywhere has ended (each stopping at its own drained the level).
-    shared = ({"shared_open": ctx.Value("i", 0)} if workload.sessions and workload.finish_sessions else {})
+    shared_open = _finish_count(ctx, workload, len(parts))
+    shared = {"shared_open": shared_open} if shared_open is not None else {}
     procs = [ctx.Process(target=_client_main, daemon=True,
                          args=(i, base_url, hooks, sharded[i], u, timeout, ready, go, out, keep_text),
                          kwargs=shared)
@@ -1590,6 +1602,14 @@ def _drive_clients(base_url: str, hooks: LlmtraceHooks, workload: Workload, conc
         merged += results.get(i) or [died] * (len(s) if not workload.sessions else
                                               min(sum(x.turns for x in s), shard_budget))
     return merged, wall
+
+
+def _finish_count(ctx: Any, workload: Workload, processes: int) -> Any:
+    """Finish mode over several processes: one count of open counted sessions and of processes still within their
+    budget (one each to start with, so a process that starts late is counted before it has sent anything), so each
+    keeps its users busy with fillers until the last counted session anywhere has ended; each stopping at its own
+    drained the level. None outside finish mode."""
+    return ctx.Value("i", processes) if workload.sessions and workload.finish_sessions else None
 
 
 def _apportion(total: int, weights: List[int]) -> List[int]:
