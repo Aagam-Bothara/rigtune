@@ -75,15 +75,17 @@ It buys a latency bound at peaks without a second GPU. It doesn't save money: at
 
 With `--layout auto` on two or more GPUs, rigtune also measures one engine per GPU, replicas of tensor-parallel engines (on 4+) and tensor parallelism across all of them, and serves the fastest over every load level it measured, not only the busiest. Replicas sit behind a balancer that sends each request where its prompt's prefix is already cached, so a conversation's history isn't recomputed on another GPU.
 
-On 4× A100 with Qwen3-8B and agent traffic (held-out traces, median of 3 repeats, nothing failed), it picked 2 replicas of 2-way tensor parallelism:
+On 4 GPUs, against each engine's own multi-GPU modes (held-out traffic, one run each, no request failed). tok/s at 64 users, then at 8 users measured twice, before and after the busy phase:
 
-| users | stock vLLM, tensor parallel ×4 | stock vLLM, data parallel ×4 | rigtune |
+| Model, GPUs, engine, traffic | rigtune | stock tensor parallel ×4 | stock data parallel ×4 |
 |---|---|---|---|
-| 8 | **966 tok/s** | 493 | 789 |
-| 32 | 2,035 | 1,381 | **2,052** |
-| 64 | 2,679 | 2,039 | **3,039** (+13.5%) |
+| Qwen4-35B-A3B-FP8, H100, vLLM, ShareGPT chats | **7,433** · 1,635 / 1,614 | 6,092 · 1,513 / 1,695 | 5,525 · 1,128 / 1,216 |
+| Qwen3.5-9B, A100, vLLM, agent sessions | **2,771** · 655 / 824 | 1,909 · 772 / 935 | 2,054 · 404 / 510 |
+| Qwen3.5-9B, A100, SGLang, agent sessions | **3,027** · 682 / 911 | 2,865 · 896 / 1,144 | 2,473 · 390 / 581 (its router) |
 
-At 64 users it also had a 29% faster median first token and used 14% less energy per token. vLLM's own data parallelism was slowest everywhere: its balancer scatters conversations away from their cached history. rigtune isn't faster at light load, though: at 8 users one engine across all four GPUs answers sooner, and the pick is tuned for the busiest level. Its row includes the fp8 KV cache its single-GPU search found, so the gain is the layout and the tuning together, on one model, one card type and one run ([session](https://github.com/Aagam-Bothara/rigtune/tree/main/benchmarks/sessions/2026-12/mgpu-qwen3-8b-a100x4/)).
+At 64 users rigtune was 22–45% faster than vLLM's tensor parallelism and 6% faster than SGLang's, and data parallelism trailed it at every level in every run. Its median first token was lower on the H100 (257 ms against 424) and on SGLang (597 against 1,025), but higher on the vLLM A100 run (917 against 350). On the H100 it picked one engine per GPU and tied at 8 users. On the A100s it picked two replicas of tp=2, the fastest at 64 users, and lost 12–24% at 8. That's fixed in the next release: the pick now weighs every load level it measured alike, and on those runs' own numbers it serves tp=4, which measured 23% faster at 8 users and 4% slower at 64. The fix itself hasn't had a GPU run yet. One model per card, one run each ([H100](https://github.com/Aagam-Bothara/rigtune/tree/main/benchmarks/sessions/2026-12/p5-qwen4-h100x4-sharegpt/), [A100 vLLM](https://github.com/Aagam-Bothara/rigtune/tree/main/benchmarks/sessions/2026-12/p4-qwen3.5-9b-a100x4/), [A100 SGLang](https://github.com/Aagam-Bothara/rigtune/tree/main/benchmarks/sessions/2026-12/p4s-qwen3.5-9b-a100x4/)).
+
+**Agents' next turns first** (next release). With `--max-in-flight`, `rigtune serve` lets an agent's follow-up turns jump the queue ahead of new conversations, and requests marked `X-Rigtune-Priority: background` go last. On the A100s, with 32 bulk background users beside 64 agents, agent tasks finished in 29 s median (42 s p95) against 43 s (61 s) in arrival order.
 
 ## Quickstart
 
