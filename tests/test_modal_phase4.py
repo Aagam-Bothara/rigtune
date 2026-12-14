@@ -37,8 +37,8 @@ def test_the_plan_runs_every_step_in_order_with_the_agreed_commands():
     steps = mod.build_plan(mod.Params(), py="py", out="/o", levels=LEVELS, needs=NEEDS)
     labels = [s.label for s in steps]
     assert labels == [f"trace-s{k}" for k in range(10)] + [
-        "sleep-wake", "switch-check", "calibrate", "sched-fifo", "sched-priority", "ramp-rigtune", "ramp-stock-tp", "ramp-stock-dp",
-        "layout-8-1", "layout-64-1"]
+        "sleep-wake", "switch-check", "calibrate", "sched-fifo", "sched-priority", "sched-priority-share1",
+        "ramp-rigtune", "ramp-stock-tp", "ramp-stock-dp", "layout-8-1", "layout-64-1"]
     by = {s.label: s for s in steps}
 
     sleep = by["sleep-wake"].cmd
@@ -71,6 +71,11 @@ def test_the_plan_runs_every_step_in_order_with_the_agreed_commands():
         # The agents run to their end, at most 20 min; the flood's --duration is only a cap past that.
         assert s.measure_timeout_s == 1200 and 30 + 1200 + 300 == 1530
     assert _files(by["sched-fifo"].measures[0][2]) == _files(by["sched-priority"].measures[0][2])
+    # The third run: priority order with no cap on background slots, so order and cap can be told apart.
+    third = by["sched-priority-share1"].server
+    assert third[third.index("--queue-order") + 1] == "priority" and third[-2:] == ["--background-share", "1"]
+    assert "--background-share" not in by["sched-priority"].server  # its default, 0.5
+    assert _files(by["sched-priority-share1"].measures[0][2]) == _files(by["sched-fifo"].measures[0][2])
 
     for contender in ("rigtune", "stock-tp", "stock-dp"):
         s = by[f"ramp-{contender}"]
@@ -292,10 +297,10 @@ def test_the_cost_estimate_and_the_modal_timeout():
     steps = mod.build_plan(mod.Params(), levels=LEVELS, needs=NEEDS)
     c = mod.cost(mod.Params(), steps)
     # Traces, 30 s per 1000 sessions: (480 + 3 x 640 + 32 + 256 + 32 + 3 x 1920) / 1000 x 0.5 = 4.24
-    # + sleep 2 x 6 + calibrate 2 x 30 + scheduler 2 x (4 + 0.5 lead + 3 repeats x 2 + 2)
+    # + sleep 2 x 6 + calibrate 2 x 30 + scheduler 3 x (4 + 0.5 lead + 3 repeats x 2 + 2)
     # + ramp (4 + 4.5 + 1) + 2 x (2.5 + 4.5 + 1) + layout 2 x (4 + 3 repeats x 3 levels x 1.5 + 1)
     # + switch 2 x 2.5 + 11 loads x (1 + 0.25) + 1
-    assert c["minutes"] == pytest.approx(4.24 + 12 + 60 + 25 + 9.5 + 16 + 37 + 19.75, abs=0.05)
+    assert c["minutes"] == pytest.approx(4.24 + 12 + 60 + 37.5 + 9.5 + 16 + 37 + 19.75, abs=0.05)
     assert c["usd"] == pytest.approx(c["minutes"] / 60 * 4 * 2.69, abs=0.01)
     reused = mod.build_plan(mod.Params(profile="/vol/p.json"), needs=NEEDS)
     assert mod.cost(mod.Params(), reused)["minutes"] < c["minutes"] - 59  # no calibration

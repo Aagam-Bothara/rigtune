@@ -164,7 +164,8 @@ def test_a_whole_run_writes_every_result_and_its_summary(tmp_path, capsys):
     assert kinds[:3] == ["sleep-wake", "switch", "calibrate"]  # a and g need no calibration, so they come first
     assert ("server", "rigtune serve", "fifo") in ops.calls and ("server", "rigtune serve", "priority") in ops.calls
     assert summary["codes"] == {"sleep-wake": 0, "switch-check": 0, "calibrate": 0, "sched-fifo": 0,
-                                "sched-priority": 0, "ramp-rigtune": 0, "ramp-stock-tp": 0, "layout-8-1": 0}
+                                "sched-priority": 0, "sched-priority-share1": 0, "ramp-rigtune": 0, "ramp-stock-tp": 0,
+                                "layout-8-1": 0}
     assert summary["scheduler"]["fifo"]["flood_tok_s"] == 900.0 and summary["scheduler"]["fifo"]["repeats"] == 1
     assert summary["switch"]["verdict"] == "switch ok" and summary["rigtune_pick"]["replicas"] == 2
     assert json.loads((out / "summary.json").read_text(encoding="utf-8"))["codes"] == summary["codes"]
@@ -174,7 +175,8 @@ def test_a_whole_run_writes_every_result_and_its_summary(tmp_path, capsys):
     for i, call in enumerate(ops.calls):
         if call[0] in ("sleep-wake", "switch", "calibrate"):
             assert ops.calls[i - 1] == ("cleanup",) and ops.calls[i + 1] == ("cleanup",)
-    assert ops.killed.count("serve") == 5  # every server stopped: 2 scheduler runs, 2 ramps, 1 layout
+    assert ops.killed.count("serve") == 6  # every server stopped: 3 scheduler runs, 2 ramps, 1 layout
+    assert "fifo against priority-share1: the queue order alone" in mod.tables(summary)
     assert ops.commits >= len(summary["codes"])
 
 
@@ -393,7 +395,8 @@ def test_the_flood_starts_before_the_agents_and_stops_at_its_file_after_them(tmp
 def test_a_flood_that_hangs_is_killed_and_its_step_fails(tmp_path):
     mod = _script()
     summary, ops, _ = _run(mod, tmp_path, flood_hangs=True)
-    assert summary["codes"]["sched-fifo"] == 124 and ops.killed.count("/src/bench/background_flood.py") == 2
+    assert summary["codes"]["sched-fifo"] == 124
+    assert ops.killed.count("/src/bench/background_flood.py") == 3  # one flood per scheduler run
 
 
 def test_a_server_that_never_gets_ready_is_stopped_and_not_measured(tmp_path):
@@ -401,4 +404,4 @@ def test_a_server_that_never_gets_ready_is_stopped_and_not_measured(tmp_path):
     summary, ops, _ = _run(mod, tmp_path, ready_state="exited with code 2")
     assert all(summary["codes"][label] == 3 for label in ("sched-fifo", "ramp-rigtune", "layout-8-1"))
     assert not [c for c in ops.calls if c[0] in ("measure", "flood")]
-    assert ops.killed.count("serve") == 5  # each started server is stopped all the same
+    assert ops.killed.count("serve") == 6  # each started server is stopped all the same

@@ -68,7 +68,13 @@ BENCH = "/src/bench"  # where the image puts the benchmark scripts
 PORT = 9100           # every server measured
 SLEEP_PORT = 9200     # the sleep/wake check's engines, two per size
 SWITCH_PORT = 9300    # the switch check's engines: the heavy layout's two, then the light one
-ORDERS = ("fifo", "priority")
+# The scheduler arm's runs: (name, --queue-order, --background-share or None for its default of 0.5). Priority order
+# differs from FIFO in two ways at once, the order it serves the queue in and the cap on background slots; the third
+# run lifts the cap, so that each difference can be told apart (SCHED_READING says how).
+SCHED_RUNS = (("fifo", "fifo", None), ("priority", "priority", None), ("priority-share1", "priority", 1.0))
+SCHED_READING = ("fifo against priority-share1: the queue order alone (neither caps background work). "
+                 "priority-share1 against priority: the background cap alone (the default share, 0.5, of the slots). "
+                 "fifo against priority: both together, as rigtune serves by default.")
 CONTENDERS = ("rigtune", "stock-tp", "stock-dp")
 HOURS = 6.0  # the Modal function's timeout: the most the run can cost, whatever its steps' limits add up to
 USD_PER_GPU_HOUR = 2.69  # Modal's A100 80 GB list price, GPU only, as benchmarks/modal_overflow.py prices it
@@ -350,20 +356,21 @@ def build_plan(p: Params, py: str = "python3", out: Optional[str] = None, levels
 
     # The flood's --duration: only a cap, past the agents' longest measurement; the stop file ends it.
     flood_cap_s = FLOOD_LEAD_S + p.sched_measure_minutes * 60 + FLOOD_EXIT_S
-    for order in ORDERS:
-        label = f"sched-{order}"
+    for name, order, share in SCHED_RUNS:
+        label = f"sched-{name}"
         measure = [py, f"{BENCH}/measure_endpoint.py", "--label", label, "--url", url, "--model", p.model,
                    "--workload", p.workload, "--levels", str(p.sched_level), "--finish-sessions", "--gpus", gpus,
                    "--clients", clients, "--out", f"{out}/{label}.json"]
         for k in range(p.sched_traces):
             measure += ["--workload-file", trace[f"sched-{k + 1}"]]
         steps.append(Step(
-            label, "sched", f"c. scheduler arm, {order}: {p.sched_level} agent users beside {p.flood_users} "
+            label, "sched", f"c. scheduler arm, {name}: {p.sched_level} agent users beside {p.flood_users} "
                             f"background users, --max-in-flight {p.max_in_flight}",
             EST["rigtune_start"] + FLOOD_LEAD_S / 60 + p.sched_traces * EST["sched_repeat"] + 2 * EST["stop"],
             p.ready_minutes + FLOOD_LEAD_S / 60 + p.sched_measure_minutes + FLOOD_EXIT_S / 60 + 3.0,
             server=["rigtune", "serve", p.model, "--profile", PROFILE, "--port", str(PORT), "--max-in-flight",
-                    str(p.max_in_flight), "--queue-order", order, "--queue-timeout", f"{p.sched_queue_timeout:g}"],
+                    str(p.max_in_flight), "--queue-order", order, "--queue-timeout", f"{p.sched_queue_timeout:g}",
+                    *(["--background-share", f"{share:g}"] if share is not None else [])],
             flood=[py, f"{BENCH}/background_flood.py", "--url", url, "--model", p.model, "--users", str(p.flood_users),
                    "--prompt-words", str(p.flood_prompt_words), "--max-tokens", str(p.flood_max_tokens),
                    "--duration", f"{flood_cap_s:g}", "--stop-file", f"{out}/{label}-flood.stop", "--priority",
@@ -683,7 +690,9 @@ def tables(summary: Dict[str, Any]) -> str:
     if summary["scheduler"]:
         out += [f"## c. Scheduler arm: {p['sched_level']} agent users beside {p['flood_users']} background users, "
                 f"--max-in-flight {p['max_in_flight']}", "",
-                "| queue order | repeats | task p50 s | task p95 s | tasks done | not finished | agent failed | "
+                f"Runs: fifo; priority (background share 0.5, the default); priority-share1 (background share 1.0, "
+                f"no cap). {SCHED_READING}", "",
+                "| run | repeats | task p50 s | task p95 s | tasks done | not finished | agent failed | "
                 "flood tok/s | flood latency p95 s | flood 429s | flood alone s |",
                 "|---|---|---|---|---|---|---|---|---|---|---|"]
         for order, r in summary["scheduler"].items():
@@ -695,7 +704,7 @@ def tables(summary: Dict[str, Any]) -> str:
         if any(r.get("classes") for r in summary["scheduler"].values()):
             out += ["", f"Per class, from /rigtune/scheduler (--queue-timeout {_f(p.get('sched_queue_timeout'), 0)} s); "
                         "a refused agent's session is not in the task times above:", "",
-                    "| queue order | class | admitted | refused (queue full) | timed out | evicted | queue wait p95 s |",
+                    "| run | class | admitted | refused (queue full) | timed out | evicted | queue wait p95 s |",
                     "|---|---|---|---|---|---|---|"]
             for order, r in summary["scheduler"].items():
                 for cls, c in (r.get("classes") or {}).items():
