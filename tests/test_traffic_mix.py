@@ -106,7 +106,7 @@ def _launch(cfg):
 
 def test_a_mostly_quiet_mix_serves_the_layout_fastest_for_few_users(machine):
     p = _calibrated(machine, MEASURED)
-    assert (p.config.tp, p.replicas) == (2, 2)  # calibration serves the busiest level's winner
+    assert (p.config.tp, p.replicas) == (2, 2)  # calibration serves the best over both levels weighed alike
     quiet = repick_for_mix(p, parse_traffic_mix("8=0.8,64=0.2"), _launch)
     assert (quiet.config.tp, quiet.replicas) == (4, 1)
     assert quiet.launch_args == _launch(quiet.config) and quiet.traffic_mix == {"8": 0.8, "64": 0.2}
@@ -141,10 +141,13 @@ def test_calibrations_pick_stays_unless_the_mix_beats_it_by_more_than_the_noise(
 
 
 def test_calibrations_pick_is_not_kept_on_the_noise_band_where_it_misses_the_limits(machine):
-    # the replicas, calibration's pick (best at 64 users), answer too slowly at 8 users for balanced's ceiling
+    # the replicas, best at 64 users, answer too slowly at 8 users for balanced's ceiling. Calibration now serves
+    # tp=4, which meets it at both; a profile from before 0.5.1 served the busiest level's winner, set here.
     p = _calibrated(machine, MEASURED, objective="balanced", ttft_by_shape={(2, 2): {8: 900}})
-    p = p.model_copy(update={"objective": "balanced"})
-    assert (p.config.tp, p.replicas) == (2, 2)
+    assert (p.config.tp, p.replicas) == (4, 1)
+    split = next(r for r in p.calibration_table if r.stage == "layout" and (r.config.tp, r.replicas) == (2, 2)
+                 and r.config.batch == p.config.batch)
+    p = p.model_copy(update={"objective": "balanced", "config": split.config, "replicas": 2})
     served = repick_for_mix(p, parse_traffic_mix("8=0.02,64=0.98"), _launch)  # it scores highest, but misses at 8
     assert (served.config.tp, served.replicas) == (4, 1)
     assert "missed the limits at 8 users" in served.notes[-1]

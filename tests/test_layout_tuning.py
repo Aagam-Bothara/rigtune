@@ -11,8 +11,9 @@ from rigtune.models import TrialResult
 from tests.test_layout_by_level import _metrics, _trial
 from tests.test_tpxdp import _gpus
 
-# (tp, replicas) -> {users: tok/s}: two replicas of tp=2 best at 64 users, one tp=4 engine best at 8.
-MEASURED = {(1, 4): {8: 470, 64: 2000}, (2, 2): {8: 665, 64: 2850}, (4, 1): {8: 860, 64: 2500}}
+# (tp, replicas) -> {users: tok/s}: two replicas of tp=2 best at 64 users and over both levels weighed alike, one
+# tp=4 engine best at 8.
+MEASURED = {(1, 4): {8: 470, 64: 2000}, (2, 2): {8: 665, 64: 2850}, (4, 1): {8: 860, 64: 2100}}
 
 
 @pytest.fixture
@@ -89,6 +90,73 @@ def _calibrate(four_gpus, runner, **kw):
 
 def _tuning(p):
     return [n for n in p.notes if n.startswith("layout tuning of ")]
+
+
+def test_the_layout_the_pick_would_serve_is_the_best_over_every_level(four_gpus, monkeypatch):
+    from rigtune.layout import _single_reference, calibrate_layout
+
+    # weighed alike tp=4 scores 94% of each level's best, the replicas 89%: tp=4 is tuned as the pick judges, the
+    # replicas at 64 users, where they are best
+    monkeypatch.setitem(MEASURED, (4, 1), {8: 860, 64: 2500})
+    p = _calibrate(four_gpus, _TunedRunner())
+    said = _tuning(p)
+    assert said[0].startswith("layout tuning of tp=4 (the layout the pick would serve, judged as the pick is): ")
+    assert said[1].startswith("layout tuning of 2 replicas of tp=2 (best at 64 users, judged there): ")
+    assert (p.config.tp, p.replicas) == (4, 1)
+    # one GPU, far ahead at 8 users, is best weighed alike (though the replicas beat it at 64): tp=4 is tuned as
+    # the best layout
+    hw, reg, base = four_gpus
+    ref = _single_reference(base)
+    base = base.model_copy(deep=True)
+    i = next(i for i, r in enumerate(base.calibration_table) if r.config.key() == ref.config.key()
+             and r.stage == ref.stage)
+    base.calibration_table[i] = ref.model_copy(update={"metrics": _metrics({8: 2000, 64: 2600})})
+    runner = _TunedRunner()
+    p = calibrate_layout(hw, "throughput", base, reg, "auto", replica_runner=runner, tp_runner=runner)
+    assert _tuning(p)[0].startswith("layout tuning of tp=4 (the best layout, one GPU measuring best, judged as the "
+                                    "pick is): ")
+    assert p.replicas == 1 and p.config.tp in (None, 1)
+
+
+def test_the_layout_tuned_as_the_pick_is_the_one_it_serves_where_one_gpu_sets_a_levels_best(four_gpus, monkeypatch):
+    # one GPU is fastest at 8 users (1300), so it sets that level's best and every layout's share there falls:
+    # among the layouts alone tp=4 weighs best, with one GPU the replicas do. The replicas are tuned as the pick is,
+    # and what their tuning keeps is what is served.
+    from rigtune.layout import _single_reference, calibrate_layout
+
+    monkeypatch.setitem(MEASURED, (4, 1), {8: 860, 64: 2500})
+    hw, reg, base = four_gpus
+    ref = _single_reference(base)
+    base = base.model_copy(deep=True)
+    i = next(i for i, r in enumerate(base.calibration_table) if r.config.key() == ref.config.key()
+             and r.stage == ref.stage)
+    base.calibration_table[i] = ref.model_copy(update={"metrics": _metrics({8: 1300, 64: 900})})
+    runner = _TunedRunner(gains={(2, 2, "kv_dtype", "auto"): {8: 1.5, 64: 0.97}})
+    p = calibrate_layout(hw, "throughput", base, reg, "auto", replica_runner=runner, tp_runner=runner)
+    said = _tuning(p)
+    assert said[0].startswith("layout tuning of 2 replicas of tp=2 (the layout the pick would serve, judged as the "
+                              "pick is): the unquantized KV cache kept"), said
+    assert (p.config.tp, p.replicas, p.config.kv_dtype) == (2, 2, "auto")
+
+
+def test_tuning_is_overruled_where_the_pick_is_by_one_gpu_measured_at_one_level(four_gpus, monkeypatch):
+    # one GPU measured 64 users only (2820): it beats the replicas' unquantized cache there (2736) by more than the
+    # noise band, so the pick serves the replicas as they were, and their tuning, judged as the pick is, keeps it not
+    from rigtune.layout import _single_reference, calibrate_layout
+
+    monkeypatch.setitem(MEASURED, (4, 1), {8: 860, 64: 2500})
+    hw, reg, base = four_gpus
+    ref = _single_reference(base)
+    base = base.model_copy(deep=True)
+    i = next(i for i, r in enumerate(base.calibration_table) if r.config.key() == ref.config.key()
+             and r.stage == ref.stage)
+    base.calibration_table[i] = ref.model_copy(update={"metrics": _metrics({64: 2820})})
+    runner = _TunedRunner(gains={(2, 2, "kv_dtype", "auto"): {8: 1.3, 64: 0.96}})
+    p = calibrate_layout(hw, "throughput", base, reg, "auto", replica_runner=runner, tp_runner=runner)
+    said = _tuning(p)
+    assert said[0].startswith("layout tuning of 2 replicas of tp=2 (the layout the pick would serve, judged as the "
+                              "pick is): the unquantized KV cache not kept"), said
+    assert (p.config.tp, p.replicas, p.config.kv_dtype) == (2, 2, "fp8_e5m2")
 
 
 def test_each_contending_layout_is_tuned_a_setting_at_a_time_and_a_tuned_layout_can_become_the_pick(four_gpus):
@@ -273,17 +341,18 @@ def test_a_change_already_measured_is_not_measured_again(four_gpus):
 
 
 def test_the_served_layout_keeps_what_the_pick_would_serve(four_gpus):
-    # tp=4 alone (--layout tp): the unquantized cache is slower at 8 users and 20% faster at 64, the level the pick
-    # judges throughput at. Kept, and served: the note and the profile agree.
+    # tp=4 alone (--layout tp), its tuning judged as the pick is: over both levels of users weighed alike. Kept and
+    # served, or neither: the note and the profile agree.
     from rigtune.layout import calibrate_layout
 
     hw, reg, base = four_gpus
-    runner = _TunedRunner(gains={(4, 1, "kv_dtype", "auto"): {8: 0.95, 64: 1.2}})
-    p = calibrate_layout(hw, "throughput", base, reg, "tp", replica_runner=runner, tp_runner=runner)
-    assert "the unquantized KV cache kept" in _tuning(p)[0] and p.config.kv_dtype == "auto"
-    runner = _TunedRunner(gains={(4, 1, "kv_dtype", "auto"): {8: 1.2, 64: 0.95}})
-    p = calibrate_layout(hw, "throughput", base, reg, "tp", replica_runner=runner, tp_runner=runner)
-    assert "the unquantized KV cache not kept" in _tuning(p)[0] and p.config.kv_dtype == "fp8_e5m2"
+    for gains, kept in (({8: 0.95, 64: 1.2}, True), ({8: 1.2, 64: 0.95}, True),
+                        # 5% faster at 64 users, the busiest level alone would keep it; 20% slower at 8
+                        ({8: 0.8, 64: 1.05}, False)):
+        runner = _TunedRunner(gains={(4, 1, "kv_dtype", "auto"): gains})
+        p = calibrate_layout(hw, "throughput", base, reg, "tp", replica_runner=runner, tp_runner=runner)
+        assert ("the unquantized KV cache kept" if kept else "the unquantized KV cache not kept") in _tuning(p)[0]
+        assert p.config.kv_dtype == ("auto" if kept else "fp8_e5m2"), gains
     # A tie: the simpler cache is kept and served, as a quantized cache that only ties is everywhere in rigtune.
     runner = _TunedRunner()
     p = calibrate_layout(hw, "throughput", base, reg, "tp", replica_runner=runner, tp_runner=runner)

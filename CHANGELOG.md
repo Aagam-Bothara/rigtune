@@ -2,10 +2,20 @@
 
 ## Unreleased
 
+- **A layout calibration serves the layout best over every load it measured:** `--layout` now picks, and tunes as
+  its pick, the layout that does best over every level of users measured, weighed alike (as `--traffic-mix` weighs
+  a mix), among those within the goal's limits at every level, instead of the busiest level's winner. The pick
+  without weighing stays where it is within the 2% tie band, measured one level only, was picked under
+  `efficiency` at an arrival rate, where no layout met the limits at every level, or where one GPU, measured at too
+  few levels to be weighed, beats the weighed best at a level it measured; a note says which. On the 14 Dec
+  4x A100 calibration (Qwen3.5-9B, agent sessions) its own numbers serve tp=4 (97% of each level's best) over the
+  two tp=2 replicas it served (93%); measured afterwards on the same traces, tp=4 was 23% faster at 8 users, level
+  at 32 and 4% slower at 64. `rigtune serve --traffic-mix 64=1` weighs the busiest level alone; a cached profile
+  keeps its pick.
 - **Serve the layout for your traffic mix:** `rigtune serve --traffic-mix 8=0.7,64=0.3` serves, among the layouts
   a `--layout` calibration measured, the one that does best over the mix (its share of each level's best, weighted
   by how much of the time traffic runs there) among those within the goal's limits at every level of it, instead of
-  the busiest level's winner, measuring nothing. Calibration's pick stays if it met the limits at every level of the
+  calibration's pick, measuring nothing. Calibration's pick stays if it met the limits at every level of the
   mix, unless the mix's best beats it by more than the 2% tie band; a mix calibration's pick cannot be weighed over,
   or no layout meets the limits of, is refused with the reason; a layout asked for by name is never swapped for one
   GPU. On the per-level numbers the 13 Dec 4x A100

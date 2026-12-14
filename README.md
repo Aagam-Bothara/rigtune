@@ -73,7 +73,7 @@ It buys a latency bound at peaks without a second GPU. It doesn't save money: at
 
 *New in 0.5.0.*
 
-With `--layout auto` on two or more GPUs, rigtune also measures one engine per GPU, replicas of tensor-parallel engines (on 4+) and tensor parallelism across all of them, and serves the fastest. Replicas sit behind a balancer that sends each request where its prompt's prefix is already cached, so a conversation's history isn't recomputed on another GPU.
+With `--layout auto` on two or more GPUs, rigtune also measures one engine per GPU, replicas of tensor-parallel engines (on 4+) and tensor parallelism across all of them, and serves the fastest over every load level it measured, not only the busiest. Replicas sit behind a balancer that sends each request where its prompt's prefix is already cached, so a conversation's history isn't recomputed on another GPU.
 
 On 4× A100 with Qwen3-8B and agent traffic (held-out traces, median of 3 repeats, nothing failed), it picked 2 replicas of 2-way tensor parallelism:
 

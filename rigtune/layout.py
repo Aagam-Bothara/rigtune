@@ -30,9 +30,9 @@ from fastapi import FastAPI
 from rigtune.backends.base import BaseBackend, Process
 from rigtune.calibrate import doctor
 from rigtune.calibrate.measure import run_trial
-from rigtune.calibrate.objectives import (METRICS, Constraints, MixScore, Ranked, capacity_level, mix_scores,
-                                          pick, rank_by_level, _strategies, ranked_level, resolve_goal,
-                                          strict_refusal, variant_key)
+from rigtune.calibrate.objectives import (METRICS, Constraints, MixScore, Ranked, _levels, _ok_results,
+                                          _strategies, capacity_level, mix_scores, pick, rank_by_level,
+                                          ranked_level, resolve_goal, strict_refusal, variant_key)
 from rigtune.calibrate.workload import Workload, with_minimum_requests
 from rigtune.disagg import ProcessServer, _free_ports, nvidia_gpus
 from rigtune.models import Config, HardwareDescriptor, PreparedModel, Profile, TrialMetrics, TrialResult
@@ -319,6 +319,73 @@ class MixChoice:
     notes: List[str]
 
 
+def _layout_pick(results: Sequence[TrialResult], objective: str, cons: Optional[Constraints],
+                 prefer: Optional[str] = None,
+                 pool: Optional[Sequence[TrialResult]] = None) -> Tuple[Optional[TrialResult], List[str]]:
+    """Which of `results` a layout pick serves, held to the limits `pool` (default: `results`) sets. First the pick
+    without weighing (objectives.pick, each trial on the level it scores at: for throughput and balanced its busiest
+    within the limits; `prefer` wins its ties); then, over every level of users that trial measured weighed alike
+    (objectives.mix_scores, as `--traffic-mix` weighs a mix), the best of those that measured them all and met the
+    goal's limits at each. On 4x A100 (14 Dec) a tuned tp=4 was 23% faster than the busiest level's winner, two
+    replicas of tp=2, at 8 users and 4% slower at 64. The pick without weighing stays where it is within the
+    noise band of that best, where it measured one level only, where efficiency is judged at an arrival rate
+    (closed-loop levels cannot judge it so), where nothing met the limits at every level, and where a trial of
+    `pool` measured at too few levels to be weighed (one GPU, whose search stops at its busiest level within the
+    limits) beats that best at a level it measured by more than the noise band; a tie among the best weighed goes
+    as the pick without weighing breaks it. (the trial; notes saying why, where the weighing decided or was
+    overruled)"""
+    held = cons if pool is None else _floored(cons, pool)
+    pool = results if pool is None else pool
+    first, _ = pick(results, objective, held, prefer=prefer)
+    if first is None or (objective == "efficiency" and cons is not None and cons.arrival_rate is not None):
+        return first, []
+    levels = sorted({m.concurrency for m in _levels(first) if m.concurrency})
+    if len(levels) < 2:
+        return first, []
+    try:
+        every = mix_scores(pool, objective, cons, {n: 1 / len(levels) for n in levels})
+    except ValueError:  # no trial in `pool` measured every level (`first` is not in it)
+        return first, []
+    mine = {id(r) for r in results}
+    scores = [s for s in every if id(s.result) in mine]
+    was = next((s for s in scores if s.result is first), None)
+    fine = [s for s in scores if s.feasible]
+    users = ", ".join(map(str, levels))
+    if was is None:  # `first` is not in `pool`: nothing to weigh it against
+        return first, []
+    if not fine:
+        return first, [f"layout pick: no layout met the {objective} limits at every level of users measured "
+                       f"({users}); the pick without weighing is served"]
+    band = 1 - max((cons or Constraints()).noise_tolerance, 0.0)
+    if was.feasible and was.total >= fine[0].total * band:
+        return first, []
+    chosen, _ = pick([s.result for s in fine if s.total >= fine[0].total * band], objective, held, prefer=prefer)
+    top = next(s for s in fine if s.result is chosen)
+    # A trial of `pool` measured at too few levels to be weighed (one GPU, whose search stops at its busiest level
+    # within the limits) that measurably beats that best at a level it measured, within the limits there: the best
+    # weighed is not known to be the best, so the pick without weighing stays. Judged on the score, not the order
+    # rank_by_level gives within its tie band, which its tie-breaks set.
+    weighed = {id(s.result) for s in every}
+    by_level = rank_by_level(pool, objective, cons)
+    for other in (r for r in _ok_results(pool) if id(r) not in weighed):
+        for m in _levels(other):
+            here = {id(x.result): x for x in by_level.get(m.concurrency, [])}
+            mine_there, theirs = here.get(id(chosen)), here.get(id(other))
+            if (mine_there is not None and theirs is not None and theirs.feasible
+                    and theirs.score < mine_there.score - abs(mine_there.score) * (1 - band)):
+                return first, [f"layout pick: weighed alike over every level of users measured ({users}), "
+                               f"{layout_label(chosen, pool)} does best, but {layout_label(other, pool)}, "
+                               f"measured at {m.concurrency} users and not at every level, beat it there by more "
+                               f"than the noise band; the pick without weighing, {layout_label(first, pool)}, is "
+                               "served"]
+    return chosen, [f"layout pick: weighed alike over every level of users measured ({users}), "
+                    f"{layout_label(chosen, results)} does best ({top.total:.0%} of each level's best, on average) "
+                    f"and is served; the pick without weighing, {layout_label(first, results)}, scores "
+                    f"{was.total:.0%}"
+                    + ("" if was.feasible else f" and missed the limits at {', '.join(map(str, was.missed))} users")
+                    + f" (`rigtune serve --traffic-mix {levels[-1]}=1` weighs the busiest level alone)"]
+
+
 def choose_for_mix(profile: Profile, mix: Dict[int, float]) -> MixChoice:
     """Which measured layout a traffic mix (`--traffic-mix`) serves, measuring nothing: among what --layout measured
     (the single-GPU pick too under --layout auto, as calibration weighs it there; a layout asked for by name is
@@ -382,7 +449,7 @@ def choose_for_mix(profile: Profile, mix: Dict[int, float]) -> MixChoice:
 
 def repick_for_mix(profile: Profile, mix: Dict[int, float], launch_args: Callable[[Config], List[str]]) -> Profile:
     """The profile with the layout served re-picked for a traffic mix (choose_for_mix): a mostly quiet deployment
-    may want the layout that is fastest for few users, where calibration serves the busiest level's winner. The
+    may want the layout that is fastest for few users, where calibration weighs every level it measured alike. The
     pick's config, engines, launch arguments (from `launch_args`) and served concurrency change together; a note
     says when the served concurrency, which --max-in-flight measured and spillover's local limit follow, falls."""
     from rigtune.goals import recorded_constraints
@@ -553,7 +620,7 @@ def _ahead(a: TrialResult, b: TrialResult, home: Optional[Sequence[int]], object
     them measured counts for the one that did, and a failed trial measured none); without, as the pick judges."""
     keep = variant_key(b)
     if home is None:
-        winner, _ = pick([b, a], objective, _floored(cons, pool), prefer=keep)
+        winner, _ = _layout_pick([b, a], objective, cons, prefer=keep, pool=pool)
         return winner is a
     wins = 0
     for level in home:
@@ -594,8 +661,8 @@ def _tune_layouts(results: List[TrialResult], ref: Optional[TrialResult], object
     if not ok or trials <= 0:
         return [], {}
     pool = ([ref] if ref is not None else []) + ok
-    served, _ = pick(pool if auto else ok, objective, cons)
-    lead = pick(ok, objective, cons)[0]  # the served layout, or the best one when one GPU is served
+    served, _ = _layout_pick(pool if auto else ok, objective, cons)
+    lead = served if served is not ref else _layout_pick(ok, objective, cons)[0]  # else the best layout
     home: Dict[Tuple[int, int], Optional[List[int]]] = {_shape_of(lead): None}  # None: judged as the pick is
     for level, ranked in rank_by_level(pool, objective, cons).items():
         shape = _shape_of(ranked[0].result)
@@ -651,12 +718,13 @@ def _tune_layouts(results: List[TrialResult], ref: Optional[TrialResult], object
 
 
 def _pick_tuned(results: Sequence[TrialResult], objective: str, cons: Optional[Constraints],
-                ends: Dict[Tuple[int, int], TrialResult]) -> Optional[TrialResult]:
-    """The pick, where a tie within the winning layout goes to where its tuning ended: a tuning keeps a change only
-    where it measurably helps, so the setting it kept is the one served when the two measure alike."""
-    first, _ = pick(results, objective, cons)
+                ends: Dict[Tuple[int, int], TrialResult]) -> Tuple[Optional[TrialResult], List[str]]:
+    """The layout pick (_layout_pick), where a tie within the winning layout goes to where its tuning ended: a tuning
+    keeps a change only where it measurably helps, so the setting it kept is the one served when the two measure
+    alike. (the trial; the pick's notes)"""
+    first, said = _layout_pick(results, objective, cons)
     end = ends.get(_shape_of(first)) if first is not None else None
-    return pick(results, objective, cons, prefer=variant_key(end))[0] if end is not None else first
+    return _layout_pick(results, objective, cons, prefer=variant_key(end)) if end is not None else (first, said)
 
 
 def calibrate_layout(
@@ -758,14 +826,14 @@ def calibrate_layout(
     if not ok:
         errors = "; ".join(sorted({(r.error or "failed").splitlines()[0] for r in results})) or "nothing to try"
         return _fallback(base, layout, f"every multi-GPU trial failed ({errors})")
-    best = _pick_tuned(ok, objective, constraints, tuned)
+    best, said = _pick_tuned(ok, objective, constraints, tuned)
     chosen = best
-    notes: List[str] = list(tuning)
     pool = ok
     if ref is not None:
-        winner = _pick_tuned([ref] + ok, objective, constraints, tuned)
+        winner, said_auto = _pick_tuned([ref] + ok, objective, constraints, tuned)
         if layout == "auto":
-            chosen, pool = winner, [ref] + ok
+            chosen, pool, said = winner, [ref] + ok, said_auto
+    notes: List[str] = list(tuning) + said
     refusal = strict_refusal(chosen, pool, objective, constraints, "layout")
     if refusal:  # under auto a single GPU that meets them is served instead; a requested layout is not swapped
         raise RuntimeError(refusal)
