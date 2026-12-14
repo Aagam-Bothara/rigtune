@@ -18,8 +18,9 @@ In order:
      It runs right after step a, since neither needs a calibration.
   b. `rigtune recalibrate MODEL --backend vllm --layout auto` on trace 0, as modal_multigpu.py runs it, unless
      --profile names a profile on the volume (or a run directory holding one) to serve instead.
-  c. The scheduler arm: `rigtune serve MODEL --profile P --max-in-flight N --queue-order fifo`, then the same with
-     `--queue-order priority`. Each run starts benchmarks/background_flood.py (long prompts marked background) and,
+  c. The scheduler arm: `rigtune serve MODEL --profile P --max-in-flight N --queue-timeout 600 --queue-order fifo`,
+     then `--queue-order priority`, then priority with `--background-share 1.0` (the order alone, without the cap on
+     background slots). Each run starts benchmarks/background_flood.py (long prompts marked background) and,
      once it has filled the queue, measures the agents with measure_endpoint.py --finish-sessions at one level, one
      repeat per held-out trace, the same traces for both orders. When the agents are done, the harness creates the
      flood's --stop-file: the flood stops sending, finishes its requests in flight and writes its result, so its
@@ -32,11 +33,12 @@ In order:
   f. The layout arm: the calibrated profile served twice, `rigtune serve MODEL --profile P --traffic-mix 8=1` (the
      light-load winner, expected one TP=4 engine) and `--traffic-mix 64=1` (the heavy-load winner, expected two TP=2
      engines), each measured at 8, 32 and 64 users with --finish-sessions on held-out traces, one repeat per
-     trace. GET /rigtune/profile is saved at the end of each, for the layout it served. --traffic-mix is being
-     built on the main branch; TRAFFIC_MIX names it here.
+     trace. GET /rigtune/profile is saved at the end of each, for the layout it served. `rigtune explain
+     --traffic-mix` is asked first (no GPU): a mix that serves a layout already measured is measured once.
 Saves every log and result, summary.json and summary.md under /vol/runs/<name>/; the local entrypoint writes
 modal_<name>.json and benchmarks/sessions/2026-12/<name>/summary.{json,md}. The rest comes down with
-`modal volume get rigtune-triton-cache runs/<name> benchmarks/sessions/2026-12/<name>`.
+`modal volume get rigtune-triton-cache runs/<name> benchmarks/sessions/2026-12/<name>`; leave out the
+agent-*.jsonl traces (about 4.5 GB, regenerated the same from their seeds).
 
 No Hugging Face token by default: Qwen3-8B is public, and the 13 Dec run went without one. For a gated model,
 --hf-secret names a Modal secret that sets HF_TOKEN; the token stays on Modal and is never printed.
@@ -120,8 +122,8 @@ class Params:
     profile: str = ""
     sleep_tp: str = "2,4"
     # The scheduler arm's load, set so that the queue order matters: 64 agent users kept about 51 requests in flight
-    # on 13 Dec, and with 32 flood users about 83 are offered against a cap of 48. rigtune serve's --queue-timeout
-    # stays at its 30 s: the background requests it refuses (429) are part of what is measured.
+    # on 13 Dec, and with 32 flood users about 83 are offered against a cap of 48. rigtune serve runs with
+    # --queue-timeout 600 so agents queue rather than fail; refusals are counted from /rigtune/scheduler.
     max_in_flight: int = 48
     sched_level: int = 64
     sched_traces: int = 3
@@ -360,7 +362,9 @@ def build_plan(p: Params, py: str = "python3", out: Optional[str] = None, levels
         label = f"sched-{name}"
         measure = [py, f"{BENCH}/measure_endpoint.py", "--label", label, "--url", url, "--model", p.model,
                    "--workload", p.workload, "--levels", str(p.sched_level), "--finish-sessions", "--gpus", gpus,
-                   "--clients", clients, "--out", f"{out}/{label}.json"]
+                   "--clients", clients, "--out", f"{out}/{label}.json",
+                   # past the server's queue timeout, so a long wait is a long task, not a dropped session
+                   "--timeout", f"{p.sched_queue_timeout + 300:g}"]
         for k in range(p.sched_traces):
             measure += ["--workload-file", trace[f"sched-{k + 1}"]]
         steps.append(Step(
@@ -868,6 +872,13 @@ def served_line(log: pathlib.Path) -> Optional[str]:
     return hits[-1] if hits else None
 
 
+def explained_layout(line: str) -> str:
+    """The layout's own label in an explain line ("2 replicas of tp=2, batch 512: 100% (8: 100%)  <- served ..."),
+    without its score over the mix, which differs from mix to mix even for the same layout."""
+    found = re.match(r"\s*(.*?): \d+% \(", line)
+    return found.group(1).strip() if found else line.strip()
+
+
 def log_reason(log: pathlib.Path) -> Optional[str]:
     """Why a command stopped, from its log: the text of the last error box typer drew (a refused option, such as
     --traffic-mix for a mix calibration did not measure), else the last line that reads as an error."""
@@ -1194,14 +1205,15 @@ class Runner:
     def same_layout(self, s: Step, steps: Sequence[Step], codes: Dict[str, Any]) -> str:
         """Why a layout step need not run (a mix measured before it serves the same layout, as explain says), or
         "". Without a line from explain for both, each is measured."""
-        mine = served_line(self.out / f"explain-{s.label}.log")
-        if mine is None:
+        line = served_line(self.out / f"explain-{s.label}.log")
+        if line is None:
             return ""
+        mine = explained_layout(line)
         for other in steps:
             if other is s:
                 return ""
-            if other.kind == "layout" and codes.get(other.label) == 0 and \
-                    served_line(self.out / f"explain-{other.label}.log") == mine:
+            theirs = served_line(self.out / f"explain-{other.label}.log") if other.kind == "layout" else None
+            if theirs is not None and codes.get(other.label) == 0 and explained_layout(theirs) == mine:
                 return f"{TRAFFIC_MIX} {other.server[-1]} serves the same layout ({mine}): measured once, there"
         return ""
 

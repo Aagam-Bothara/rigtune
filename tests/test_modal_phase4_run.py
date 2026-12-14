@@ -135,8 +135,10 @@ class FakeOps:
         if cmd[:2] == ["rigtune", "explain"]:
             mix = _flag(cmd, "--traffic-mix")
             self.calls.append(("explain", mix))
-            log_path.write_text(f"layouts measured:\n  {self.serves[mix]}: 2,500 tok/s at 64 users  <- served for "
-                                "this mix\n  other: 2,000 tok/s\n", encoding="utf-8")
+            level = mix.split("=")[0]  # as rigtune explain prints it: the score differs from mix to mix
+            log_path.write_text(f"for the traffic mix {mix}, each layout's share of the best at each level, "
+                                f"weighted:\n  {self.serves[mix]}: 100% ({level}: 100%)  <- served for this mix\n"
+                                f"  other: 80% ({level}: 80%)\n", encoding="utf-8")
             return 0
         if script.endswith("measure_endpoint.py"):
             label = _flag(cmd, "--label")
@@ -455,8 +457,7 @@ def test_a_mix_that_serves_a_layout_already_measured_is_measured_once(tmp_path):
     assert [c for c in ops.calls if c[0] == "explain"] == [("explain", "8=1"), ("explain", "64=1")]
     assert ("measure", "layout-8-1") in ops.calls and ("measure", "layout-64-1") not in ops.calls
     assert summary["codes"]["layout-64-1"] is None and summary["skipped"]["layout-64-1"] == (
-        "--traffic-mix 8=1 serves the same layout (2 x tp2: 2,500 tok/s at 64 users  <- served for this mix): "
-        "measured once, there")
+        "--traffic-mix 8=1 serves the same layout (2 x tp2): measured once, there")
     assert "- --traffic-mix 64=1, explain: 2 x tp2" in mod.tables(summary)
 
 

@@ -493,3 +493,22 @@ def test_results_are_written_beside_the_other_sessions(tmp_path):
     assert files[1] == tmp_path / "benchmarks" / "sessions" / "2026-12" / "p4-test" / "summary.json"
     assert json.loads(files[1].read_text(encoding="utf-8"))["name"] == "p4-test"
     assert files[2].read_text(encoding="utf-8").startswith("# Phase 4: Qwen/Qwen3-8B on 4 GPUs")
+
+
+def test_the_layout_explain_names_is_read_without_its_score_over_the_mix():
+    mod = _script()
+    for line in ("  2 replicas of tp=2, batch 512: 100% (8: 100%)  <- served for this mix",
+                 "2 replicas of tp=2, batch 512: 81% (8: 77%, 64: 98%)  <- served for this mix",
+                 "  2 replicas of tp=2, batch 512: 93% (8: 100%, 64: 0%), missed the limits at 64  <- served"):
+        assert mod.explained_layout(line) == "2 replicas of tp=2, batch 512"
+
+
+def test_the_agents_wait_longer_than_the_servers_queue_holds_them():
+    mod = _script()
+    p = mod.Params()
+    sched = [s for s in mod.build_plan(p, levels=[8, 32, 64]) if s.kind == "sched"]
+    assert sched
+    for s in sched:
+        queue = float(s.server[s.server.index("--queue-timeout") + 1])
+        for _, _, cmd in s.measures:
+            assert float(cmd[cmd.index("--timeout") + 1]) > queue
