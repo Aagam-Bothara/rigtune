@@ -135,10 +135,11 @@ def test_a_command_the_parsers_refuse_is_caught(tmp_path, monkeypatch):
     """The test above would fail on a flag a parser does not take, not pass over it."""
     if "--queue-order" not in _serve_options():
         pytest.skip("this tree's rigtune serve has no --queue-order (the branch is not yet merged onto main)")
-    from click.exceptions import UsageError
-
-    with pytest.raises(UsageError):
+    # click's UsageError, from click itself or from the copy typer 0.29 ships as typer._click: matched by name, so
+    # the test holds on both
+    with pytest.raises(Exception) as refused:
         _parse_rigtune(["rigtune", "serve", "m", "--queue-order", "fifo", "--no-such-flag"])
+    assert "UsageError" in [c.__name__ for c in type(refused.value).__mro__], refused.value
     with pytest.raises(SystemExit):
         _parse_script([sys.executable, str(ROOT / "benchmarks" / "measure_endpoint.py"), "--no-such-flag"],
                       monkeypatch)
