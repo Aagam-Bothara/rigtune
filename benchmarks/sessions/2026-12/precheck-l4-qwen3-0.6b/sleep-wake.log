@@ -1,0 +1,1 @@
+sleep-wake check: sleep (every step worked at every size, and the second engine fitted); tp1: sleep 0.7 s, wake 0.2 s (plain), residue 0.7 GiB/GPU, second engine at 0.86 ready in 93 s; tp2: sleep 0.5 s, wake 0.1 s (plain), residue 1.0 GiB/GPU, second engine at 0.85 ready in 109 s
