@@ -976,11 +976,16 @@ def parse(argv: Optional[List[str]] = None) -> argparse.Namespace:
     return ap.parse_args(argv)
 
 
+def _this_repo_first() -> None:
+    """The plan reads workload presets from rigtune: this repo's, not another copy installed, nor none at all."""
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+
+
 def cli(argv: Optional[List[str]] = None) -> int:
     """`python benchmarks/modal_phase4.py`: the dry run, without Modal. `modal run` starts the real one."""
     a = parse(argv)
-    if str(REPO) not in sys.path:  # this repo's presets, not those of another rigtune installed
-        sys.path.insert(0, str(REPO))
+    _this_repo_first()
     p = Params(**{f.name: getattr(a, f.name) for f in fields(Params)})
     try:
         steps = build_plan(p)
@@ -1044,6 +1049,7 @@ command -v vllm > /dev/null || { echo "no vllm command on PATH"; exit 1; }
              gpu: str = "A100-80GB", hf_secret: str = HF_SECRET, usd_per_gpu_hour: float = USD_PER_GPU_HOUR,
              hours: float = 0.0, dry_run: bool = False, spawn: bool = False) -> None:
         values = dict(locals())
+        _this_repo_first()
         p = Params(**{f.name: values[f.name] for f in fields(Params)})
         steps = build_plan(p)
         print(render_plan(p, steps, usd_per_gpu_hour, hf_secret, gpu), flush=True)

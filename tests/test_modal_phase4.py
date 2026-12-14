@@ -269,6 +269,15 @@ def test_a_reused_profile_with_the_layout_arm_on_is_warned_about_loudly_but_not_
     assert "**Served from a reused profile, not a fresh calibration: see the warning at the top.**" in text
 
 
+def test_the_plan_reads_this_repos_presets(monkeypatch):
+    mod = _script()
+    monkeypatch.setattr(sys, "path", [p for p in sys.path if Path(p or ".").resolve() != ROOT])
+    mod._this_repo_first()
+    assert sys.path[0] == str(ROOT)
+    mod._this_repo_first()
+    assert sys.path.count(str(ROOT)) == 1
+
+
 def test_the_cost_estimate_and_the_modal_timeout():
     mod = _script()
     steps = mod.build_plan(mod.Params(), levels=LEVELS)
