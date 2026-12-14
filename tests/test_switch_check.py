@@ -160,8 +160,9 @@ class FakeProc:
 
 
 class FakeLauncher:
-    def __init__(self, gpus: FakeGpus, modes=None):
+    def __init__(self, gpus: FakeGpus, modes=None, refuse=None):
         self.gpus, self.modes = gpus, modes or {}  # engine name -> its modes
+        self.refuse = refuse or {}  # engine name -> (exit code, what vLLM writes to its log as it refuses to start)
         self.cmds, self.envs, self.procs, self.apps = [], [], [], {}
 
     def __call__(self, cmd, env, log_path):
@@ -172,7 +173,11 @@ class FakeLauncher:
         util = float(cmd[cmd.index("--gpu-memory-utilization") + 1]) if "--gpu-memory-utilization" in cmd else 0.9
         devices = [int(x) for x in env["CUDA_VISIBLE_DEVICES"].split(",")]
         held = util * TOTAL
-        if not all(TOTAL - self.gpus.used[g] >= held for g in devices):
+        if name in self.refuse:
+            code, text = self.refuse[name]
+            log_path.write_text(text, encoding="utf-8")
+            proc = FakeProc(5000 + len(self.procs), code=code)
+        elif not all(TOTAL - self.gpus.used[g] >= held for g in devices):
             proc = FakeProc(5000 + len(self.procs), code=1)
         else:
             app = self.apps[name] = fake_engine(name, self.gpus, devices, held, set(self.modes.get(name, ())))
@@ -312,6 +317,23 @@ def test_too_little_room_for_the_light_layout_fails_before_it_starts(tmp_path):
     code, res = _run(tmp_path, launcher, gpus, args=["--light-overhead-gb", "80"])
     assert code == 1 and res["reason"].startswith("setup: the sleeping heavy layout left too little room")
     assert len(launcher.procs) == 2 and all(p.stops == 1 for p in launcher.procs)
+
+
+def test_vllm_refusing_the_light_layouts_flags_gives_a_verdict_that_names_them(tmp_path):
+    """vLLM may not take --kv-cache-memory-bytes beside --gpu-memory-utilization: the check finds out, and says so
+    rather than crash."""
+    gpus = FakeGpus()
+    said = ("vllm serve: error: argument --kv-cache-memory-bytes: not allowed with argument "
+            "--gpu-memory-utilization")
+    launcher = FakeLauncher(gpus, refuse={"light": (2, f"usage: vllm serve [-h] ...\n{said}\n")})
+    code, res = _run(tmp_path, launcher, gpus)
+
+    kv = int((0.9 * TOTAL - 8192) * 2**20)
+    assert code == 1 and res["verdict"] == "switch failed" and res["switches"] == []
+    assert res["reason"] == (f"setup: the light layout did not start with --gpu-memory-utilization 0.90 "
+                             f"--kv-cache-memory-bytes {kv}: light exited with code 2 before it was ready: {said} "
+                             "(see switch-light.log)")
+    assert all(p.stops == 1 for p in launcher.procs) and gpus.used == {g: BASE for g in range(4)}
 
 
 def test_the_engines_request_counts_are_read_from_vllm_metrics():

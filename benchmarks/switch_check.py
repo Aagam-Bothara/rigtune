@@ -275,7 +275,7 @@ class SwitchCheck:
                     continue
                 code = e.proc.poll()
                 if code is not None:
-                    raise Failed(f"{e.name} exited with code {code} before it was ready (see switch-{e.name}.log)")
+                    raise Failed(swc.exited(e.name, code, self.out_dir / f"switch-{e.name}.log"))
                 if self.http("GET", e.url + "/health", None, 5.0)[0] == 200:
                     ready[e.name] = round(time.monotonic() - t0, 2)
             if len(ready) < len(engines):
@@ -386,7 +386,12 @@ class SwitchCheck:
                          f"{self.min_util:.2f}")
         kv_bytes = int(kv_mib * MIB) if self.size_by == "kv-bytes" else None
         sizing["kv_cache_memory_bytes"] = kv_bytes
-        res["start_s"].update(self.start(light, util, kv_bytes))
+        try:
+            res["start_s"].update(self.start(light, util, kv_bytes))
+        except Failed as exc:  # vLLM may refuse the two flags together: the reason names them, and what vLLM said
+            flags = f"--gpu-memory-utilization {util:.2f}" + (
+                f" --kv-cache-memory-bytes {kv_bytes}" if kv_bytes is not None else "")
+            raise Failed(f"the light layout did not start with {flags}: {exc}") from None
         mem["light_awake"] = self.read()
         light[0].reference = self.canary(light[0])["text"]
         res["canary"] = {"prompt": CANARY, "reference": {e.name: e.reference for es in self.layouts.values()

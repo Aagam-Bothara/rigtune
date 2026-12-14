@@ -28,6 +28,7 @@ import argparse
 import json
 import math
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -193,6 +194,32 @@ def engine_env(gpus: Sequence[int], base: Optional[Dict[str, str]] = None) -> Di
     return env
 
 
+_ERROR = re.compile(r"(Error|Exception|error:|unrecognized arguments|invalid choice|not allowed with)")
+
+
+def failure_line(log_path: Path, tail_bytes: int = 64_000) -> Optional[str]:
+    """The last line of an engine's log that says what went wrong (vLLM's own ValueError, or its argument parser
+    refusing a flag), for a verdict's reason: an exit code alone does not say whether vLLM refused a flag."""
+    try:
+        with open(log_path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - tail_bytes))
+            lines = fh.read().decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    # vLLM ends a failed start with "Engine core initialization failed. See root cause above.": the cause is the
+    # line before it that says what went wrong.
+    hits = [ln.strip() for ln in lines if _ERROR.search(ln) and "root cause above" not in ln
+            and not ln.lstrip().startswith(("File ", "Traceback"))]
+    return hits[-1][:300] if hits else None
+
+
+def exited(name: str, code: int, log_path: Path) -> str:
+    line = failure_line(log_path)
+    return (f"{name} exited with code {code} before it was ready" + (f": {line}" if line else "")
+            + f" (see {log_path.name})")
+
+
 class Failed(Exception):
     """A step that did not work: its message is the verdict's reason."""
 
@@ -254,14 +281,14 @@ class SleepWakeCheck:
     def start(self, name: str, tp: int, gpus: Sequence[int], port: int, util: Optional[float]) -> Tuple[Proc, float]:
         cmd = engine_cmd(self.model, tp, port, util, self.extra_args)
         t0 = time.monotonic()
-        proc = self.launcher(cmd, engine_env(gpus, self.base_env), self.out_dir / f"tp{tp}-{name}.log")
+        log = self.out_dir / f"tp{tp}-{name}.log"
+        proc = self.launcher(cmd, engine_env(gpus, self.base_env), log)
         self.launched.append((tp, name, proc))  # stopped by check_tp whether or not it ever became ready
         url = f"http://127.0.0.1:{port}/health"
         while True:
             code = proc.poll()
             if code is not None:
-                raise Failed(f"the {name} engine exited with code {code} before it was ready "
-                             f"(see tp{tp}-{name}.log)")
+                raise Failed(exited(f"the {name} engine", code, log))
             status, _ = self.http("GET", url, None, 5.0)
             if status == 200:
                 return proc, round(time.monotonic() - t0, 2)

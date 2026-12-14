@@ -128,8 +128,9 @@ class FakeLauncher:
     """Starts a fake engine on the port the command names, holding its --gpu-memory-utilization of each GPU in
     CUDA_VISIBLE_DEVICES; one that would not fit exits at once with code 1, as vLLM refuses to start then."""
 
-    def __init__(self, gpus: FakeGpus, residue: float = 1500.0, wake: str = "plain", fail_second: bool = False):
-        self.gpus, self.residue, self.wake, self.fail_second = gpus, residue, wake, fail_second
+    def __init__(self, gpus: FakeGpus, residue: float = 1500.0, wake: str = "plain", fail_second: bool = False,
+                 refusal: str = ""):
+        self.gpus, self.residue, self.wake, self.fail_second, self.refusal = gpus, residue, wake, fail_second, refusal
         self.cmds, self.envs, self.procs = [], [], []
 
     def __call__(self, cmd, env, log_path):
@@ -142,6 +143,8 @@ class FakeLauncher:
         second = "--gpu-memory-utilization" in cmd
         fits = all(TOTAL - self.gpus.used[g] >= held for g in devices)
         if (second and self.fail_second) or not fits:
+            if self.refusal:  # what vLLM writes to its log as it gives up
+                log_path.write_text(self.refusal, encoding="utf-8")
             proc = FakeProc(4000 + len(self.procs), code=1)
         else:
             app = fake_engine(self.gpus, devices, held, self.residue, self.wake)
@@ -232,6 +235,38 @@ def test_a_second_engine_that_fails_to_start_gives_the_restart_verdict(tmp_path)
     assert "exited with code 1" in r["reason"]
     assert [p.stops for p in launcher.procs] == [1, 1]  # the one that never became ready is stopped too
     assert gpus.used == {g: BASE for g in range(4)}
+
+
+def test_a_refusal_by_vllm_is_quoted_in_the_reason(tmp_path):
+    gpus = FakeGpus()
+    refusal = ("INFO 12-13 05:27:17 [api_server.py:1] vLLM API server version 0.33.0\n"
+               "Traceback (most recent call last):\n"
+               '  File "/usr/lib/python3/dist-packages/vllm/worker/gpu_worker.py", line 180, in init_device\n'
+               "ValueError: Free memory on device (5.2/79.3 GiB) on startup is less than desired GPU memory "
+               "utilization (0.90, 71.4 GiB).\n")
+    code, res = _run(tmp_path, FakeLauncher(gpus, fail_second=True, refusal=refusal), gpus, tp="2")
+
+    r = res["runs"]["2"]
+    assert code == 1 and r["failed_step"] == "second engine start"
+    assert r["reason"] == ("the second engine exited with code 1 before it was ready: ValueError: Free memory on "
+                           "device (5.2/79.3 GiB) on startup is less than desired GPU memory utilization (0.90, "
+                           "71.4 GiB). (see tp2-second.log)")
+
+
+def test_the_last_error_line_of_an_engine_log_is_found(tmp_path):
+    mod = _script()
+    log = tmp_path / "engine.log"
+    log.write_text("INFO starting\nTraceback (most recent call last):\n  File \"x.py\", line 1, in f\n"
+                   "RuntimeError: first\nINFO shutting down\nvllm serve: error: unrecognized arguments: --nope\n"
+                   "INFO bye\n", encoding="utf-8")
+    assert mod.failure_line(log) == "vllm serve: error: unrecognized arguments: --nope"
+    assert mod.failure_line(tmp_path / "missing.log") is None
+    log.write_text("(EngineCore_DP0 pid=4570) ValueError: To serve at least one request ... increase "
+                   "`gpu_memory_utilization`\nRuntimeError: Engine core initialization failed. See root cause above. "
+                   "Failed core proc(s): {}\n", encoding="utf-8")
+    assert mod.failure_line(log).startswith("(EngineCore_DP0 pid=4570) ValueError: To serve at least one request")
+    log.write_text("INFO all well\n", encoding="utf-8")
+    assert mod.failure_line(log) is None
 
 
 def test_a_wake_that_fails_in_both_forms_gives_the_restart_verdict(tmp_path):
