@@ -142,7 +142,7 @@ def test_calibrations_pick_stays_unless_the_mix_beats_it_by_more_than_the_noise(
 
 def test_calibrations_pick_is_not_kept_on_the_noise_band_where_it_misses_the_limits(machine):
     # the replicas, best at 64 users, answer too slowly at 8 users for balanced's ceiling. Calibration now serves
-    # tp=4, which meets it at both; a profile from before 0.5.1 served the busiest level's winner, set here.
+    # tp=4, which meets it at both; a profile from before 0.6.0 served the busiest level's winner, set here.
     p = _calibrated(machine, MEASURED, objective="balanced", ttft_by_shape={(2, 2): {8: 900}})
     assert (p.config.tp, p.replicas) == (4, 1)
     split = next(r for r in p.calibration_table if r.stage == "layout" and (r.config.tp, r.replicas) == (2, 2)

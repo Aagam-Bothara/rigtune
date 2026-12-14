@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 (2026-12-14)
+
+The release behind the 14 December results. A multi-GPU calibration now picks the layout best over every level of
+users it measured, weighed alike, not the busiest level's winner (on 4x A100 that winner, two replicas of TP=2, was
+19% slower than TP=4 at 8 users); `--traffic-mix` serves the layout best for a mix of load; an ordered admission
+queue serves agents' follow-up turns first (on 4x A100, 64 agents beside 32 background users: agent tasks finished
+in 29 s median against 43 s in arrival order); and trials can measure agent task completion time. On 4x H100 with
+Qwen4-35B-A3B on ShareGPT conversations, rigtune served 22% more than stock vLLM's tensor parallelism and 35% more
+than its data parallelism at 64 users, and tied at 8 ([sessions](benchmarks/sessions/2026-12/)).
 
 - **`rigtune serve --profile` serves this machine's own profile that trusts remote code:** a profile calibrated
   with `--trust-remote-code` was refused through `--profile` even from this machine's cache. A profile file in this
