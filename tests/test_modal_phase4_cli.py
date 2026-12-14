@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 LEVELS = (8, 32, 64)
 # Sessions per measurement's trace, as benchmarks/phase4_facts.py works them out for these levels.
 NEEDS = {"finish:64": 640, "plain:8": 32, "plain:64": 256, "finish:8,32,64": 1920}
+SHAREGPT_NEEDS = {"plain:8": 192, "plain:64": 1536, "plain:8,32,64": 4608}  # phase4_facts --dataset sharegpt
 
 
 def _load(name: str):
@@ -101,8 +102,11 @@ def test_every_planned_command_parses_with_the_real_parsers(tmp_path, monkeypatc
     profile = tmp_path / "profile.json"
     profile.write_text(json.dumps({"layout": "auto"}), encoding="utf-8")
     vllm_flags = _vllm_flags()
+    sharegpt = phase4.Params(dataset="sharegpt", smoke=True, trust_remote_code=True, vllm_image="qwen4",
+                             sched_traces=0, sleep_tp="", switch_cycles=0, layout_mixes="")
     plans = [phase4.build_plan(phase4.Params(), py=sys.executable, out=str(out), levels=LEVELS, needs=NEEDS),
-             phase4.build_plan(phase4.Params(profile=str(profile)), py=sys.executable, out=str(out), levels=LEVELS, needs=NEEDS)]
+             phase4.build_plan(phase4.Params(profile=str(profile)), py=sys.executable, out=str(out), levels=LEVELS, needs=NEEDS),
+             phase4.build_plan(sharegpt, py=sys.executable, out=str(out), levels=LEVELS, needs=SHAREGPT_NEEDS)]
     for steps in plans:
         for s in steps:
             if s.creates:  # options that must name an existing file find one
@@ -124,7 +128,7 @@ def test_every_planned_command_parses_with_the_real_parsers(tmp_path, monkeypatc
                     _parse_script(cmd, monkeypatch)
                 seen.add(cmd[1] if cmd[0] != sys.executable else Path(cmd[1]).name)
     assert {"serve", "recalibrate", "measure_endpoint.py", "background_flood.py", "sleep_wake_check.py",
-            "switch_check.py", "make_agent_trace.py"} <= seen
+            "switch_check.py", "make_agent_trace.py", "make_sharegpt_sessions.py"} <= seen
 
 
 def test_a_command_the_parsers_refuse_is_caught(tmp_path, monkeypatch):

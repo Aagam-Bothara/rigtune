@@ -223,7 +223,12 @@ def test_the_facts_script_gives_the_presets_levels_and_the_traces_sizes(capsys):
     assert facts.main(["--workload", "long-concurrent", "--need", "finish:64", "--need", "plain:8"]) == 0
     # At 64 users finish mode asks for 320 sessions (128 for the turn budget, and fillers while the last finish),
     # and each level and its re-measure are dealt a share of their own: twice that.
-    assert json.loads(capsys.readouterr().out) == {"levels": [8, 32, 64], "needs": {"finish:64": 640, "plain:8": 32}}
+    # The preset's own levels' need comes too: a ShareGPT calibration trace is sized by it.
+    assert json.loads(capsys.readouterr().out) == {"levels": [8, 32, 64], "needs": {
+        "finish:64": 640, "plain:8": 32, "plain:8,32,64": 768}}
+    # ShareGPT's conversations are taken as one turn each, the fewest one kept has: an agent session's six times
+    assert facts.main(["--workload", "long-concurrent", "--need", "plain:8", "--dataset", "sharegpt"]) == 0
+    assert json.loads(capsys.readouterr().out)["needs"] == {"plain:8": 192, "plain:8,32,64": 4608}
 
 
 def test_the_summary_is_written_after_every_step_not_only_at_the_end(tmp_path):

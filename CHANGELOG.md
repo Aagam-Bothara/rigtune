@@ -27,6 +27,12 @@
   calibration served (not run on that profile: it was not kept). `rigtune explain --traffic-mix` shows each
   layout's score and what serve would serve. Switching layouts while serving is not built: the paid run measures
   first whether it would pay.
+- **The phase 4 run on ShareGPT and Qwen4** (`benchmarks/modal_phase4.py`): `--dataset sharegpt` replays ShareGPT's
+  conversations turn by turn (`benchmarks/make_sharegpt_sessions.py`: whole conversations, cut at 8 user turns or
+  some 6,000 tokens, each seed a block no other shares) in place of the agent generator's sessions; `--smoke` stops
+  a vLLM run whose stock server cannot answer one chat request across every GPU; `--trust-remote-code` reaches
+  rigtune, the stock servers and `measure_endpoint.py`; `--vllm-image qwen4` runs on the vLLM build Qwen4 needs; and
+  `--sched-traces 0` leaves out the scheduler arm.
 - **Bulk background load for benchmarks** (`benchmarks/background_flood.py`): closed-loop users sending long,
   never-repeated prompts marked `X-Rigtune-Priority: background`, for a time or until a stop file appears,
   reporting what they got (tok/s, latency, refusals). The paid run's scheduler arm runs it beside the agents being

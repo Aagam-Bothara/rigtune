@@ -80,6 +80,11 @@ SCHED_READING = ("fifo against priority-share1: the queue order alone (neither c
 CONTENDERS = ("rigtune", "stock-tp", "stock-dp")
 # --engine sglang: the same model, traces and ramp on SGLang 0.5.23 (benchmarks/modal_phase4_sglang.py has its image).
 ENGINES = ("vllm", "sglang")
+DATASETS = ("agent", "sharegpt")  # whose sessions the traces hold: the agent generator's, or ShareGPT's
+# vLLM images other than VLLM_IMAGE, by --vllm-image: each is a Modal function of its own (run_<tag>). `modal run`
+# builds every function's image, from cached layers where nothing changed: build minutes, never GPU time. qwen4: the
+# build Qwen4 needs (vllm 0.1.dev26393+gf247de72b on 9 Dec 2026).
+VLLM_IMAGES = {"qwen4": "vllm/vllm-openai:qwen4"}
 SGLANG_CONTENDERS = ("rigtune", "stock-sglang-tp", "stock-sglang-dp", "expert-sglang-dp")
 # What each SGLang contender is, for the plan and the tables. The router's cache_aware policy sends a request to the
 # worker holding its longest cached prefix, and spreads the load only once the busiest worker's queue exceeds the
@@ -165,6 +170,11 @@ class Params:
     switch_cycles: int = 5
     switch_load_seconds: float = 60.0
     engine: str = "vllm"  # last: a params.json written before it existed reads as vllm (Runner.run)
+    # After engine, for the same reason: a params.json without them reads as these defaults.
+    dataset: str = "agent"
+    smoke: bool = False
+    trust_remote_code: bool = False
+    vllm_image: str = ""
 
 
 HELP = {
@@ -193,6 +203,14 @@ HELP = {
     "switch_load_seconds": "the load each layout serves before the switch check switches it away",
     "engine": "vllm (this file's image), or sglang: the smoke test, calibration and ramp only, on SGLang "
               "(benchmarks/modal_phase4_sglang.py launches it)",
+    "dataset": "what the traces hold: agent (make_agent_trace.py's sessions) or sharegpt (ShareGPT's "
+               "conversations, replayed turn by turn; make_sharegpt_sessions.py)",
+    "smoke": "vLLM: first check that stock vLLM across every GPU starts and answers one chat request, and stop the "
+             "run there if it does not (SGLang's run always does)",
+    "trust_remote_code": "let the model's repository run its own code (Qwen4's tokenizer needs it): passed to rigtune, "
+                         "the stock servers and measure_endpoint.py",
+    "vllm_image": "a vLLM image other than the default (VLLM_IMAGE), by tag: " + ", ".join(VLLM_IMAGES)
+                  + "; empty for the default. --gpu still sets the GPUs: give qwen4 --gpu H100",
 }
 
 _MIX = re.compile(r"^\d+=\d+(\.\d+)?(,\d+=\d+(\.\d+)?)*$")
@@ -230,8 +248,12 @@ def validate(p: Params) -> None:
         raise ValueError(f"--sleep-tp {p.sleep_tp} needs sizes from 1 to --gpus {p.gpus}")
     if not ramp or min(ramp) < 1 or p.sched_level < 1 or p.max_in_flight < 1:
         raise ValueError("--ramp, --sched-level and --max-in-flight need levels of 1 or more")
-    if p.sched_traces < 1:
-        raise ValueError("--sched-traces must be 1 or more")
+    if p.sched_traces < 0:
+        raise ValueError("--sched-traces must be 0 (no scheduler arm) or more")
+    if p.dataset not in DATASETS:
+        raise ValueError(f"unknown dataset {p.dataset!r}: choose from {', '.join(DATASETS)}")
+    if p.vllm_image and (p.vllm_image not in VLLM_IMAGES or p.engine != "vllm"):
+        raise ValueError(f"--vllm-image {p.vllm_image!r}: choose from {', '.join(VLLM_IMAGES)}, on engine vllm")
     if not p.sched_measure_minutes > 0 or p.flood_users < 1:
         raise ValueError("--sched-measure-minutes and --flood-users must be above 0")
     bad_mix = [m for m in _mixes(p.layout_mixes) if not _MIX.match(m)]
@@ -293,12 +315,25 @@ def _key(levels: Sequence[int], finish: bool) -> str:
     return ("finish:" if finish else "plain:") + ",".join(str(c) for c in levels)
 
 
+def _trc(p: Params) -> List[str]:
+    """--trust-remote-code, for every command that loads the model or its tokenizer, when the run asks for it."""
+    return ["--trust-remote-code"] if p.trust_remote_code else []
+
+
+def _calibrate_seed(p: Params, levels: Optional[Sequence[int]], needs: Dict[str, int]) -> Tuple[str, int, int, str]:
+    """Calibration's trace: agent sessions sized as on 13 Dec, so its pick is made on the same traffic; ShareGPT's
+    as benchmarks/phase4_facts.py sizes the preset's own levels (each conversation taken as one turn)."""
+    lv = tuple(levels or ())
+    n = needs[_key(lv, False)] if p.dataset == "sharegpt" else int(2 * len(lv) * max(lv) * 1.25)
+    return ("calibrate", 0, n, "to calibrate on")
+
+
 def measurement_groups(p: Params) -> List[Tuple[Tuple[int, ...], bool]]:
     """Each measurement's levels, and whether it runs in finish mode: what its trace is sized for."""
     ramp = [((c,), False) for c in dict.fromkeys(_ints(p.ramp))]
     if p.engine == "sglang":  # the ramp only
         return ramp
-    groups = [((p.sched_level,), True)] + ramp
+    groups = ([((p.sched_level,), True)] if p.sched_traces > 0 else []) + ramp
     if _mixes(p.layout_mixes):
         groups.append((tuple(_ints(p.layout_levels)), True))
     return groups
@@ -318,14 +353,22 @@ def local_facts(p: Params) -> Dict[str, Any]:
     """What benchmarks/phase4_facts.py says, from this repo's rigtune: for the dry run and the local entrypoint. The
     container asks it with its own rigtune Python instead (ContainerOps.facts)."""
     _this_repo_first()
-    return _bench("phase4_facts").facts(p.workload, measurement_groups(p))
+    return _bench("phase4_facts").facts(p.workload, measurement_groups(p), p.dataset)
 
 
 def _trace_steps(seeds: Sequence[Tuple[str, int, int, str]], py: str, out: str,
-                 trace: Dict[str, str]) -> List[Step]:
-    """A step per agent trace, (key, seed, sessions, why) each; `trace` gets each key's path."""
+                 trace: Dict[str, str], dataset: str = "agent") -> List[Step]:
+    """A step per trace, (key, seed, sessions, why) each; `trace` gets each key's path."""
     steps = []
     for key, seed, n, why in seeds:
+        if dataset == "sharegpt":
+            # ShareGPT's 640 MB read and filtered for each file (about a minute; downloaded once, into HF_HOME on the
+            # volume); a seed's conversations are a block no other seed's file shares.
+            path = trace[key] = f"{out}/sharegpt-s{seed}-n{n}.jsonl"
+            steps.append(Step(f"trace-s{seed}", "trace", f"ShareGPT sessions, seed {seed}, {n} conversations ({why})",
+                              1.0, 15.0, cmd=[py, f"{BENCH}/make_sharegpt_sessions.py", "-n", str(n), "--seed",
+                                              str(seed), "--out", path + ".part"], creates=path))
+            continue
         path = trace[key] = f"{out}/agent-s{seed}-n{n}.jsonl"
         # About 30 s per 1000 sessions to write (900 took 27 s on a shared desktop CPU), and some 0.55 MB each on
         # the volume.
@@ -351,7 +394,7 @@ def _ramp_steps(p: Params, py: str, out: str, servers: Dict[str, List[str]], tra
             measures.append((label, (level,), [py, f"{BENCH}/measure_endpoint.py", "--label", label, "--url", url,
                                             "--model", p.model, "--workload", p.workload, "--levels", str(level),
                                             "--workload-file", trace[f"ramp-{i + 1}"], "--gpus", gpus, "--clients",
-                                            clients, "--out", f"{out}/{label}.json"]))
+                                            clients, "--out", f"{out}/{label}.json", *_trc(p)]))
         start = est["rigtune_start"] if c == "rigtune" else est["engine_start"]
         note = f" ({notes[c]})" if notes and c in notes else ""
         steps.append(Step(f"ramp-{c}", "ramp", f"{tag}load ramp {' -> '.join(map(str, ramp))} users on {c}{note}, "
@@ -371,9 +414,9 @@ SGLANG_EST = {**EST, "engine_start": 3.5, "rigtune_start": 5.0, "calibrate_per_b
 def sglang_servers(p: Params, py: str) -> Dict[str, List[str]]:
     """The SGLang ramp's servers. Stock SGLang runs with --enable-cache-report, which only adds the cached-token count
     to each response (as vLLM's --enable-prompt-tokens-details does), so prefix reuse is measured for every row."""
-    stock = ["--host", "127.0.0.1", "--port", str(PORT), "--enable-cache-report"]
+    stock = ["--host", "127.0.0.1", "--port", str(PORT), "--enable-cache-report", *_trc(p)]
     return {
-        "rigtune": ["rigtune", "serve", p.model, "--profile", PROFILE, "--port", str(PORT)],
+        "rigtune": ["rigtune", "serve", p.model, "--profile", PROFILE, "--port", str(PORT), *_trc(p)],
         "stock-sglang-tp": [py, "-m", "sglang.launch_server", "--model-path", p.model, "--tp-size", str(p.gpus),
                             *stock],
         "stock-sglang-dp": [py, "-m", "sglang_router.launch_server", "--model-path", p.model, "--dp-size",
@@ -400,19 +443,19 @@ def _sglang_plan(p: Params, py: str, out: str, levels: Optional[Sequence[int]],
     # repeats' seeds (which this run does not use), so each ramp phase replays the same sessions on both engines.
     seeds: List[Tuple[str, int, int, str]] = []
     if not p.profile:
-        lv = tuple(levels or ())
-        seeds.append(("calibrate", 0, int(2 * len(lv) * max(lv) * 1.25), "to calibrate on"))
+        seeds.append(_calibrate_seed(p, levels, needs))
     seeds += [(f"ramp-{i + 1}", 1 + p.sched_traces + i, needs[_key((c,), False)], f"ramp phase {i + 1}")
               for i, c in enumerate(ramp)]
     trace: Dict[str, str] = {}
-    steps += _trace_steps(seeds, py, out, trace)
+    steps += _trace_steps(seeds, py, out, trace, p.dataset)
     if not p.profile:
         # The vLLM plan's limit: --budget bounds the single-GPU search, not the layouts after it (up to 9 multi-GPU
         # trials on 4 GPUs, each starting engines), and a calibration cut off serves no profile.
         steps.append(Step("calibrate", "calibrate", f"3. calibrate --layout auto on SGLang, trace 0, budget {p.budget}",
                           SGLANG_EST["calibrate_per_budget"] * budget_minutes(p.budget), 120.0,
                           cmd=["rigtune", "recalibrate", p.model, "--backend", "sglang", "--layout", "auto",
-                               "--workload", p.workload, "--workload-file", trace["calibrate"], "--budget", p.budget]))
+                               "--workload", p.workload, "--workload-file", trace["calibrate"], "--budget", p.budget,
+                               *_trc(p)]))
     steps += _ramp_steps(p, py, out, servers, trace, "4. ", SGLANG_EST, SGLANG_NOTES)
     return steps
 
@@ -434,6 +477,19 @@ def build_plan(p: Params, py: str = "python3", out: Optional[str] = None, levels
     url = f"http://127.0.0.1:{PORT}"
     ramp = _ints(p.ramp)
     steps: List[Step] = []
+    servers = {
+        "rigtune": ["rigtune", "serve", p.model, "--profile", PROFILE, "--port", str(PORT), *_trc(p)],
+        "stock-tp": ["vllm", "serve", p.model, "--tensor-parallel-size", str(p.gpus), "--port", str(PORT),
+                     "--enable-prompt-tokens-details", *_trc(p)],
+        "stock-dp": ["vllm", "serve", p.model, "--data-parallel-size", str(p.gpus), "--port", str(PORT),
+                     "--enable-prompt-tokens-details", *_trc(p)],
+    }
+    if p.smoke:
+        # Stock vLLM across every GPU starts and answers one chat request, or the run stops: nothing after it is
+        # worth paying for if this image cannot serve this model on these GPUs (the SGLang run's step 1).
+        steps.append(Step("smoke", "smoke", f"0. smoke test: stock vLLM at --tensor-parallel-size {p.gpus} starts and "
+                                            "answers one chat request; if it does not, the run stops here",
+                          EST["engine_start"] + 1.0, p.ready_minutes + 3.0, server=servers["stock-tp"]))
 
     # Traces: seed 0 to calibrate on (only when calibrating), then one per scheduler repeat, one per ramp phase and
     # one per layout-arm repeat, so no measurement meets the cache another left on its server, and none is the one
@@ -443,17 +499,17 @@ def build_plan(p: Params, py: str = "python3", out: Optional[str] = None, levels
     mixes, layout_levels = _mixes(p.layout_mixes), _ints(p.layout_levels)
     seeds: List[Tuple[str, int, int, str]] = []
     if not p.profile:
-        lv = tuple(levels or ())
-        seeds.append(("calibrate", 0, int(2 * len(lv) * max(lv) * 1.25), "to calibrate on"))
-    sched_n = needs[_key((p.sched_level,), True)]
-    seeds += [(f"sched-{k + 1}", 1 + k, sched_n, f"scheduler repeat {k + 1}") for k in range(p.sched_traces)]
+        seeds.append(_calibrate_seed(p, levels, needs))
+    if p.sched_traces > 0:
+        sched_n = needs[_key((p.sched_level,), True)]
+        seeds += [(f"sched-{k + 1}", 1 + k, sched_n, f"scheduler repeat {k + 1}") for k in range(p.sched_traces)]
     seeds += [(f"ramp-{i + 1}", 1 + p.sched_traces + i, needs[_key((c,), False)], f"ramp phase {i + 1}")
               for i, c in enumerate(ramp)]
     if mixes:
         first, n = 1 + p.sched_traces + len(ramp), needs[_key(tuple(layout_levels), True)]
         seeds += [(f"layout-{k + 1}", first + k, n, f"layout repeat {k + 1}") for k in range(p.layout_repeats)]
     trace: Dict[str, str] = {}
-    steps += _trace_steps(seeds, py, out, trace)
+    steps += _trace_steps(seeds, py, out, trace, p.dataset)
 
     tps = _ints(p.sleep_tp)
     if tps:
@@ -476,41 +532,38 @@ def build_plan(p: Params, py: str = "python3", out: Optional[str] = None, levels
         steps.append(Step("calibrate", "calibrate", f"b. calibrate --layout auto on trace 0, budget {p.budget}",
                           EST["calibrate_per_budget"] * budget_minutes(p.budget), 120.0,
                           cmd=["rigtune", "recalibrate", p.model, "--backend", "vllm", "--layout", "auto",
-                               "--workload", p.workload, "--workload-file", trace["calibrate"], "--budget", p.budget]))
+                               "--workload", p.workload, "--workload-file", trace["calibrate"], "--budget", p.budget,
+                               *_trc(p)]))
 
-    # The flood's --duration: only a cap, past the agents' longest measurement; the stop file ends it.
-    flood_cap_s = FLOOD_LEAD_S + p.sched_measure_minutes * 60 + FLOOD_EXIT_S
-    for name, order, share in SCHED_RUNS:
-        label = f"sched-{name}"
-        measure = [py, f"{BENCH}/measure_endpoint.py", "--label", label, "--url", url, "--model", p.model,
-                   "--workload", p.workload, "--levels", str(p.sched_level), "--finish-sessions", "--gpus", gpus,
-                   "--clients", clients, "--out", f"{out}/{label}.json",
-                   # past the server's queue timeout, so a long wait is a long task, not a dropped session
-                   "--timeout", f"{p.sched_queue_timeout + 300:g}"]
-        for k in range(p.sched_traces):
-            measure += ["--workload-file", trace[f"sched-{k + 1}"]]
-        steps.append(Step(
-            label, "sched", f"c. scheduler arm, {name}: {p.sched_level} agent users beside {p.flood_users} "
-                            f"background users, --max-in-flight {p.max_in_flight}",
-            EST["rigtune_start"] + FLOOD_LEAD_S / 60 + p.sched_traces * EST["sched_repeat"] + 2 * EST["stop"],
-            p.ready_minutes + FLOOD_LEAD_S / 60 + p.sched_measure_minutes + FLOOD_EXIT_S / 60 + 3.0,
-            server=["rigtune", "serve", p.model, "--profile", PROFILE, "--port", str(PORT), "--max-in-flight",
-                    str(p.max_in_flight), "--queue-order", order, "--queue-timeout", f"{p.sched_queue_timeout:g}",
-                    *(["--background-share", f"{share:g}"] if share is not None else [])],
-            flood=[py, f"{BENCH}/background_flood.py", "--url", url, "--model", p.model, "--users", str(p.flood_users),
-                   "--prompt-words", str(p.flood_prompt_words), "--max-tokens", str(p.flood_max_tokens),
-                   "--duration", f"{flood_cap_s:g}", "--stop-file", f"{out}/{label}-flood.stop", "--priority",
-                   "background", "--out", f"{out}/{label}-flood.json"],
-            flood_stop=f"{out}/{label}-flood.stop", measures=[(label, (p.sched_level,), measure)],
-            measure_timeout_s=p.sched_measure_minutes * 60, fetch="/rigtune/scheduler"))
+    if p.sched_traces > 0:  # 0 skips the arm
+        # The flood's --duration: only a cap, past the agents' longest measurement; the stop file ends it.
+        flood_cap_s = FLOOD_LEAD_S + p.sched_measure_minutes * 60 + FLOOD_EXIT_S
+        for name, order, share in SCHED_RUNS:
+            label = f"sched-{name}"
+            measure = [py, f"{BENCH}/measure_endpoint.py", "--label", label, "--url", url, "--model", p.model,
+                       "--workload", p.workload, "--levels", str(p.sched_level), "--finish-sessions", "--gpus", gpus,
+                       "--clients", clients, "--out", f"{out}/{label}.json", *_trc(p),
+                       # past the server's queue timeout, so a long wait is a long task, not a dropped session
+                       "--timeout", f"{p.sched_queue_timeout + 300:g}"]
+            for k in range(p.sched_traces):
+                measure += ["--workload-file", trace[f"sched-{k + 1}"]]
+            steps.append(Step(
+                label, "sched", f"c. scheduler arm, {name}: {p.sched_level} agent users beside {p.flood_users} "
+                                f"background users, --max-in-flight {p.max_in_flight}",
+                EST["rigtune_start"] + FLOOD_LEAD_S / 60 + p.sched_traces * EST["sched_repeat"] + 2 * EST["stop"],
+                p.ready_minutes + FLOOD_LEAD_S / 60 + p.sched_measure_minutes + FLOOD_EXIT_S / 60 + 3.0,
+                server=["rigtune", "serve", p.model, "--profile", PROFILE, "--port", str(PORT), *_trc(p),
+                        "--max-in-flight", str(p.max_in_flight), "--queue-order", order, "--queue-timeout",
+                        f"{p.sched_queue_timeout:g}",
+                        *(["--background-share", f"{share:g}"] if share is not None else [])],
+                flood=[py, f"{BENCH}/background_flood.py", "--url", url, "--model", p.model, "--users",
+                       str(p.flood_users), "--prompt-words", str(p.flood_prompt_words), "--max-tokens",
+                       str(p.flood_max_tokens),
+                       "--duration", f"{flood_cap_s:g}", "--stop-file", f"{out}/{label}-flood.stop", "--priority",
+                       "background", "--out", f"{out}/{label}-flood.json"],
+                flood_stop=f"{out}/{label}-flood.stop", measures=[(label, (p.sched_level,), measure)],
+                measure_timeout_s=p.sched_measure_minutes * 60, fetch="/rigtune/scheduler"))
 
-    servers = {
-        "rigtune": ["rigtune", "serve", p.model, "--profile", PROFILE, "--port", str(PORT)],
-        "stock-tp": ["vllm", "serve", p.model, "--tensor-parallel-size", str(p.gpus), "--port", str(PORT),
-                     "--enable-prompt-tokens-details"],
-        "stock-dp": ["vllm", "serve", p.model, "--data-parallel-size", str(p.gpus), "--port", str(PORT),
-                     "--enable-prompt-tokens-details"],
-    }
     steps += _ramp_steps(p, py, out, servers, trace, "d. ", EST)
 
     # Which layout each mix serves, asked first (no GPU): a mix that serves a layout already measured is measured once.
@@ -522,15 +575,15 @@ def build_plan(p: Params, py: str = "python3", out: Optional[str] = None, levels
         label = mix_label(mix)
         measure = [py, f"{BENCH}/measure_endpoint.py", "--label", label, "--url", url, "--model", p.model,
                    "--workload", p.workload, "--levels", ",".join(map(str, layout_levels)), "--finish-sessions",
-                   "--gpus", gpus, "--clients", clients, "--out", f"{out}/{label}.json"]
+                   "--gpus", gpus, "--clients", clients, "--out", f"{out}/{label}.json", *_trc(p)]
         for k in range(p.layout_repeats):
             measure += ["--workload-file", trace[f"layout-{k + 1}"]]
         steps.append(Step(label, "layout", f"f. layout arm: the profile served with {TRAFFIC_MIX} {mix}, measured "
                                            f"at {p.layout_levels} users, {p.layout_repeats} repeats",
                           EST["rigtune_start"] + p.layout_repeats * len(layout_levels) * EST["phase"] + EST["stop"],
                           p.ready_minutes + p.layout_measure_minutes + 3.0,
-                          server=["rigtune", "serve", p.model, "--profile", PROFILE, "--port", str(PORT), TRAFFIC_MIX,
-                                  mix],
+                          server=["rigtune", "serve", p.model, "--profile", PROFILE, "--port", str(PORT), *_trc(p),
+                                  TRAFFIC_MIX, mix],
                           measures=[(label, tuple(layout_levels), measure)],
                           measure_timeout_s=p.layout_measure_minutes * 60, fetch="/rigtune/profile"))
     return steps
@@ -1237,7 +1290,7 @@ class ContainerOps:
         """The preset's levels and the traces' sizes, asked of the Python that has rigtune: this one has not."""
         import subprocess
 
-        cmd = [self.py, f"{BENCH}/phase4_facts.py", "--workload", p.workload]
+        cmd = [self.py, f"{BENCH}/phase4_facts.py", "--workload", p.workload, "--dataset", p.dataset]
         for levels, finish in measurement_groups(p):
             cmd += ["--need", _key(levels, finish)]
         q = subprocess.run(cmd, env=self.env, capture_output=True, text=True, check=True, timeout=600)
@@ -1666,8 +1719,11 @@ def write_local(summary: Dict[str, Any], repo: pathlib.Path = REPO) -> List[path
 def parse(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     for f in fields(Params):
-        ap.add_argument("--" + f.name.replace("_", "-"), type=type(f.default), default=f.default,
-                        help=HELP.get(f.name, ""))
+        flag = "--" + f.name.replace("_", "-")
+        if isinstance(f.default, bool):  # type=bool would read "--smoke False" as True
+            ap.add_argument(flag, action=argparse.BooleanOptionalAction, default=f.default, help=HELP.get(f.name, ""))
+        else:
+            ap.add_argument(flag, type=type(f.default), default=f.default, help=HELP.get(f.name, ""))
     ap.add_argument("--gpu", default="A100-80GB", help="Modal's GPU type")
     ap.add_argument("--hf-secret", default=HF_SECRET,
                     help="a Modal secret that sets HF_TOKEN, for a gated model (default: none)")
@@ -1731,18 +1787,29 @@ command -v vllm > /dev/null || { echo "no vllm command on PATH"; exit 1; }
 SERVE_FLAGS_CHECK
 PYEOF
 '''.replace("SERVE_FLAGS_CHECK", SERVE_FLAGS_CHECK.strip())
-    image = modal.Image.from_registry(VLLM_IMAGE, add_python=IMAGE_PYTHON).entrypoint([]).add_local_dir(
-        REPO, "/src/rigtune", copy=True, ignore=[".git", ".claude", "**/__pycache__", "benchmarks", "tests",
-                                                 "research_notes", "reports", "*.egg-info", "build", "dist"])
-    for _script in ("measure_endpoint.py", "make_agent_trace.py", "sleep_wake_check.py", "switch_check.py",
-                    "background_flood.py", "phase4_facts.py"):  # phase4_facts also runs in the container
-        image = image.add_local_file(REPO / "benchmarks" / _script, f"{BENCH}/{_script}", copy=True)
-    image = image.run_commands(f"echo {base64.b64encode(INSTALL.encode()).decode()} | base64 -d > /tmp/install.sh "
-                               "&& bash /tmp/install.sh")
+    def _image(ref: str) -> "modal.Image":
+        img = modal.Image.from_registry(ref, add_python=IMAGE_PYTHON).entrypoint([]).add_local_dir(
+            REPO, "/src/rigtune", copy=True, ignore=[".git", ".claude", "**/__pycache__", "benchmarks", "tests",
+                                                     "research_notes", "reports", "*.egg-info", "build", "dist"])
+        for script in ("measure_endpoint.py", "make_agent_trace.py", "make_sharegpt_sessions.py",
+                       "sleep_wake_check.py", "switch_check.py", "background_flood.py",
+                       "phase4_facts.py"):  # phase4_facts also runs in the container
+            img = img.add_local_file(REPO / "benchmarks" / script, f"{BENCH}/{script}", copy=True)
+        return img.run_commands(f"echo {base64.b64encode(INSTALL.encode()).decode()} | base64 -d > /tmp/install.sh "
+                                "&& bash /tmp/install.sh")
+
+    image = _image(VLLM_IMAGE)
     volume = modal.Volume.from_name("rigtune-triton-cache", create_if_missing=True)
 
     @app.function(image=image, volumes={"/vol": volume}, gpu="A100-80GB:4", memory=131072, timeout=8 * 3600)
     def run(params: dict, source: str = "", retry_failed: bool = False) -> dict:
+        return _run_impl(params, volume, source, retry_failed)
+
+    # Qwen4 (--vllm-image qwen4): its own build of vLLM, and host memory for its CPU-offloaded Engram table, some
+    # 20.5 GB per engine (9 Dec 2026), four at once under replicas or stock data parallelism.
+    @app.function(image=_image(VLLM_IMAGES["qwen4"]), volumes={"/vol": volume}, gpu="H100:4", memory=196608,
+                  timeout=8 * 3600)
+    def run_qwen4(params: dict, source: str = "", retry_failed: bool = False) -> dict:
         return _run_impl(params, volume, source, retry_failed)
 
     @app.local_entrypoint()
@@ -1758,7 +1825,8 @@ PYEOF
              layout_mixes: str = _D.layout_mixes, layout_levels: str = _D.layout_levels,
              layout_repeats: int = _D.layout_repeats, layout_measure_minutes: float = _D.layout_measure_minutes,
              switch_cycles: int = _D.switch_cycles, switch_load_seconds: float = _D.switch_load_seconds,
-             engine: str = _D.engine,
+             engine: str = _D.engine, dataset: str = _D.dataset, smoke: bool = _D.smoke,
+             trust_remote_code: bool = _D.trust_remote_code, vllm_image: str = _D.vllm_image,
              gpu: str = "A100-80GB", hf_secret: str = HF_SECRET, usd_per_gpu_hour: float = USD_PER_GPU_HOUR,
              hours: float = HOURS, retry_failed: bool = False, dry_run: bool = False, spawn: bool = False) -> None:
         values = dict(locals())
@@ -1774,7 +1842,7 @@ PYEOF
                                 "timeout": int(min(24.0, hours) * 3600)}  # Modal allows 24 h at most
         if hf_secret:
             opts["secrets"] = [modal.Secret.from_name(hf_secret)]
-        fn = run.with_options(**opts)
+        fn = {"": run, "qwen4": run_qwen4}[p.vllm_image].with_options(**opts)  # validate() knows the tags
         if spawn:  # with `modal run --detach`: a dropped local connection cannot cancel the run
             call = fn.spawn(asdict(p), source_version(), retry_failed)
             print(f"spawned {call.object_id}; results go to runs/{p.name}/ on the volume (summary.json when done)")

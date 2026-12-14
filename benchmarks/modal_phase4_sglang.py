@@ -107,7 +107,7 @@ FLAGS_CHECK
 PYEOF
 '''.replace("SGLANG_VERSION", SGLANG_VERSION).replace("ROUTER_VERSION", ROUTER_VERSION) \
     .replace("FLAGS_CHECK", FLAGS_CHECK.strip())
-SCRIPTS = ("measure_endpoint.py", "make_agent_trace.py", "phase4_facts.py")
+SCRIPTS = ("measure_endpoint.py", "make_agent_trace.py", "make_sharegpt_sessions.py", "phase4_facts.py")
 
 
 def params(**over: Any):

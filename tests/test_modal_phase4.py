@@ -129,6 +129,10 @@ def test_a_profile_given_skips_calibration_and_its_trace():
     ({"layout_mixes": "8=1;light"}, "'light' is not LEVEL=WEIGHT"),
     ({"layout_levels": "", "layout_mixes": "8=1"}, "--layout-levels"),
     ({"gpus": 3, "sleep_tp": "2"}, "--gpus 3 is not even"),
+    ({"sched_traces": -1}, "--sched-traces must be 0"),
+    ({"dataset": "dolly"}, "unknown dataset 'dolly'"),
+    ({"vllm_image": "nightly"}, "--vllm-image 'nightly'"),
+    ({"vllm_image": "qwen4", "engine": "sglang", "contenders": "rigtune"}, "on engine vllm"),
 ])
 def test_settings_that_cannot_run_are_refused_before_anything_starts(change, message):
     mod = _script()
@@ -512,3 +516,56 @@ def test_the_agents_wait_longer_than_the_servers_queue_holds_them():
         queue = float(s.server[s.server.index("--queue-timeout") + 1])
         for _, _, cmd in s.measures:
             assert float(cmd[cmd.index("--timeout") + 1]) > queue
+
+
+SHAREGPT_NEEDS = {"plain:8": 192, "plain:64": 1536, "plain:8,32,64": 4608}  # phase4_facts --dataset sharegpt
+
+
+def test_a_fast_sharegpt_run_on_qwen4_checks_the_engine_first_and_trusts_the_models_code_everywhere():
+    mod = _script()
+    p = mod.Params(model="Qwen/Qwen4-35B-A3B-FP8", dataset="sharegpt", smoke=True, trust_remote_code=True,
+                   vllm_image="qwen4", sched_traces=0, sleep_tp="", switch_cycles=0, layout_mixes="")
+    steps = mod.build_plan(p, py="py", out="/o", levels=LEVELS, needs=SHAREGPT_NEEDS)
+    by = {s.label: s for s in steps}
+    assert [s.label for s in steps] == ["smoke", "trace-s0", "trace-s1", "trace-s2", "trace-s3", "calibrate",
+                                        "ramp-rigtune", "ramp-stock-tp", "ramp-stock-dp"]
+    assert by["smoke"].kind == "smoke" and by["smoke"].server == by["ramp-stock-tp"].server
+    # ShareGPT's blocks, one seed each: calibration's sized by the preset's own levels, each phase's by its level
+    traces = {s.label: s.cmd for s in steps if s.kind == "trace"}
+    assert all(c[1] == "/src/bench/make_sharegpt_sessions.py" for c in traces.values())
+    assert [(_flag(c, "--seed"), _flag(c, "-n")) for c in traces.values()] == [
+        ("0", "4608"), ("1", "192"), ("2", "1536"), ("3", "192")]
+    assert _flag(by["calibrate"].cmd, "--workload-file") == "/o/sharegpt-s0-n4608.jsonl"
+    assert [_files(c) for _, _, c in by["ramp-rigtune"].measures] == [
+        ["/o/sharegpt-s1-n192.jsonl"], ["/o/sharegpt-s2-n1536.jsonl"], ["/o/sharegpt-s3-n192.jsonl"]]
+    # every command that loads the model or its tokenizer trusts its code; the traces load neither
+    loads = [by["calibrate"].cmd] + [s.server for s in steps if s.server] + [
+        c for s in steps for _, _, c in s.measures]
+    assert len(loads) == 1 + 4 + 9 and all("--trust-remote-code" in c for c in loads)
+    assert not any("--trust-remote-code" in c for c in traces.values())
+    assert mod.measurement_groups(p) == [((8,), False), ((64,), False)]
+
+
+def test_without_its_own_options_the_run_trusts_no_code_and_starts_no_smoke_test():
+    mod = _script()
+    steps = mod.build_plan(mod.Params(), py="py", out="/o", levels=LEVELS, needs=NEEDS)
+    assert "smoke" not in [s.label for s in steps]
+    cmds = [s.cmd for s in steps] + [s.server for s in steps] + [c for s in steps for _, _, c in s.measures]
+    assert not any("--trust-remote-code" in c for c in cmds)
+
+
+def test_no_scheduler_traces_skips_the_scheduler_arm_and_its_traces():
+    mod = _script()
+    p = mod.Params(sched_traces=0)
+    labels = [s.label for s in mod.build_plan(p, py="py", out="/o", levels=LEVELS, needs=NEEDS)]
+    assert not any(x.startswith("sched-") for x in labels)
+    assert labels[:4] == ["trace-s0", "trace-s1", "trace-s2", "trace-s3"]  # calibration's, then the ramp's three
+    assert ((64,), True) not in mod.measurement_groups(p)
+    assert ((64,), True) in mod.measurement_groups(mod.Params())
+
+
+def test_the_dry_run_reads_switches_as_switches():
+    mod = _script()
+    assert mod.parse([]).smoke is False and mod.parse(["--smoke"]).smoke is True
+    assert mod.parse(["--smoke", "--no-smoke"]).smoke is False
+    assert mod.parse(["--trust-remote-code", "--vllm-image", "qwen4"]).vllm_image == "qwen4"
