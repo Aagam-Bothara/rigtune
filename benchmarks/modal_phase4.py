@@ -843,27 +843,35 @@ class ContainerOps:
         """Every engine and server left from a step: by the ids nvidia-smi lists, and by name, since in a container
         nvidia-smi often lists none (rigtune starts its engines in sessions of their own)."""
         import signal
-        import subprocess
 
-        q = subprocess.run(["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"], capture_output=True,
-                           text=True)
-        for pid in (int(x) for x in q.stdout.split() if x.strip().isdigit()):
+        for pid in (int(x) for x in self.quick(["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"])
+                    .split() if x.strip().isdigit()):
             try:
                 os.kill(pid, signal.SIGKILL)
             except Exception:
                 pass
         for pattern in ("vllm serve", "vllm.entrypoints", "EngineCore", "rigtune serve", "rigtune recalibrate"):
-            subprocess.run(["pkill", "-9", "-f", pattern], capture_output=True)
+            self.quick(["pkill", "-9", "-f", pattern])
+
+    @staticmethod
+    def quick(cmd: List[str], timeout_s: float = 60.0) -> str:
+        """A command that should take a moment: its output, or "" if it fails or hangs (a GPU stuck in a bad state
+        can hang nvidia-smi), so a cleanup or a check never hangs the run."""
+        import subprocess
+
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s).stdout
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"=== {cmd[0]}: {type(exc).__name__} ===", flush=True)
+            return ""
 
     def gpus_free(self, ports: Sequence[int], timeout_s: float = 180.0) -> bool:
         import socket
-        import subprocess
 
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
-            q = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-                               capture_output=True, text=True)
-            used = [int(x) for x in q.stdout.split() if x.strip().isdigit()]
+            used = [int(x) for x in self.quick(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"])
+                    .split() if x.strip().isdigit()]
             ports_free = True
             for port in ports:
                 with socket.socket() as sock:
@@ -917,9 +925,16 @@ class Runner:
         done = self.out / f"{label}.done"
         return int(done.read_text() or 0) if done.exists() else None
 
+    def commit(self) -> None:
+        """The volume committed, or why not: a failed commit loses at most what the next one saves, never the run."""
+        try:
+            self.ops.commit()
+        except Exception as exc:
+            print("commit failed:", exc, flush=True)
+
     def mark(self, label: str, code: int) -> None:
         (self.out / f"{label}.done").write_text(str(code))
-        self.ops.commit()
+        self.commit()
 
     def step(self, s: Step) -> int:
         code = self.done_code(s.label)
@@ -1002,7 +1017,7 @@ class Runner:
                             skipped)
         (self.out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         (self.out / "summary.md").write_text(tables(summary), encoding="utf-8")
-        self.ops.commit()
+        self.commit()
         return summary
 
     def run(self) -> Dict[str, Any]:
@@ -1028,10 +1043,7 @@ class Runner:
 
         def every_five_minutes() -> None:  # a run cut off keeps what it had measured
             while not stop.wait(300):
-                try:
-                    self.ops.commit()
-                except Exception as exc:
-                    print("commit failed:", exc, flush=True)
+                self.commit()
 
         threading.Thread(target=every_five_minutes, daemon=True).start()
         codes: Dict[str, Any] = {}
@@ -1045,7 +1057,7 @@ class Runner:
                     if not pathlib.Path(s.creates).exists():  # written whole or not at all, never half after a restart
                         self.ops.run_trace(s.cmd)
                         pathlib.Path(s.creates + ".part").rename(s.creates)
-                        self.ops.commit()
+                        self.commit()
                 elif s.kind == "switch" and switch_gate(out):
                     codes[s.label], skipped[s.label] = None, str(switch_gate(out))
                     print(f"=== {s.label}: not run, {skipped[s.label]} ===", flush=True)

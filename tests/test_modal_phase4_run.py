@@ -202,6 +202,33 @@ def test_the_summary_is_written_after_every_step_not_only_at_the_end(tmp_path):
     assert ops.summary_before_calibrate["codes"] == {"sleep-wake": 0, "switch-check": 0}  # a run cut off keeps them
 
 
+def test_a_run_whose_volume_commits_fail_still_finishes(tmp_path, capsys):
+    mod = _script()
+    p = mod.Params(**SMALL)
+    out = tmp_path / "runs" / p.name
+    ops = FakeOps(out)
+
+    def broken():
+        raise OSError("volume unavailable")
+
+    ops.commit = broken
+    summary = mod.Runner(p, out, ops).run()
+    assert summary["codes"]["layout-8-1"] == 0 and (out / "layout-8-1.done").exists()
+    assert "commit failed: volume unavailable" in capsys.readouterr().out
+
+
+def test_a_command_that_hangs_or_is_missing_never_hangs_the_cleanup(monkeypatch):
+    mod = _script()
+    hung = [sys.executable, "-c", "import time; time.sleep(30)"]
+    assert mod.ContainerOps.quick(hung, timeout_s=0.5) == ""  # killed at its timeout, not waited for
+    assert mod.ContainerOps.quick(["no-such-command-on-this-machine"]) == ""
+    ops = mod.ContainerOps(volume=None, env={}, py="py", ready_minutes=1.0)
+    monkeypatch.setattr(mod.ContainerOps, "quick", staticmethod(lambda cmd, timeout_s=60.0: ""))
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    assert ops.gpus_free([], timeout_s=0.05) is False  # no reading: not free, and no hang
+    ops.kill_gpu_processes()  # nothing listed, nothing matched: returns
+
+
 def test_a_run_started_again_picks_up_where_it_stopped(tmp_path):
     mod = _script()
     first, _, out = _run(mod, tmp_path)
