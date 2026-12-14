@@ -392,6 +392,9 @@ class SleepWakeCheck:
                 raise Failed(f"POST /sleep?level=1 answered HTTP {status} {str(data)[:200]}")
             if self.is_sleeping(port) is not True:
                 raise Failed("POST /sleep?level=1 answered, but /is_sleeping does not say true")
+            # Recorded, not judged: whether a sleeping engine still answers /health, which a supervisor polling it
+            # (rigtune serve's) would otherwise take for a dead one.
+            rec["health_while_asleep"] = self.http("GET", f"http://127.0.0.1:{port}/health", None, 10.0)[0]
             mem["asleep"] = self.settled(gpus)
             mem["freed"] = {g: round(mem["awake"][g] - mem["asleep"][g], 1) for g in mem["awake"]}
             mem["residue"] = {g: round(mem["asleep"][g] - mem["baseline"][g], 1) for g in mem["baseline"]}

@@ -63,6 +63,8 @@ def fake_engine(gpus: FakeGpus, devices, held: float, residue: float, wake: str)
 
     @app.get("/health")
     async def health():
+        if wake == "sick" and app.state.sleeping:  # an engine that says it is unhealthy while asleep
+            return JSONResponse({"error": "asleep"}, status_code=503)
         return {}
 
     @app.post("/v1/chat/completions")
@@ -201,6 +203,7 @@ def test_an_engine_that_sleeps_and_wakes_and_makes_room_gives_the_sleep_verdict(
         assert set(r["timings_s"]) >= {"first_start", "first_request", "sleep", "second_start", "second_request",
                                        "second_stop", "second_release", "wake", "request_after_wake"}
         assert r["orphans"] == [] and {s["engine"] for s in r["stopped"]} == {"first", "second"}
+        assert r["health_while_asleep"] == 200
     assert gpus.used == {g: BASE for g in range(4)}  # every engine let go of its memory
 
     first, second = launcher.cmds[0], launcher.cmds[1]
@@ -279,6 +282,12 @@ def test_an_answer_after_waking_that_differs_from_before_the_sleep_gives_the_res
     assert code == 1 and r["failed_step"] == "request after wake"
     assert "the answer after waking differs from the one before the sleep" in r["reason"]
     assert r["answer_before_sleep"] == "Shelf 21 holds the most boxes." != r["answer_after_wake"]
+
+
+def test_an_engine_unhealthy_while_asleep_is_recorded_not_judged(tmp_path):
+    gpus = FakeGpus()
+    code, res = _run(tmp_path, FakeLauncher(gpus, wake="sick"), gpus, tp="2")
+    assert code == 0 and res["runs"]["2"]["health_while_asleep"] == 503
 
 
 def test_a_wake_that_fails_in_both_forms_gives_the_restart_verdict(tmp_path):
