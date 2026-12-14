@@ -388,6 +388,29 @@ def test_a_check_cut_off_keeps_every_switch_it_made_and_stops_its_engines(tmp_pa
     assert all(p.stops == 1 for p in launcher.procs) and gpus.used == {g: BASE for g in range(4)}
 
 
+def test_the_load_needs_no_rigtune_and_times_the_first_generated_token(tmp_path, monkeypatch):
+    """Run on vLLM's Python alone (the pre-check's image installs no rigtune): any import of rigtune fails here."""
+    import sys
+    import threading
+
+    gpus = FakeGpus(2)
+    app = fake_engine("e", gpus, [0], 1000.0, set())
+    port = _free_base(1)
+    mod = _script()
+    for name in [n for n in sys.modules if n == "rigtune" or n.startswith("rigtune.")]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setitem(sys.modules, "rigtune", None)
+    with _ServerOn(app, port):
+        stop, begun = threading.Event(), threading.Event()
+        load = mod.http_load("m", users=2, max_tokens=4)
+        timer = threading.Timer(0.3, stop.set)
+        timer.start()
+        records = load([f"http://127.0.0.1:{port}"], stop, begun)
+    assert begun.is_set() and records and all(r["ok"] and r["ttft_s"] > 0 for r in records)
+    assert mod.generated('{"choices": [{"delta": {"reasoning_content": "hm"}}]}')
+    assert not mod.generated('{"choices": [{"delta": {"role": "assistant"}}]}') and not mod.generated(" [DONE]")
+
+
 def test_the_engines_request_counts_are_read_from_vllm_metrics():
     mod = _script()
     text = ("# HELP vllm:num_requests_running Number of requests in model execution batches.\n"

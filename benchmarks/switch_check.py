@@ -122,18 +122,54 @@ def host_memory(pids: Sequence[int]) -> Dict[str, Any]:
     return {"source": "vmpin", "bytes": pinned} if pinned > 0 else {"source": "rss", "bytes": rss}
 
 
+# What counts as a generated token in a streamed choice, for the time to first token: rigtune's own rule
+# (calibrate/measure.py OUTPUT_FIELDS), restated so this script needs only vLLM's Python, not rigtune.
+OUTPUT_FIELDS = ("content", "reasoning", "reasoning_content", "tool_calls")
+
+
+def generated(payload: str) -> bool:
+    """Whether one SSE data payload carries generated output."""
+    if payload.strip() == "[DONE]":
+        return False
+    try:
+        obj = json.loads(payload)
+    except ValueError:
+        return False
+    for choice in (obj.get("choices") or []) if isinstance(obj, dict) else []:
+        delta = choice.get("delta") if isinstance(choice, dict) else None
+        if choice.get("text") or (isinstance(delta, dict) and any(delta.get(k) for k in OUTPUT_FIELDS)):
+            return True
+    return False
+
+
+async def stream_once(client, url: str, body: Dict[str, Any], timeout_s: float) -> Dict[str, Any]:
+    """One streamed request, read to its end: whether it answered, and its time to first generated token."""
+    t0 = time.perf_counter()
+    first = None
+    try:
+        async with client.stream("POST", url, json=body, timeout=timeout_s) as resp:
+            if resp.status_code != 200:
+                text = (await resp.aread()).decode(errors="replace")[:200]
+                return {"ok": False, "ttft_s": None, "error": f"HTTP {resp.status_code}: {text}"}
+            async for line in resp.aiter_lines():
+                if first is None and line.startswith("data:") and generated(line[5:]):
+                    first = time.perf_counter()
+    except Exception as exc:  # reset, timed out: a failed request, not a failed check
+        return {"ok": False, "ttft_s": None, "error": f"{type(exc).__name__}: {exc}"[:200]}
+    if first is None:
+        return {"ok": False, "ttft_s": None, "error": "no token streamed"}
+    return {"ok": True, "ttft_s": round(first - t0, 4), "error": None}
+
+
 def http_load(model: str, users: int, max_tokens: int, timeout_s: float = 120.0) -> Load:
     """Closed-loop users, dealt to the engines in turn, each sending one short streamed chat request after another
-    until the stop event is set; the request in flight then finishes."""
-    # Imported here, in the caller's thread: imported in the load's own, they took a phase's first seconds.
+    until the stop event is set; the request in flight then finishes. Needs only httpx, which vLLM's Python has."""
+    # Imported here, in the caller's thread: imported in the load's own, it took a phase's first seconds.
     import httpx
-
-    from rigtune.calibrate.measure import _one_request
-    from rigtune.calibrate.tokens import TokenCounter
 
     def run(urls: Sequence[str], stop: threading.Event, begun: threading.Event) -> List[Dict[str, Any]]:
         async def main() -> List[Dict[str, Any]]:
-            counter, out = TokenCounter(), []
+            out: List[Dict[str, Any]] = []
             # The engines are local and plain HTTP: no certificates to load, no proxy to look up (each took seconds).
             limits = httpx.Limits(max_connections=users, max_keepalive_connections=users)
             async with httpx.AsyncClient(limits=limits, verify=False, trust_env=False) as client:
@@ -149,9 +185,8 @@ def http_load(model: str, users: int, max_tokens: int, timeout_s: float = 120.0)
                                 "messages": [{"role": "user", "content": f"Write a short paragraph about {topic}. "
                                                                          f"(user {k}, request {n})"}]}
                         start = time.monotonic() - t0
-                        o = await _one_request(client, url, body, timeout_s, counter)
-                        out.append({"engine": k % len(urls), "start_s": round(start, 3), "ok": o.ok,
-                                    "ttft_s": round(o.ttft_s, 4) if o.ok else None, "error": o.error})
+                        o = await stream_once(client, url, body, timeout_s)
+                        out.append({"engine": k % len(urls), "start_s": round(start, 3), **o})
                         n += 1
 
                 await asyncio.gather(*(user(k) for k in range(users)))
