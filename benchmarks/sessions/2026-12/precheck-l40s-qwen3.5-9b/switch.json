@@ -1,0 +1,123 @@
+{
+ "model": "Qwen/Qwen3.5-9B",
+ "gpus": [
+  0,
+  1
+ ],
+ "cycles": 2,
+ "vllm": "0.33.0",
+ "started": "2026-12-14T07:38:45+00:00",
+ "layouts": {
+  "heavy": [
+   {
+    "engine": "heavy-a",
+    "gpus": [
+     0
+    ],
+    "tp": 1,
+    "port": 9300
+   },
+   {
+    "engine": "heavy-b",
+    "gpus": [
+     1
+    ],
+    "tp": 1,
+    "port": 9301
+   }
+  ],
+  "light": [
+   {
+    "engine": "light",
+    "gpus": [
+     0,
+     1
+    ],
+    "tp": 2,
+    "port": 9302
+   }
+  ]
+ },
+ "settings": {
+  "load_seconds": 20.0,
+  "users": {
+   "light": 4,
+   "heavy": 8
+  },
+  "max_tokens": 64,
+  "margin_mib": 2048.0,
+  "heavy_util": 0.85,
+  "max_gap_s": 15.0,
+  "drain_poll_s": 1.0,
+  "extra_args": []
+ },
+ "memory_mib": {
+  "total": {
+   "0": 46068.0,
+   "1": 46068.0
+  },
+  "baseline": {
+   "0": 563.0,
+   "1": 563.9
+  },
+  "heavy_awake": {
+   "0": 38028.3,
+   "1": 38029.2
+  },
+  "heavy_asleep": {
+   "0": 1756.3,
+   "1": 1757.2
+  },
+  "after_stop": {
+   "0": 563.0,
+   "1": 563.9
+  }
+ },
+ "light_sizing": {
+  "util": 0.9,
+  "size_by": "kv-bytes",
+  "overhead_mib": 8192.0,
+  "kv_cache_memory_bytes": 34885284659
+ },
+ "switches": [],
+ "phases": [],
+ "verdict": "switch failed",
+ "reason": "setup: the light layout did not start with --gpu-memory-utilization 0.90 --kv-cache-memory-bytes 34885284659: light exited with code 1 before it was ready: raise RuntimeError( (see switch-light.log)",
+ "failed_at": "setup",
+ "start_s": {
+  "heavy-a": 185.22,
+  "heavy-b": 185.22
+ },
+ "stopped": [
+  {
+   "engine": "heavy-a",
+   "pid": 699,
+   "exit_code": 0,
+   "stop_s": 0.77
+  },
+  {
+   "engine": "heavy-b",
+   "pid": 700,
+   "exit_code": 0,
+   "stop_s": 0.78
+  },
+  {
+   "engine": "light",
+   "pid": 1417,
+   "exit_code": 1,
+   "stop_s": 0.0
+  }
+ ],
+ "orphans": [],
+ "leftover_mib": [],
+ "creep_mib": null,
+ "creeps": false,
+ "gap_s": {
+  "max": null,
+  "median": null
+ },
+ "host_memory_peak": {
+  "source": "rss",
+  "gib": 74.39
+ }
+}

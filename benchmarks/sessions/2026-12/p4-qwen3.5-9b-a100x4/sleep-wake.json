@@ -1,0 +1,219 @@
+{
+ "model": "Qwen/Qwen3.5-9B",
+ "gpus": [
+  0,
+  1,
+  2,
+  3
+ ],
+ "tp": [
+  2,
+  4
+ ],
+ "vllm": "0.33.0",
+ "level": 1,
+ "started": "2026-12-14T08:25:22+00:00",
+ "settings": {
+  "margin_mib": 2048.0,
+  "min_util": 0.75,
+  "max_util": 0.9,
+  "start_timeout_s": 600.0,
+  "extra_args": []
+ },
+ "runs": {
+  "2": {
+   "tp": 2,
+   "gpus": [
+    0,
+    1
+   ],
+   "ports": [
+    9200,
+    9201
+   ],
+   "timings_s": {
+    "first_start": 290.28,
+    "first_request": 0.369,
+    "sleep": 2.08,
+    "second_start": 130.11,
+    "second_request": 0.351,
+    "second_stop": 1.49,
+    "second_release": 0.03,
+    "wake": 1.43,
+    "request_after_wake": 0.34,
+    "final_release": 0.02
+   },
+   "memory_mib": {
+    "total": {
+     "0": 81920.0,
+     "1": 81920.0
+    },
+    "baseline": {
+     "0": 743.5,
+     "1": 743.8
+    },
+    "awake": {
+     "0": 75425.1,
+     "1": 75425.4
+    },
+    "asleep": {
+     "0": 4761.1,
+     "1": 4761.4
+    },
+    "freed": {
+     "0": 70664.0,
+     "1": 70664.0
+    },
+    "residue": {
+     "0": 4017.6,
+     "1": 4017.6
+    },
+    "both": {
+     "0": 77756.8,
+     "1": 77756.9
+    },
+    "awake_again": {
+     "0": 75449.1,
+     "1": 75449.4
+    }
+   },
+   "verdict": "sleep",
+   "reason": "every step worked",
+   "failed_step": null,
+   "answer_before_sleep": "Thinking Process:\n\n1.  **Analyze the Request:**\n    *   Input: A list of inventory notes for 24 shelves, each containing",
+   "health_while_asleep": 200,
+   "second_util": 0.9,
+   "stopped": [
+    {
+     "engine": "second",
+     "pid": 809,
+     "exit_code": 0,
+     "stop_s": 1.49
+    },
+    {
+     "engine": "first",
+     "pid": 22,
+     "exit_code": 0,
+     "stop_s": 0.88
+    }
+   ],
+   "wake_form": "plain",
+   "wake_attempts": [
+    {
+     "call": "/wake_up",
+     "status": 200,
+     "body": "{'status': 'awake', 'tags': None}"
+    }
+   ],
+   "answer_after_wake": "Thinking Process:\n\n1.  **Analyze the Request:**\n    *   Input: A list of inventory notes for 24 shelves, each containing",
+   "orphans": []
+  },
+  "4": {
+   "tp": 4,
+   "gpus": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "ports": [
+    9202,
+    9203
+   ],
+   "timings_s": {
+    "first_start": 261.23,
+    "first_request": 0.295,
+    "sleep": 1.93,
+    "second_start": 134.11,
+    "second_request": 0.31,
+    "second_stop": 0.95,
+    "second_release": 0.04,
+    "wake": 2.36,
+    "request_after_wake": 0.272,
+    "final_release": 0.05
+   },
+   "memory_mib": {
+    "total": {
+     "0": 81920.0,
+     "1": 81920.0,
+     "2": 81920.0,
+     "3": 81920.0
+    },
+    "baseline": {
+     "0": 743.5,
+     "1": 743.8,
+     "2": 743.5,
+     "3": 743.5
+    },
+    "awake": {
+     "0": 75689.1,
+     "1": 75689.4,
+     "2": 75689.1,
+     "3": 75689.1
+    },
+    "asleep": {
+     "0": 4771.1,
+     "1": 4771.4,
+     "2": 4771.1,
+     "3": 4771.1
+    },
+    "freed": {
+     "0": 70918.0,
+     "1": 70918.0,
+     "2": 70918.0,
+     "3": 70918.0
+    },
+    "residue": {
+     "0": 4027.6,
+     "1": 4027.6,
+     "2": 4027.6,
+     "3": 4027.6
+    },
+    "both": {
+     "0": 78044.8,
+     "1": 78044.9,
+     "2": 78044.8,
+     "3": 78044.8
+    },
+    "awake_again": {
+     "0": 75701.2,
+     "1": 75701.4,
+     "2": 75701.2,
+     "3": 75701.2
+    }
+   },
+   "verdict": "sleep",
+   "reason": "every step worked",
+   "failed_step": null,
+   "answer_before_sleep": "Thinking Process:\n\n1.  **Analyze the Request:**\n    *   Input: A list of inventory notes for 24 shelves, each containing",
+   "health_while_asleep": 200,
+   "second_util": 0.9,
+   "stopped": [
+    {
+     "engine": "second",
+     "pid": 2584,
+     "exit_code": 0,
+     "stop_s": 0.95
+    },
+    {
+     "engine": "first",
+     "pid": 1211,
+     "exit_code": 0,
+     "stop_s": 1.08
+    }
+   ],
+   "wake_form": "plain",
+   "wake_attempts": [
+    {
+     "call": "/wake_up",
+     "status": 200,
+     "body": "{'status': 'awake', 'tags': None}"
+    }
+   ],
+   "answer_after_wake": "Thinking Process:\n\n1.  **Analyze the Request:**\n    *   Input: A list of inventory notes for 24 shelves, each containing",
+   "orphans": []
+  }
+ },
+ "verdict": "sleep",
+ "reason": "every step worked at every size, and the second engine fitted"
+}

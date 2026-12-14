@@ -416,3 +416,14 @@ def test_report_draws_rigtune_in_its_own_colour():
     svg = render_svg([_result("A100", "m/a", "chat", [_row("rigtune", "vllm", 1500, 50),
                                                       _row("vllm-default", "vllm", 1000, 60)])])
     assert f'fill="{RUNTIME_COLOR["rigtune"]}" stroke' in svg  # filled rigtune point, not vLLM blue
+
+
+def test_a_phases_stage_says_what_the_doctor_found_over_its_own_trials(unified_base, spec, monkeypatch):
+    from rigtune.calibrate import doctor
+
+    hw, reg, base = unified_base
+    seen = []
+    monkeypatch.setattr(doctor, "findings", lambda trials, where=None: seen.append((len(trials), where)) or ["found"])
+    runner = FakeDisaggRunner(D._unified_reference(base).metrics.tok_s * 2)
+    p = D.calibrate_disaggregated(hw, spec, "throughput", base, reg, phases="auto", runner=runner)
+    assert p.notes[-1] == "found" and seen == [(len(runner.calls), "phases stage")]

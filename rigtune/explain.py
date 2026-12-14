@@ -39,7 +39,8 @@ def seed_trial(profile: Profile) -> Optional[TrialResult]:
     if seeded:
         return next((r for r in seeded if r.ok), seeded[0])
     key = next((n[len("seed measured as "):] for n in profile.notes if n.startswith("seed measured as ")), None)
-    return next((r for r in profile.calibration_table if key is not None and r.config.key() == key), None)
+    named = [r for r in profile.calibration_table if key is not None and r.config.key() == key]
+    return next((r for r in named if r.ok), named[0] if named else None)  # a launch the machine killed, run again
 
 
 def _value(v: Any) -> str:
@@ -153,3 +154,48 @@ def explain(profile: Profile) -> List[str]:
     if kept and changed:
         lines.append("kept as your command has it: " + ", ".join(kept))
     return lines + tail
+
+
+def explain_layout(profile: Profile, mix: Optional[Dict[int, float]] = None) -> List[str]:
+    """What a --layout calibration measured: each layout's tok/s at each level of users beside the single-GPU pick
+    it was compared with, the one served marked, then where another beat it by a level's own measurement (the notes
+    calibrate_layout wrote). With `mix` (--traffic-mix), how each layout scores over it and which it would serve.
+    Empty for a profile that measured no layout."""
+    from rigtune.calibrate.objectives import _levels
+    from rigtune.layout import layout_label, layout_trials
+
+    rows = layout_trials(profile)
+    if not rows:
+        return []
+    served = next((r for r in rows if r.config.key() == profile.config.key() and r.replicas == profile.replicas),
+                  None)
+    levels = sorted({m.concurrency for r in rows for m in _levels(r) if m.concurrency})
+    labels = [layout_label(r, rows) + ("  <- served" if r is served else "") for r in rows]
+    width = max(len(x) for x in labels + ["users"])
+    lines = ["layouts measured, tok/s at each level of users:",
+             "  " + "users".ljust(width) + "".join(f"{c:>8}" for c in levels)]
+    for r, label in zip(rows, labels):
+        at = {m.concurrency: m.tok_s for m in _levels(r)}
+        lines.append("  " + label.ljust(width) + "".join(f"{at[c]:>8.0f}" if c in at else f"{'-':>8}"
+                                                          for c in levels))
+    if not any(r.stage != "layout" for r in rows):
+        lines.append("  (the single-GPU pick they were compared with is not recorded in this profile)")
+    lines += [n for n in profile.notes if n.startswith(("best multi-GPU layout", "layout at ", "layout by load",
+                                                         "auto: serving on one GPU", "traffic mix ", "layout pick"))]
+    if mix:
+        from rigtune.layout import choose_for_mix
+
+        mix_text = ",".join(f"{n}={w:.2g}" for n, w in mix.items())
+        try:
+            choice = choose_for_mix(profile, mix)
+        except ValueError as exc:
+            return lines + [f"traffic mix {mix_text}: {exc}"]
+        lines.append(f"for the traffic mix {mix_text}, each layout's share of the best at each level, weighted "
+                     "(only those within the goal's limits at every level of it can be served):")
+        for s in choice.scores:
+            levels_text = ", ".join(f"{n}: {v:.0%}" for n, v in s.by_level.items())
+            lines.append(f"  {layout_label(s.result, choice.rows)}: {s.total:.0%} ({levels_text})"
+                         + ("" if s.feasible else f", missed the limits at {', '.join(map(str, s.missed))}")
+                         + ("  <- served for this mix" if s is choice.served else ""))
+        lines += choice.notes
+    return lines

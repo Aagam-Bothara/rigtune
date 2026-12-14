@@ -1,0 +1,175 @@
+[10:20:42] WARNING  agent-s0-n480.jsonl has 480 sessions: each of the 3 concurrency levels, and its re-measure, gets 80 of its own (it could use 128), so the busiest levels may run out of sessions    
+                    before their turn budget and end below their concurrency                                                                                                                            
+-> probe
+-> probe
+-> select
+-> prepare + plan
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+[10:20:45] WARNING  Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.                                           
+           INFO     sglang: 18/27 configs feasible                                                                                                                                                      
+-> calibrate
+  quant sglang/bf16/ctx16384/b64/gmu0.93 ...
+[10:20:48] INFO     asking sglang's own Python what it offers (once per install, up to 120 s): /usr/local/bin/python                                                                                    
+[10:21:11] INFO     launch: /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 27135 --context-length 16384         
+                    --max-running-requests 64 --mem-fraction-static 0.93 --dtype bfloat16 --enable-cache-report                                                                                         
+  quant sglang/bf16/ctx16384/b64/gmu0.93  1098.7 tok/s at 64 users  TTFT 2159 ms (p95 4407)  0.328 J/tok
+[10:24:35] INFO     stage 1 kept: [('sglang', 'bf16')]                                                                                                                                                  
+     kv sglang/bf16/ctx16384/b64/gmu0.93/kvfp8_e5m2 ...
+           INFO     launch: /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 52656 --context-length 16384         
+                    --max-running-requests 64 --mem-fraction-static 0.93 --dtype bfloat16 --kv-cache-dtype fp8_e5m2 --enable-cache-report                                                               
+     kv sglang/bf16/ctx16384/b64/gmu0.93/kvfp8_e5m2  1119.3 tok/s at 64 users  TTFT 1858 ms (p95 4142)  0.335 J/tok
+ memory sglang/bf16/ctx32768/b64/gmu0.93 ...
+[10:28:10] INFO     launch: /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 23850 --context-length 32768         
+                    --max-running-requests 64 --mem-fraction-static 0.93 --dtype bfloat16 --enable-cache-report                                                                                         
+ memory sglang/bf16/ctx32768/b64/gmu0.93  1125.9 tok/s at 64 users  TTFT 2225 ms (p95 4435)  0.331 J/tok
+[10:31:02] INFO     stage 2 chose: {('sglang', 'bf16'): 'sglang/bf16/ctx32768/b64/gmu0.93'}                                                                                                             
+  batch sglang/bf16/ctx32768/b16/gmu0.93 ...
+           INFO     launch: /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 55263 --context-length 32768         
+                    --max-running-requests 16 --mem-fraction-static 0.93 --dtype bfloat16 --enable-cache-report                                                                                         
+  batch sglang/bf16/ctx32768/b16/gmu0.93  763.2 tok/s at 64 users  TTFT 10089 ms (p95 11390)  0.476 J/tok
+prefill sglang/bf16/ctx32768/b64/gmu0.93/pb2048 ...
+[10:34:20] INFO     launch: /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 21079 --context-length 32768         
+                    --max-running-requests 64 --mem-fraction-static 0.93 --chunked-prefill-size 2048 --dtype bfloat16 --enable-cache-report                                                             
+prefill sglang/bf16/ctx32768/b64/gmu0.93/pb2048  1168.2 tok/s at 64 users  TTFT 1540 ms (p95 3732)  0.319 J/tok
+prefill sglang/bf16/ctx32768/b64/gmu0.93/pb8192 ...
+[10:36:56] INFO     launch: /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 39573 --context-length 32768         
+                    --max-running-requests 64 --mem-fraction-static 0.93 --chunked-prefill-size 8192 --dtype bfloat16 --enable-cache-report                                                             
+prefill sglang/bf16/ctx32768/b64/gmu0.93/pb8192  1138.7 tok/s at 64 users  TTFT 2018 ms (p95 4317)  0.327 J/tok
+prefill sglang/bf16/ctx32768/b64/gmu0.93/pb16384 ...
+[10:39:39] INFO     launch: /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 44314 --context-length 32768         
+                    --max-running-requests 64 --mem-fraction-static 0.93 --chunked-prefill-size 16384 --dtype bfloat16 --enable-cache-report                                                            
+[10:40:44] ERROR    backend exited during startup (rc=-9); see /vol/runs/p4s-qwen3.5-9b-a100x4/rigtune-home/logs/Qwen__Qwen3.5-9B/1797244779_sglang_bf16_ctx32768_b64_gmu0.93_pb16384.log               
+prefill sglang/bf16/ctx32768/b64/gmu0.93/pb16384  FAILED: out of memory at start-up; failed to start (rc=-9)
+prefill sglang/bf16/ctx32768/b64/gmu0.88/pb16384 ...
+           INFO     launch: /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 48101 --context-length 32768         
+                    --max-running-requests 64 --mem-fraction-static 0.88 --chunked-prefill-size 16384 --dtype bfloat16 --enable-cache-report                                                            
+prefill sglang/bf16/ctx32768/b64/gmu0.88/pb16384  1103.9 tok/s at 64 users  TTFT 2085 ms (p95 4322)  0.337 J/tok
+     kv sglang/bf16/ctx32768/b64/gmu0.93/pb2048/kvfp8_e5m2 ...
+[10:44:05] INFO     launch: /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 23016 --context-length 32768         
+                    --max-running-requests 64 --mem-fraction-static 0.93 --chunked-prefill-size 2048 --dtype bfloat16 --kv-cache-dtype fp8_e5m2 --enable-cache-report                                   
+     kv sglang/bf16/ctx32768/b64/gmu0.93/pb2048/kvfp8_e5m2  1155.0 tok/s at 64 users  TTFT 1617 ms (p95 3776)  0.321 J/tok
+confirm sglang/bf16/ctx32768/b64/gmu0.93/pb2048 ...
+[10:46:38] INFO     launch: /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 57058 --context-length 32768         
+                    --max-running-requests 64 --mem-fraction-static 0.93 --chunked-prefill-size 2048 --dtype bfloat16 --enable-cache-report                                                             
+confirm sglang/bf16/ctx32768/b64/gmu0.93/pb2048  1170.2 tok/s at 64 users  TTFT 1436 ms (p95 3467)  0.315 J/tok
+[10:49:10] INFO     saved profile                                                                                                                                                                       
+                    /vol/runs/p4s-qwen3.5-9b-a100x4/rigtune-home/profiles/58b63286688e66a6/Qwen__Qwen3.5-9B/balanced-file-agent-s0-n480-da939b15-sessions-explicit-budget-1800s-ttft-p95.json           
+-> layout
+ layout sglang/bf16/ctx32768/b64/gmu0.93/pb2048 ...
+           INFO     launch: /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 52217 --context-length 32768         
+                    --max-running-requests 64 --mem-fraction-static 0.93 --chunked-prefill-size 2048 --dtype bfloat16 --enable-cache-report                                                             
+           INFO     launch: /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 50174 --context-length 32768         
+                    --max-running-requests 64 --mem-fraction-static 0.93 --chunked-prefill-size 2048 --dtype bfloat16 --enable-cache-report                                                             
+           INFO     launch: /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 46542 --context-length 32768         
+                    --max-running-requests 64 --mem-fraction-static 0.93 --chunked-prefill-size 2048 --dtype bfloat16 --enable-cache-report                                                             
+           INFO     launch: /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 46180 --context-length 32768         
+                    --max-running-requests 64 --mem-fraction-static 0.93 --chunked-prefill-size 2048 --dtype bfloat16 --enable-cache-report                                                             
+ layout sglang/bf16/ctx32768/b64/gmu0.93/pb2048  2499.5 tok/s at 64 users  TTFT 528 ms (p95 1297)  0.545 J/tok
+ layout sglang/bf16/ctx32768/b64/gmu0.90/pb2048/tp2 ...
+[10:53:04] INFO     launch: /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 30675 --context-length 32768         
+                    --max-running-requests 64 --mem-fraction-static 0.90 --chunked-prefill-size 2048 --dtype bfloat16 --tp-size 2 --enable-cache-report                                                 
+           INFO     launch: /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 45997 --context-length 32768         
+                    --max-running-requests 64 --mem-fraction-static 0.90 --chunked-prefill-size 2048 --dtype bfloat16 --tp-size 2 --enable-cache-report                                                 
+ layout sglang/bf16/ctx32768/b64/gmu0.90/pb2048/tp2  2935.7 tok/s at 64 users  TTFT 645 ms (p95 1482)  0.467 J/tok
+ layout sglang/bf16/ctx32768/b128/gmu0.90/pb2048/tp2 ...
+[10:56:26] INFO     launch: /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 20459 --context-length 32768         
+                    --max-running-requests 128 --mem-fraction-static 0.90 --chunked-prefill-size 2048 --dtype bfloat16 --tp-size 2 --enable-cache-report                                                
+           INFO     launch: /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 42907 --context-length 32768         
+                    --max-running-requests 128 --mem-fraction-static 0.90 --chunked-prefill-size 2048 --dtype bfloat16 --tp-size 2 --enable-cache-report                                                
+ layout sglang/bf16/ctx32768/b128/gmu0.90/pb2048/tp2  3032.1 tok/s at 64 users  TTFT 644 ms (p95 1274)  0.456 J/tok
+ layout sglang/bf16/ctx32768/b64/gmu0.90/pb2048/tp4 ...
+[10:59:29] INFO     launch: /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 63471 --context-length 32768         
+                    --max-running-requests 64 --mem-fraction-static 0.90 --chunked-prefill-size 2048 --dtype bfloat16 --tp-size 4 --enable-cache-report                                                 
+ layout sglang/bf16/ctx32768/b64/gmu0.90/pb2048/tp4  2633.7 tok/s at 64 users  TTFT 962 ms (p95 1726)  0.461 J/tok
+ layout sglang/bf16/ctx32768/b128/gmu0.90/pb2048/tp4 ...
+[11:02:08] INFO     launch: /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 49711 --context-length 32768         
+                    --max-running-requests 128 --mem-fraction-static 0.90 --chunked-prefill-size 2048 --dtype bfloat16 --tp-size 4 --enable-cache-report                                                
+ layout sglang/bf16/ctx32768/b128/gmu0.90/pb2048/tp4  2625.8 tok/s at 64 users  TTFT 896 ms (p95 1741)  0.475 J/tok
+ layout sglang/bf16/ctx32768/b128/gmu0.90/pb16384/tp2 ...
+[11:04:45] INFO     launch: /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 56486 --context-length 32768         
+                    --max-running-requests 128 --mem-fraction-static 0.90 --chunked-prefill-size 16384 --dtype bfloat16 --tp-size 2 --enable-cache-report                                               
+           INFO     launch: /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 31697 --context-length 32768         
+                    --max-running-requests 128 --mem-fraction-static 0.90 --chunked-prefill-size 16384 --dtype bfloat16 --tp-size 2 --enable-cache-report                                               
+ layout sglang/bf16/ctx32768/b128/gmu0.90/pb16384/tp2  2890.8 tok/s at 64 users  TTFT 855 ms (p95 1551)  0.482 J/tok
+ layout sglang/bf16/ctx32768/b256/gmu0.90/pb2048/tp4 ...
+[11:08:13] INFO     launch: /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 53540 --context-length 32768         
+                    --max-running-requests 256 --mem-fraction-static 0.90 --chunked-prefill-size 2048 --dtype bfloat16 --tp-size 4 --enable-cache-report                                                
+ layout sglang/bf16/ctx32768/b256/gmu0.90/pb2048/tp4  2676.4 tok/s at 64 users  TTFT 827 ms (p95 1615)  0.460 J/tok
+ layout sglang/bf16/ctx32768/b64/gmu0.90/pb16384/tp4 ...
+[11:10:54] INFO     launch: /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 49234 --context-length 32768         
+                    --max-running-requests 64 --mem-fraction-static 0.90 --chunked-prefill-size 16384 --dtype bfloat16 --tp-size 4 --enable-cache-report                                                
+ layout sglang/bf16/ctx32768/b64/gmu0.90/pb16384/tp4  2665.4 tok/s at 64 users  TTFT 1063 ms (p95 1822)  0.480 J/tok
+[11:13:48] INFO     saved profile                                                                                                                                                                       
+                    /vol/runs/p4s-qwen3.5-9b-a100x4/rigtune-home/profiles/58b63286688e66a6/Qwen__Qwen3.5-9B/balanced-file-agent-s0-n480-da939b15-sessions-explicit-budget-1800s-layout-auto-ttft-p95.jso
+                    n                                                                                                                                                                                   
+                                                                              Calibration                                                                               
+┏━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━┳━━━━━━┳━━━━━━┳━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃ stage   ┃ config                                             ┃  tok/s ┃ TTFT ms ┃ TPOT ms ┃ peak MB ┃    W ┃  MHz ┃ J/tok ┃ status                                   ┃
+┡━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━╇━━━━━━╇━━━━━━╇━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩
+│ quant   │ sglang/bf16/ctx16384/b64/gmu0.93                   │ 1098.7 │    2159 │    31.9 │   81609 │  361 │ 1351 │ 0.328 │ ok                                       │
+│ kv      │ sglang/bf16/ctx16384/b64/gmu0.93/kvfp8_e5m2        │ 1119.3 │    1858 │    32.1 │   81627 │  377 │ 1350 │ 0.335 │ ok                                       │
+│ memory  │ sglang/bf16/ctx32768/b64/gmu0.93                   │ 1125.9 │    2225 │    30.3 │   81629 │  372 │ 1347 │ 0.331 │ ok                                       │
+│ batch   │ sglang/bf16/ctx32768/b16/gmu0.93                   │  763.2 │   10089 │    15.3 │   80805 │  364 │ 1367 │ 0.476 │ ok                                       │
+│ prefill │ sglang/bf16/ctx32768/b64/gmu0.93/pb2048            │ 1168.2 │    1540 │    30.9 │   80357 │  373 │ 1367 │ 0.319 │ ok                                       │
+│ prefill │ sglang/bf16/ctx32768/b64/gmu0.93/pb8192            │ 1138.7 │    2018 │    30.5 │   81629 │  372 │ 1349 │ 0.327 │ ok                                       │
+│ prefill │ sglang/bf16/ctx32768/b64/gmu0.93/pb16384           │    0.0 │       - │       - │       - │    - │    - │     - │ out of memory at start-up; failed to sta │
+│ prefill │ sglang/bf16/ctx32768/b64/gmu0.88/pb16384           │ 1103.9 │    2085 │    30.9 │   80633 │  372 │ 1345 │ 0.337 │ ok                                       │
+│ kv      │ sglang/bf16/ctx32768/b64/gmu0.93/pb2048/kvfp8_e5m2 │ 1155.0 │    1617 │    30.8 │   80023 │  370 │ 1370 │ 0.321 │ ok                                       │
+│ confirm │ sglang/bf16/ctx32768/b64/gmu0.93/pb2048            │ 1170.2 │    1436 │    32.1 │   79877 │  369 │ 1368 │ 0.315 │ ok                                       │
+│ layout  │ sglang/bf16/ctx32768/b64/gmu0.93/pb2048 x4         │ 2499.5 │     528 │    15.0 │  317466 │ 1218 │ 1372 │ 0.763 │ ok                                       │
+│ layout  │ sglang/bf16/ctx32768/b64/gmu0.90/pb2048/tp2 x2     │ 2935.7 │     645 │    12.7 │  307143 │ 1247 │ 1384 │ 0.600 │ ok                                       │
+│ layout  │ sglang/bf16/ctx32768/b128/gmu0.90/pb2048/tp2 x2    │ 3032.1 │     644 │    12.5 │  308533 │ 1254 │ 1387 │ 0.600 │ ok                                       │
+│ layout  │ sglang/bf16/ctx32768/b64/gmu0.90/pb2048/tp4        │ 2633.7 │     962 │    12.2 │  306639 │ 1127 │ 1410 │ 0.544 │ ok                                       │
+│ layout  │ sglang/bf16/ctx32768/b128/gmu0.90/pb2048/tp4       │ 2625.8 │     896 │    12.3 │  308119 │ 1139 │ 1410 │ 0.549 │ ok                                       │
+│ layout  │ sglang/bf16/ctx32768/b128/gmu0.90/pb16384/tp2 x2   │ 2890.8 │     855 │    12.1 │  319617 │ 1254 │ 1377 │ 0.628 │ ok                                       │
+│ layout  │ sglang/bf16/ctx32768/b256/gmu0.90/pb2048/tp4       │ 2676.4 │     827 │    12.4 │  310175 │ 1128 │ 1410 │ 0.541 │ ok                                       │
+│ layout  │ sglang/bf16/ctx32768/b64/gmu0.90/pb16384/tp4       │ 2665.4 │    1063 │    12.0 │  313511 │ 1199 │ 1398 │ 0.572 │ ok                                       │
+└─────────┴────────────────────────────────────────────────────┴────────┴─────────┴─────────┴─────────┴──────┴──────┴───────┴──────────────────────────────────────────┘
+objective: balanced   workload: file-agent-s0-n480-da939b15-sessions-explicit
+backend: sglang 0.5.23  (flashinfer 0.7.2, tokenizers 0.23.2, torch 2.14.1, transformers 5.19.0)
+config:   sglang/bf16/ctx32768/b128/gmu0.90/pb2048/tp2
+layout:  2 replicas, each a tensor-parallel engine on 2 GPUs, behind a load balancer
+options: budget=1800s, layout=auto, ttft=p95
+launch:   /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 0 --context-length 32768 --max-running-requests 128 
+--mem-fraction-static 0.90 --chunked-prefill-size 2048 --dtype bfloat16 --tp-size 2 --enable-cache-report
+note: client self-check: at 64 users this machine's load generator is part of what is measured (p95 time to first token 71.3 ms over the engine's (allowed 5.0) at 64), so levels that busy may read 
+slower than the engine is. What would fix it: spread 64 users over 1 load-generator processes (one per 64 users); rigtune does so only for multi-GPU layouts so far.
+note: sglang/bf16/ctx32768/b64/gmu0.93/pb16384 ran out of memory at start-up; retried at gpu_memory_utilization 0.88
+note: re-measured the best configuration of 3 shortlisted (the budget ran out) and chose on the fresh runs: the pick measured 1168 tok/s in the search and 1170 re-measured
+note: calibration budget of 1800s reached after 10 trials; skipped 3: combine sglang/bf16/ctx32768/b64/gmu0.93/pb8192/kvfp8_e5m2; combine sglang/bf16/ctx32768/b64/gmu0.93/kvfp8_e5m2; confirm 
+sglang/bf16/ctx32768/b64/gmu0.93/pb2048/kvfp8_e5m2
+note: winner scored at concurrency 64: 1170.2 tok/s, TTFT 1436 ms (p95 3467), 0.315 J/tok
+note: calibration took 1702s over 10 trials
+note: workload: file-agent-s0-n480-da939b15-sessions-explicit: 7 turns per slot from agent-s0-n480.jsonl sessions of up to 6 requests given whole, prompts up to 6912 tokens, answers up to 512 tokens 
+(natural stop), one session per slot, concurrency 8/32/64, TTFT ceiling 20000 ms, TPOT ceiling 150 ms
+note: layout tuning of 2 replicas of tp=2 (the layout the pick would serve, judged as the pick is): a larger token budget per step not kept
+note: layout tuning of tp=4 (best at 8, 32 users, judged there): the next batch not kept; a larger token budget per step not kept
+note: best multi-GPU layout 2 replicas of tp=2: 3032 tok/s (+159.1% vs one GPU 1170); 2 replicas of tp=2 wins under balanced
+note: layout at 8 users: tp=4, batch 64, token budget 16384 beat the pick by 34% under balanced (909 tok/s against the pick's 678)
+Trade-offs under balanced: max tok_s; ttft_p95_ms<=20000; tpot_ms<=150
+
+| why | configuration | users | stage | tok/s | p95 TTFT ms | TPOT ms | request ms | J/tok | W | peak MiB | misses |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| the pick | sglang/bf16/ctx32768/b128/gmu0.90/pb2048/tp2 x2 | 64 | layout | 3032.1 | 1274 | 12.5 | 2627 | 0.456 | 1376 | 308533 | - |
+| best tok/s, limits ignored | sglang/bf16/ctx32768/b128/gmu0.90/pb2048/tp2 x2 | 64 | layout | 3032.1 | 1274 | 12.5 | 2627 | 0.456 | 1376 | 308533 | - |
+| best p95 TTFT ms, limits ignored | sglang/bf16/ctx32768/b64/gmu0.90/pb16384/tp4 | 8 | layout | 909.1 | 188 | 5.3 | 965 | 1.183 | 1082 | 313479 | - |
+| best TPOT ms, limits ignored | sglang/bf16/ctx32768/b64/gmu0.90/pb2048/tp4 | 8 | layout | 888.6 | 193 | 5.1 | 930 | 1.126 | 1000 | 306031 | - |
+| best request ms, limits ignored | sglang/bf16/ctx32768/b64/gmu0.90/pb2048/tp4 | 8 | layout | 888.6 | 193 | 5.1 | 930 | 1.126 | 1000 | 306031 | - |
+| best J/tok, limits ignored | sglang/bf16/ctx32768/b64/gmu0.93/pb2048 | 64 | confirm | 1170.2 | 3467 | 32.1 | 6541 | 0.315 | 369 | 79877 | - |
+| best W, limits ignored | sglang/bf16/ctx16384/b64/gmu0.93 | 64 | quant | 1098.7 | 4407 | 31.9 | 7233 | 0.328 | 361 | 81609 | - |
+| best peak MiB, limits ignored | sglang/bf16/ctx32768/b64/gmu0.93/pb2048 | 64 | confirm | 1170.2 | 3467 | 32.1 | 6541 | 0.315 | 369 | 79877 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms | sglang/bf16/ctx32768/b128/gmu0.90/pb2048/tp2 x2 | 64 | layout | 3032.1 | 1274 | 12.5 | 2627 | 0.456 | 1376 | 308533 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms | sglang/bf16/ctx32768/b128/gmu0.90/pb16384/tp2 x2 | 64 | layout | 2890.8 | 1551 | 12.1 | 2785 | 0.482 | 1388 | 319617 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms | sglang/bf16/ctx32768/b64/gmu0.90/pb16384/tp4 | 64 | layout | 2665.4 | 1822 | 12.0 | 2971 | 0.480 | 1281 | 313511 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms | sglang/bf16/ctx32768/b64/gmu0.90/pb2048/tp2 x2 | 32 | layout | 2132.6 | 1042 | 9.1 | 1768 | 0.627 | 1325 | 306671 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms | sglang/bf16/ctx32768/b128/gmu0.90/pb2048/tp4 | 32 | layout | 2119.4 | 1129 | 8.0 | 1711 | 0.549 | 1169 | 308103 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms | sglang/bf16/ctx32768/b256/gmu0.90/pb2048/tp4 | 32 | layout | 2104.4 | 940 | 8.1 | 1782 | 0.544 | 1147 | 310159 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms | sglang/bf16/ctx32768/b64/gmu0.93/pb2048 x4 | 32 | layout | 1578.4 | 785 | 13.1 | 2326 | 0.809 | 1276 | 315882 | - |
+| meets the limits, unbeaten on tok_s, ttft_p95_ms, tpot_ms | sglang/bf16/ctx32768/b64/gmu0.90/pb16384/tp4 | 8 | layout | 909.1 | 188 | 5.3 | 965 | 1.183 | 1082 | 313479 | - |
+
+- 1 more points meet the limits and are unbeaten on tok_s, ttft_p95_ms, tpot_ms; not shown
+- without ttft_p95_ms<=20000: no recorded configuration does better on tok_s
+- without tpot_ms<=150: no recorded configuration does better on tok_s
+- recorded points only: configurations the search never tried are absent, so each cost is a floor
+- search-stage rows are each configuration's run during the search (the best of noisy runs picked it out); confirm rows are fresh re-measurements
+- levels a trial stopped before (measured busiest first) are absent; --all-levels measures them

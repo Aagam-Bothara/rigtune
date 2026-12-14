@@ -1,0 +1,1 @@
+switch check: switch failed (setup: the light layout did not start with --gpu-memory-utilization 0.90 --kv-cache-memory-bytes 34885284659: light exited with code 1 before it was ready: raise RuntimeError( (see switch-light.log)); 0 switches, host memory peak 74.4 GiB (rss)

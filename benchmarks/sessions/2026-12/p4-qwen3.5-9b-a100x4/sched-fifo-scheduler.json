@@ -1,0 +1,54 @@
+{
+ "status": 200,
+ "body": {
+  "enabled": true,
+  "order": "fifo",
+  "max_in_flight": 48,
+  "waiting_room": 96,
+  "queue_timeout_s": 600.0,
+  "in_flight": 0,
+  "waiting": 0,
+  "reading": 0,
+  "classes": {
+   "followup": {
+    "in_flight": 0,
+    "waiting": 0,
+    "admitted": 3046,
+    "queued": 2980,
+    "refused_full": 0,
+    "timed_out": 0,
+    "evicted": 0,
+    "left": 0,
+    "queue_wait_p50_s": 3.77,
+    "queue_wait_p95_s": 4.639,
+    "queue_wait_max_s": 5.288
+   },
+   "interactive": {
+    "in_flight": 0,
+    "waiting": 0,
+    "admitted": 340,
+    "queued": 276,
+    "refused_full": 0,
+    "timed_out": 0,
+    "evicted": 0,
+    "left": 0,
+    "queue_wait_p50_s": 1.179,
+    "queue_wait_p95_s": 4.364,
+    "queue_wait_max_s": 4.985
+   },
+   "background": {
+    "in_flight": 0,
+    "waiting": 0,
+    "admitted": 2218,
+    "queued": 1361,
+    "refused_full": 0,
+    "timed_out": 0,
+    "evicted": 0,
+    "left": 0,
+    "queue_wait_p50_s": 3.303,
+    "queue_wait_p95_s": 4.194,
+    "queue_wait_max_s": 5.373
+   }
+  }
+ }
+}

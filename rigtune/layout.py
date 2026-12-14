@@ -20,15 +20,19 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import math
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from fastapi import FastAPI
 
 from rigtune.backends.base import BaseBackend, Process
+from rigtune.calibrate import doctor
 from rigtune.calibrate.measure import run_trial
-from rigtune.calibrate.objectives import Constraints, capacity_level, pick, ranked_level, strict_refusal
+from rigtune.calibrate.objectives import (METRICS, Constraints, MixScore, Ranked, _levels, _ok_results,
+                                          _strategies, capacity_level, mix_scores, pick, rank_by_level,
+                                          ranked_level, resolve_goal, strict_refusal, variant_key)
 from rigtune.calibrate.workload import Workload, with_minimum_requests
 from rigtune.disagg import ProcessServer, _free_ports, nvidia_gpus
 from rigtune.models import Config, HardwareDescriptor, PreparedModel, Profile, TrialMetrics, TrialResult
@@ -133,7 +137,7 @@ class LayoutTrialRunner:
     def __init__(self, backend: BaseBackend, model: PreparedModel, hw: HardwareDescriptor, workload: Workload,
                  log_dir: Optional[Path] = None, startup_timeout: float = 900.0,
                  request_timeout: float = 180.0, answers: bool = False, gate: Optional[Any] = None,
-                 on_level: Optional[Callable[[int, list], None]] = None):
+                 on_level: Optional[Callable[[int, list], None]] = None, remeasure: bool = True):
         self.backend = backend
         self.model = model
         self.hw = hw
@@ -144,12 +148,17 @@ class LayoutTrialRunner:
         self.answers = answers  # record each level's AnswerStats (compare --verdict)
         self.gate = gate  # grades the replicas' answers through the balancer (compare --check-answers)
         self.on_level = on_level  # given each level's requests as measured (compare --verdict)
+        # Levels the doctor may still measure again over the layout stage's trials; None (compare): never.
+        self.redos: Optional[doctor.Redos] = doctor.Redos() if remeasure else None
+        self.memory_floor = doctor.shared_floor()  # each GPU's lowest memory in use: a launch waits for it
+        self.sleep: Callable[[float], None] = time.sleep
 
     def run_replicas(self, cfg: Config, gpus: List[int], stage: str) -> TrialResult:
         """Replicas of `cfg` on `gpus`: one per GPU, or one per group of cfg.tp GPUs (TP x DP)."""
         cfg = _replica_cfg(cfg)
         groups = gpu_groups(gpus, cfg.tp)
         used = [g for group in groups for g in group]
+        self.memory_floor.wait(used, self.sleep)  # the last layout's engines gone from every GPU first
         rs, err = launch_replicas(self.backend, cfg, self.model, used, self.log_dir, self.startup_timeout)
         if err:
             return TrialResult(config=cfg, stage=stage, metrics=TrialMetrics(), launched=False, error=err,
@@ -166,7 +175,7 @@ class LayoutTrialRunner:
             more: Dict[str, Any] = {"answers": True} if self.answers else {}  # unchanged unless asked
             if self.on_level is not None:
                 more["on_level"] = self.on_level
-            m = run_trial(lb.url, hooks, self.workload, pid=None, request_timeout=self.request_timeout,
+            m = run_trial(lb.url, hooks, self.workload, pid=None, request_timeout=self.request_timeout, redo=self.redos,
                           clients=2 * len(groups), **more)
             if self.gate is not None and m.ok:  # the replicas are up and warm: grade them here
                 self.gate.record(lb.url, hooks.model_name, cfg)
@@ -262,7 +271,9 @@ def tp_replica_candidates(cfg: Config, n: int) -> List[Config]:
 
 
 def _shape(r: TrialResult) -> str:
-    """How a multi-GPU trial is laid out, in words."""
+    """How a trial is laid out, in words."""
+    if r.replicas <= 1 and (r.config.tp or 1) <= 1:
+        return "one GPU"
     if r.replicas > 1 and r.config.tp > 1:
         return f"{r.replicas} replicas of tp={r.config.tp}"
     return f"{r.replicas} replicas" if r.replicas > 1 else f"tp={r.config.tp}"
@@ -278,11 +289,442 @@ def _fallback(base: Profile, layout: str, reason: str) -> Profile:
     return out
 
 
-def _single_reference(profile: Profile) -> Optional[TrialResult]:
-    key = profile.config.key()
+def _single_reference(profile: Profile, key: Optional[str] = None) -> Optional[TrialResult]:
+    """The single-GPU trial of `key` (the profile's own configuration by default) at its best."""
+    key = key or profile.config.key()
     matches = [r for r in profile.calibration_table  # not the open-loop rate check, which shares the key
-               if r.ok and r.config.key() == key and r.disagg is None and r.replicas == 1 and not r.metrics.open_loop]
+               if r.ok and r.config.key() == key and r.disagg is None and r.replicas == 1 and not r.metrics.open_loop
+               and r.stage != "layout"]  # nor a one-engine tensor-parallel layout of a seed's own tp
     return max(matches, key=lambda r: r.metrics.tok_s) if matches else None
+
+
+def layout_trials(profile: Profile) -> List[TrialResult]:
+    """What --layout measured against what: the single-GPU pick the layouts were compared with (when the profile
+    recorded which it was), then each multi-GPU trial that ran. Empty for a profile that measured no layout."""
+    measured = [r for r in profile.calibration_table if r.ok and r.stage == "layout"]
+    if not measured:
+        return []
+    ref = _single_reference(profile, profile.layout_reference) if profile.layout_reference else None
+    return ([ref] if ref is not None else []) + measured
+
+
+@dataclasses.dataclass
+class MixChoice:
+    """What `--traffic-mix` would serve (layout.choose_for_mix): the trial, every candidate's score over the mix,
+    calibration's pick among them, and notes for the profile."""
+    served: MixScore
+    scores: List[MixScore]
+    calibrated: MixScore
+    rows: List[TrialResult]
+    notes: List[str]
+
+
+def _layout_pick(results: Sequence[TrialResult], objective: str, cons: Optional[Constraints],
+                 prefer: Optional[str] = None,
+                 pool: Optional[Sequence[TrialResult]] = None) -> Tuple[Optional[TrialResult], List[str]]:
+    """Which of `results` a layout pick serves, held to the limits `pool` (default: `results`) sets. First the pick
+    without weighing (objectives.pick, each trial on the level it scores at: for throughput and balanced its busiest
+    within the limits; `prefer` wins its ties); then, over every level of users that trial measured weighed alike
+    (objectives.mix_scores, as `--traffic-mix` weighs a mix), the best of those that measured them all and met the
+    goal's limits at each. On 4x A100 (14 Dec) a tuned tp=4 was 23% faster than the busiest level's winner, two
+    replicas of tp=2, at 8 users and 4% slower at 64. The pick without weighing stays where it is within the
+    noise band of that best, where it measured one level only, where efficiency is judged at an arrival rate
+    (closed-loop levels cannot judge it so), where nothing met the limits at every level, and where a trial of
+    `pool` measured at too few levels to be weighed (one GPU, whose search stops at its busiest level within the
+    limits) beats that best at a level it measured by more than the noise band; a tie among the best weighed goes
+    as the pick without weighing breaks it. (the trial; notes saying why, where the weighing decided or was
+    overruled)"""
+    held = cons if pool is None else _floored(cons, pool)
+    pool = results if pool is None else pool
+    first, _ = pick(results, objective, held, prefer=prefer)
+    if first is None or (objective == "efficiency" and cons is not None and cons.arrival_rate is not None):
+        return first, []
+    levels = sorted({m.concurrency for m in _levels(first) if m.concurrency})
+    if len(levels) < 2:
+        return first, []
+    try:
+        every = mix_scores(pool, objective, cons, {n: 1 / len(levels) for n in levels})
+    except ValueError:  # no trial in `pool` measured every level (`first` is not in it)
+        return first, []
+    mine = {id(r) for r in results}
+    scores = [s for s in every if id(s.result) in mine]
+    was = next((s for s in scores if s.result is first), None)
+    fine = [s for s in scores if s.feasible]
+    users = ", ".join(map(str, levels))
+    if was is None:  # `first` is not in `pool`: nothing to weigh it against
+        return first, []
+    if not fine:
+        return first, [f"layout pick: no layout met the {objective} limits at every level of users measured "
+                       f"({users}); the pick without weighing is served"]
+    band = 1 - max((cons or Constraints()).noise_tolerance, 0.0)
+    if was.feasible and was.total >= fine[0].total * band:
+        return first, []
+    chosen, _ = pick([s.result for s in fine if s.total >= fine[0].total * band], objective, held, prefer=prefer)
+    top = next(s for s in fine if s.result is chosen)
+    # A trial of `pool` measured at too few levels to be weighed (one GPU, whose search stops at its busiest level
+    # within the limits) that measurably beats that best at a level it measured, within the limits there: the best
+    # weighed is not known to be the best, so the pick without weighing stays. Judged on the score, not the order
+    # rank_by_level gives within its tie band, which its tie-breaks set.
+    weighed = {id(s.result) for s in every}
+    by_level = rank_by_level(pool, objective, cons)
+    for other in (r for r in _ok_results(pool) if id(r) not in weighed):
+        for m in _levels(other):
+            here = {id(x.result): x for x in by_level.get(m.concurrency, [])}
+            mine_there, theirs = here.get(id(chosen)), here.get(id(other))
+            if (mine_there is not None and theirs is not None and theirs.feasible
+                    and theirs.score < mine_there.score - abs(mine_there.score) * (1 - band)):
+                return first, [f"layout pick: weighed alike over every level of users measured ({users}), "
+                               f"{layout_label(chosen, pool)} does best, but {layout_label(other, pool)}, "
+                               f"measured at {m.concurrency} users and not at every level, beat it there by more "
+                               f"than the noise band; the pick without weighing, {layout_label(first, pool)}, is "
+                               "served"]
+    return chosen, [f"layout pick: weighed alike over every level of users measured ({users}), "
+                    f"{layout_label(chosen, results)} does best ({top.total:.0%} of each level's best, on average) "
+                    f"and is served; the pick without weighing, {layout_label(first, results)}, scores "
+                    f"{was.total:.0%}"
+                    + ("" if was.feasible else f" and missed the limits at {', '.join(map(str, was.missed))} users")
+                    + f" (`rigtune serve --traffic-mix {levels[-1]}=1` weighs the busiest level alone)"]
+
+
+def choose_for_mix(profile: Profile, mix: Dict[int, float]) -> MixChoice:
+    """Which measured layout a traffic mix (`--traffic-mix`) serves, measuring nothing: among what --layout measured
+    (the single-GPU pick too under --layout auto, as calibration weighs it there; a layout asked for by name is
+    never swapped for one GPU), the best over the mix (objectives.mix_scores) of those that met the goal's limits
+    at every level of it, under the goal the profile was calibrated for. Calibration's pick stays if it met the
+    limits at every level of the mix, unless that best beats it by more than the noise band ties are judged within.
+    ValueError, saying why, for a profile without layouts, a disaggregated one, one picked at an arrival rate (its
+    latency was judged at that rate, which closed-loop levels cannot), a mix whose levels calibration's pick did not
+    all measure (it could not be weighed against the others), or one at which no layout met the limits at every
+    level."""
+    from rigtune.goals import recorded_constraints
+
+    if profile.disagg is not None:
+        raise ValueError("--traffic-mix picks among multi-GPU layouts; this profile serves disaggregated engines")
+    rows = layout_trials(profile)
+    if profile.layout != "auto":  # a layout asked for by name is served as asked, as calibrate_layout serves it
+        rows = [r for r in rows if r.stage == "layout"]
+    if not rows:
+        raise ValueError("--traffic-mix picks among the layouts a --layout calibration measured; this profile "
+                         "measured none")
+    cons = recorded_constraints(profile.calibration_constraints)
+    if cons.arrival_rate is not None:
+        raise ValueError(f"this profile was picked on joules per request at {cons.arrival_rate:g} req/s, with "
+                         "latency judged at that rate; a mix weighs closed-loop levels, which cannot judge it so")
+    scores = mix_scores(rows, profile.objective, cons, mix)
+    levels = ", ".join(str(n) for n in mix)
+    was = next((s for s in scores if s.result.config.key() == profile.config.key()
+                and s.result.replicas == profile.replicas), None)
+    if was is None:
+        served_row = next((r for r in rows if r.config.key() == profile.config.key()
+                           and r.replicas == profile.replicas), None)
+        if served_row is None:  # one GPU served, in a profile written before its reference was recorded
+            raise ValueError("calibration's pick (one GPU) is not in this profile's table of layouts (it was written "
+                             "before the single-GPU pick was recorded there), so it cannot be weighed against them; "
+                             "calibrate again with --layout auto")
+        raise ValueError(f"calibration's pick ({layout_label(served_row, rows)}) was not measured at every level of "
+                         f"the mix ({levels} users), so it cannot be weighed against the layouts over it; give levels "
+                         "it measured (`rigtune explain` shows them)")
+    top = scores[0]
+    if not top.feasible:
+        within = sorted({lv for lv, ranked in rank_by_level(rows, profile.objective, cons).items()
+                         if any(x.feasible for x in ranked)})
+        raise ValueError(f"no measured layout met the {profile.objective} limits at every level of the mix "
+                         f"({levels} users): " + "; ".join(f"{layout_label(s.result, rows)} missed them at "
+                                                          f"{', '.join(map(str, s.missed))}" for s in scores[:3])
+                         + (f"; some layout met them at {', '.join(map(str, within))} users" if within else ""))
+    served = top
+    # Calibration's pick stays unless the mix's best beats it by more than the noise band ties are judged within:
+    # a twin of it a shade ahead (another batch of the same shape, say) is no reason to serve something else.
+    if was.feasible and was.total >= top.total * (1 - max(cons.noise_tolerance, 0.0)):
+        served = was
+    mix_text = ",".join(f"{n}={w:.2g}" for n, w in mix.items())
+    note = (f"traffic mix {mix_text}: serving {layout_label(served.result, rows)}, {served.total:.0%} of the best "
+            "at each level of the mix, weighted")
+    if served is not was:
+        note += f"; calibration's pick, {layout_label(was.result, rows)}, scores {was.total:.0%}"
+        if not was.feasible:
+            note += f" and missed the limits at {', '.join(map(str, was.missed))} users"
+    return MixChoice(served, scores, was, rows, [note])
+
+
+def repick_for_mix(profile: Profile, mix: Dict[int, float], launch_args: Callable[[Config], List[str]]) -> Profile:
+    """The profile with the layout served re-picked for a traffic mix (choose_for_mix): a mostly quiet deployment
+    may want the layout that is fastest for few users, where calibration weighs every level it measured alike. The
+    pick's config, engines, launch arguments (from `launch_args`) and served concurrency change together; a note
+    says when the served concurrency, which --max-in-flight measured and spillover's local limit follow, falls."""
+    from rigtune.goals import recorded_constraints
+
+    choice = choose_for_mix(profile, mix)
+    chosen = choice.served.result
+    out = profile.model_copy(deep=True)
+    notes = list(choice.notes)
+    if choice.served is not choice.calibrated:
+        cons = recorded_constraints(profile.calibration_constraints)
+        out.config = chosen.config
+        out.replicas = chosen.replicas
+        out.launch_args = launch_args(chosen.config)
+        out.served_concurrency = (capacity_level(chosen, profile.objective, cons)
+                                  or ranked_level(chosen, choice.rows, profile.objective, cons))
+        if out.served_concurrency is not None and profile.served_concurrency is not None \
+                and out.served_concurrency < profile.served_concurrency:
+            notes.append(f"traffic mix: {layout_label(chosen, choice.rows)} met the goal's limits up to "
+                         f"{out.served_concurrency} users, calibration's pick up to {profile.served_concurrency}; "
+                         "--max-in-flight measured and spillover's local limit follow the layout served")
+    out.traffic_mix = {str(n): round(w, 4) for n, w in mix.items()}
+    out.notes = list(profile.notes) + notes
+    return out
+
+
+# Settings that tell apart two trials of one shape (the batch tp_candidates doubles, or what tuning changed).
+_LABEL_FIELDS = (("batch", "batch"), ("kv_dtype", "KV"), ("prefill_budget", "token budget"), ("kernels", "kernels"),
+                 ("gpu_memory_utilization", "memory"), ("spec_decode", "drafting"))
+
+
+def layout_label(r: TrialResult, rows: Sequence[TrialResult]) -> str:
+    """How a trial is laid out, told apart from the trials of `rows` with the same shape by the settings in which
+    they differ."""
+    shape = _shape(r)
+    twins = [x for x in rows if _shape(x) == shape]
+    parts = [shape]
+    for field, words in _LABEL_FIELDS:
+        if len({repr(getattr(x.config, field)) for x in twins}) > 1:
+            v = getattr(r.config, field)
+            parts.append(f"{words} " + ("default" if v is None else f"{v:.2f}" if isinstance(v, float) else str(v)))
+    return ", ".join(parts)
+
+
+# Another layout is named at a level only where it beats the pick there by this much under the goal: closer than
+# that, the measurements cannot tell them apart well enough to act on.
+LEVEL_MARGIN = 0.10
+
+
+def _level_notes(chosen: TrialResult, pool: Sequence[TrialResult], objective: str,
+                 cons: Optional[Constraints]) -> List[str]:
+    """Where, judged one level of users at a time, another measured layout beat the pick, and by how much. A level
+    counts as compared only where another layout was measured with a number to set against the pick's."""
+    by_level = rank_by_level(pool, objective, cons)
+    goal = resolve_goal(objective, cons or Constraints())
+
+    def label(x: Ranked) -> str:
+        return layout_label(x.result, pool)
+
+    def tok(x: Ranked, mine: Ranked) -> str:
+        return f"{x.metrics.tok_s:.0f} tok/s against the pick's {mine.metrics.tok_s:.0f}"
+
+    def gain(x: Ranked, mine: Ranked) -> Tuple[Optional[float], str]:
+        """How much better x is than the pick at this level, on the goal's metric, or on tok/s where the goal
+        orders two levels that both lack energy readings by tok/s; (None, ...) when they cannot be set side by side
+        (one with a reading and one without is ordered by the reading alone, not by an amount)."""
+        theirs = goal.for_trial(x.result).reader(goal.optimise)(x.metrics)
+        ours = goal.for_trial(chosen).reader(goal.optimise)(mine.metrics)
+        on = goal.optimise
+        if theirs is None and ours is None and goal.energy_fallback:
+            theirs, ours, on = x.metrics.tok_s, mine.metrics.tok_s, "tok_s"
+        if theirs is None or ours is None or not (math.isfinite(theirs) and math.isfinite(ours)) or ours <= 0:
+            return None, on
+        return (theirs / ours - 1 if METRICS[on].sense == "max" else 1 - theirs / ours), on
+
+    notes: List[str] = []
+    compared: List[int] = []
+    for level, ranked in by_level.items():
+        mine: Optional[Ranked] = next((x for x in ranked if x.result is chosen), None)
+        others = [x for x in ranked if x.result is not chosen and x.feasible]
+        if mine is None or not others:  # nothing measured here to set against the pick, or nothing within limits
+            continue
+        if not mine.feasible:
+            compared.append(level)
+            notes.append(f"layout at {level} users: {label(others[0])} met the {objective} limits there and the "
+                         f"pick did not ({tok(others[0], mine)})")
+            continue
+        scored = [(g, on, x) for x in others for g, on in [gain(x, mine)] if g is not None]
+        if not scored:
+            continue
+        compared.append(level)
+        g, on, best = max(scored, key=lambda t: t[0])
+        if g < LEVEL_MARGIN:
+            continue
+        if on == "tok_s":
+            what = tok(best, mine) + ("" if goal.optimise == "tok_s" else "; no energy reading: compared on tok/s")
+        else:
+            theirs = goal.for_trial(best.result).reader(on)(best.metrics)
+            ours = goal.for_trial(chosen).reader(on)(mine.metrics)
+            what = f"{on} {theirs:,.4g} against {ours:,.4g}; {tok(best, mine)}"
+        notes.append(f"layout at {level} users: {label(best)} beat the pick by {g:.0%} under {objective} ({what})")
+    if compared and not notes:
+        notes.append(f"layout by load: no other layout beat the pick by {LEVEL_MARGIN:.0%} or more at any level "
+                     f"compared ({', '.join(str(c) for c in compared)} users)")
+    if compared and objective == "efficiency" and cons is not None and cons.arrival_rate is not None:
+        notes.append(f"layout by load: each level is judged as measured, closed loop; the pick was made on joules per "
+                     f"request at {cons.arrival_rate:g} req/s")
+    return notes
+
+
+# --layout measures each layout at the single-GPU pick's settings, chosen for one GPU's memory and compute: on 4x
+# A100 one tensor-parallel engine at them (batch 64, an fp8 KV cache through FlashInfer) answered its first token in
+# 912 ms at 64 users where stock vLLM took 244. Each layout best at some level of users is then tuned for itself from
+# its best trial, one setting at a time, within this many trials in all (about 4 minutes each on 4 GPUs).
+LAYOUT_TUNE_TRIALS = 4
+
+
+def _shape_of(r: TrialResult) -> Tuple[int, int]:
+    """(replicas, tensor-parallel size): what makes two trials the same layout."""
+    return (max(1, r.replicas), max(1, r.config.tp or 1))
+
+
+def _tuning_steps(backend: BaseBackend) -> List[Tuple[str, Callable[[Config], Optional[Config]]]]:
+    """(what it changes, the change: None where it does not apply), in the order tried."""
+
+    def kv(c: Config) -> Optional[Config]:  # more GPUs, more memory for the cache: its unquantized speed may pay
+        return c.model_copy(update={"kv_dtype": "auto"}) if c.kv_dtype != "auto" else None
+
+    def kernels(c: Config) -> Optional[Config]:  # chosen on one GPU: the engine's own may suit a sharded model
+        return c.model_copy(update={"kernels": None}) if c.kernels is not None else None
+
+    def batch(c: Config) -> Optional[Config]:
+        bigger = [b for b in backend.batch_ladder() if b > c.batch]
+        if not bigger:
+            return None
+        v = c.model_copy(update={"batch": bigger[0]})
+        if v.prefill_budget is not None and v.prefill_budget < v.batch:
+            v = v.model_copy(update={"prefill_budget": None})  # vLLM: the budget must cover the batch
+        return v
+
+    def budget(c: Config) -> Optional[Config]:  # more compute per step: long prompts in fewer steps
+        larger = [v for v in backend.prefill_variants(c)
+                  if v.prefill_budget is not None and v.prefill_budget > (c.prefill_budget or 0)]
+        return max(larger, key=lambda v: v.prefill_budget or 0) if larger else None
+
+    return [("the unquantized KV cache", kv), ("the engine's own kernels", kernels), ("the next batch", batch),
+            ("a larger token budget per step", budget)]
+
+
+def _floored(cons: Optional[Constraints], pool: Sequence[TrialResult], level: Optional[int] = None) -> Constraints:
+    """`cons` with its throughput floor (a fraction of the best tok/s) made absolute over `pool`, at `level` if given:
+    two trials compared on their own are then held to the floor the whole pool sets, as the pick holds them. The
+    presets' floor only: a custom goal is refused for --layout (pipeline.check_goal_measurable)."""
+    from rigtune.calibrate.objectives import _levels
+
+    cons = cons or Constraints()
+    if cons.tok_s_floor_abs is not None:
+        return cons
+    ok = [r for r in pool if r.ok and not r.metrics.open_loop]
+    best = max((r.metrics.tok_s for r in ok) if level is None else
+               (m.tok_s for r in ok for m in _levels(r) if m.concurrency == level), default=0.0)
+    return dataclasses.replace(cons, tok_s_floor_abs=cons.tok_s_floor_frac * best)
+
+
+def _ahead(a: TrialResult, b: TrialResult, home: Optional[Sequence[int]], objective: str,
+           cons: Optional[Constraints], pool: Sequence[TrialResult]) -> bool:
+    """Whether `a` measurably beats `b` (a tie, within the noise band, goes to `b`), held to the limits `pool` (every
+    trial the pick chooses among) sets. With `home`, at most of the levels a layout is best at (a level only one of
+    them measured counts for the one that did, and a failed trial measured none); without, as the pick judges."""
+    keep = variant_key(b)
+    if home is None:
+        winner, _ = _layout_pick([b, a], objective, cons, prefer=keep, pool=pool)
+        return winner is a
+    wins = 0
+    for level in home:
+        ranked = rank_by_level([b, a], objective, _floored(cons, pool, level), prefer=keep).get(level)
+        wins += bool(ranked) and ranked[0].result is a
+    return wins * 2 > len(home)
+
+
+def _beats(new: TrialResult, old: TrialResult, start: TrialResult, home: Optional[Sequence[int]], objective: str,
+           cons: Optional[Constraints], pool: Sequence[TrialResult]) -> bool:
+    """Whether a layout's tuning keeps `new` over `old`: where `new` measurably beats it, or ties with it and is the
+    simpler (fewer optional strategies: an unquantized KV cache, the engine's own kernels), as a simpler setting
+    wins a tie everywhere in rigtune; any other tie keeps `old`, as a seed command is kept. A tie is also held to
+    `start`, where the layout's tuning began: a chain of ties may simplify a layout, never take it measurably below
+    where it started."""
+    if _ahead(new, old, home, objective, cons, pool):
+        return True
+    if _strategies(new) >= _strategies(old):
+        return False
+    return not any(_ahead(x, new, home, objective, cons, pool) for x in (old, start))
+
+
+def _tune_layouts(results: List[TrialResult], ref: Optional[TrialResult], objective: str,
+                  cons: Optional[Constraints], backend: BaseBackend, hw: HardwareDescriptor, model: PreparedModel,
+                  run: Callable[[Config, int], TrialResult], trials: int,
+                  auto: bool) -> Tuple[List[str], Dict[Tuple[int, int], TrialResult]]:
+    """Tune layouts for themselves, from each one's best trial, one setting at a time: the layout the pick would
+    serve (else, when one GPU would be served, the best layout) judged as the pick is, and each other layout best
+    at some level of users judged at those levels. `run(cfg, replicas)` measures and records one trial; at most
+    `trials` run in all, a setting for each layout in turn, the served one first. Returns what each did, for the
+    notes, and the trial each layout's tuning ended at, which the pick then prefers in a tie as the tuning did
+    (_pick_tuned)."""
+    from types import SimpleNamespace
+
+    from rigtune.pipeline import combination_fits
+
+    ok = [r for r in results if r.ok]
+    if not ok or trials <= 0:
+        return [], {}
+    pool = ([ref] if ref is not None else []) + ok
+    served, _ = _layout_pick(pool if auto else ok, objective, cons)
+    lead = served if served is not ref else _layout_pick(ok, objective, cons)[0]  # else the best layout
+    home: Dict[Tuple[int, int], Optional[List[int]]] = {_shape_of(lead): None}  # None: judged as the pick is
+    for level, ranked in rank_by_level(pool, objective, cons).items():
+        shape = _shape_of(ranked[0].result)
+        if ranked[0].result is not ref and home.get(shape, []) is not None:
+            home.setdefault(shape, []).append(level)
+    order = list(home)  # the lead first, then the others in level order
+    judged = pool if auto else ok  # what the pick chooses among, and so what sets its limits; grows with each trial
+    current: Dict[Tuple[int, int], TrialResult] = {}
+    for shape in order:
+        mine = [r for r in ok if _shape_of(r) == shape]
+        current[shape] = lead if shape == _shape_of(lead) else mine[0]
+        for r in mine:
+            if r is not current[shape] and _ahead(r, current[shape], home[shape], objective, cons, judged):
+                current[shape] = r
+    start = dict(current)  # where each layout's tuning begins: no chain of ties may end measurably below it
+    steps = {shape: _tuning_steps(backend) for shape in order}
+    tried: Dict[Tuple[int, int], List[str]] = {shape: [] for shape in order}
+    measured = {(_shape_of(r), r.config.key()) for r in results}
+    fits = combination_fits(hw, {backend.name: backend}, SimpleNamespace(prepared={backend.name: model}))
+    left = trials
+    while left > 0 and any(steps.values()):
+        for shape in order:
+            while left > 0 and steps[shape]:
+                what, change = steps[shape].pop(0)
+                cfg = change(current[shape].config)
+                if cfg is None or (shape, cfg.key()) in measured or not fits(cfg):
+                    continue
+                res = run(cfg, shape[0])
+                measured.add((shape, cfg.key()))
+                left -= 1
+                if res.ok:
+                    judged.append(res)
+                kept = _beats(res, current[shape], start[shape], home[shape], objective, cons, judged)
+                tried[shape].append(f"{what} {'kept' if kept else 'not kept' if res.ok else 'failed'}")
+                if kept:
+                    current[shape] = res
+                break  # one setting per layout per round, so every layout gets its turn
+    notes = []
+    for shape in order:
+        levels = home[shape]
+        why = (f"best at {', '.join(str(c) for c in levels)} users, judged there" if levels is not None
+               else "the layout the pick would serve, judged as the pick is" if served is not ref
+               else "the best layout, one GPU measuring best, judged as the pick is")
+        said = list(tried[shape])
+        left_out = [w for w, change in steps[shape] if (c := change(current[shape].config)) is not None
+                    and (shape, c.key()) not in measured and fits(c)]
+        if left_out:
+            said.append("not reached within the tuning's trials: " + ", ".join(left_out))
+        notes.append(f"layout tuning of {_shape(current[shape])} ({why}): "
+                     + ("; ".join(said) or "no setting left to change (each did not apply, was measured already, or "
+                                            "cannot run here)"))
+    return notes, dict(current)
+
+
+def _pick_tuned(results: Sequence[TrialResult], objective: str, cons: Optional[Constraints],
+                ends: Dict[Tuple[int, int], TrialResult]) -> Tuple[Optional[TrialResult], List[str]]:
+    """The layout pick (_layout_pick), where a tie within the winning layout goes to where its tuning ended: a tuning
+    keeps a change only where it measurably helps, so the setting it kept is the one served when the two measure
+    alike. (the trial; the pick's notes)"""
+    first, said = _layout_pick(results, objective, cons)
+    end = ends.get(_shape_of(first)) if first is not None else None
+    return _layout_pick(results, objective, cons, prefer=variant_key(end)) if end is not None else (first, said)
 
 
 def calibrate_layout(
@@ -297,8 +739,10 @@ def calibrate_layout(
     replica_runner: Optional[Any] = None,
     tp_runner: Optional[Any] = None,
     log_dir: Optional[Path] = None,
+    tune_trials: int = LAYOUT_TUNE_TRIALS,
 ) -> Profile:
-    """Measure multi-GPU layouts around the single-GPU winner and decide."""
+    """Measure multi-GPU layouts around the single-GPU winner, tune the best of them for themselves (up to
+    `tune_trials` more trials), and decide."""
     from rigtune.calibrate.search import SubprocessTrialRunner
     from rigtune.calibrate.workload import get_workload
     from rigtune.memory import estimate
@@ -339,12 +783,14 @@ def calibrate_layout(
         if progress:
             progress("layout", res.config, res)
 
+    replica_runner = replica_runner or LayoutTrialRunner(backend, model, hw, workload, log_dir=log_dir)
+    tp_runner = tp_runner or SubprocessTrialRunner(backends={backend.name: backend}, models={backend.name: model},
+                                                   hw=hw, workload=workload, log_dir=log_dir)
     if layout in ("replicas", "auto"):
-        runner = replica_runner or LayoutTrialRunner(backend, model, hw, workload, log_dir=log_dir)
         if progress:
             progress("layout", base.config, None)
         # One engine per GPU, whatever tp the single-GPU pick carries (a seed command can set one).
-        _record(runner.run_replicas(base.config.model_copy(update={"tp": 1}), gpus, "layout"))
+        _record(replica_runner.run_replicas(base.config.model_copy(update={"tp": 1}), gpus, "layout"))
         if layout == "auto" and backend.supports_tp:  # replicas of tensor-parallel engines (TP x DP), 4+ GPUs
             mm = backend.memory_model(hw)
             for cfg in tp_replica_candidates(base.config, len(gpus)):
@@ -352,32 +798,42 @@ def calibrate_layout(
                     continue
                 if progress:
                     progress("layout", cfg, None)
-                _record(runner.run_replicas(cfg, gpus[:len(gpus) // cfg.tp * cfg.tp], "layout"))
+                _record(replica_runner.run_replicas(cfg, gpus[:len(gpus) // cfg.tp * cfg.tp], "layout"))
     if layout in ("tp", "auto") and backend.supports_tp:
-        runner = tp_runner or SubprocessTrialRunner(backends={backend.name: backend}, models={backend.name: model},
-                                                    hw=hw, workload=workload, log_dir=log_dir)
         mm = backend.memory_model(hw)
         for cfg in tp_candidates(base.config, len(gpus)):
             if not estimate(hw, model, cfg, mm).feasible:
                 continue
             if progress:
                 progress("layout", cfg, None)
-            _record(runner.run(cfg, "layout"))
+            _record(tp_runner.run(cfg, "layout"))
+
+    def _run_tuned(cfg: Config, replicas: int) -> TrialResult:
+        if progress:
+            progress("layout", cfg, None)
+        if replicas > 1:
+            _record(replica_runner.run_replicas(cfg, gpus[:replicas * max(1, cfg.tp or 1)], "layout"))
+        else:
+            _record(tp_runner.run(cfg, "layout"))
+        return results[-1]
+
+    ref = _single_reference(base)
+    tuning, tuned = _tune_layouts(results, ref, objective, constraints, backend, hw, model, _run_tuned,
+                                  tune_trials, auto=layout == "auto")
     elapsed = time.monotonic() - t0
 
     ok = [r for r in results if r.ok]
     if not ok:
         errors = "; ".join(sorted({(r.error or "failed").splitlines()[0] for r in results})) or "nothing to try"
         return _fallback(base, layout, f"every multi-GPU trial failed ({errors})")
-    best, _ = pick(ok, objective, constraints)
-    ref = _single_reference(base)
+    best, said = _pick_tuned(ok, objective, constraints, tuned)
     chosen = best
-    notes: List[str] = []
     pool = ok
     if ref is not None:
-        winner, _ = pick([ref] + ok, objective, constraints)
+        winner, said_auto = _pick_tuned([ref] + ok, objective, constraints, tuned)
         if layout == "auto":
-            chosen, pool = winner, [ref] + ok
+            chosen, pool, said = winner, [ref] + ok, said_auto
+    notes: List[str] = list(tuning) + said
     refusal = strict_refusal(chosen, pool, objective, constraints, "layout")
     if refusal:  # under auto a single GPU that meets them is served instead; a requested layout is not swapped
         raise RuntimeError(refusal)
@@ -406,9 +862,17 @@ def calibrate_layout(
                                                                                                objective, constraints)
     else:
         notes.append("auto: serving on one GPU, which measured better")
+    end = tuned.get(_shape_of(chosen)) if chosen is not None and chosen is not ref else None
+    if end is not None and end is not chosen:  # a layout tuned at its own levels, which then won as the pick judges
+        notes.append(f"layout served: {layout_label(chosen, ok)}, the best of its layout's trials as the pick judges "
+                     f"them; that layout's tuning (its own note says how it was judged) ended at "
+                     f"{layout_label(end, ok)}")
+    if chosen is not None:  # against everything measured, one GPU too, whichever layout was asked for
+        notes += _level_notes(chosen, ([ref] if ref is not None else []) + ok, objective, constraints)
+    out.layout_reference = ref.config.key() if ref is not None else None
     if chosen is not ref and chosen is not None and constraints is not None and constraints.arrival_rate is not None:
         notes.append(f"the rate check measured the single-GPU pick at {constraints.arrival_rate:g} req/s; the "
                      f"{'replicas' if chosen.replicas > 1 else 'tensor-parallel'} layout served was not re-measured "
                      f"at that rate, and records no idle tail")
-    out.notes = list(base.notes) + tier_note + notes
+    out.notes = list(base.notes) + tier_note + notes + doctor.findings([r.metrics for r in results], "layout stage")
     return out

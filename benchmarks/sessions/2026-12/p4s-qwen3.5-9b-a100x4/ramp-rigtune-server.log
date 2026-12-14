@@ -1,0 +1,31 @@
+objective: balanced   workload: file-agent-s0-n480-da939b15-sessions-explicit
+backend: sglang 0.5.23  (flashinfer 0.7.2, tokenizers 0.23.2, torch 2.14.1, transformers 5.19.0)
+config:   sglang/bf16/ctx32768/b128/gmu0.90/pb2048/tp2
+layout:  2 replicas, each a tensor-parallel engine on 2 GPUs, behind a load balancer
+options: budget=1800s, layout=auto, ttft=p95
+launch:   /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 0 --context-length 32768 --max-running-requests 128 
+--mem-fraction-static 0.90 --chunked-prefill-size 2048 --dtype bfloat16 --tp-size 2 --enable-cache-report
+note: client self-check: at 64 users this machine's load generator is part of what is measured (p95 time to first token 71.3 ms over the engine's (allowed 5.0) at 64), so levels that busy may read 
+slower than the engine is. What would fix it: spread 64 users over 1 load-generator processes (one per 64 users); rigtune does so only for multi-GPU layouts so far.
+note: sglang/bf16/ctx32768/b64/gmu0.93/pb16384 ran out of memory at start-up; retried at gpu_memory_utilization 0.88
+note: re-measured the best configuration of 3 shortlisted (the budget ran out) and chose on the fresh runs: the pick measured 1168 tok/s in the search and 1170 re-measured
+note: calibration budget of 1800s reached after 10 trials; skipped 3: combine sglang/bf16/ctx32768/b64/gmu0.93/pb8192/kvfp8_e5m2; combine sglang/bf16/ctx32768/b64/gmu0.93/kvfp8_e5m2; confirm 
+sglang/bf16/ctx32768/b64/gmu0.93/pb2048/kvfp8_e5m2
+note: winner scored at concurrency 64: 1170.2 tok/s, TTFT 1436 ms (p95 3467), 0.315 J/tok
+note: calibration took 1702s over 10 trials
+note: workload: file-agent-s0-n480-da939b15-sessions-explicit: 7 turns per slot from agent-s0-n480.jsonl sessions of up to 6 requests given whole, prompts up to 6912 tokens, answers up to 512 tokens 
+(natural stop), one session per slot, concurrency 8/32/64, TTFT ceiling 20000 ms, TPOT ceiling 150 ms
+note: layout tuning of 2 replicas of tp=2 (the layout the pick would serve, judged as the pick is): a larger token budget per step not kept
+note: layout tuning of tp=4 (best at 8, 32 users, judged there): the next batch not kept; a larger token budget per step not kept
+note: best multi-GPU layout 2 replicas of tp=2: 3032 tok/s (+159.1% vs one GPU 1170); 2 replicas of tp=2 wins under balanced
+note: layout at 8 users: tp=4, batch 64, token budget 16384 beat the pick by 34% under balanced (909 tok/s against the pick's 678)
+starting 2 sglang replicas on GPUs [[0, 1], [2, 3]] ...
+[11:13:59] INFO     launch: /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 62386 --context-length 32768         
+                    --max-running-requests 128 --mem-fraction-static 0.90 --chunked-prefill-size 2048 --dtype bfloat16 --tp-size 2 --enable-cache-report                                                
+[11:15:20] INFO     sglang ready on http://127.0.0.1:62386 (pid 10048)                                                                                                                                  
+           INFO     sglang ready in 81 s: weights 5 s, CUDA graphs 14 s                                                                                                                                 
+           INFO     launch: /usr/local/bin/python -m sglang.launch_server --model-path Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 41970 --context-length 32768         
+                    --max-running-requests 128 --mem-fraction-static 0.90 --chunked-prefill-size 2048 --dtype bfloat16 --tp-size 2 --enable-cache-report                                                
+[11:16:46] INFO     sglang ready on http://127.0.0.1:41970 (pid 10324)                                                                                                                                  
+           INFO     sglang ready in 86 s: weights 3 s, CUDA graphs 16 s                                                                                                                                 
+rigtune listening on http://127.0.0.1:9100/v1  (backend sglang on http://127.0.0.1:62386, http://127.0.0.1:41970)

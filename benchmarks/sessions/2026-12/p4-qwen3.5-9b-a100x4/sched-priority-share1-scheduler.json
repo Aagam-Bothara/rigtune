@@ -1,0 +1,57 @@
+{
+ "status": 200,
+ "body": {
+  "enabled": true,
+  "order": "priority",
+  "max_in_flight": 48,
+  "waiting_room": 96,
+  "queue_timeout_s": 600.0,
+  "in_flight": 0,
+  "waiting": 0,
+  "reading": 0,
+  "background_slots": 48,
+  "followup_bonus_s": 10.0,
+  "background_penalty_s": 10.0,
+  "classes": {
+   "followup": {
+    "in_flight": 0,
+    "waiting": 0,
+    "admitted": 3012,
+    "queued": 2944,
+    "refused_full": 0,
+    "timed_out": 0,
+    "evicted": 0,
+    "left": 0,
+    "queue_wait_p50_s": 0.844,
+    "queue_wait_p95_s": 3.14,
+    "queue_wait_max_s": 4.451
+   },
+   "interactive": {
+    "in_flight": 0,
+    "waiting": 0,
+    "admitted": 342,
+    "queued": 277,
+    "refused_full": 0,
+    "timed_out": 0,
+    "evicted": 0,
+    "left": 0,
+    "queue_wait_p50_s": 1.502,
+    "queue_wait_p95_s": 11.299,
+    "queue_wait_max_s": 13.203
+   },
+   "background": {
+    "in_flight": 0,
+    "waiting": 0,
+    "admitted": 1664,
+    "queued": 318,
+    "refused_full": 0,
+    "timed_out": 0,
+    "evicted": 0,
+    "left": 0,
+    "queue_wait_p50_s": 0.0,
+    "queue_wait_p95_s": 21.92,
+    "queue_wait_max_s": 23.936
+   }
+  }
+ }
+}

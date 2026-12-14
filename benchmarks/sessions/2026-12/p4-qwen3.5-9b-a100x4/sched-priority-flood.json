@@ -1,0 +1,23 @@
+{
+ "url": "http://127.0.0.1:9100",
+ "model": "Qwen/Qwen3.5-9B",
+ "users": 32,
+ "prompt_words": 3000,
+ "max_tokens": 256,
+ "priority": "background",
+ "duration_s": 1530.0,
+ "wall_s": 354.89,
+ "stopped_by_file": true,
+ "requests": 1067,
+ "ok": 1067,
+ "failed": 0,
+ "refused_429": 0,
+ "output_tokens": 273152,
+ "tok_s": 769.7,
+ "ttft_p50_s": 2.18,
+ "ttft_p95_s": 23.441,
+ "latency_p50_s": 5.712,
+ "latency_p95_s": 27.57,
+ "latency_mean_s": 10.601,
+ "errors": []
+}

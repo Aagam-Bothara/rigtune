@@ -191,6 +191,50 @@ def test_a_shared_profile_that_trusts_remote_code_is_refused(hw_a100, spec, prep
         assert any(key in r for r in cache.portable_problems(flagged, hw_a100)[0]), key
 
 
+def test_this_machines_own_trusting_profile_is_not_refused_as_a_shared_one(tmp_home, hw_a100, spec, prepared_vllm):
+    from tests.test_cache_and_pipeline import _profile
+
+    trusting = _profile(hw_a100, spec, _trusting(prepared_vllm))
+    assert any("trust_remote_code" in r for r in cache.portable_problems(trusting, hw_a100)[0])
+    assert not any("trust" in r for r in cache.portable_problems(trusting, hw_a100, own_trusting=True)[0])
+    own = cache.save(trusting)
+    assert cache.in_cache(own) and cache.in_cache(own.parent / ".." / own.parent.name / own.name)
+    assert not cache.in_cache(tmp_home.parent / "elsewhere.json")
+
+
+def test_serve_profile_serves_this_machines_cached_trusting_profile_only_with_the_flag(
+        tmp_home, hw_a100, spec, prepared_vllm, tmp_path, monkeypatch):
+    from tests.test_cache_and_pipeline import _profile
+
+    trusting = _profile(hw_a100, spec, _trusting(prepared_vllm))  # calibrated here, with --trust-remote-code
+    own = cache.save(trusting)
+    copied = tmp_path / "shared.json"  # the same profile, from outside the cache: as a shared one would come
+    copied.write_text(own.read_text(encoding="utf-8"), encoding="utf-8")
+    launched = []
+
+    class Launched(Exception):
+        pass
+
+    def supervisor(*a, **k):
+        launched.append(True)
+        raise Launched
+
+    monkeypatch.setattr("rigtune.hardware.probe", lambda: hw_a100)
+    monkeypatch.setattr("rigtune.serve.Supervisor", supervisor)
+
+    def serve(path, *flags):
+        launched.clear()
+        res = CliRunner().invoke(cli.app, ["serve", trusting.model_id, "--profile", str(path), "--port", "9100",
+                                           *flags], env={"COLUMNS": "300"})
+        return bool(launched), res.output
+
+    ok, out = serve(own, "--trust-remote-code")
+    assert ok and "not served here" not in out
+    for path, flags in ((own, ()), (copied, ("--trust-remote-code",)), (copied, ())):
+        ok, out = serve(path, *flags)
+        assert not ok and "trust_remote_code" in out, (path, flags)
+
+
 def test_a_seed_command_with_the_flag_opts_in_itself():
     assert cli._seed_trusts_remote_code("vllm serve org/m --trust-remote-code --max-model-len 8192")
     assert cli._seed_trusts_remote_code("vllm serve org/m \\\n  --trust-remote-code")

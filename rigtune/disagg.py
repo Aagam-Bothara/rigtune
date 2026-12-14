@@ -36,6 +36,7 @@ import httpx
 from fastapi import FastAPI
 
 from rigtune.backends.base import BaseBackend, Process
+from rigtune.calibrate import doctor
 from rigtune.calibrate.measure import run_trial
 from rigtune.calibrate.objectives import Constraints, capacity_level, pick, ranked_level, strict_refusal
 from rigtune.calibrate.workload import Workload, with_minimum_requests
@@ -389,11 +390,15 @@ class DisaggTrialRunner:
                  log_dir: Optional[Path] = None, startup_timeout: float = 900.0, request_timeout: float = 180.0,
                  power_for_gpu: Optional[Callable[[int], Any]] = None, power_settle_s: float = 2.0,
                  answers: bool = False, gate: Optional[Any] = None,
-                 on_level: Optional[Callable[[int, list], None]] = None):
+                 on_level: Optional[Callable[[int, list], None]] = None, remeasure: bool = True):
         self.backend = backend
         self.answers = answers  # record each level's AnswerStats (compare --verdict)
         self.gate = gate  # grades the pair's answers through the router (compare --check-answers)
         self.on_level = on_level  # given each level's requests as measured (compare --verdict)
+        # Levels the doctor may still measure again over the pairs' trials; None (compare): never.
+        self.redos: Optional[doctor.Redos] = doctor.Redos() if remeasure else None
+        self.memory_floor = doctor.shared_floor()  # each GPU's lowest memory in use: a launch waits for it
+        self.sleep: Callable[[float], None] = time.sleep
         self.model = model
         self.hw = hw
         self.workload = workload
@@ -416,6 +421,7 @@ class DisaggTrialRunner:
               progress: Optional[Callable] = None) -> List[TrialResult]:
         """Launch the pair once and measure it under each power setting of the decode GPU."""
         base = spec.model_copy(update={"decode": _strip_power(spec.decode), "prefill": _strip_power(spec.prefill)})
+        self.memory_floor.wait([*spec.prefill_pool, *spec.decode_pool], self.sleep)  # the last pair gone first
         pair, err = launch_pair(self.backend, base, self.model, self.log_dir, self.startup_timeout)
         if err:
             return [TrialResult(config=with_decode_power(base, s).decode, stage=stage, metrics=TrialMetrics(),
@@ -462,7 +468,8 @@ class DisaggTrialRunner:
                         if self.on_level is not None:
                             more["on_level"] = self.on_level
                         m = run_trial(router.url, hooks, _point_workload(self.workload, i, len(settings)), pid=None,
-                                      request_timeout=self.request_timeout, clients=clients, **more)
+                                      request_timeout=self.request_timeout, clients=clients,
+                                      redo=self.redos if len(settings) == 1 else None, **more)  # not in a sweep
                         res = TrialResult(config=variant.decode, stage=stage, metrics=m, disagg=variant,
                                           error=None if m.ok else m.failure_summary())
                         if self.gate is not None and m.ok:  # the pair is up and warm: grade it here
@@ -815,5 +822,5 @@ def calibrate_disaggregated(
     if chosen.disagg is not None and constraints is not None and constraints.arrival_rate is not None:
         notes.append(f"the rate check measured the unified pick at {constraints.arrival_rate:g} req/s; the "
                      f"disaggregated engines served were not re-measured at that rate, and record no idle tail")
-    out.notes = list(base.notes) + notes
+    out.notes = list(base.notes) + notes + doctor.findings([r.metrics for r in results], "phases stage")
     return out

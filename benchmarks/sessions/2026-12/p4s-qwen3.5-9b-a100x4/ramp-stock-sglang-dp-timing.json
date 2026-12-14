@@ -1,0 +1,47 @@
+{
+ "server": "ready",
+ "measures": {
+  "ramp-stock-sglang-dp-p1-8": {
+   "levels": [
+    8
+   ],
+   "start_s": 0.0,
+   "end_s": 45.1,
+   "code": 0,
+   "repeats": 1
+  },
+  "ramp-stock-sglang-dp-p2-64": {
+   "levels": [
+    64
+   ],
+   "start_s": 45.1,
+   "end_s": 101.8,
+   "code": 0,
+   "repeats": 1
+  },
+  "ramp-stock-sglang-dp-p3-8": {
+   "levels": [
+    8
+   ],
+   "start_s": 101.8,
+   "end_s": 136.8,
+   "code": 0,
+   "repeats": 1
+  }
+ },
+ "dp_spread": {
+  "counts": {
+   "DP0": 101,
+   "DP1": 115,
+   "DP2": 142,
+   "DP3": 178
+  },
+  "ranks_seen": [
+   "DP0",
+   "DP1",
+   "DP2",
+   "DP3"
+  ],
+  "counted": "the scheduler's log lines (prefill and decode batches) with #running-req above 0, per DP rank"
+ }
+}

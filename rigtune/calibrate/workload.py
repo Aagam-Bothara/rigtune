@@ -111,6 +111,12 @@ class Workload:
     # What a later turn carries as the earlier answers: "generated" | "recorded", or "explicit" for a file that gives
     # every request's messages whole.
     history: str = "generated"
+    # Session files: once a level's turn budget is spent, let the sessions already started run to their end instead of
+    # truncating them, with new sessions (fillers, not counted) keeping the concurrency up meanwhile. Task completion
+    # time (TrialMetrics.task_p50_s) then counts every session started within the budget, not only those that
+    # happened to finish before it: truncation drops the latest-started, slowest ones. A level runs longer, sending
+    # more requests than its budget, and draws more sessions for the fillers (level_requests); off for calibration.
+    finish_sessions: bool = False
     session_pool: int = 0  # sessions live at once per level (0: one per concurrency slot)
     turns_per_slot: int = TURNS_PER_SLOT
     level_turns: int = 0  # a fixed turn budget in place of turn_budget's: one load-generator process's share
@@ -135,7 +141,11 @@ class Workload:
         if self.sessions:
             turns = (sum(s.turns for s in self.session_list) / len(self.session_list) if self.session_list
                      else float(self.turns_cap))
-            return min(len(self.prompts), sessions_for(self.turn_budget(concurrency), turns, self.pool_at(concurrency)))
+            n = sessions_for(self.turn_budget(concurrency), turns, self.pool_at(concurrency))
+            if self.finish_sessions:
+                longest = max((s.turns for s in self.session_list), default=self.turns_cap)
+                n += filler_sessions(concurrency, self.pool_at(concurrency), longest, turns)
+            return min(len(self.prompts), n)
         if not self.requests_per_slot:
             return len(self.prompts)
         return min(len(self.prompts), max(MIN_LEVEL_REQUESTS, concurrency * self.requests_per_slot))
@@ -348,6 +358,8 @@ class Workload:
     def _session_spec(self, served: Optional[object] = None) -> Dict[str, object]:
         out: Dict[str, object] = {"sessions": True, "turns_cap": self.turns_cap, "history": self.history,
                                   "session_pool": self.session_pool, "turns_per_slot": self.turns_per_slot}
+        if self.finish_sessions:  # only when set, so every workload measured without it is described as before
+            out["finish_sessions"] = True
         if served is not None:
             if getattr(served, "prompt_tokens_seen", None):  # replaces the first-turn counts
                 out["prompt_tokens_seen"] = dict(served.prompt_tokens_seen)
@@ -407,7 +419,8 @@ def get_workload(name: str = "default") -> Workload:
 
 def workload_from_file(path, template: Optional[Workload] = None, session_pool: Optional[int] = None,
                        turns_cap: Optional[int] = None, history: Optional[str] = None,
-                       session_system: Optional[str] = None, sessions: bool = False) -> Workload:
+                       session_system: Optional[str] = None, sessions: bool = False,
+                       finish_sessions: bool = False) -> Workload:
     """Your own prompts as a workload, shaped like `template` (default `default`): its concurrency levels
     and latency ceilings are kept, and the prompts come from the file (see datasets.read_prompt_file).
 
@@ -417,14 +430,15 @@ def workload_from_file(path, template: Optional[Workload] = None, session_pool: 
     engine's prefix cache make later levels look faster, so a small file sends fewer requests instead.
 
     A file whose lines name a session, or any file with `sessions` set, becomes a session workload instead
-    (_session_workload); the session options apply only to one, and a flat file given any of them is refused."""
+    (_session_workload); the session options apply only to one, and a flat file given any of them is refused.
+    `finish_sessions` (Workload.finish_sessions) deals each level the filler sessions it needs as well."""
     from rigtune.calibrate import datasets
 
     p = Path(path).expanduser().resolve()
     found = datasets.read_sessions(p, force=sessions)
     if found:
         return _session_workload(p, found, template or get_workload("default"), session_pool, turns_cap,
-                                 history, session_system, sessions)
+                                 history, session_system, sessions, finish_sessions)
     given = [name for name, v in (("--session-pool", session_pool), ("--session-turns", turns_cap),
                                   ("--history", history), ("--session-system", session_system)) if v is not None]
     if given:
@@ -469,6 +483,12 @@ def turn_budget(concurrency: int, turns_per_slot: int = TURNS_PER_SLOT, pool: in
     return max(MIN_LEVEL_REQUESTS, concurrency * turns_per_slot, per_session * pool)
 
 
+def filler_sessions(concurrency: int, pool: int, longest: int, mean_turns: float) -> int:
+    """Finish mode's extra sessions for a level (Workload.finish_sessions): fillers hold the users while the last
+    counted sessions run their course, up to a whole longest session at the pool's rotation, then refill it once."""
+    return max(concurrency, pool) * (-(-longest // max(1, int(mean_turns))) + 1)
+
+
 def sessions_for(budget: int, mean_turns: float, pool: int = 0) -> int:
     """Sessions a level needs: twice its turn budget's worth, so it is still admitting new sessions when the budget
     runs out, and at least twice the pool, so a pool is refilled at least once and reaches its steady spacing."""
@@ -477,7 +497,7 @@ def sessions_for(budget: int, mean_turns: float, pool: int = 0) -> int:
 
 def _session_workload(p: Path, sessions: List[Session], t: Workload, session_pool: Optional[int],
                       turns_cap: Optional[int], history: Optional[str], session_system: Optional[str],
-                      forced: bool) -> Workload:
+                      forced: bool, finish_sessions: bool = False) -> Workload:
     """A file of conversations as a workload, replayed turn by turn.
 
     prefill_tokens is the longest prompt a session can reach: its system prompt, every user turn, and the answers
@@ -563,7 +583,11 @@ def _session_workload(p: Path, sessions: List[Session], t: Workload, session_poo
     levels = len(t.concurrencies)
     pools = [min(pool, POOL_CAP * c) if explicit else pool for c in t.concurrencies]
     budgets = [turn_budget(c, per_slot, pc, per_session) for c, pc in zip(t.concurrencies, pools)]
-    want = max(sessions_for(b, mean_turns, pc) for b, pc in zip(budgets, pools))
+    longest_turns = max(s.turns for s in replayed)
+    # finish mode's fillers, as level_requests counts them, so each level is dealt sessions enough for them too
+    want = max(sessions_for(b, mean_turns, pc)
+               + (filler_sessions(c, pc, longest_turns, mean_turns) if finish_sessions else 0)
+               for c, b, pc in zip(t.concurrencies, budgets, pools))
     # Every level, and every level's close-call re-measure, gets sessions of its own (measure._level_workload).
     per_level = max(1, min(want, len(sessions) // (2 * levels)))
     if per_level < want:
@@ -583,7 +607,7 @@ def _session_workload(p: Path, sessions: List[Session], t: Workload, session_poo
                    shared_prefix_tokens=0, prefix_text="", prefix_fixed=False, prompts=[], fitted=False,
                    requests_per_slot=0, sample_offset=0, sessions=True, force_sessions=forced, turns_cap=cap,
                    history=hist, session_pool=pool, turns_per_slot=per_slot, session_system=system,
-                   session_list=[], chars_per_token=ratio)
+                   session_list=[], chars_per_token=ratio, finish_sessions=finish_sessions)
 
 
 def workload_table() -> List[Dict[str, object]]:

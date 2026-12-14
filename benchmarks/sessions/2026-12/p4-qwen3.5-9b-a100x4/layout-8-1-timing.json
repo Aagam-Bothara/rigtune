@@ -1,0 +1,16 @@
+{
+ "server": "ready",
+ "measures": {
+  "layout-8-1": {
+   "levels": [
+    8,
+    32,
+    64
+   ],
+   "start_s": 0.0,
+   "end_s": 478.9,
+   "code": 0,
+   "repeats": 3
+  }
+ }
+}

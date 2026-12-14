@@ -1,0 +1,29 @@
+pick:     vllm/bf16/ctx32768/b64/gmu0.90/pb16384/tp2 x2
+launch:   /usr/local/bin/vllm serve Qwen/Qwen3.5-9B --served-model-name Qwen/Qwen3.5-9B --host 127.0.0.1 --port 0 --max-model-len 32768 --max-num-seqs 64 --gpu-memory-utilization 0.90 
+--max-num-batched-tokens 16384 --dtype bfloat16 --tensor-parallel-size 2 --enable-prompt-tokens-details
+layouts measured, tok/s at each level of users:
+  users                                                             8      32      64
+  one GPU                                                           -       -    1072
+  4 replicas                                                      459    1524    2313
+  2 replicas of tp=2, batch 64, token budget default              651    1735    2511
+  2 replicas of tp=2, batch 128, token budget default             650    1799    2415
+  tp=4, batch 64, token budget default                            767    1515    1991
+  tp=4, batch 128, token budget default                           797    1573    2002
+  2 replicas of tp=2, batch 256, token budget default             664    1845    2527
+  tp=4, batch 256, token budget default                           770    1627    2015
+  2 replicas of tp=2, batch 64, token budget 16384  <- served     655    1948    2808
+  tp=4, batch 128, token budget 16384                             834    1960    2536
+best multi-GPU layout 2 replicas of tp=2: 2808 tok/s (+161.9% vs one GPU 1072); 2 replicas of tp=2 wins under balanced
+layout at 8 users: tp=4, batch 128, token budget 16384 beat the pick by 27% under balanced (834 tok/s against the pick's 655)
+for the traffic mix 64=1, each layout's share of the best at each level, weighted (only those within the goal's limits at every level of it can be served):
+  2 replicas of tp=2, batch 64, token budget 16384: 100% (64: 100%)  <- served for this mix
+  tp=4, batch 128, token budget 16384: 90% (64: 90%)
+  2 replicas of tp=2, batch 256, token budget default: 90% (64: 90%)
+  2 replicas of tp=2, batch 64, token budget default: 89% (64: 89%)
+  2 replicas of tp=2, batch 128, token budget default: 86% (64: 86%)
+  4 replicas: 82% (64: 82%)
+  tp=4, batch 256, token budget default: 72% (64: 72%)
+  tp=4, batch 128, token budget default: 71% (64: 71%)
+  tp=4, batch 64, token budget default: 71% (64: 71%)
+  one GPU: 38% (64: 38%)
+traffic mix 64=1: serving 2 replicas of tp=2, batch 64, token budget 16384, 100% of the best at each level of the mix, weighted

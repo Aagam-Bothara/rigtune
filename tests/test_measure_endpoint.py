@@ -33,6 +33,19 @@ def test_a_server_is_measured_at_each_level_and_every_repeat_is_kept(tmp_path):
     assert app.state.peak_in_flight <= 2  # no more users than the top level
 
 
+def test_a_tokenizer_with_its_own_code_is_loaded_only_when_trusted(tmp_path, monkeypatch):
+    from rigtune.calibrate.tokens import TokenCounter
+
+    asked = []
+    monkeypatch.setattr(TokenCounter, "for_model", classmethod(
+        lambda cls, hf_id, token=None, trust_remote_code=False: (asked.append((hf_id, trust_remote_code)), cls())[1]))
+    with _Server(fake_upstream(token_delay_s=0.0)) as s:
+        for extra in ([], ["--trust-remote-code"]):
+            assert _script().main(["--label", "q", "--url", s.url, "--model", "fake", "--tokenizer", "org/tok",
+                                   "--levels", "1", "--out", str(tmp_path / "q.json"), *extra]) == 0
+    assert asked == [("org/tok", False), ("org/tok", True)]
+
+
 def test_a_server_that_fails_requests_says_so(tmp_path):
     from fastapi import FastAPI
     from fastapi.responses import JSONResponse

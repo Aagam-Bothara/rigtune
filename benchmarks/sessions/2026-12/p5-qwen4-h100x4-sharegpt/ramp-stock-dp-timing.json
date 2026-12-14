@@ -1,0 +1,32 @@
+{
+ "server": "ready",
+ "measures": {
+  "ramp-stock-dp-p1-8": {
+   "levels": [
+    8
+   ],
+   "start_s": 0.0,
+   "end_s": 28.7,
+   "code": 0,
+   "repeats": 1
+  },
+  "ramp-stock-dp-p2-64": {
+   "levels": [
+    64
+   ],
+   "start_s": 28.7,
+   "end_s": 71.2,
+   "code": 0,
+   "repeats": 1
+  },
+  "ramp-stock-dp-p3-8": {
+   "levels": [
+    8
+   ],
+   "start_s": 71.2,
+   "end_s": 99.4,
+   "code": 0,
+   "repeats": 1
+  }
+ }
+}

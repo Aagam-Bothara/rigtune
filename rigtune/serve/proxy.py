@@ -467,6 +467,12 @@ def create_app(
             return JSONResponse({"enabled": False})
         return JSONResponse(tracker.snapshot(spillover))
 
+    @app.get("/rigtune/scheduler")
+    async def scheduler() -> JSONResponse:
+        """The admission queue's classes, waits and refusals; served by the limits middleware in front of this app
+        when --max-in-flight is set (serve/limits.py), so here it is off."""
+        return JSONResponse({"enabled": False})
+
     @app.api_route("/v1/{path:path}", methods=["GET", "POST", "DELETE", "OPTIONS"])
     async def passthrough(path: str, request: Request) -> Response:
         norm = normalize_v1_path(path)

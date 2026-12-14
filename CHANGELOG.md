@@ -1,5 +1,128 @@
 # Changelog
 
+## Unreleased
+
+- **`rigtune serve --profile` serves this machine's own profile that trusts remote code:** a profile calibrated
+  with `--trust-remote-code` was refused through `--profile` even from this machine's cache. A profile file in this
+  machine's cache, served with `--trust-remote-code`, is now served, as serving by model name serves it; a profile
+  from anywhere else that runs a model repository's code is still refused, with or without the flag.
+- **A layout calibration serves the layout best over every load it measured:** `--layout` now picks, and tunes as
+  its pick, the layout that does best over every level of users measured, weighed alike (as `--traffic-mix` weighs
+  a mix), among those within the goal's limits at every level, instead of the busiest level's winner. The pick
+  without weighing stays where it is within the 2% tie band, measured one level only, was picked under
+  `efficiency` at an arrival rate, where no layout met the limits at every level, or where one GPU, measured at too
+  few levels to be weighed, beats the weighed best at a level it measured; a note says which. On the 14 Dec
+  4x A100 calibration (Qwen3.5-9B, agent sessions) its own numbers serve tp=4 (97% of each level's best) over the
+  two tp=2 replicas it served (93%); measured afterwards on the same traces, tp=4 was 23% faster at 8 users, level
+  at 32 and 4% slower at 64. `rigtune serve --traffic-mix 64=1` weighs the busiest level alone; a cached profile
+  keeps its pick.
+- **Serve the layout for your traffic mix:** `rigtune serve --traffic-mix 8=0.7,64=0.3` serves, among the layouts
+  a `--layout` calibration measured, the one that does best over the mix (its share of each level's best, weighted
+  by how much of the time traffic runs there) among those within the goal's limits at every level of it, instead of
+  calibration's pick, measuring nothing. Calibration's pick stays if it met the limits at every level of the
+  mix, unless the mix's best beats it by more than the 2% tie band; a mix calibration's pick cannot be weighed over,
+  or no layout meets the limits of, is refused with the reason; a layout asked for by name is never swapped for one
+  GPU. On the per-level numbers the 13 Dec 4x A100
+  calibration logged, `8=0.8,64=0.2` scores tp=4 (30% faster at 8 users) 98% against 81% for the two tp=2 replicas
+  calibration served (not run on that profile: it was not kept). `rigtune explain --traffic-mix` shows each
+  layout's score and what serve would serve. Switching layouts while serving is not built: the paid run measures
+  first whether it would pay.
+- **The phase 4 run on ShareGPT and Qwen4** (`benchmarks/modal_phase4.py`): `--dataset sharegpt` replays ShareGPT's
+  conversations turn by turn (`benchmarks/make_sharegpt_sessions.py`: whole conversations, cut at 8 user turns or
+  some 6,000 tokens, each seed a block no other shares) in place of the agent generator's sessions; `--smoke` stops
+  a vLLM run whose stock server cannot answer one chat request across every GPU; `--trust-remote-code` reaches
+  rigtune, the stock servers and `measure_endpoint.py`; `--vllm-image qwen4` runs on the vLLM build Qwen4 needs; and
+  `--sched-traces 0` leaves out the scheduler arm.
+- **Bulk background load for benchmarks** (`benchmarks/background_flood.py`): closed-loop users sending long,
+  never-repeated prompts marked `X-Rigtune-Priority: background`, for a time or until a stop file appears,
+  reporting what they got (tok/s, latency, refusals). The paid run's scheduler arm runs it beside the agents being
+  measured, once in arrival order and once by class, at the same `--max-in-flight`.
+- **A simulation of the admission queue** (`benchmarks/sim_admission.py`): the real queue on a simulated clock
+  under open-loop agent tasks, free to run. In it, serving follow-ups first cut agent task p95 by 6-9% near the
+  slots' capacity and 15-18% past it, while a new task's first step waited up to about 19 s at p95 (2-9 s in
+  arrival order); a 30 s bonus held new tasks near the 30 s queue timeout, hence 10 s. A simulation, not a GPU
+  measurement; closed-loop calibration levels cannot show the effect at all.
+- **An ordered admission queue:** with `--max-in-flight`, waiting requests are now served by class, not only in
+  arrival order (the new default; `--queue-order fifo` keeps arrival order). A request that continues a
+  conversation (an assistant turn, a tool call or result in its history, or a Responses `previous_response_id`)
+  goes ahead of new conversations that arrived up to 10 s before it, so an agent's next step does not wait behind
+  tasks not yet begun; under a steady stream of follow-ups a new conversation therefore waits longer than before,
+  and past `--queue-timeout` if the queue is long. A request marked `X-Rigtune-Priority: background` goes last
+  (behind new conversations up to 10 s newer and follow-ups up to 20 s newer), holds at most `--background-share`
+  of the slots (default 0.5) and gives up its place in a full queue to anything else. When the queue is full, a
+  newcomer that ranks ahead of its last waiter takes that waiter's place (429 for the waiter); a client that
+  disconnects while waiting leaves the queue. A request admitted at once is read after admission as before; one
+  that waits reads its body while waiting, or, in priority order with no header, before it queues (its body sets its
+  place), within `--queue-timeout`. `GET /rigtune/scheduler` reports each class's requests in flight and waiting,
+  refusals and queue wait.
+  Unmeasured on GPUs.
+- **Agent task completion time:** session replay now records, at each level, how long each agent task took from
+  its first measured step sent to its last answer (`task_p50_s`, `task_p95_s`, over the sessions that finished with
+  no step failed, cut or truncated; `tasks_done`, `tasks_unfinished`), the metric the scheduler work aims at. A
+  workload's `finish_sessions` (`benchmarks/measure_endpoint.py --finish-sessions`) lets the sessions a level started
+  within its turn budget run to their end, instead of truncating them, so the slowest are not cut off the count;
+  meanwhile new sessions, not counted as tasks, keep the concurrency up, across every load-generator process
+  (`--clients`), so the level does not drain: in simulation a drain took about a third of the level and lowered mean
+  task time by up to 13% (p50 and p95 by 3-4%) or tok/s by up to about 30%, depending on how latency grows with
+  load. Off for calibration, which measures exactly as before.
+- **A launch waits for the last engine to let go, and a start-up the machine killed is not blamed on the
+  configuration:** before every launch (one engine, a power sweep, a layout's replicas, a phases pair) each GPU's
+  memory is read and the launch waits, a second at a time and at most 60 s, until every GPU is back within 512 MiB of
+  the lowest it has read; one floor for the whole process, so a stage's new runner waits for the last stage's engine
+  too, and a rise that lasts the full 60 s becomes the new floor (one wait, not one per launch). An engine whose
+  worker was still exiting used to make the next one fail short of memory, and the search then reserved less memory
+  for that configuration. And where the kernel's out-of-memory kill counter (the container's own, or the machine's
+  outside one) rose while an engine started, its failure is the machine's (`env_killed`), unless the configuration
+  holds host memory of its own (a KV-cache tier, CPU offload, swap space): nothing in its log is read as the
+  configuration's (no drafter refusal recorded, no memory plan counted wrong, no pair or setting blocked, no retry
+  with less memory), and the search, the confirm stage included, runs it once more after 10 s while the budget
+  allows.
+- **The doctor says what it found:** a calibration's profile notes (and a layout or phases stage's, over its own
+  trials, labelled `doctor (layout stage):` or `doctor (phases stage):`) gain up to three `doctor:` lines, only when
+  there is something to say: how many levels were measured again and which run each kept, how many were left in doubt
+  (their numbers possibly low), and at which numbers of users the load generator, not the engine, set the pace.
+  `rigtune explain` prints them for any profile that has them; `compare` says them for each row over all its runs,
+  not only the median run the row keeps. Fixed: the confirm stage's own allowance for each run was set on the trial
+  ledger's wrapper, not the runner, so confirm runs shared what the search had left; it is renewed through the runner
+  now. The usage docs describe the doctor.
+- **Fixed: a level driven from client processes counted their start-up in its energy.** Its telemetry window opened
+  before the processes started, so a multi-GPU layout's (two client processes per replica) and a phases pair's
+  energy, power and utilisation took in seconds of an idle GPU. Each run of a level's requests now has its own
+  window, opened as the requests go out; a close call's re-measure, which prepares its prompts and starts its
+  processes again, is a second window, and the level's figures are both together (energy summed, peak memory the
+  highest, the rest averaged over the samples that read them). The 13 Dec 4x A100 J/token table, measured from 8
+  client processes for every contender (stock TP and DP too), carries this bias: about the same seconds per level
+  for each, so the gap between them roughly holds, and the 8-user levels, the shortest, are hit hardest.
+- **Each measured level says whether the GPU slowed itself down:** NVML's clock-event reasons, which llmtrace already
+  read on every telemetry tick (and the pynvml fallback now reads too), are carried to each level of a trial. A level
+  in which the hardware slowed the GPU down (HW slowdown, HW thermal slowdown, HW power brake) in 3 ticks in a row is
+  marked as in doubt (`suspect`, naming the level); the shares of ticks with a hardware slowdown and with SW thermal slowdown are
+  recorded. SW thermal slowdown (the steady state of passively cooled cards) and the power cap (a card at its limit
+  under load) do not count. Recorded only, for now; left out of the file when unread.
+- **And whether the machine ran short:** each level also reads Linux's pressure-stall counters, CFS quota throttling,
+  kernel out-of-memory kills and swap-in at its start (once its load generators are up) and its end, with no thread
+  beside the measurement, into `TrialMetrics.host` (a trial's is its worst level's). Inside a container only its own
+  cgroup's counters are read (cgroup v2, or v1's per-container oom_kill), never the machine's, which count every
+  tenant; outside one, the machine's. A level is in doubt when the kernel killed a process for memory, every task
+  stalled on memory more than 5% of the time, the machine swapped in more than 64 MB, or (a container's own reading)
+  every task waited for a CPU more than 10% of the time. A container's CPU quota throttling it is recorded and not
+  counted: a busy-polling engine on a small quota is throttled in most periods. Not read on Windows.
+- **And whether the load generator kept up:** every load generator (in-process, each client process, the open-loop
+  driver) measures itself while it sends a level's requests: how busy its event loop's thread was (CPU seconds over
+  wall seconds), and how late a task beside the requests woke (p99 from 100 wake-ups up, and max; recorded only, as
+  Windows wakes a task 12-25 ms late even on an idle loop). A level whose busiest generator was on the CPU 90% of the
+  time or more is `client_bound`: its tok/s is a floor set by the client (one Python client tops out near 3000
+  tok/s), not the engine. Not a reason to measure again, which would hit the same ceiling: more client processes are.
+- **A level in doubt is measured again:** where the GPU slowed itself down or the machine ran short, a calibration
+  measures that level once more on the same warm engine, on prompts of its own, after a wait (for a GPU slowdown, at
+  least 10 s and then three calm reads in a row, at most 30 s in all; otherwise 5 s), and keeps the healthier run: the
+  second, unless it failed where the first did not or is in more doubt. The level records both (`remeasured`); a kept
+  second run carries the first run's answer stats, judged on the level's own prompts. Before `enough` or the summary
+  read the level. Only where the workload has fresh prompts to spare (synthetic prompts, or a dataset or session file
+  with four prompt sets per level), never inside a power sweep (a point's fresh prompts are the next point's), and
+  never under `compare`, so its rows are measured alike. At most 3 levels per runner, and in the confirm stage,
+  whose runs decide the pick, 3 for each run, so every configuration compared is treated alike. A client-bound level is not measured again; nor is an open-loop rate check.
+
 ## 0.5.0 (2026-12-13)
 
 The release behind the multi-GPU and overflow results. On several GPUs: a prefix-aware balancer for replicas,

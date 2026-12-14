@@ -339,11 +339,20 @@ def test_serve_installs_only_the_limits_asked_for(served):
     limits = layer.kwargs["limits"]
     assert limits.max_in_flight == 8 and limits.waiting_room == 16 and limits.idle_timeout == 30
     assert limits.max_body_bytes is None and limits.body_timeout is None and limits.api_key is None
+    assert limits.order == "priority" and limits.background_share == 0.5
+
+
+def test_serve_takes_the_queue_order_and_the_background_share(served):
+    (fifo,) = [m.kwargs["limits"] for m in served("--max-in-flight", "4", "--queue-order", "FIFO").user_middleware]
+    assert fifo.order == "fifo" and fifo.background_slots == 4
+    (share,) = [m.kwargs["limits"] for m in served("--max-in-flight", "8", "--background-share", "0.25").user_middleware]
+    assert share.order == "priority" and share.background_slots == 2
 
 
 @pytest.mark.parametrize("args", [["--idle-timeout", "nan"], ["--body-timeout", "inf"], ["--max-in-flight", "0"],
                                   ["--max-in-flight", "lots"], ["--max-body-mb", "-1"], ["--max-body-mb", "inf"],
-                                  ["--max-body-mb", "nan"], ["--require-api-key"]])
+                                  ["--max-body-mb", "nan"], ["--require-api-key"], ["--queue-order", "lifo"],
+                                  ["--background-share", "0"], ["--background-share", "2"]])
 def test_invalid_limits_or_a_missing_key_are_refused_before_calibration(args, monkeypatch):
     import rigtune.pipeline as pipeline
     from rigtune.cli import app

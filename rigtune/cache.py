@@ -177,7 +177,17 @@ def _gpu_text(g) -> str:
     return f"{g.name} ({g.vram_total_bytes / 2**30:.0f} GiB)"
 
 
-def portable_problems(profile: Profile, hw: HardwareDescriptor) -> Tuple[List[str], List[str]]:
+def in_cache(path: Path) -> bool:
+    """Whether `path` is a file in this machine's own profile cache (profiles_dir), where serving by model name
+    finds a profile as well."""
+    try:
+        return Path(path).resolve().is_relative_to(profiles_dir().resolve())
+    except OSError:
+        return False
+
+
+def portable_problems(profile: Profile, hw: HardwareDescriptor,
+                      own_trusting: bool = False) -> Tuple[List[str], List[str]]:
     """Whether a profile calibrated on another machine can be served on this one (`rigtune serve --profile`):
     (reasons to refuse, warnings).
 
@@ -228,9 +238,12 @@ def portable_problems(profile: Profile, hw: HardwareDescriptor) -> Tuple[List[st
                     or is_trust_remote_code_flag(k) or is_flags_file_flag(k)]
         if bad_keys:
             refuse.append(f"its extra flags include {', '.join(bad_keys)}, which --profile does not allow")
-    if _trusts_remote_code(profile):
+    # A profile that runs the model repository's own code is refused unless it is this machine's own, served from
+    # its cache with --trust-remote-code (`own_trusting`), as serving by model name would serve it: one shared or
+    # copied in never turns that code on.
+    if _trusts_remote_code(profile) and not own_trusting:
         refuse.append("it runs the model repository's own code (trust_remote_code); calibrate it on this machine "
-                      "with --trust-remote-code")
+                      "with --trust-remote-code, and serve it from this machine's cache with --trust-remote-code")
     if prepared is not None:
         if prepared.spec.hf_id.lower() != profile.model_id.lower():
             refuse.append(f"its prepared model ({prepared.spec.hf_id}) does not match {profile.model_id}")

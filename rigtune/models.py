@@ -459,6 +459,33 @@ class SpecAcceptance(BaseModel):
     source: str
 
 
+class HostPressure(BaseModel):
+    """What the machine, or inside a container the container, went through while a level was measured
+    (calibrate/doctor.py host_pressure): shares of the window from Linux's pressure-stall information. A field is
+    absent where it was not read. On a trial, each field is its worst level's."""
+
+    cpu_some_share: Optional[float] = None  # at least one task waited for a CPU
+    cpu_full_share: Optional[float] = None  # every runnable task waited for one (a container's own reading only)
+    memory_stall_share: Optional[float] = None  # every runnable task stalled on memory
+    cpu_quota_share: Optional[float] = None  # share of CFS periods the container's CPU quota ran out in (recorded)
+    oom_kills: Optional[int] = None  # processes the kernel killed for memory
+    swap_in_mb: Optional[float] = None
+
+    @model_serializer(mode="wrap")
+    def _omit_unread(self, handler) -> Dict[str, Any]:
+        return {k: v for k, v in handler(self).items() if v is not None}
+
+
+class Remeasured(BaseModel):
+    """A level the doctor measured again (calibrate/doctor.py): why the first run was in doubt, which run was kept
+    ("again", unless it was in more doubt than the first), and the other run's tok/s and doubts."""
+
+    because: List[str]
+    kept: str
+    other_tok_s: float
+    other_suspect: List[str] = Field(default_factory=list)
+
+
 class TrialMetrics(BaseModel):
     tok_s: float = 0.0  # aggregate output tokens per second
     ttft_ms: Optional[float] = None  # p50 time to first token (None = not measured / failed)
@@ -560,13 +587,43 @@ class TrialMetrics(BaseModel):
     # Speculative decoding's acceptance over the trial, for a trial that drafted and whose engine logged it. Left out
     # of the file when unset, like answers, so every other trial is written exactly as before.
     spec_acceptance: Optional[SpecAcceptance] = None
+    # The doctor (calibrate/doctor.py): why this level's (or, on a trial, any level's) numbers are in doubt, and the
+    # share of telemetry ticks in which the GPU was slowed down by its hardware, or by SW thermal slowdown. Left out
+    # of the file when unread or empty, so a trial measured without them is written exactly as before.
+    suspect: List[str] = Field(default_factory=list)
+    hw_slowdown_share: Optional[float] = None
+    sw_thermal_share: Optional[float] = None
+    host: Optional[HostPressure] = None  # what the host went through, where it was read
+    # What the load generators measured of themselves (calibrate/doctor.py): the busiest one's loop on the CPU over
+    # the level's wall time, and whether that is its ceiling (client_bound: the level's tok/s is a floor set by the
+    # client, not the engine); how late they woke, p99 (from 100 wake-ups up) and max in ms, recorded only. On a
+    # trial, the reported level's.
+    client_busy_share: Optional[float] = None
+    client_lag_p99_ms: Optional[float] = None
+    client_lag_max_ms: Optional[float] = None
+    client_bound: bool = False
+    remeasured: Optional[Remeasured] = None  # a level the doctor measured again, and which run it kept
+    # Agent task completion time (session replay, calibrate/measure.py _task_stats): a session's first measured step
+    # sent to its last answer, p50 and p95 in seconds over the sessions that finished; how many did and did not. Run
+    # with Workload.finish_sessions so a level's turn budget does not cut its slowest sessions off. On a trial, the
+    # reported level's.
+    task_p50_s: Optional[float] = None
+    task_p95_s: Optional[float] = None
+    tasks_done: Optional[int] = None
+    tasks_unfinished: Optional[int] = None
 
     @model_serializer(mode="wrap")
     def _omit_unset_answers(self, handler) -> Dict[str, Any]:
         data = handler(self)
-        for name in ("answers", "spec_acceptance"):
+        for name in ("answers", "spec_acceptance", "hw_slowdown_share", "sw_thermal_share", "host",
+                     "client_lag_p99_ms", "client_lag_max_ms", "client_busy_share", "remeasured",
+                     "task_p50_s", "task_p95_s", "tasks_done", "tasks_unfinished"):
             if data.get(name) is None:
                 data.pop(name, None)
+        if not data.get("client_bound"):
+            data.pop("client_bound", None)
+        if not data.get("suspect"):
+            data.pop("suspect", None)
         return data
 
     # A trial is not invalidated by a couple of degenerate requests. Small models sometimes emit
@@ -791,10 +848,17 @@ class Profile(BaseModel):
     # recorded. Left out of the file when unset, so a profile calibrated without the ledger, and every profile
     # written before it, is written exactly as before.
     calibration_id: Optional[str] = None
+    # --layout: the key of the single-GPU pick its layouts were measured against (layout.calibrate_layout), so
+    # `rigtune explain` can set it beside them. Left out of the file when unset, as calibration_id is.
+    layout_reference: Optional[str] = None
+    # `rigtune serve --traffic-mix`: the weights by level the served layout was re-picked for (layout.repick_for_mix),
+    # on the profile being served only; a calibrated profile is written with the busiest level's pick, without one.
+    traffic_mix: Optional[Dict[str, float]] = None
 
     @model_serializer(mode="wrap")
-    def _omit_unset_calibration_id(self, handler) -> Dict[str, Any]:
+    def _omit_unset_fields(self, handler) -> Dict[str, Any]:
         data = handler(self)
-        if data.get("calibration_id") is None:
-            data.pop("calibration_id", None)
+        for name in ("calibration_id", "layout_reference", "traffic_mix"):
+            if data.get(name) is None:
+                data.pop(name, None)
         return data

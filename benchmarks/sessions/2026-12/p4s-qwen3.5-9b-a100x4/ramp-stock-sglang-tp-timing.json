@@ -1,0 +1,32 @@
+{
+ "server": "ready",
+ "measures": {
+  "ramp-stock-sglang-tp-p1-8": {
+   "levels": [
+    8
+   ],
+   "start_s": 0.0,
+   "end_s": 33.9,
+   "code": 0,
+   "repeats": 1
+  },
+  "ramp-stock-sglang-tp-p2-64": {
+   "levels": [
+    64
+   ],
+   "start_s": 33.9,
+   "end_s": 84.3,
+   "code": 0,
+   "repeats": 1
+  },
+  "ramp-stock-sglang-tp-p3-8": {
+   "levels": [
+    8
+   ],
+   "start_s": 84.3,
+   "end_s": 111.5,
+   "code": 0,
+   "repeats": 1
+  }
+ }
+}

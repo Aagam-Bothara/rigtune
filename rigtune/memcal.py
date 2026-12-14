@@ -115,8 +115,10 @@ class Observation:
 def _is_oom(error: Optional[str]) -> bool:
     if not error:
         return False
-    from rigtune.calibrate.search import KERNEL_REFUSED, startup_cause
+    from rigtune.calibrate.search import ENV_KILLED, KERNEL_REFUSED, startup_cause
 
+    if error.startswith(ENV_KILLED):  # the machine ran out, not the memory plan
+        return False
     if startup_cause(error)[0] is not None:  # the log named another cause (a load or multimodal profiling failure)
         return False
     if error.startswith(KERNEL_REFUSED):  # the engine named a kernel setting: no memory plan was wrong

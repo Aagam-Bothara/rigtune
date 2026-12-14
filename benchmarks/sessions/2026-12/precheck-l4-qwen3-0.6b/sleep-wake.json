@@ -1,0 +1,190 @@
+{
+ "model": "Qwen/Qwen3-0.6B",
+ "gpus": [
+  0,
+  1
+ ],
+ "tp": [
+  1,
+  2
+ ],
+ "vllm": "0.33.0",
+ "level": 1,
+ "started": "2026-12-14T05:55:44+00:00",
+ "settings": {
+  "margin_mib": 2048.0,
+  "min_util": 0.75,
+  "max_util": 0.9,
+  "start_timeout_s": 300.0,
+  "extra_args": []
+ },
+ "runs": {
+  "1": {
+   "tp": 1,
+   "gpus": [
+    0
+   ],
+   "ports": [
+    9200,
+    9201
+   ],
+   "timings_s": {
+    "first_start": 160.2,
+    "first_request": 0.227,
+    "sleep": 0.65,
+    "second_start": 93.11,
+    "second_request": 0.224,
+    "second_stop": 1.3,
+    "second_release": 0.04,
+    "wake": 0.22,
+    "request_after_wake": 0.225,
+    "final_release": 0.03
+   },
+   "memory_mib": {
+    "total": {
+     "0": 23034.0
+    },
+    "baseline": {
+     "0": 424.1
+    },
+    "awake": {
+     "0": 21103.2
+    },
+    "asleep": {
+     "0": 1135.2
+    },
+    "freed": {
+     "0": 19968.0
+    },
+    "residue": {
+     "0": 711.1
+    },
+    "both": {
+     "0": 20436.4
+    },
+    "awake_again": {
+     "0": 21107.2
+    }
+   },
+   "verdict": "sleep",
+   "reason": "every step worked",
+   "failed_step": null,
+   "answer_before_sleep": "<think>\nOkay, let's see. The question is asking which shelf holds the most boxes and how many crates it holds. I need to look at the inventory",
+   "health_while_asleep": 200,
+   "second_util": 0.86,
+   "stopped": [
+    {
+     "engine": "second",
+     "pid": 193,
+     "exit_code": 0,
+     "stop_s": 1.3
+    },
+    {
+     "engine": "first",
+     "pid": 7,
+     "exit_code": 0,
+     "stop_s": 0.83
+    }
+   ],
+   "wake_form": "plain",
+   "wake_attempts": [
+    {
+     "call": "/wake_up",
+     "status": 200,
+     "body": "{'status': 'awake', 'tags': None}"
+    }
+   ],
+   "answer_after_wake": "<think>\nOkay, let's see. The question is asking which shelf holds the most boxes and how many crates it holds. I need to look at the inventory",
+   "orphans": []
+  },
+  "2": {
+   "tp": 2,
+   "gpus": [
+    0,
+    1
+   ],
+   "ports": [
+    9202,
+    9203
+   ],
+   "timings_s": {
+    "first_start": 163.21,
+    "first_request": 0.181,
+    "sleep": 0.45,
+    "second_start": 109.13,
+    "second_request": 0.174,
+    "second_stop": 0.78,
+    "second_release": 0.03,
+    "wake": 0.12,
+    "request_after_wake": 0.173,
+    "final_release": 0.03
+   },
+   "memory_mib": {
+    "total": {
+     "0": 23034.0,
+     "1": 23034.0
+    },
+    "baseline": {
+     "0": 424.1,
+     "1": 423.6
+    },
+    "awake": {
+     "0": 21175.2,
+     "1": 21174.7
+    },
+    "asleep": {
+     "0": 1397.2,
+     "1": 1396.7
+    },
+    "freed": {
+     "0": 19778.0,
+     "1": 19778.0
+    },
+    "residue": {
+     "0": 973.1,
+     "1": 973.1
+    },
+    "both": {
+     "0": 20562.4,
+     "1": 20561.8
+    },
+    "awake_again": {
+     "0": 21177.2,
+     "1": 21176.7
+    }
+   },
+   "verdict": "sleep",
+   "reason": "every step worked",
+   "failed_step": null,
+   "answer_before_sleep": "<think>\nOkay, let's see. The question is asking which shelf holds the most boxes and how many crates it holds. I need to look at the inventory",
+   "health_while_asleep": 200,
+   "second_util": 0.85,
+   "stopped": [
+    {
+     "engine": "second",
+     "pid": 677,
+     "exit_code": 0,
+     "stop_s": 0.78
+    },
+    {
+     "engine": "first",
+     "pid": 361,
+     "exit_code": 0,
+     "stop_s": 0.72
+    }
+   ],
+   "wake_form": "plain",
+   "wake_attempts": [
+    {
+     "call": "/wake_up",
+     "status": 200,
+     "body": "{'status': 'awake', 'tags': None}"
+    }
+   ],
+   "answer_after_wake": "<think>\nOkay, let's see. The question is asking which shelf holds the most boxes and how many crates it holds. I need to look at the inventory",
+   "orphans": []
+  }
+ },
+ "verdict": "sleep",
+ "reason": "every step worked at every size, and the second engine fitted"
+}

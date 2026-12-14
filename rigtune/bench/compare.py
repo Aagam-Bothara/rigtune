@@ -24,6 +24,7 @@ from pydantic import AfterValidator, AliasChoices, BaseModel, Field, model_seria
 
 from rigtune import __version__, paths
 from rigtune.backends.base import BaseBackend
+from rigtune.calibrate import doctor
 from rigtune.bench.references import OllamaReference, ollama_tag_for, reference_configs
 from rigtune.bench.rows import ExtraRow
 from rigtune.calibrate.objectives import CUSTOM, Constraints, parse_goal, resolve_goal
@@ -742,7 +743,7 @@ def _run_disagg_row(profile: Profile, backends: Dict[str, BaseBackend], models: 
     backend = backends[profile.backend]
     power_for_gpu = (lambda i: power) if power is not None else None
     runner = disagg_runner or DisaggTrialRunner(backend, models[profile.backend], hw, workload, log_dir=log_dir,
-                                                power_for_gpu=power_for_gpu, **(more or {}))
+                                                power_for_gpu=power_for_gpu, remeasure=False, **(more or {}))
     row = ComparisonRow(label="rigtune", runtime=f"{profile.backend}-disaggregated",
                         runtime_version=backend.version(hw), config=spec.decode, config_key=spec.key(),
                         gpus=len(spec.prefill_pool) + len(spec.decode_pool))
@@ -767,7 +768,7 @@ def _run_replica_row(profile: Profile, backends: Dict[str, BaseBackend], models:
     backend = backends[profile.backend]
     gpus = [g.index for g in hw.gpus if g.vendor == "nvidia"][: profile.replicas * max(1, profile.config.tp)]
     runner = replica_runner or LayoutTrialRunner(backend, models[profile.backend], hw, workload,
-                                                 log_dir=log_dir, **(more or {}))
+                                                 log_dir=log_dir, remeasure=False, **(more or {}))
     row = ComparisonRow(label="rigtune", runtime=f"{profile.backend}-x{profile.replicas}",
                         runtime_version=backend.version(hw), config=profile.config,
                         config_key=f"{profile.config.key()} x{profile.replicas}",
@@ -990,8 +991,9 @@ def compare(
             more["gate"] = grader
         if sink is not None:
             more["on_level"] = sink
+        # Every row alike: the doctor marks a doubtful level and never measures one row's again.
         runner = SubprocessTrialRunner(backends=backends, models=models, hw=hw, workload=workload,
-                                       log_dir=log_dir, power=power, **more)
+                                       log_dir=log_dir, power=power, remeasure=False, **more)
 
     result = ComparisonResult(
         rigtune_version=__version__,
@@ -1164,6 +1166,9 @@ def compare(
         result.rows.append(combine_runs(runs[label]))
         result.rows[-1].run_records = records[label]
         result.rows[-1].answer_check = checks.get(label)
+        # Over every repeat, not only the median run the row keeps: a doubtful repeat is still said.
+        result.notes += doctor.findings([r.metrics for r in runs[label]],
+                                        f"{label}, over {len(runs[label])} run(s)")
     ps = result.rigtune_row
     ps.calibration_seconds = profile.calibration_seconds
     ps.calibration_trials = profile.calibration_trials

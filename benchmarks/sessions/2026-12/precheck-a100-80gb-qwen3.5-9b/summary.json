@@ -1,0 +1,813 @@
+{
+  "name": "precheck-a100-80gb-qwen3.5-9b",
+  "params": {
+    "gpu": "A100-80GB",
+    "model": "Qwen/Qwen3.5-9B",
+    "sleep_tp": "2",
+    "cycles": 2,
+    "load_seconds": 20.0,
+    "light_users": 4,
+    "heavy_users": 8,
+    "start_timeout": 600.0
+  },
+  "image": "vllm/vllm-openai:v0.33.0",
+  "codes": {
+    "sleep-wake": 0,
+    "switch": 0
+  },
+  "vllm": "0.33.0",
+  "sleep_wake": {
+    "verdict": "sleep",
+    "reason": "every step worked at every size, and the second engine fitted",
+    "runs": {
+      "2": {
+        "tp": 2,
+        "gpus": [
+          0,
+          1
+        ],
+        "ports": [
+          9200,
+          9201
+        ],
+        "timings_s": {
+          "first_start": 289.31,
+          "first_request": 0.362,
+          "sleep": 3.14,
+          "second_start": 143.14,
+          "second_request": 0.373,
+          "second_stop": 0.84,
+          "second_release": 0.02,
+          "wake": 2.17,
+          "request_after_wake": 0.36,
+          "final_release": 0.02
+        },
+        "memory_mib": {
+          "total": {
+            "0": 81920.0,
+            "1": 81920.0
+          },
+          "baseline": {
+            "0": 743.5,
+            "1": 743.5
+          },
+          "awake": {
+            "0": 75425.1,
+            "1": 75425.1
+          },
+          "asleep": {
+            "0": 4761.1,
+            "1": 4761.1
+          },
+          "freed": {
+            "0": 70664.0,
+            "1": 70664.0
+          },
+          "residue": {
+            "0": 4017.6,
+            "1": 4017.6
+          },
+          "both": {
+            "0": 77756.8,
+            "1": 77756.8
+          },
+          "awake_again": {
+            "0": 75449.1,
+            "1": 75449.1
+          }
+        },
+        "verdict": "sleep",
+        "reason": "every step worked",
+        "failed_step": null,
+        "answer_before_sleep": "Thinking Process:\n\n1.  **Analyze the Request:**\n    *   Input: A list of inventory notes for 24 shelves, each containing",
+        "health_while_asleep": 200,
+        "second_util": 0.9,
+        "stopped": [
+          {
+            "engine": "second",
+            "pid": 740,
+            "exit_code": 0,
+            "stop_s": 0.84
+          },
+          {
+            "engine": "first",
+            "pid": 7,
+            "exit_code": 0,
+            "stop_s": 0.98
+          }
+        ],
+        "wake_form": "plain",
+        "wake_attempts": [
+          {
+            "call": "/wake_up",
+            "status": 200,
+            "body": "{'status': 'awake', 'tags': None}"
+          }
+        ],
+        "answer_after_wake": "Thinking Process:\n\n1.  **Analyze the Request:**\n    *   Input: A list of inventory notes for 24 shelves, each containing",
+        "orphans": []
+      }
+    }
+  },
+  "switch": {
+    "model": "Qwen/Qwen3.5-9B",
+    "gpus": [
+      0,
+      1
+    ],
+    "cycles": 2,
+    "vllm": "0.33.0",
+    "started": "2026-12-14T08:07:29+00:00",
+    "layouts": {
+      "heavy": [
+        {
+          "engine": "heavy-a",
+          "gpus": [
+            0
+          ],
+          "tp": 1,
+          "port": 9300
+        },
+        {
+          "engine": "heavy-b",
+          "gpus": [
+            1
+          ],
+          "tp": 1,
+          "port": 9301
+        }
+      ],
+      "light": [
+        {
+          "engine": "light",
+          "gpus": [
+            0,
+            1
+          ],
+          "tp": 2,
+          "port": 9302
+        }
+      ]
+    },
+    "settings": {
+      "load_seconds": 20.0,
+      "users": {
+        "light": 4,
+        "heavy": 8
+      },
+      "max_tokens": 64,
+      "margin_mib": 2048.0,
+      "heavy_util": 0.85,
+      "max_gap_s": 15.0,
+      "drain_poll_s": 1.0,
+      "extra_args": []
+    },
+    "memory_mib": {
+      "total": {
+        "0": 81920.0,
+        "1": 81920.0
+      },
+      "baseline": {
+        "0": 743.5,
+        "1": 743.5
+      },
+      "heavy_awake": {
+        "0": 68529.1,
+        "1": 68529.1
+      },
+      "heavy_asleep": {
+        "0": 4189.1,
+        "1": 4189.1
+      },
+      "light_awake": {
+        "0": 77184.7,
+        "1": 77184.7
+      },
+      "after_stop": {
+        "0": 743.5,
+        "1": 743.5
+      }
+    },
+    "light_sizing": {
+      "util": 0.9,
+      "size_by": "util",
+      "overhead_mib": 8192.0,
+      "kv_cache_memory_bytes": null
+    },
+    "switches": [
+      {
+        "cycle": 1,
+        "from": "light",
+        "to": "heavy",
+        "steps_s": {
+          "stop": 0.0,
+          "drain": 1.02,
+          "reset": 0.007,
+          "sleep": 3.058,
+          "wake": 2.721,
+          "canary": 0.629
+        },
+        "memory_mib": {
+          "stop": {
+            "0": 77242.7,
+            "1": 77242.7
+          },
+          "drain": {
+            "0": 77242.7,
+            "1": 77242.7
+          },
+          "reset": {
+            "0": 77242.7,
+            "1": 77242.7
+          },
+          "sleep": {
+            "0": 6008.7,
+            "1": 6008.7
+          },
+          "wake": {
+            "0": 70394.7,
+            "1": 70394.7
+          },
+          "canary": {
+            "0": 70496.7,
+            "1": 70496.7
+          }
+        },
+        "ok": true,
+        "reason": "switched",
+        "failed_step": null,
+        "drain": {
+          "polls": 2,
+          "seen": [
+            {
+              "t_s": 0.0,
+              "light": [
+                0.0,
+                0.0
+              ]
+            },
+            {
+              "t_s": 1.011,
+              "light": [
+                0.0,
+                0.0
+              ]
+            }
+          ]
+        },
+        "reset": {
+          "wall_s": 0.007,
+          "each_s": {
+            "light": 0.006
+          }
+        },
+        "sleep": {
+          "wall_s": 3.055,
+          "each_s": {
+            "light": 3.055
+          }
+        },
+        "wake": {
+          "wall_s": 2.717,
+          "each_s": {
+            "heavy-a": 2.716,
+            "heavy-b": 2.012
+          },
+          "form": "plain"
+        },
+        "gap_s": 7.435,
+        "canary": {
+          "heavy-a": {
+            "first_cached_tokens": 0,
+            "second_cached_tokens": 528,
+            "first_matches": true,
+            "second_matches": true
+          },
+          "heavy-b": {
+            "first_cached_tokens": 0,
+            "second_cached_tokens": 528,
+            "first_matches": true,
+            "second_matches": true
+          }
+        }
+      },
+      {
+        "cycle": 1,
+        "from": "heavy",
+        "to": "light",
+        "steps_s": {
+          "stop": 0.0,
+          "drain": 2.058,
+          "reset": 0.005,
+          "sleep": 2.389,
+          "wake": 1.785,
+          "canary": 0.46
+        },
+        "memory_mib": {
+          "stop": {
+            "0": 70498.7,
+            "1": 70498.7
+          },
+          "drain": {
+            "0": 70498.7,
+            "1": 70498.7
+          },
+          "reset": {
+            "0": 70498.7,
+            "1": 70498.7
+          },
+          "sleep": {
+            "0": 6008.7,
+            "1": 6008.7
+          },
+          "wake": {
+            "0": 77208.7,
+            "1": 77208.7
+          },
+          "canary": {
+            "0": 77266.7,
+            "1": 77266.7
+          }
+        },
+        "ok": true,
+        "reason": "switched",
+        "failed_step": null,
+        "drain": {
+          "polls": 3,
+          "seen": [
+            {
+              "t_s": 0.0,
+              "heavy-a": [
+                0.0,
+                0.0
+              ],
+              "heavy-b": [
+                1.0,
+                0.0
+              ]
+            },
+            {
+              "t_s": 1.023,
+              "heavy-a": [
+                0.0,
+                0.0
+              ],
+              "heavy-b": [
+                0.0,
+                0.0
+              ]
+            },
+            {
+              "t_s": 2.041,
+              "heavy-a": [
+                0.0,
+                0.0
+              ],
+              "heavy-b": [
+                0.0,
+                0.0
+              ]
+            }
+          ]
+        },
+        "reset": {
+          "wall_s": 0.005,
+          "each_s": {
+            "heavy-a": 0.004,
+            "heavy-b": 0.004
+          }
+        },
+        "sleep": {
+          "wall_s": 2.383,
+          "each_s": {
+            "heavy-a": 2.382,
+            "heavy-b": 2.335
+          }
+        },
+        "wake": {
+          "wall_s": 1.782,
+          "each_s": {
+            "light": 1.781
+          },
+          "form": "plain"
+        },
+        "gap_s": 6.697,
+        "canary": {
+          "light": {
+            "first_cached_tokens": 0,
+            "second_cached_tokens": 528,
+            "first_matches": true,
+            "second_matches": true
+          }
+        }
+      },
+      {
+        "cycle": 2,
+        "from": "light",
+        "to": "heavy",
+        "steps_s": {
+          "stop": 0.0,
+          "drain": 2.028,
+          "reset": 0.005,
+          "sleep": 3.016,
+          "wake": 2.834,
+          "canary": 0.628
+        },
+        "memory_mib": {
+          "stop": {
+            "0": 77266.7,
+            "1": 77266.7
+          },
+          "drain": {
+            "0": 77266.7,
+            "1": 77266.7
+          },
+          "reset": {
+            "0": 77266.7,
+            "1": 77266.7
+          },
+          "sleep": {
+            "0": 6008.7,
+            "1": 6008.7
+          },
+          "wake": {
+            "0": 70394.7,
+            "1": 70394.7
+          },
+          "canary": {
+            "0": 70496.7,
+            "1": 70496.7
+          }
+        },
+        "ok": true,
+        "reason": "switched",
+        "failed_step": null,
+        "drain": {
+          "polls": 3,
+          "seen": [
+            {
+              "t_s": 0.0,
+              "light": [
+                4.0,
+                0.0
+              ]
+            },
+            {
+              "t_s": 1.009,
+              "light": [
+                0.0,
+                0.0
+              ]
+            },
+            {
+              "t_s": 2.019,
+              "light": [
+                0.0,
+                0.0
+              ]
+            }
+          ]
+        },
+        "reset": {
+          "wall_s": 0.005,
+          "each_s": {
+            "light": 0.005
+          }
+        },
+        "sleep": {
+          "wall_s": 3.014,
+          "each_s": {
+            "light": 3.013
+          }
+        },
+        "wake": {
+          "wall_s": 2.83,
+          "each_s": {
+            "heavy-a": 2.829,
+            "heavy-b": 2.829
+          },
+          "form": "plain"
+        },
+        "gap_s": 8.511,
+        "canary": {
+          "heavy-a": {
+            "first_cached_tokens": 0,
+            "second_cached_tokens": 528,
+            "first_matches": true,
+            "second_matches": true
+          },
+          "heavy-b": {
+            "first_cached_tokens": 0,
+            "second_cached_tokens": 528,
+            "first_matches": true,
+            "second_matches": true
+          }
+        }
+      },
+      {
+        "cycle": 2,
+        "from": "heavy",
+        "to": "light",
+        "steps_s": {
+          "stop": 0.0,
+          "drain": 2.054,
+          "reset": 0.005,
+          "sleep": 2.639,
+          "wake": 1.759,
+          "canary": 0.454
+        },
+        "memory_mib": {
+          "stop": {
+            "0": 70498.7,
+            "1": 70498.7
+          },
+          "drain": {
+            "0": 70498.7,
+            "1": 70498.7
+          },
+          "reset": {
+            "0": 70498.7,
+            "1": 70498.7
+          },
+          "sleep": {
+            "0": 6008.7,
+            "1": 6008.7
+          },
+          "wake": {
+            "0": 77208.7,
+            "1": 77208.7
+          },
+          "canary": {
+            "0": 77266.7,
+            "1": 77266.7
+          }
+        },
+        "ok": true,
+        "reason": "switched",
+        "failed_step": null,
+        "drain": {
+          "polls": 3,
+          "seen": [
+            {
+              "t_s": 0.0,
+              "heavy-a": [
+                4.0,
+                0.0
+              ],
+              "heavy-b": [
+                4.0,
+                0.0
+              ]
+            },
+            {
+              "t_s": 1.019,
+              "heavy-a": [
+                0.0,
+                0.0
+              ],
+              "heavy-b": [
+                0.0,
+                0.0
+              ]
+            },
+            {
+              "t_s": 2.037,
+              "heavy-a": [
+                0.0,
+                0.0
+              ],
+              "heavy-b": [
+                0.0,
+                0.0
+              ]
+            }
+          ]
+        },
+        "reset": {
+          "wall_s": 0.005,
+          "each_s": {
+            "heavy-a": 0.005,
+            "heavy-b": 0.004
+          }
+        },
+        "sleep": {
+          "wall_s": 2.634,
+          "each_s": {
+            "heavy-a": 2.633,
+            "heavy-b": 2.627
+          }
+        },
+        "wake": {
+          "wall_s": 1.756,
+          "each_s": {
+            "light": 1.755
+          },
+          "form": "plain"
+        },
+        "gap_s": 6.911,
+        "canary": {
+          "light": {
+            "first_cached_tokens": 0,
+            "second_cached_tokens": 528,
+            "first_matches": true,
+            "second_matches": true
+          }
+        }
+      }
+    ],
+    "phases": [
+      {
+        "requests": 144,
+        "failed": 0,
+        "first_ttft_max_s": 0.3982,
+        "first_ttft_p50_s": 0.398,
+        "steady_ttft_p50_s": 0.0977,
+        "steady_requests": 72,
+        "errors": [],
+        "cycle": 1,
+        "layout": "light",
+        "after": "setup",
+        "error": null
+      },
+      {
+        "requests": 196,
+        "failed": 0,
+        "first_ttft_max_s": 0.4453,
+        "first_ttft_p50_s": 0.4406,
+        "steady_ttft_p50_s": 0.1023,
+        "steady_requests": 100,
+        "errors": [],
+        "cycle": 1,
+        "layout": "heavy",
+        "after": "switch",
+        "error": null
+      },
+      {
+        "requests": 148,
+        "failed": 0,
+        "first_ttft_max_s": 0.1043,
+        "first_ttft_p50_s": 0.1043,
+        "steady_ttft_p50_s": 0.0898,
+        "steady_requests": 72,
+        "errors": [],
+        "cycle": 2,
+        "layout": "light",
+        "after": "switch",
+        "error": null
+      },
+      {
+        "requests": 200,
+        "failed": 0,
+        "first_ttft_max_s": 0.1177,
+        "first_ttft_p50_s": 0.1122,
+        "steady_ttft_p50_s": 0.101,
+        "steady_requests": 96,
+        "errors": [],
+        "cycle": 2,
+        "layout": "heavy",
+        "after": "switch",
+        "error": null
+      },
+      {
+        "requests": 152,
+        "failed": 0,
+        "first_ttft_max_s": 0.11,
+        "first_ttft_p50_s": 0.11,
+        "steady_ttft_p50_s": 0.0851,
+        "steady_requests": 76,
+        "errors": [],
+        "cycle": 2,
+        "layout": "light",
+        "after": "switch",
+        "error": null
+      }
+    ],
+    "verdict": "switch ok",
+    "reason": "4 switches, every canary passed, every gap within 15 s",
+    "failed_at": null,
+    "start_s": {
+      "heavy-a": 232.32,
+      "heavy-b": 232.32,
+      "light": 141.13
+    },
+    "canary": {
+      "prompt": "Read these inventory notes, then answer the question after them.\nShelf 1: 9 blue boxes, 6 crates, label 37.\nShelf 2: 3 green boxes, 11 crates, label 74.\nShelf 3: 10 grey boxes, 5 crates, label 10.\nShelf 4: 4 red boxes, 10 crates, label 47.\nShelf 5: 11 blue boxes, 4 crates, label 84.\nShelf 6: 5 green boxes, 9 crates, label 20.\nShelf 7: 12 grey boxes, 3 crates, label 57.\nShelf 8: 6 red boxes, 8 crates, label 94.\nShelf 9: 13 blue boxes, 2 crates, label 30.\nShelf 10: 7 green boxes, 7 crates, label 67.\nShelf 11: 14 grey boxes, 1 crates, label 3.\nShelf 12: 8 red boxes, 6 crates, label 40.\nShelf 13: 2 blue boxes, 11 crates, label 77.\nShelf 14: 9 green boxes, 5 crates, label 13.\nShelf 15: 3 grey boxes, 10 crates, label 50.\nShelf 16: 10 red boxes, 4 crates, label 87.\nShelf 17: 4 blue boxes, 9 crates, label 23.\nShelf 18: 11 green boxes, 3 crates, label 60.\nShelf 19: 5 grey boxes, 8 crates, label 97.\nShelf 20: 12 red boxes, 2 crates, label 33.\nShelf 21: 6 blue boxes, 7 crates, label 70.\nShelf 22: 13 green boxes, 1 crates, label 6.\nShelf 23: 7 grey boxes, 6 crates, label 43.\nShelf 24: 14 red boxes, 11 crates, label 80.\nQuestion: which shelf holds the most boxes, and how many crates does it hold? Answer in one sentence.",
+      "reference": {
+        "heavy-a": "Thinking Process:\n\n1.  **Analyze the Request:**\n    *   Input: A list of inventory notes for 24 shelves, each containing a number of boxes (of different colors), a number of crates, and a",
+        "heavy-b": "Thinking Process:\n\n1.  **Analyze the Request:**\n    *   Input: A list of inventory notes for 24 shelves, each containing a number of boxes (of different colors), a number of crates, and a",
+        "light": "Thinking Process:\n\n1.  **Analyze the Request:**\n    *   Input: A list of inventory notes for 24 shelves, each containing a number of boxes (of different colors), a number of crates, and a"
+      }
+    },
+    "leftover_mib": [
+      {
+        "0": 5265.2,
+        "1": 5265.2
+      },
+      {
+        "0": 5265.2,
+        "1": 5265.2
+      },
+      {
+        "0": 5265.2,
+        "1": 5265.2
+      },
+      {
+        "0": 5265.2,
+        "1": 5265.2
+      }
+    ],
+    "creep_mib": 0.0,
+    "creeps": false,
+    "gap_s": {
+      "max": 8.511,
+      "median": 7.173
+    },
+    "host_memory_peak": {
+      "source": "rss",
+      "gib": 125.89
+    },
+    "stopped": [
+      {
+        "engine": "heavy-a",
+        "pid": 1095,
+        "exit_code": 0,
+        "stop_s": 1.38
+      },
+      {
+        "engine": "heavy-b",
+        "pid": 1096,
+        "exit_code": 0,
+        "stop_s": 1.38
+      },
+      {
+        "engine": "light",
+        "pid": 1807,
+        "exit_code": 0,
+        "stop_s": 0.83
+      }
+    ],
+    "orphans": []
+  },
+  "assumptions": [
+    {
+      "assumption": "POST /sleep?level=1 puts an engine to sleep (/is_sleeping says true)",
+      "status": "confirmed",
+      "evidence": "tp 2: asleep in 3.14 s"
+    },
+    {
+      "assumption": "GET /health answers 200 while an engine is asleep (a supervisor polling it keeps it)",
+      "status": "confirmed",
+      "evidence": "tp 2: HTTP 200"
+    },
+    {
+      "assumption": "a level-1 sleep frees enough for a second engine at the --gpu-memory-utilization asked",
+      "status": "confirmed",
+      "evidence": "tp 2: leftover at most 4018 MiB per GPU, second engine at 0.9"
+    },
+    {
+      "assumption": "a second engine starts and serves on the same GPUs beside a sleeping one",
+      "status": "confirmed",
+      "evidence": "tp 2: ready in 143.14 s"
+    },
+    {
+      "assumption": "POST /wake_up wakes the engine, and it answers a prompt as before the sleep (temperature 0)",
+      "status": "confirmed",
+      "evidence": "tp 2: woke in 2.17 s (plain form)"
+    },
+    {
+      "assumption": "the light layout starts beside the sleeping one at the --gpu-memory-utilization their leftover allows, vLLM sizing its own KV cache",
+      "status": "confirmed",
+      "evidence": "--gpu-memory-utilization 0.9: ready in 141.13 s"
+    },
+    {
+      "assumption": "vllm:num_requests_running and vllm:num_requests_waiting reach 0 once the load stops (the drain is judged at the engine)",
+      "status": "confirmed",
+      "evidence": "4 drains, 2.06 s at most"
+    },
+    {
+      "assumption": "POST /reset_prefix_cache succeeds on a drained engine",
+      "status": "confirmed",
+      "evidence": "4 resets"
+    },
+    {
+      "assumption": "a woken engine's first answer reuses no cached tokens (prompt_tokens_details.cached_tokens is reported, and is 0)",
+      "status": "confirmed",
+      "evidence": "6 wakes: 0 cached tokens each"
+    },
+    {
+      "assumption": "a woken engine's first answer equals its answer before it first slept (temperature 0)",
+      "status": "confirmed",
+      "evidence": "6 wakes: every first answer the same"
+    },
+    {
+      "assumption": "a woken engine's prefix cache works again (the repeated canary is served with cached tokens > 0)",
+      "status": "confirmed",
+      "evidence": "6 wakes: 528, 528, 528, 528, 528, 528 cached tokens"
+    },
+    {
+      "assumption": "sleeping engines leave the same leftover on the GPUs from cycle to cycle",
+      "status": "confirmed",
+      "evidence": "+0 MiB from the first switch to the last"
+    }
+  ]
+}
