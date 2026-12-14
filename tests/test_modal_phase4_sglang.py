@@ -44,7 +44,8 @@ def test_the_plan_is_a_smoke_test_the_traces_a_calibration_and_the_ramp():
     launcher, steps = _plan()
     by = {s.label: s for s in steps}
     assert [s.label for s in steps] == ["smoke", "trace-s0", "trace-s4", "trace-s5", "trace-s6", "calibrate",
-                                        "ramp-rigtune", "ramp-stock-sglang-tp", "ramp-stock-sglang-dp"]
+                                        "ramp-rigtune", "ramp-stock-sglang-tp", "ramp-stock-sglang-dp",
+                                        "ramp-expert-sglang-dp"]
     assert by["smoke"].server == ["py", "-m", "sglang.launch_server", "--model-path", "Qwen/Qwen3.5-9B", "--tp-size",
                                   "4", "--host", "127.0.0.1", "--port", "9100", "--enable-cache-report"]
     assert by["calibrate"].cmd == ["rigtune", "recalibrate", "Qwen/Qwen3.5-9B", "--backend", "sglang", "--layout",
@@ -59,7 +60,12 @@ def test_the_plan_is_a_smoke_test_the_traces_a_calibration_and_the_ramp():
     assert by["ramp-stock-sglang-dp"].server == [
         "py", "-m", "sglang_router.launch_server", "--model-path", "Qwen/Qwen3.5-9B", "--dp-size", "4", "--host",
         "127.0.0.1", "--port", "9100", "--enable-cache-report", "--router-policy", "cache_aware"]
-    for contender in ("rigtune", "stock-sglang-tp", "stock-sglang-dp"):
+    # The tuned row: the same launcher and policy, one flag more, so the two differ in that flag alone.
+    assert by["ramp-expert-sglang-dp"].server == by["ramp-stock-sglang-dp"].server + [
+        "--router-balance-abs-threshold", "4"]
+    assert "(data parallel 4, router defaults (cache_aware, balance threshold 64))" in by["ramp-stock-sglang-dp"].title
+    assert "(data parallel 4, cache-aware router, balance threshold 4 (tuned))" in by["ramp-expert-sglang-dp"].title
+    for contender in ("rigtune", "stock-sglang-tp", "stock-sglang-dp", "expert-sglang-dp"):
         assert [lv for _, lv, _ in by[f"ramp-{contender}"].measures] == [(8,), (64,), (8,)]
     assert not [s for s in steps if s.kind in ("sleep", "switch", "sched", "explain", "layout")]
 
@@ -94,6 +100,11 @@ def test_the_router_command_is_one_sglang_router_0_3_2_takes():
     """Its combined launcher takes SGLang's own server flags and the router's with a router- prefix (read from its
     PyPI sdist into tests/fixtures/sglang_router-0.3.2-cli.json)."""
     launcher, steps = _plan()
+    for label in ("ramp-stock-sglang-dp", "ramp-expert-sglang-dp"):
+        dp = next(s for s in steps if s.label == label).server
+        takes = (SGLANG_FLAGS | set(ROUTER["launch_server_router_flags"])
+                 | set(ROUTER["launch_server_unprefixed_flags"]) | set(ROUTER["launch_server_own_flags"]))
+        assert not [x for x in dp if x.startswith("--") and x not in takes], label
     dp = next(s for s in steps if s.label == "ramp-stock-sglang-dp").server
     takes = (SGLANG_FLAGS | set(ROUTER["launch_server_router_flags"]) | set(ROUTER["launch_server_unprefixed_flags"])
              | set(ROUTER["launch_server_own_flags"]))
@@ -172,6 +183,15 @@ class SGLangOps(FakeOps):
             return f"the router had 1 of {workers} workers healthy after 15 min"
         return super().ready(proc, deadline)
 
+    def popen(self, cmd, log_path):
+        proc = super().popen(cmd, log_path)
+        if "sglang_router.launch_server" in cmd:  # four workers start; one takes every batch
+            with open(log_path, "a", encoding="utf-8") as log:
+                log.write("".join(f"[2026-12-14 03:00:0{r} DP{r}] Load weight end.\n" for r in range(4)))
+                log.write("[2026-12-14 03:05:00 DP0] Decode batch, #running-req: 8, #token: 9000, token usage: 0.1\n"
+                          "[2026-12-14 03:05:01 DP0] Prefill batch, #new-seq: 1, #running-req: 7, #queue-req: 0\n")
+        return proc
+
     def calls_after_smoke(self):
         return any(c[0] in ("calibrate", "measure") for c in self.calls)
 
@@ -196,13 +216,20 @@ def test_a_whole_run_through_fake_operations(tmp_path):
     kinds = [c[0] for c in ops.calls if c[0] not in ("cleanup", "facts")]
     assert kinds[:3] == ["server", "chat", "trace"]  # the smoke test before anything else
     assert summary["codes"] == {"smoke": 0, "calibrate": 0, "ramp-rigtune": 0, "ramp-stock-sglang-tp": 0,
-                                "ramp-stock-sglang-dp": 0}
+                                "ramp-stock-sglang-dp": 0, "ramp-expert-sglang-dp": 0}
     assert summary["smoke"]["answer"] == "ready" and summary["rigtune_pick"]["replicas"] == 2
     assert [r["tok_s"] for r in summary["ramp"]["stock-sglang-dp"]] == [1000.0, 1000.0, 1000.0]
     text = (out / "summary.md").read_text(encoding="utf-8")
     assert text.startswith("# Phase 4 on SGLang: Qwen/Qwen3.5-9B on 4 GPUs") and "## 1. Smoke test: passed" in text
-    assert "| phase | users | figure | rigtune | stock-sglang-tp | stock-sglang-dp |" in text
-    assert "| 2 | 64 | tok/s | 1,000 | 1,000 | 1,000 |" in text and "| 2 | 64 | task p95 s | 40.0 | 40.0 | 40.0 |" in text
+    assert "| phase | users | figure | rigtune | stock-sglang-tp | stock-sglang-dp | expert-sglang-dp |" in text
+    assert "| 2 | 64 | tok/s | 1,000 | 1,000 | 1,000 | 1,000 |" in text
+    assert "| 2 | 64 | task p95 s | 40.0 | 40.0 | 40.0 | 40.0 |" in text
+    assert "- **expert-sglang-dp**: data parallel 4, cache-aware router, balance threshold 4 (tuned)" in text
+    assert "--router-balance-abs-threshold: 64 (its default) for stock-sglang-dp, 4 for expert-sglang-dp" in text
+    # The fake router logged every batch on DP0: the spread says so, worker by worker.
+    assert summary["dp_spread"]["stock-sglang-dp"]["counts"] == {"DP0": 2, "DP1": 0, "DP2": 0, "DP3": 0}
+    assert ("Spread over stock-sglang-dp's workers, the scheduler's log lines (prefill and decode batches) with "
+            "#running-req above 0, per DP rank, the whole ramp: DP0 2, DP1 0, DP2 0, DP3 0.") in text
     assert "--enable-cache-report: it only adds the cached-token count" in text
     assert "## a. Sleep/wake check" not in text
 
@@ -216,7 +243,7 @@ def test_a_failed_smoke_test_stops_the_run_and_says_why(tmp_path, smoke, reason)
     assert summary["codes"]["smoke"] in (3, 8) and summary["smoke"]["reason"].startswith(reason)
     assert not [c for c in ops.calls if c[0] in ("trace", "calibrate", "measure")]  # nothing more spent
     assert ops.killed.count("-m") == 1  # the smoke test's server, stopped
-    for label in ("calibrate", "ramp-rigtune", "ramp-stock-sglang-tp", "ramp-stock-sglang-dp"):
+    for label in ("calibrate", "ramp-rigtune", "ramp-stock-sglang-tp", "ramp-stock-sglang-dp", "ramp-expert-sglang-dp"):
         assert summary["codes"][label] is None and summary["skipped"][label].startswith("the smoke test failed: ")
     text = phase4.tables(summary)
     assert "## 1. Smoke test: failed" in text and reason in text
@@ -225,7 +252,8 @@ def test_a_failed_smoke_test_stops_the_run_and_says_why(tmp_path, smoke, reason)
 def test_the_router_step_waits_for_every_worker_and_the_others_do_not(tmp_path):
     _, steps = _plan()
     assert {s.label: s.workers for s in steps if s.server} == {
-        "smoke": 0, "ramp-rigtune": 0, "ramp-stock-sglang-tp": 0, "ramp-stock-sglang-dp": 4}
+        "smoke": 0, "ramp-rigtune": 0, "ramp-stock-sglang-tp": 0, "ramp-stock-sglang-dp": 4,
+        "ramp-expert-sglang-dp": 4}
     phase4, summary, ops, _ = _run(tmp_path, router="stuck")
     assert ("sglang_router.launch_server", 4) in ops.asked_workers and ("sglang.launch_server", 0) in ops.asked_workers
     assert summary["codes"]["ramp-stock-sglang-dp"] == 3 and summary["codes"]["ramp-stock-sglang-tp"] == 0
@@ -270,6 +298,27 @@ def test_ready_asks_the_router_how_many_workers_are_healthy(counts, expected):
         state = ops.ready(Running(), time.monotonic() + (5.0 if expected == "ready" else 0.6), workers=4)
         assert state == expected
         assert ops.ready(Running(), time.monotonic() + 5.0) == "ready"  # without workers: /v1/models alone
+
+
+def test_the_spread_counts_busy_scheduler_lines_per_worker(tmp_path):
+    phase4 = _load("modal_phase4")
+    log = tmp_path / "server.log"
+    log.write_text("\n".join([
+        "[2026-12-14 03:00:01 DP0] Load weight begin. avail mem=78.00 GB",
+        "[2026-12-14 03:00:02 DP1] Load weight begin. avail mem=78.00 GB",
+        "[2026-12-14 03:05:00 DP0] Prefill batch, #new-seq: 1, #new-token: 1024, #cached-token: 0, token usage: 0.01, "
+        "#running-req: 0, #queue-req: 0,",  # nothing running: not counted
+        "[2026-12-14 03:05:01 DP0] Decode batch, #running-req: 3, #token: 4096, token usage: 0.02,",
+        "[2026-12-14 03:05:02 DP2 TP0] Decode batch, #running-req: 1, #token: 900,",
+        "[2026-12-14 03:05:03 DP3] Cache flushed",
+        "[2026-12-14 03:05:04] Decode batch, #running-req: 5, #token: 1",  # no rank: not anyone's
+        "[2026-12-14 03:05:05 DP1] Scheduler state: #running-req=2 #queue-req=0",
+        "INFO:     127.0.0.1:5000 - \"POST /generate HTTP/1.1\" 200 OK  DP0 #running-req: 9",  # not a scheduler line
+    ]), encoding="utf-8")
+    spread = phase4.dp_spread(log)
+    assert spread["counts"] == {"DP0": 1, "DP1": 1, "DP2": 1, "DP3": 0}
+    assert spread["ranks_seen"] == ["DP0", "DP1", "DP2", "DP3"] and "#running-req above 0" in spread["counted"]
+    assert phase4.dp_spread(tmp_path / "missing.log")["counts"] == {}
 
 
 def test_an_older_params_json_without_the_engine_resumes_as_vllm(tmp_path):
@@ -333,4 +382,4 @@ def test_it_imports_and_plans_without_modal(monkeypatch):
         monkeypatch.delitem(sys.modules, name, raising=False)
     launcher = _load("modal_phase4_sglang")
     assert launcher.modal is None and not hasattr(launcher, "app") and not hasattr(launcher.phase4, "app")
-    assert len(launcher.phase4.build_plan(launcher.params(), levels=LEVELS, needs=NEEDS)) == 9
+    assert len(launcher.phase4.build_plan(launcher.params(), levels=LEVELS, needs=NEEDS)) == 10

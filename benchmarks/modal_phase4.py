@@ -80,7 +80,19 @@ SCHED_READING = ("fifo against priority-share1: the queue order alone (neither c
 CONTENDERS = ("rigtune", "stock-tp", "stock-dp")
 # --engine sglang: the same model, traces and ramp on SGLang 0.5.23 (benchmarks/modal_phase4_sglang.py has its image).
 ENGINES = ("vllm", "sglang")
-SGLANG_CONTENDERS = ("rigtune", "stock-sglang-tp", "stock-sglang-dp")
+SGLANG_CONTENDERS = ("rigtune", "stock-sglang-tp", "stock-sglang-dp", "expert-sglang-dp")
+# What each SGLang contender is, for the plan and the tables. The router's cache_aware policy sends a request to the
+# worker holding its longest cached prefix, and spreads the load only once the busiest worker's queue exceeds the
+# idlest's by --router-balance-abs-threshold (64 by default; sglang-router 0.3.2 src/policies/cache_aware.rs). Agent
+# sessions share a ~1,000-token preamble, so at the default all traffic can stay on one worker up to 64 users;
+# threshold 4 spreads it about as soon as rigtune's own balancer does.
+SGLANG_NOTES = {
+    "rigtune": "rigtune serve --profile, its calibrated layout",
+    "stock-sglang-tp": "tensor parallel 4, SGLang's defaults",
+    "stock-sglang-dp": "data parallel 4, router defaults (cache_aware, balance threshold 64)",
+    "expert-sglang-dp": "data parallel 4, cache-aware router, balance threshold 4 (tuned)",
+}
+ROUTER_BALANCE_TUNED = 4
 # stock-sglang-dp: data parallel behind SGLang's router, sglang-router 0.3.2 (module sglang_router), the router that
 # SGLang 0.5.23's own tests launch (python -m sglang_router.launch_router --policy cache_aware). Its combined launcher
 # starts the workers and the router in one command; cache_aware is its default policy, given here to be seen.
@@ -325,7 +337,7 @@ def _trace_steps(seeds: Sequence[Tuple[str, int, int, str]], py: str, out: str,
 
 
 def _ramp_steps(p: Params, py: str, out: str, servers: Dict[str, List[str]], trace: Dict[str, str], tag: str,
-                est: Dict[str, float]) -> List[Step]:
+                est: Dict[str, float], notes: Optional[Dict[str, str]] = None) -> List[Step]:
     """The load ramp: one server per contender, measure_endpoint.py once per phase against it, back to back."""
     gpus = ",".join(str(i) for i in range(p.gpus))
     clients = str(2 * p.gpus)
@@ -341,7 +353,8 @@ def _ramp_steps(p: Params, py: str, out: str, servers: Dict[str, List[str]], tra
                                             "--workload-file", trace[f"ramp-{i + 1}"], "--gpus", gpus, "--clients",
                                             clients, "--out", f"{out}/{label}.json"]))
         start = est["rigtune_start"] if c == "rigtune" else est["engine_start"]
-        steps.append(Step(f"ramp-{c}", "ramp", f"{tag}load ramp {' -> '.join(map(str, ramp))} users on {c}, "
+        note = f" ({notes[c]})" if notes and c in notes else ""
+        steps.append(Step(f"ramp-{c}", "ramp", f"{tag}load ramp {' -> '.join(map(str, ramp))} users on {c}{note}, "
                                                "one server throughout",
                           start + len(ramp) * est["phase"] + est["stop"],
                           p.ready_minutes + len(ramp) * p.phase_minutes + 3.0,
@@ -365,6 +378,9 @@ def sglang_servers(p: Params, py: str) -> Dict[str, List[str]]:
                             *stock],
         "stock-sglang-dp": [py, "-m", "sglang_router.launch_server", "--model-path", p.model, "--dp-size",
                             str(p.gpus), *stock, "--router-policy", ROUTER_POLICY],
+        "expert-sglang-dp": [py, "-m", "sglang_router.launch_server", "--model-path", p.model, "--dp-size",
+                             str(p.gpus), *stock, "--router-policy", ROUTER_POLICY, "--router-balance-abs-threshold",
+                             str(ROUTER_BALANCE_TUNED)],
     }
 
 
@@ -397,7 +413,7 @@ def _sglang_plan(p: Params, py: str, out: str, levels: Optional[Sequence[int]],
                           SGLANG_EST["calibrate_per_budget"] * budget_minutes(p.budget), 120.0,
                           cmd=["rigtune", "recalibrate", p.model, "--backend", "sglang", "--layout", "auto",
                                "--workload", p.workload, "--workload-file", trace["calibrate"], "--budget", p.budget]))
-    steps += _ramp_steps(p, py, out, servers, trace, "4. ", SGLANG_EST)
+    steps += _ramp_steps(p, py, out, servers, trace, "4. ", SGLANG_EST, SGLANG_NOTES)
     return steps
 
 
@@ -725,9 +741,11 @@ def summarize(out: pathlib.Path, p: Params, steps: Sequence[Step], codes: Dict[s
                                "switch": (switch_summary(_load(out / "switch.json"))
                                           if any(s.kind == "switch" for s in steps) else None),
                                "scheduler": {}, "ramp": {}, "layout": {}}
-    summary["not_ready"] = {}
+    summary["not_ready"], summary["dp_spread"] = {}, {}
     for s in steps:
         timing = (_load(out / f"{s.label}-timing.json") or {}) if s.server else {}
+        if timing.get("dp_spread"):
+            summary["dp_spread"][s.label.split("-", 1)[1]] = timing["dp_spread"]
         if timing.get("server") not in (None, "ready"):
             summary["not_ready"][s.label] = timing["server"] + (f" ({timing['server_reason']})"
                                                                  if timing.get("server_reason") else "")
@@ -783,10 +801,13 @@ def sglang_tables(summary: Dict[str, Any]) -> str:
         out += [f"rigtune's pick: {pick.get('replicas') or 1} x tp{pick.get('tp')}, batch {pick.get('batch')}", ""]
     if summary["ramp"]:
         contenders = list(summary["ramp"])
-        out += [f"## 4. Load ramp {p['ramp'].replace(',', ' -> ')} users, one server per contender", "",
-                "Stock SGLang ran with --enable-cache-report: it only adds the cached-token count to each response, so "
-                "that prefix reuse can be read; it changes nothing SGLang does. stock-sglang-dp is data parallel "
-                f"behind sglang-router 0.3.2's cache-aware policy (--router-policy {ROUTER_POLICY}).", "",
+        out += [f"## 4. Load ramp {p['ramp'].replace(',', ' -> ')} users, one server per contender", ""]
+        out += [f"- **{c}**: {SGLANG_NOTES.get(c, c)}" for c in contenders] + [""]
+        out += ["Stock SGLang ran with --enable-cache-report: it only adds the cached-token count to each response, so "
+                "that prefix reuse can be read; it changes nothing SGLang does. The two data-parallel rows run the "
+                "same sglang-router 0.3.2 launcher with --router-policy cache_aware and differ in one flag, "
+                f"--router-balance-abs-threshold: 64 (its default) for stock-sglang-dp, {ROUTER_BALANCE_TUNED} for "
+                "expert-sglang-dp.", "",
                 "| phase | users | figure | " + " | ".join(contenders) + " |",
                 "|---|---|---|" + "---|" * len(contenders)]
         figures = (("tok/s", "tok_s", 0), ("TTFT p50 ms", "ttft_ms", 0), ("TTFT p95 ms", "ttft_p95_ms", 0),
@@ -800,6 +821,12 @@ def sglang_tables(summary: Dict[str, Any]) -> str:
                      else "—" for r in (summary["ramp"][c] for c in contenders)]
             out.append(f"| {first['phase']} | {first['users']} | failed | " + " | ".join(cells) + " |")
         out.append("")
+    for contender, spread in (summary.get("dp_spread") or {}).items():
+        counts = spread.get("counts") or {}
+        shown = ", ".join(f"{r} {_f(n)}" for r, n in counts.items()) or "no scheduler line"
+        note = (" Only one rank appears in the log, so the workers cannot be told apart from it."
+                if len(spread.get("ranks_seen") or []) == 1 else "")
+        out += [f"Spread over {contender}'s workers, {spread.get('counted')}, the whole ramp: {shown}.{note}", ""]
     for label, why in (summary.get("not_ready") or {}).items():
         out += [f"{label} was not measured: {why}.", ""]
     for label, why in (summary.get("cut_short") or {}).items():
@@ -1046,6 +1073,34 @@ def log_reason(log: pathlib.Path) -> Optional[str]:
     hits = [ln.strip() for ln in lines if re.search(r"Error|Exception|error:|refus", ln)
             and not ln.lstrip().startswith(("File ", "Traceback"))]
     return hits[-1][:300] if hits else None
+
+
+_DP_PREFIX = re.compile(r"^\[[^\]]*\bDP(\d+)\b[^\]]*\]")
+_RUNNING = re.compile(r"#running-req[:=]\s*(\d+)")
+DP_SPREAD_COUNTS = "the scheduler's log lines (prefill and decode batches) with #running-req above 0, per DP rank"
+
+
+def dp_spread(log: pathlib.Path) -> Dict[str, Any]:
+    """How a router's workers shared the work, from their server log: per DP rank, the scheduler lines whose
+    #running-req is above 0 (DP_SPREAD_COUNTS), over the whole step; and every rank that logged anything, so a rank
+    that served nothing shows as 0, not as missing."""
+    counts: Dict[str, int] = {}
+    seen = set()
+    try:
+        lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return {"counts": {}, "ranks_seen": [], "counted": DP_SPREAD_COUNTS}
+    for line in lines:
+        prefix = _DP_PREFIX.match(line)
+        if not prefix:
+            continue
+        rank = f"DP{prefix.group(1)}"
+        seen.add(rank)
+        running = _RUNNING.search(line)
+        if running and int(running.group(1)) > 0:
+            counts[rank] = counts.get(rank, 0) + 1
+    ranks = sorted(seen, key=lambda r: int(r[2:]))
+    return {"counts": {r: counts.get(r, 0) for r in ranks}, "ranks_seen": ranks, "counted": DP_SPREAD_COUNTS}
 
 
 def answered(data: Any) -> Tuple[bool, str]:
@@ -1478,6 +1533,8 @@ class Runner:
             if proc is not None:
                 self.ops.kill_group(proc, 90.0)
             self.ops.kill_gpu_processes()  # engines a server started in process groups of their own
+            if "sglang_router.launch_server" in s.server:  # how the router spread the work over its workers
+                timing["dp_spread"] = dp_spread(self.out / f"{s.label}-server.log")
             (self.out / f"{s.label}-timing.json").write_text(json.dumps(timing, indent=1), encoding="utf-8")
         self.tail(self.out / f"{s.label}-server.log", 2000)
         self.mark(s.label, code)
