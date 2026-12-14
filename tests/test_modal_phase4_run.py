@@ -411,6 +411,22 @@ def test_nothing_is_served_from_a_calibration_that_failed(tmp_path):
     assert "Not run: sched-fifo (calibration failed (code 124)); sched-priority" in mod.tables(summary)
 
 
+def test_retry_failed_runs_again_only_the_steps_that_timed_out_or_never_got_ready(tmp_path):
+    mod = _script()
+    first, _, out = _run(mod, tmp_path, ready_state="not ready after 15 min")
+    assert first["codes"]["sched-fifo"] == 3 and first["codes"]["calibrate"] == 0
+    p = mod.Params(**SMALL)
+
+    kept = FakeOps(out)
+    assert mod.Runner(p, out, kept).run()["codes"]["sched-fifo"] == 3  # a plain restart keeps what ended
+    assert not [c for c in kept.calls if c[0] == "server"]
+
+    again = FakeOps(out)
+    second = mod.Runner(p, out, again, retry_failed=True).run()
+    assert all(second["codes"][label] == 0 for label in ("sched-fifo", "ramp-stock-tp", "layout-8-1"))
+    assert ("calibrate",) not in again.calls and ("sleep-wake",) not in again.calls  # code 0: not run again
+
+
 def test_a_server_that_never_gets_ready_is_stopped_and_not_measured(tmp_path):
     mod = _script()
     summary, ops, _ = _run(mod, tmp_path, ready_state="exited with code 2")

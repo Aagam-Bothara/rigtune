@@ -1058,8 +1058,10 @@ class Runner:
     """The run in the container: every step of the plan in order, each finished one marked on the volume so that a
     run cut off and started again picks up where it stopped."""
 
-    def __init__(self, p: Params, out: pathlib.Path, ops: Any, source: str = ""):
-        self.p, self.out, self.ops, self.source = p, out, ops, source
+    RETRYABLE = (3, 124)  # a server that never got ready, a step cut off at its limit: worth another try
+
+    def __init__(self, p: Params, out: pathlib.Path, ops: Any, source: str = "", retry_failed: bool = False):
+        self.p, self.out, self.ops, self.source, self.retry_failed = p, out, ops, source, retry_failed
         self.ports = ports_used(p)
         self.home = out / "rigtune-home"
 
@@ -1068,8 +1070,16 @@ class Runner:
             print(path.read_text(encoding="utf-8", errors="replace")[-n:], flush=True)
 
     def done_code(self, label: str) -> Optional[int]:
+        """The code a step ended with before a restart, or None to run it (again, with --retry-failed, if it ended
+        with a code in RETRYABLE)."""
         done = self.out / f"{label}.done"
-        return int(done.read_text() or 0) if done.exists() else None
+        if not done.exists():
+            return None
+        code = int(done.read_text() or 0)
+        if self.retry_failed and code in self.RETRYABLE:
+            print(f"=== {label}: ended with code {code} before; retried (--retry-failed) ===", flush=True)
+            return None
+        return code
 
     def commit(self) -> None:
         """The volume committed, or why not: a failed commit loses at most what the next one saves, never the run."""
@@ -1238,13 +1248,13 @@ def source_version(repo: pathlib.Path = REPO) -> str:
     return q.stdout.strip() or f"unknown ({q.stderr.strip()[:100]})"
 
 
-def _run_impl(params: dict, volume, source: str = "") -> dict:
+def _run_impl(params: dict, volume, source: str = "", retry_failed: bool = False) -> dict:
     p = Params(**params)
     out = pathlib.Path("/vol/runs") / p.name
     env = {**os.environ, "RIGTUNE_HOME": str(out / "rigtune-home"), "HF_HOME": "/vol/hf", "COLUMNS": "200",
            "CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
     py = pathlib.Path("/usr/local/bin/rigtune-python").read_text().strip()
-    return Runner(p, out, ContainerOps(volume, env, py, p.ready_minutes), source).run()
+    return Runner(p, out, ContainerOps(volume, env, py, p.ready_minutes), source, retry_failed).run()
 
 
 def write_local(summary: Dict[str, Any], repo: pathlib.Path = REPO) -> List[pathlib.Path]:
@@ -1331,8 +1341,8 @@ PYEOF
     volume = modal.Volume.from_name("rigtune-triton-cache", create_if_missing=True)
 
     @app.function(image=image, volumes={"/vol": volume}, gpu="A100-80GB:4", memory=131072, timeout=8 * 3600)
-    def run(params: dict, source: str = "") -> dict:
-        return _run_impl(params, volume, source)
+    def run(params: dict, source: str = "", retry_failed: bool = False) -> dict:
+        return _run_impl(params, volume, source, retry_failed)
 
     @app.local_entrypoint()
     def main(name: str = _D.name, model: str = _D.model, gpus: int = _D.gpus, workload: str = _D.workload,
@@ -1348,7 +1358,7 @@ PYEOF
              layout_repeats: int = _D.layout_repeats, layout_measure_minutes: float = _D.layout_measure_minutes,
              switch_cycles: int = _D.switch_cycles, switch_load_seconds: float = _D.switch_load_seconds,
              gpu: str = "A100-80GB", hf_secret: str = HF_SECRET, usd_per_gpu_hour: float = USD_PER_GPU_HOUR,
-             hours: float = HOURS, dry_run: bool = False, spawn: bool = False) -> None:
+             hours: float = HOURS, retry_failed: bool = False, dry_run: bool = False, spawn: bool = False) -> None:
         values = dict(locals())
         _this_repo_first()
         p = Params(**{f.name: values[f.name] for f in fields(Params)})
@@ -1362,10 +1372,10 @@ PYEOF
             opts["secrets"] = [modal.Secret.from_name(hf_secret)]
         fn = run.with_options(**opts)
         if spawn:  # with `modal run --detach`: a dropped local connection cannot cancel the run
-            call = fn.spawn(asdict(p), source_version())
+            call = fn.spawn(asdict(p), source_version(), retry_failed)
             print(f"spawned {call.object_id}; results go to runs/{p.name}/ on the volume (summary.json when done)")
             return
-        res = fn.remote(asdict(p), source_version())
+        res = fn.remote(asdict(p), source_version(), retry_failed)
         for f in write_local(res):
             print(f"wrote {f}")
         print(tables(res))
