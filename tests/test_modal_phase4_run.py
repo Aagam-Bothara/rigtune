@@ -278,6 +278,17 @@ def test_the_cleanup_picks_every_leftover_of_the_run_and_nothing_else():
     # 20 holds a GPU but is not ours; 4242 is a pid of the host's that this container cannot see.
 
 
+def test_the_cleanup_finds_sglangs_processes_too():
+    """SGLang's server, its router's combined launcher (whose workers each take a process group of their own, out of
+    reach of the launcher's), and the titles they give their processes."""
+    mod = _script()
+    procs = {20: "/usr/local/bin/python -m sglang.launch_server --model-path m --tp-size 4",
+             21: "sglang::scheduler_TP0", 22: "sglang::detokenizer",
+             23: "/usr/local/bin/python -m sglang_router.launch_server --model-path m --dp-size 4",
+             24: "/usr/local/bin/python -u /root/modal_phase4_sglang.py", 25: "sshd: root@notty"}
+    assert mod.cleanup_targets(procs, [], spare=[24]) == [20, 21, 22, 23]
+
+
 def test_proc_is_read_and_the_harness_and_its_ancestors_are_found(tmp_path):
     mod = _script()
     for pid, cmdline, stat in ((123, b"python3\0-u\0harness.py\0", "123 (python3) S 45 123 123"),

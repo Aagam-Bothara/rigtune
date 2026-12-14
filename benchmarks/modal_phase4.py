@@ -950,7 +950,10 @@ def pick_of(profile: Optional[pathlib.Path], data: dict) -> Dict[str, Any]:
 # VLLM::DPCoordinator), so their command lines no longer say vllm serve.
 LEFTOVERS = ("from rigtune.cli import main", "vllm serve", "vllm.entrypoints", "VLLM::", "EngineCore",
              "background_flood.py", "measure_endpoint.py", "sleep_wake_check.py", "switch_check.py",
-             "make_agent_trace.py")
+             "make_agent_trace.py",
+             # SGLang's: its server, its router's combined launcher, and the titles they give their processes
+             # (sglang::server, sglang::scheduler_TP0, ...); the launcher puts each worker in a group of its own.
+             "sglang.launch_server", "sglang_router", "sglang::")
 # A pid nvidia-smi lists is killed only if this container's /proc has it and it looks like one of ours: in a
 # container nvidia-smi can list the host's pid space.
 GPU_PROCESS = ("vllm", "VLLM::", "python", "rigtune")
