@@ -12,6 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 LEVELS = (8, 32, 64)
+NEEDS = {"finish:64": 640, "plain:8": 32, "plain:64": 256, "finish:8,32,64": 1920}
 
 
 def _script():
@@ -67,9 +68,9 @@ class FakeOps:
     def commit(self):
         self.commits += 1
 
-    def levels(self, workload):
-        self.calls.append(("levels", workload))
-        return LEVELS
+    def facts(self, p):
+        self.calls.append(("facts", p.workload))
+        return {"levels": list(LEVELS), "needs": NEEDS}
 
     def sleep(self, s):
         pass
@@ -159,7 +160,7 @@ def test_a_whole_run_writes_every_result_and_its_summary(tmp_path, capsys):
     mod = _script()
     summary, ops, out = _run(mod, tmp_path)
 
-    kinds = [c[0] for c in ops.calls if c[0] not in ("cleanup", "trace", "levels")]
+    kinds = [c[0] for c in ops.calls if c[0] not in ("cleanup", "trace", "facts")]
     assert kinds[:3] == ["sleep-wake", "switch", "calibrate"]  # a and g need no calibration, so they come first
     assert ("server", "rigtune serve", "fifo") in ops.calls and ("server", "rigtune serve", "priority") in ops.calls
     assert summary["codes"] == {"sleep-wake": 0, "switch-check": 0, "calibrate": 0, "sched-fifo": 0,
@@ -186,7 +187,7 @@ def test_the_run_never_imports_rigtune_where_modals_python_has_none(tmp_path, mo
     monkeypatch.setitem(sys.modules, "rigtune", None)  # any import of it now fails
 
     summary, ops, _ = _run(mod, tmp_path / "a")
-    assert summary["codes"]["calibrate"] == 0 and ("levels", "long-concurrent") in ops.calls
+    assert summary["codes"]["calibrate"] == 0 and ("facts", "long-concurrent") in ops.calls
     profiles = tmp_path / "reused" / "rigtune-home" / "profiles"
     profiles.mkdir(parents=True)
     (profiles / "p.json").write_text(json.dumps({"layout": "auto", "config": {"tp": 2}}), encoding="utf-8")
@@ -194,12 +195,14 @@ def test_the_run_never_imports_rigtune_where_modals_python_has_none(tmp_path, mo
     assert summary["warnings"] and summary["codes"]["layout-8-1"] == 0 and "calibrate" not in summary["codes"]
 
 
-def test_the_facts_script_gives_the_presets_levels(capsys):
+def test_the_facts_script_gives_the_presets_levels_and_the_traces_sizes(capsys):
     spec = importlib.util.spec_from_file_location("phase4_facts", ROOT / "benchmarks" / "phase4_facts.py")
     facts = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(facts)
-    assert facts.main(["--workload", "long-concurrent"]) == 0
-    assert json.loads(capsys.readouterr().out) == {"levels": [8, 32, 64]}
+    assert facts.main(["--workload", "long-concurrent", "--need", "finish:64", "--need", "plain:8"]) == 0
+    # At 64 users finish mode asks for 320 sessions (128 for the turn budget, and fillers while the last finish),
+    # and each level and its re-measure are dealt a share of their own: twice that.
+    assert json.loads(capsys.readouterr().out) == {"levels": [8, 32, 64], "needs": {"finish:64": 640, "plain:8": 32}}
 
 
 def test_the_summary_is_written_after_every_step_not_only_at_the_end(tmp_path):
@@ -352,7 +355,7 @@ def test_a_run_started_again_picks_up_where_it_stopped(tmp_path):
     again = FakeOps(out)
     second = mod.Runner(p, out, again).run()
     # Nothing is run twice (traces, checks, servers); only the preset's levels are asked again, which is cheap.
-    assert [c for c in again.calls if c[0] != "cleanup"] == [("levels", "long-concurrent")]
+    assert [c for c in again.calls if c[0] != "cleanup"] == [("facts", "long-concurrent")]
     assert second["codes"] == first["codes"] and second["scheduler"] == first["scheduler"]
 
 

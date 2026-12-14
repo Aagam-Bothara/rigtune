@@ -19,6 +19,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 LEVELS = (8, 32, 64)
+# Sessions per measurement's trace, as benchmarks/phase4_facts.py works them out for these levels.
+NEEDS = {"finish:64": 640, "plain:8": 32, "plain:64": 256, "finish:8,32,64": 1920}
 
 
 def _load(name: str):
@@ -99,8 +101,8 @@ def test_every_planned_command_parses_with_the_real_parsers(tmp_path, monkeypatc
     profile = tmp_path / "profile.json"
     profile.write_text(json.dumps({"layout": "auto"}), encoding="utf-8")
     vllm_flags = _vllm_flags()
-    plans = [phase4.build_plan(phase4.Params(), py=sys.executable, out=str(out), levels=LEVELS),
-             phase4.build_plan(phase4.Params(profile=str(profile)), py=sys.executable, out=str(out), levels=LEVELS)]
+    plans = [phase4.build_plan(phase4.Params(), py=sys.executable, out=str(out), levels=LEVELS, needs=NEEDS),
+             phase4.build_plan(phase4.Params(profile=str(profile)), py=sys.executable, out=str(out), levels=LEVELS, needs=NEEDS)]
     for steps in plans:
         for s in steps:
             if s.creates:  # options that must name an existing file find one

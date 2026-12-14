@@ -100,7 +100,7 @@ print("rigtune serve has every flag the run needs")
 # The dry run's cost, in minutes of the whole machine, from the 13 Dec run on these GPUs: a vLLM engine ready in
 # 67-96 s (rigtune's two, started in turn, about 3 min), a level of agent traffic measured in about a minute, and a
 # 30 min calibration budget taking about an hour in all.
-EST = {"traces": 1.0, "engine_start": 2.5, "rigtune_start": 4.0, "phase": 1.5, "stop": 1.0,
+EST = {"trace_per_1000_sessions": 0.5, "engine_start": 2.5, "rigtune_start": 4.0, "phase": 1.5, "stop": 1.0,
        "calibrate_per_budget": 2.0, "sleep_per_size": 6.0, "switch": 0.25, "sched_repeat": 2.0}
 
 
@@ -229,16 +229,6 @@ def mix_label(mix: str) -> str:
     return "layout-" + "-".join(re.findall(r"\d+(?:\.\d+)?", mix))
 
 
-def preset_levels(workload: str) -> Tuple[int, ...]:
-    """The preset's levels, from this repo's rigtune: only the dry run and the local entrypoint call this. The
-    container's run is given them by benchmarks/phase4_facts.py instead (Runner.run), since Modal's own Python,
-    which runs this file there, has no rigtune."""
-    _this_repo_first()
-    from rigtune.calibrate.workload import get_workload
-
-    return tuple(get_workload(workload).concurrencies)
-
-
 @dataclass
 class Step:
     label: str
@@ -262,11 +252,45 @@ def fetched(label: str, path: str) -> str:
     return f"{label}-{path.rstrip('/').rsplit('/', 1)[-1]}.json"
 
 
-def build_plan(p: Params, py: str = "python3", out: Optional[str] = None,
-               levels: Optional[Sequence[int]] = None) -> List[Step]:
+def _key(levels: Sequence[int], finish: bool) -> str:
+    """phase4_facts.need_key, here too: Modal's Python cannot import that file's neighbours by name."""
+    return ("finish:" if finish else "plain:") + ",".join(str(c) for c in levels)
+
+
+def measurement_groups(p: Params) -> List[Tuple[Tuple[int, ...], bool]]:
+    """Each measurement's levels, and whether it runs in finish mode: what its trace is sized for."""
+    groups = [((p.sched_level,), True)] + [((c,), False) for c in dict.fromkeys(_ints(p.ramp))]
+    if _mixes(p.layout_mixes):
+        groups.append((tuple(_ints(p.layout_levels)), True))
+    return groups
+
+
+def _bench(name: str):
+    """benchmarks/<name>.py, loaded by path: benchmarks is not a package."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(name, REPO / "benchmarks" / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def local_facts(p: Params) -> Dict[str, Any]:
+    """What benchmarks/phase4_facts.py says, from this repo's rigtune: for the dry run and the local entrypoint. The
+    container asks it with its own rigtune Python instead (ContainerOps.facts)."""
+    _this_repo_first()
+    return _bench("phase4_facts").facts(p.workload, measurement_groups(p))
+
+
+def build_plan(p: Params, py: str = "python3", out: Optional[str] = None, levels: Optional[Sequence[int]] = None,
+               needs: Optional[Dict[str, int]] = None) -> List[Step]:
     """Every step of the run, in order, with the commands the container runs: the dry run prints this, and the
-    container executes it."""
+    container executes it. `levels` (the preset's) and `needs` (sessions per measurement's trace) come from
+    benchmarks/phase4_facts.py; left out, they are worked out here, with this repo's rigtune."""
     validate(p)
+    if needs is None or (levels is None and not p.profile):
+        got = local_facts(p)
+        levels, needs = levels or got["levels"], needs or got["needs"]
     out = out or f"/vol/runs/{p.name}"
     gpus = ",".join(str(i) for i in range(p.gpus))
     clients = str(2 * p.gpus)  # two load-generator processes per GPU, as on 13 Dec
@@ -276,24 +300,28 @@ def build_plan(p: Params, py: str = "python3", out: Optional[str] = None,
 
     # Traces: seed 0 to calibrate on (only when calibrating), then one per scheduler repeat, one per ramp phase and
     # one per layout-arm repeat, so no measurement meets the cache another left on its server, and none is the one
-    # calibration saw. Each level of a measurement gets half a file's sessions over its levels (the other half is
-    # for a re-measure), as on 13 Dec: 2 x levels x the top level x 1.25.
-    per_measure = int(2 * max(p.sched_level, *ramp) * 1.25)
+    # calibration saw. Each holds what its measurement asks for (Workload.level_requests, finish mode's filler
+    # sessions included where it runs with --finish-sessions; phase4_facts.session_needs). Calibration's is sized as
+    # on 13 Dec, so its pick is made on the same traffic.
     mixes, layout_levels = _mixes(p.layout_mixes), _ints(p.layout_levels)
     seeds: List[Tuple[str, int, int, str]] = []
     if not p.profile:
-        lv = tuple(levels) if levels else preset_levels(p.workload)
+        lv = tuple(levels or ())
         seeds.append(("calibrate", 0, int(2 * len(lv) * max(lv) * 1.25), "to calibrate on"))
-    seeds += [(f"sched-{k + 1}", 1 + k, per_measure, f"scheduler repeat {k + 1}") for k in range(p.sched_traces)]
-    seeds += [(f"ramp-{i + 1}", 1 + p.sched_traces + i, per_measure, f"ramp phase {i + 1}") for i in range(len(ramp))]
+    sched_n = needs[_key((p.sched_level,), True)]
+    seeds += [(f"sched-{k + 1}", 1 + k, sched_n, f"scheduler repeat {k + 1}") for k in range(p.sched_traces)]
+    seeds += [(f"ramp-{i + 1}", 1 + p.sched_traces + i, needs[_key((c,), False)], f"ramp phase {i + 1}")
+              for i, c in enumerate(ramp)]
     if mixes:
-        first, n = 1 + p.sched_traces + len(ramp), int(2 * len(layout_levels) * max(layout_levels) * 1.25)
+        first, n = 1 + p.sched_traces + len(ramp), needs[_key(tuple(layout_levels), True)]
         seeds += [(f"layout-{k + 1}", first + k, n, f"layout repeat {k + 1}") for k in range(p.layout_repeats)]
     trace: Dict[str, str] = {}
     for key, seed, n, why in seeds:
         path = trace[key] = f"{out}/agent-s{seed}-n{n}.jsonl"
+        # About 30 s per 1000 sessions to write (900 took 27 s on a shared desktop CPU), and some 0.55 MB each on
+        # the volume.
         steps.append(Step(f"trace-s{seed}", "trace", f"agent trace, seed {seed}, {n} sessions ({why})",
-                          EST["traces"] / len(seeds), 5.0 / len(seeds) + 1,
+                          EST["trace_per_1000_sessions"] * n / 1000, 1.0 + 2.0 * n / 1000,
                           cmd=[py, f"{BENCH}/make_agent_trace.py", "-n", str(n), "--seed", str(seed), "--out",
                                path + ".part"], creates=path))
 
@@ -412,7 +440,7 @@ def warnings(p: Params) -> List[str]:
 
 def render_plan(p: Params, steps: Sequence[Step], usd_per_gpu_hour: float = USD_PER_GPU_HOUR,
                 hf_secret: str = HF_SECRET, gpu: str = "A100-80GB", levels: Optional[Sequence[int]] = None,
-                hours: float = HOURS) -> str:
+                hours: float = HOURS, needs: Optional[Dict[str, int]] = None) -> str:
     profile_text = (shlex.quote(p.profile) if p.profile.endswith(".json") else
                     f"<the newest --layout auto profile under {p.profile}>" if p.profile else
                     "<the profile step b calibrates>")
@@ -448,7 +476,7 @@ def render_plan(p: Params, steps: Sequence[Step], usd_per_gpu_hour: float = USD_
                f"At most: {c['limit_hours']:.1f} h if every step ran to its limit (${c['worst_usd']:.0f}), within the "
                f"{hours:g} h Modal timeout (--hours).")]
     if loud:  # the reused profile's run is the cheaper one, but not the one whose layout arm means something
-        fresh = cost(p, build_plan(replace(p, profile=""), levels=levels), usd_per_gpu_hour)
+        fresh = cost(p, build_plan(replace(p, profile=""), levels=levels, needs=needs), usd_per_gpu_hour)
         lines[-2] = lines[-2].replace("Expected:", "Expected, reusing the profile:", 1)
         lines.append(f"With calibration, the cost that applies to a meaningful layout arm: about "
                      f"{fresh['minutes']:.0f} min = {fresh['gpu_hours']:.1f} GPU-hours, about ${fresh['usd']:.0f}.")
@@ -910,13 +938,15 @@ class ContainerOps:
     def commit(self) -> None:
         self.volume.commit()
 
-    def levels(self, workload: str) -> Tuple[int, ...]:
-        """The preset's levels, asked of the Python that has rigtune: this one has not."""
+    def facts(self, p: Params) -> Dict[str, Any]:
+        """The preset's levels and the traces' sizes, asked of the Python that has rigtune: this one has not."""
         import subprocess
 
-        q = subprocess.run([self.py, f"{BENCH}/phase4_facts.py", "--workload", workload], env=self.env,
-                           capture_output=True, text=True, check=True, timeout=300)
-        return tuple(json.loads(q.stdout.strip().splitlines()[-1])["levels"])
+        cmd = [self.py, f"{BENCH}/phase4_facts.py", "--workload", p.workload]
+        for levels, finish in measurement_groups(p):
+            cmd += ["--need", _key(levels, finish)]
+        q = subprocess.run(cmd, env=self.env, capture_output=True, text=True, check=True, timeout=600)
+        return json.loads(q.stdout.strip().splitlines()[-1])
 
     def sleep(self, s: float) -> None:
         time.sleep(s)
@@ -1134,9 +1164,10 @@ class Runner:
                 print(f"=== resumed from {self.source}, started from {sources[-1]} ===", flush=True)
             sources.append(self.source)
         recorded.write_text(json.dumps({**asdict(p), "sources": sources}), encoding="utf-8")
-        levels = self.ops.levels(p.workload)  # never from an import here: this Python has no rigtune
-        steps = build_plan(p, py=self.ops.py, out=str(out), levels=levels)
-        print(render_plan(p, steps, levels=levels), flush=True)
+        facts = self.ops.facts(p)  # never from an import here: this Python has no rigtune
+        levels, needs = facts["levels"], facts["needs"]
+        steps = build_plan(p, py=self.ops.py, out=str(out), levels=levels, needs=needs)
+        print(render_plan(p, steps, levels=levels, needs=needs), flush=True)
 
         stop = threading.Event()
 
@@ -1274,7 +1305,7 @@ PYEOF
         REPO, "/src/rigtune", copy=True, ignore=[".git", ".claude", "**/__pycache__", "benchmarks", "tests",
                                                  "research_notes", "reports", "*.egg-info", "build", "dist"])
     for _script in ("measure_endpoint.py", "make_agent_trace.py", "sleep_wake_check.py", "switch_check.py",
-                    "background_flood.py", "phase4_facts.py"):
+                    "background_flood.py", "phase4_facts.py"):  # phase4_facts also runs in the container
         image = image.add_local_file(REPO / "benchmarks" / _script, f"{BENCH}/{_script}", copy=True)
     image = image.run_commands(f"echo {base64.b64encode(INSTALL.encode()).decode()} | base64 -d > /tmp/install.sh "
                                "&& bash /tmp/install.sh")

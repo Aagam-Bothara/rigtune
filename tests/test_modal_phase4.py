@@ -12,6 +12,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 LEVELS = (8, 32, 64)  # long-concurrent's, given so the plan does not depend on the preset table
+# Sessions per measurement's trace, as benchmarks/phase4_facts.py works them out for these levels.
+NEEDS = {"finish:64": 640, "plain:8": 32, "plain:64": 256, "finish:8,32,64": 1920}
 
 
 def _script():
@@ -32,7 +34,7 @@ def _files(cmd):
 
 def test_the_plan_runs_every_step_in_order_with_the_agreed_commands():
     mod = _script()
-    steps = mod.build_plan(mod.Params(), py="py", out="/o", levels=LEVELS)
+    steps = mod.build_plan(mod.Params(), py="py", out="/o", levels=LEVELS, needs=NEEDS)
     labels = [s.label for s in steps]
     assert labels == [f"trace-s{k}" for k in range(10)] + [
         "sleep-wake", "switch-check", "calibrate", "sched-fifo", "sched-priority", "ramp-rigtune", "ramp-stock-tp", "ramp-stock-dp",
@@ -93,7 +95,7 @@ def test_the_plan_runs_every_step_in_order_with_the_agreed_commands():
         assert s.fetch == "/rigtune/profile" and mod.fetched(label, s.fetch) == f"{label}-profile.json"
     layout = _files(by["layout-8-1"].measures[0][2])
     assert layout == _files(by["layout-64-1"].measures[0][2]) and len(layout) == 3
-    assert all(f.endswith("-n480.jsonl") for f in layout)  # three levels' worth of sessions, as on 13 Dec
+    assert all(f.endswith("-n1920.jsonl") for f in layout)  # what finish mode asks for at 8, 32 and 64 users
 
     # Calibration's trace is never measured, and no two measurements on one server share a trace.
     sched = _files(by["sched-fifo"].measures[0][2])
@@ -105,7 +107,8 @@ def test_the_plan_runs_every_step_in_order_with_the_agreed_commands():
 
 def test_a_profile_given_skips_calibration_and_its_trace():
     mod = _script()
-    steps = mod.build_plan(mod.Params(profile="/vol/runs/mgpu-qwen3-8b-a100x4", contenders="stock-tp"), out="/o")
+    steps = mod.build_plan(mod.Params(profile="/vol/runs/mgpu-qwen3-8b-a100x4", contenders="stock-tp"), out="/o",
+                           needs=NEEDS)
     labels = [s.label for s in steps]
     assert "calibrate" not in labels and "trace-s0" not in labels
     assert labels[-3:] == ["ramp-stock-tp", "layout-8-1", "layout-64-1"]
@@ -124,7 +127,7 @@ def test_a_profile_given_skips_calibration_and_its_trace():
 def test_settings_that_cannot_run_are_refused_before_anything_starts(change, message):
     mod = _script()
     with pytest.raises(ValueError, match=message):
-        mod.build_plan(mod.Params(**change), levels=LEVELS)
+        mod.build_plan(mod.Params(**change), levels=LEVELS, needs=NEEDS)
 
 
 def test_the_dry_run_prints_every_command_and_the_cost_and_runs_nothing(monkeypatch, capsys):
@@ -247,7 +250,7 @@ def test_the_scheduler_load_is_set_so_the_queue_order_matters():
     mod = _script()
     p = mod.Params()
     assert p.sched_level == 64 and 51 + p.flood_users > p.max_in_flight == 48 and p.flood_users == 32
-    s = next(s for s in mod.build_plan(mod.Params(max_in_flight=40, flood_users=8), levels=LEVELS)
+    s = next(s for s in mod.build_plan(mod.Params(max_in_flight=40, flood_users=8), levels=LEVELS, needs=NEEDS)
              if s.label == "sched-priority")
     assert s.server[s.server.index("--max-in-flight") + 1] == "40" and s.flood[s.flood.index("--users") + 1] == "8"
 
@@ -268,7 +271,7 @@ def test_a_reused_profile_with_the_layout_arm_on_is_warned_about_loudly_but_not_
             f"{fresh['gpu_hours']:.1f} GPU-hours, about ${fresh['usd']:.0f}.") in text
     assert mod.cli(["--dry-run"]) == 0 and "WARNING" not in capsys.readouterr().out
 
-    summary = mod.summarize(tmp_path, reused, mod.build_plan(reused, out=str(tmp_path)), {})
+    summary = mod.summarize(tmp_path, reused, mod.build_plan(reused, out=str(tmp_path), needs=NEEDS), {})
     assert summary["warnings"] == [warning]
     text = mod.tables(summary)
     assert text.index(f"**{warning}**") < text.index("## a.")
@@ -286,14 +289,15 @@ def test_the_plan_reads_this_repos_presets(monkeypatch):
 
 def test_the_cost_estimate_and_the_modal_timeout():
     mod = _script()
-    steps = mod.build_plan(mod.Params(), levels=LEVELS)
+    steps = mod.build_plan(mod.Params(), levels=LEVELS, needs=NEEDS)
     c = mod.cost(mod.Params(), steps)
-    # Traces 1 + sleep 2 x 6 + calibrate 2 x 30 + scheduler 2 x (4 + 0.5 lead + 3 repeats x 2 + 2)
+    # Traces, 30 s per 1000 sessions: (480 + 3 x 640 + 32 + 256 + 32 + 3 x 1920) / 1000 x 0.5 = 4.24
+    # + sleep 2 x 6 + calibrate 2 x 30 + scheduler 2 x (4 + 0.5 lead + 3 repeats x 2 + 2)
     # + ramp (4 + 4.5 + 1) + 2 x (2.5 + 4.5 + 1) + layout 2 x (4 + 3 repeats x 3 levels x 1.5 + 1)
     # + switch 2 x 2.5 + 11 loads x (1 + 0.25) + 1
-    assert c["minutes"] == pytest.approx(1 + 12 + 60 + 25 + 9.5 + 16 + 37 + 19.75, abs=0.05)
+    assert c["minutes"] == pytest.approx(4.24 + 12 + 60 + 25 + 9.5 + 16 + 37 + 19.75, abs=0.05)
     assert c["usd"] == pytest.approx(c["minutes"] / 60 * 4 * 2.69, abs=0.01)
-    reused = mod.build_plan(mod.Params(profile="/vol/p.json"))
+    reused = mod.build_plan(mod.Params(profile="/vol/p.json"), needs=NEEDS)
     assert mod.cost(mod.Params(), reused)["minutes"] < c["minutes"] - 59  # no calibration
     # At worst, every step at its limit or the 6 h Modal timeout, whichever comes first.
     assert c["worst_hours"] == min(c["limit_hours"], 6.0) == 6.0 and c["worst_usd"] == round(6.0 * 4 * 2.69, 2)
@@ -323,7 +327,7 @@ def _write(path: Path, data) -> None:
 def test_the_tables_are_built_from_the_files_the_commands_write(tmp_path):
     mod = _script()
     p = mod.Params(contenders="rigtune,stock-tp")
-    steps = mod.build_plan(p, out=str(tmp_path), levels=LEVELS)
+    steps = mod.build_plan(p, out=str(tmp_path), levels=LEVELS, needs=NEEDS)
     _write(tmp_path / "sleep-wake.json", {
         "verdict": "sleep", "reason": "every step worked at every size, and the second engine fitted", "vllm": "0.33.0",
         "runs": {"2": {"verdict": "sleep", "failed_step": None, "wake_form": "plain", "second_util": 0.88,
@@ -379,7 +383,7 @@ def test_the_tables_are_built_from_the_files_the_commands_write(tmp_path):
 def test_the_layout_arm_is_tabled_level_by_level_with_each_mix_side_by_side(tmp_path):
     mod = _script()
     p = mod.Params()
-    steps = mod.build_plan(p, out=str(tmp_path), levels=LEVELS)
+    steps = mod.build_plan(p, out=str(tmp_path), levels=LEVELS, needs=NEEDS)
     light = [{"8": _row(960.0, 20.0, 31.0, 40, 0, ttft=100.0), "32": _row(2000.0, 40.0, 70.0, 120, 0),
               "64": _row(2600.0, 60.0, 99.0, 150, 1)},
              {"8": _row(980.0, 22.0, 33.0, 40, 0, ttft=110.0), "32": _row(2050.0, 41.0, 72.0, 120, 0),
@@ -412,14 +416,14 @@ def test_the_switch_check_runs_only_after_the_sleep_verdict(tmp_path):
     assert mod.switch_gate(tmp_path) == "the sleep/wake check said 'restart'"
     _write(tmp_path / "sleep-wake.json", {"verdict": "sleep"})
     assert mod.switch_gate(tmp_path) is None
-    labels = [s.label for s in mod.build_plan(mod.Params(switch_cycles=0), levels=LEVELS)]
+    labels = [s.label for s in mod.build_plan(mod.Params(switch_cycles=0), levels=LEVELS, needs=NEEDS)]
     assert "switch-check" not in labels and "sleep-wake" in labels
 
 
 def test_the_switch_table_shows_every_switch_and_the_first_tokens_after_it(tmp_path):
     mod = _script()
     p = mod.Params()
-    steps = mod.build_plan(p, out=str(tmp_path), levels=LEVELS)
+    steps = mod.build_plan(p, out=str(tmp_path), levels=LEVELS, needs=NEEDS)
     sw = lambda c, a, b, gap, ok: {"cycle": c, "from": a, "to": b, "gap_s": gap, "ok": ok, "steps_s": {  # noqa: E731
         "stop": 0.0, "drain": 2.0, "reset": 0.05, "sleep": 1.5, "wake": gap - 4.0, "canary": 0.45}}
     _write(tmp_path / "switch.json", {
@@ -451,7 +455,7 @@ def test_the_switch_table_shows_every_switch_and_the_first_tokens_after_it(tmp_p
 def test_a_run_with_nothing_measured_still_gets_its_tables(tmp_path):
     mod = _script()
     p = mod.Params()
-    steps = mod.build_plan(p, out=str(tmp_path), levels=LEVELS)
+    steps = mod.build_plan(p, out=str(tmp_path), levels=LEVELS, needs=NEEDS)
     summary = mod.summarize(tmp_path, p, steps, {"sleep-wake": 124, "calibrate": 1, "sched-fifo": None})
     text = mod.tables(summary)
     assert "## a. Sleep/wake check: not run" in text and "the check left no result" in text
@@ -477,7 +481,7 @@ def test_a_profile_is_found_in_a_file_or_under_a_run_directory(tmp_path):
 def test_results_are_written_beside_the_other_sessions(tmp_path):
     mod = _script()
     p = mod.Params(name="p4-test")
-    summary = mod.summarize(tmp_path, p, mod.build_plan(p, levels=LEVELS), {})
+    summary = mod.summarize(tmp_path, p, mod.build_plan(p, levels=LEVELS, needs=NEEDS), {})
     files = mod.write_local(summary, repo=tmp_path)
     assert files[0] == tmp_path / "modal_p4-test.json"
     assert files[1] == tmp_path / "benchmarks" / "sessions" / "2026-12" / "p4-test" / "summary.json"
