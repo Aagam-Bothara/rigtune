@@ -205,9 +205,10 @@ def _seed_trusts_remote_code(seed: Optional[str]) -> bool:
     return any(is_trust_remote_code_flag(k) and v is not False and v is not None for k, v in parsed.extra.items())
 
 
-def _portable_profile(path: Path, model: str, check: bool = True) -> Profile:
+def _portable_profile(path: Path, model: str, check: bool = True, own_trusting: bool = False) -> Profile:
     """`serve --profile`: the profile at `path`, checked against this machine (cache.portable_problems) unless
-    `check` is off (the caller checks the layout it will serve instead)."""
+    `check` is off (the caller checks the layout it will serve instead). `own_trusting`: the file is in this
+    machine's cache and --trust-remote-code was given, so a profile that runs the repository's code may serve."""
     try:
         profile = Profile.model_validate_json(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -215,16 +216,16 @@ def _portable_profile(path: Path, model: str, check: bool = True) -> Profile:
     if profile.model_id.lower() != model.lower():
         raise typer.BadParameter(f"{path} is a profile of {profile.model_id}, not {model}", param_hint="--profile")
     if check:
-        _check_portable(profile)
+        _check_portable(profile, own_trusting)
     return profile
 
 
-def _check_portable(profile: Profile) -> None:
+def _check_portable(profile: Profile, own_trusting: bool = False) -> None:
     """`serve --profile`: refuse, saying why, a profile this machine cannot serve (cache.portable_problems)."""
     from rigtune import cache as profile_cache
     from rigtune.hardware import probe
 
-    refuse, warn = profile_cache.portable_problems(profile, probe())
+    refuse, warn = profile_cache.portable_problems(profile, probe(), own_trusting=own_trusting)
     for w in warn:
         err.print(f"[yellow]--profile: {w}[/]")
     if refuse:
@@ -2063,8 +2064,11 @@ def serve(
     # A --seed command that already says --trust-remote-code (the prefix form) has opted in itself.
     trust_remote_code = trust_remote_code or _seed_trusts_remote_code(seed)
     spec = ModelSpec(hf_id=model, trust_remote_code=trust_remote_code)
+    # this machine's own profile, from its cache, with the code trusted as serving it by name would trust it
+    own_trusting = profile_file is not None and trust_remote_code and profile_cache.in_cache(profile_file)
     if profile_file is not None:
-        profile = _portable_profile(profile_file, model, check=mix is None)  # with a mix: the layout it serves
+        profile = _portable_profile(profile_file, model, check=mix is None,  # with a mix: the layout it serves
+                                    own_trusting=own_trusting)
     else:
         view = _search_view(objective, cons)
         profile = _calibrating(view, resolve_profile, spec, objective, force_backend=backend,
@@ -2084,7 +2088,7 @@ def serve(
     if mix is not None:
         profile = _for_traffic_mix(profile, mix)
         if profile_file is not None:  # what this machine must hold is the layout served, not calibration's pick
-            _check_portable(profile)
+            _check_portable(profile, own_trusting)
     _print_profile(profile)
     if profile.prepared is None:
         err.print("[red]profile has no prepared model; run `rigtune recalibrate`[/]")

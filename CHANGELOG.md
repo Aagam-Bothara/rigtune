@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **`rigtune serve --profile` serves this machine's own profile that trusts remote code:** a profile calibrated
+  with `--trust-remote-code` was refused through `--profile` even from this machine's cache. A profile file in this
+  machine's cache, served with `--trust-remote-code`, is now served, as serving by model name serves it; a profile
+  from anywhere else that runs a model repository's code is still refused, with or without the flag.
 - **A layout calibration serves the layout best over every load it measured:** `--layout` now picks, and tunes as
   its pick, the layout that does best over every level of users measured, weighed alike (as `--traffic-mix` weighs
   a mix), among those within the goal's limits at every level, instead of the busiest level's winner. The pick
