@@ -1,0 +1,3 @@
+sched-fifo repeat 1: 1359 tok/s at its best level, 0/1115 failed, agent tasks p50 42.1 s / p95 59.9 s (78 finished, 0 not)
+sched-fifo repeat 2: 1356 tok/s at its best level, 0/973 failed, agent tasks p50 42.9 s / p95 61.1 s (80 finished, 0 not)
+sched-fifo repeat 3: 1317 tok/s at its best level, 0/1106 failed, agent tasks p50 43.4 s / p95 65.6 s (75 finished, 0 not)

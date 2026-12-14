@@ -1,0 +1,6 @@
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+HTTP Error 429 thrown while requesting GET https://huggingface.co/api/models/Qwen/Qwen3.5-9B/tree/main/additional_chat_templates
+Rate limited. Waiting 49.0s before retry [Retry 1/5].
+sched-priority-share1 repeat 1: 1868 tok/s at its best level, 0/1076 failed, agent tasks p50 28.7 s / p95 40.9 s (78 finished, 0 not)
+sched-priority-share1 repeat 2: 1960 tok/s at its best level, 0/1044 failed, agent tasks p50 29.7 s / p95 40.5 s (81 finished, 0 not)
+sched-priority-share1 repeat 3: 1970 tok/s at its best level, 0/1042 failed, agent tasks p50 26.7 s / p95 41.4 s (80 finished, 0 not)

@@ -1,0 +1,561 @@
+{
+  "name": "p4-qwen3.5-9b-a100x4",
+  "model": "Qwen/Qwen3.5-9B",
+  "gpus": 4,
+  "params": {
+    "name": "p4-qwen3.5-9b-a100x4",
+    "model": "Qwen/Qwen3.5-9B",
+    "gpus": 4,
+    "workload": "long-concurrent",
+    "budget": "30m",
+    "profile": "",
+    "sleep_tp": "2,4",
+    "max_in_flight": 48,
+    "sched_level": 64,
+    "sched_traces": 3,
+    "flood_users": 32,
+    "flood_prompt_words": 3000,
+    "flood_max_tokens": 256,
+    "sched_measure_minutes": 20.0,
+    "sched_queue_timeout": 600.0,
+    "ramp": "8,64,8",
+    "contenders": "rigtune,stock-tp,stock-dp",
+    "ready_minutes": 15.0,
+    "phase_minutes": 8.0,
+    "layout_mixes": "8=1;64=1",
+    "layout_levels": "8,32,64",
+    "layout_repeats": 3,
+    "layout_measure_minutes": 20.0,
+    "switch_cycles": 5,
+    "switch_load_seconds": 60.0
+  },
+  "warnings": [],
+  "codes": {
+    "sleep-wake": 0,
+    "switch-check": 0,
+    "calibrate": 0,
+    "sched-fifo": 0,
+    "sched-priority": 0,
+    "sched-priority-share1": 0,
+    "ramp-rigtune": 0,
+    "ramp-stock-tp": 0,
+    "ramp-stock-dp": 0,
+    "explain-layout-8-1": 0,
+    "explain-layout-64-1": 0,
+    "layout-8-1": 0,
+    "layout-64-1": 0
+  },
+  "skipped": {},
+  "profile": "/vol/runs/p4-qwen3.5-9b-a100x4/rigtune-home/profiles/58b63286688e66a6/Qwen__Qwen3.5-9B/balanced-file-agent-s0-n480-da939b15-sessions-explicit-budget-1800s-layout-auto-ttft-p95.json",
+  "rigtune_pick": {
+    "profile": "/vol/runs/p4-qwen3.5-9b-a100x4/rigtune-home/profiles/58b63286688e66a6/Qwen__Qwen3.5-9B/balanced-file-agent-s0-n480-da939b15-sessions-explicit-budget-1800s-layout-auto-ttft-p95.json",
+    "layout": "auto",
+    "replicas": 2,
+    "tp": 2,
+    "batch": 64,
+    "disagg": false,
+    "served_concurrency": 64
+  },
+  "sleep_wake": {
+    "verdict": "sleep",
+    "reason": "every step worked at every size, and the second engine fitted",
+    "vllm": "0.33.0",
+    "per_tp": {
+      "2": {
+        "verdict": "sleep",
+        "failed_step": null,
+        "reason": "every step worked",
+        "first_start_s": 290.28,
+        "sleep_s": 2.08,
+        "wake_s": 1.43,
+        "wake_form": "plain",
+        "residue_mib_max": 4017.6,
+        "freed_mib_min": 70664.0,
+        "second_util": 0.9,
+        "second_start_s": 130.11
+      },
+      "4": {
+        "verdict": "sleep",
+        "failed_step": null,
+        "reason": "every step worked",
+        "first_start_s": 261.23,
+        "sleep_s": 1.93,
+        "wake_s": 2.36,
+        "wake_form": "plain",
+        "residue_mib_max": 4027.6,
+        "freed_mib_min": 70918.0,
+        "second_util": 0.9,
+        "second_start_s": 134.11
+      }
+    }
+  },
+  "switch": {
+    "verdict": "switch ok",
+    "reason": "10 switches, every canary passed, every gap within 15 s",
+    "gap_s": {
+      "max": 8.155,
+      "median": 5.9079999999999995
+    },
+    "creep_mib": 0.0,
+    "creeps": false,
+    "host_memory_peak": {
+      "source": "rss",
+      "gib": 172.14
+    },
+    "light_sizing": {
+      "util": 0.9,
+      "size_by": "util",
+      "overhead_mib": 8192.0,
+      "kv_cache_memory_bytes": null
+    },
+    "switches": [
+      {
+        "cycle": 1,
+        "switch": "light -> heavy",
+        "gap_s": 8.155,
+        "drain_s": 2.026,
+        "reset_s": 0.006,
+        "sleep_s": 3.104,
+        "wake_s": 2.564,
+        "canary_s": 0.455,
+        "ok": true,
+        "first_ttft_max_s": 0.4715,
+        "steady_ttft_p50_s": 0.1083
+      },
+      {
+        "cycle": 1,
+        "switch": "heavy -> light",
+        "gap_s": 5.933,
+        "drain_s": 2.056,
+        "reset_s": 0.005,
+        "sleep_s": 1.609,
+        "wake_s": 1.932,
+        "canary_s": 0.331,
+        "ok": true,
+        "first_ttft_max_s": 0.1076,
+        "steady_ttft_p50_s": 0.0933
+      },
+      {
+        "cycle": 2,
+        "switch": "light -> heavy",
+        "gap_s": 5.595,
+        "drain_s": 2.024,
+        "reset_s": 0.004,
+        "sleep_s": 0.792,
+        "wake_s": 2.326,
+        "canary_s": 0.449,
+        "ok": true,
+        "first_ttft_max_s": 0.1897,
+        "steady_ttft_p50_s": 0.107
+      },
+      {
+        "cycle": 2,
+        "switch": "heavy -> light",
+        "gap_s": 5.954,
+        "drain_s": 2.051,
+        "reset_s": 0.004,
+        "sleep_s": 1.697,
+        "wake_s": 1.867,
+        "canary_s": 0.335,
+        "ok": true,
+        "first_ttft_max_s": 0.1105,
+        "steady_ttft_p50_s": 0.0955
+      },
+      {
+        "cycle": 3,
+        "switch": "light -> heavy",
+        "gap_s": 5.809,
+        "drain_s": 2.028,
+        "reset_s": 0.006,
+        "sleep_s": 0.911,
+        "wake_s": 2.412,
+        "canary_s": 0.452,
+        "ok": true,
+        "first_ttft_max_s": 0.2026,
+        "steady_ttft_p50_s": 0.1134
+      },
+      {
+        "cycle": 3,
+        "switch": "heavy -> light",
+        "gap_s": 7.002,
+        "drain_s": 3.074,
+        "reset_s": 0.006,
+        "sleep_s": 1.696,
+        "wake_s": 1.882,
+        "canary_s": 0.344,
+        "ok": true,
+        "first_ttft_max_s": 0.1104,
+        "steady_ttft_p50_s": 0.0931
+      },
+      {
+        "cycle": 4,
+        "switch": "light -> heavy",
+        "gap_s": 5.663,
+        "drain_s": 2.024,
+        "reset_s": 0.005,
+        "sleep_s": 0.796,
+        "wake_s": 2.385,
+        "canary_s": 0.453,
+        "ok": true,
+        "first_ttft_max_s": 0.191,
+        "steady_ttft_p50_s": 0.1099
+      },
+      {
+        "cycle": 4,
+        "switch": "heavy -> light",
+        "gap_s": 6.045,
+        "drain_s": 2.05,
+        "reset_s": 0.005,
+        "sleep_s": 1.716,
+        "wake_s": 1.936,
+        "canary_s": 0.338,
+        "ok": true,
+        "first_ttft_max_s": 0.1084,
+        "steady_ttft_p50_s": 0.0926
+      },
+      {
+        "cycle": 5,
+        "switch": "light -> heavy",
+        "gap_s": 5.742,
+        "drain_s": 2.024,
+        "reset_s": 0.005,
+        "sleep_s": 0.901,
+        "wake_s": 2.367,
+        "canary_s": 0.445,
+        "ok": true,
+        "first_ttft_max_s": 0.1907,
+        "steady_ttft_p50_s": 0.1086
+      },
+      {
+        "cycle": 5,
+        "switch": "heavy -> light",
+        "gap_s": 5.883,
+        "drain_s": 2.049,
+        "reset_s": 0.004,
+        "sleep_s": 1.62,
+        "wake_s": 1.862,
+        "canary_s": 0.348,
+        "ok": true,
+        "first_ttft_max_s": 0.1164,
+        "steady_ttft_p50_s": 0.0923
+      }
+    ]
+  },
+  "scheduler": {
+    "fifo": {
+      "repeats": 3,
+      "task_p50_s": 42.883,
+      "task_p95_s": 61.087,
+      "tasks_done": 233,
+      "tasks_unfinished": 0,
+      "agent_tok_s": 1355.519,
+      "ttft_ms": 4076.068,
+      "failed": 0,
+      "requests": 3194,
+      "flood_tok_s": 1196.0,
+      "flood_latency_p95_s": 9.586,
+      "flood_ok": 2218,
+      "flood_failed": 0,
+      "flood_refused_429": 0,
+      "flood_stopped_by_file": true,
+      "flood_alone_s": 32.3,
+      "classes": {
+        "followup": {
+          "admitted": 3046,
+          "refused_full": 0,
+          "timed_out": 0,
+          "evicted": 0,
+          "queue_wait_p95_s": 4.639
+        },
+        "interactive": {
+          "admitted": 340,
+          "refused_full": 0,
+          "timed_out": 0,
+          "evicted": 0,
+          "queue_wait_p95_s": 4.364
+        },
+        "background": {
+          "admitted": 2218,
+          "refused_full": 0,
+          "timed_out": 0,
+          "evicted": 0,
+          "queue_wait_p95_s": 4.194
+        }
+      }
+    },
+    "priority": {
+      "repeats": 3,
+      "task_p50_s": 29.172,
+      "task_p95_s": 41.801,
+      "tasks_done": 241,
+      "tasks_unfinished": 0,
+      "agent_tok_s": 1966.054,
+      "ttft_ms": 1507.246,
+      "failed": 0,
+      "requests": 3233,
+      "flood_tok_s": 769.7,
+      "flood_latency_p95_s": 27.57,
+      "flood_ok": 1067,
+      "flood_failed": 0,
+      "flood_refused_429": 0,
+      "flood_stopped_by_file": true,
+      "flood_alone_s": 33.3,
+      "classes": {
+        "followup": {
+          "admitted": 3080,
+          "refused_full": 0,
+          "timed_out": 0,
+          "evicted": 0,
+          "queue_wait_p95_s": 3.066
+        },
+        "interactive": {
+          "admitted": 345,
+          "refused_full": 0,
+          "timed_out": 0,
+          "evicted": 0,
+          "queue_wait_p95_s": 11.78
+        },
+        "background": {
+          "admitted": 1067,
+          "refused_full": 0,
+          "timed_out": 0,
+          "evicted": 0,
+          "queue_wait_p95_s": 22.186
+        }
+      }
+    },
+    "priority-share1": {
+      "repeats": 3,
+      "task_p50_s": 28.73,
+      "task_p95_s": 40.916,
+      "tasks_done": 239,
+      "tasks_unfinished": 0,
+      "agent_tok_s": 1959.885,
+      "ttft_ms": 1441.45,
+      "failed": 0,
+      "requests": 3162,
+      "flood_tok_s": 1046.3,
+      "flood_latency_p95_s": 27.042,
+      "flood_ok": 1664,
+      "flood_failed": 0,
+      "flood_refused_429": 0,
+      "flood_stopped_by_file": true,
+      "flood_alone_s": 31.8,
+      "classes": {
+        "followup": {
+          "admitted": 3012,
+          "refused_full": 0,
+          "timed_out": 0,
+          "evicted": 0,
+          "queue_wait_p95_s": 3.14
+        },
+        "interactive": {
+          "admitted": 342,
+          "refused_full": 0,
+          "timed_out": 0,
+          "evicted": 0,
+          "queue_wait_p95_s": 11.299
+        },
+        "background": {
+          "admitted": 1664,
+          "refused_full": 0,
+          "timed_out": 0,
+          "evicted": 0,
+          "queue_wait_p95_s": 21.92
+        }
+      }
+    }
+  },
+  "ramp": {
+    "rigtune": [
+      {
+        "users": 8,
+        "measured": true,
+        "tok_s": 655.0273370124188,
+        "ttft_ms": 180.50506350027717,
+        "ttft_p95_ms": 429.8632459995133,
+        "prefix_reuse": 0.7027,
+        "failed": 0,
+        "requests": 62,
+        "phase": 1
+      },
+      {
+        "users": 64,
+        "measured": true,
+        "tok_s": 2770.941877372442,
+        "ttft_ms": 917.3859894990528,
+        "ttft_p95_ms": 1579.4183670004713,
+        "prefix_reuse": 0.6911,
+        "failed": 0,
+        "requests": 502,
+        "phase": 2
+      },
+      {
+        "users": 8,
+        "measured": true,
+        "tok_s": 823.6486989080847,
+        "ttft_ms": 198.95168899984128,
+        "ttft_p95_ms": 409.25125000103435,
+        "prefix_reuse": 0.6988,
+        "failed": 0,
+        "requests": 60,
+        "phase": 3
+      }
+    ],
+    "stock-tp": [
+      {
+        "users": 8,
+        "measured": true,
+        "tok_s": 772.1783772605489,
+        "ttft_ms": 214.87632249954913,
+        "ttft_p95_ms": 536.877407999782,
+        "prefix_reuse": 0.7205,
+        "failed": 0,
+        "requests": 62,
+        "phase": 1
+      },
+      {
+        "users": 64,
+        "measured": true,
+        "tok_s": 1909.0386614141312,
+        "ttft_ms": 350.1119259999541,
+        "ttft_p95_ms": 1051.2377159993775,
+        "prefix_reuse": 0.7022,
+        "failed": 0,
+        "requests": 502,
+        "phase": 2
+      },
+      {
+        "users": 8,
+        "measured": true,
+        "tok_s": 935.4805021225839,
+        "ttft_ms": 263.70836200021586,
+        "ttft_p95_ms": 472.0176779992471,
+        "prefix_reuse": 0.7051,
+        "failed": 0,
+        "requests": 60,
+        "phase": 3
+      }
+    ],
+    "stock-dp": [
+      {
+        "users": 8,
+        "measured": true,
+        "tok_s": 404.4268364358329,
+        "ttft_ms": 294.37170949950087,
+        "ttft_p95_ms": 504.0335279991268,
+        "prefix_reuse": 0.3795,
+        "failed": 0,
+        "requests": 62,
+        "phase": 1
+      },
+      {
+        "users": 64,
+        "measured": true,
+        "tok_s": 2054.282568349765,
+        "ttft_ms": 415.4550314997323,
+        "ttft_p95_ms": 1127.9977390004206,
+        "prefix_reuse": 0.486,
+        "failed": 0,
+        "requests": 502,
+        "phase": 2
+      },
+      {
+        "users": 8,
+        "measured": true,
+        "tok_s": 510.37156272830913,
+        "ttft_ms": 240.45241799922223,
+        "ttft_p95_ms": 540.7491580008355,
+        "prefix_reuse": 0.3605,
+        "failed": 0,
+        "requests": 60,
+        "phase": 3
+      }
+    ]
+  },
+  "layout": {
+    "8=1": {
+      "served": {
+        "replicas": 1,
+        "tp": 4,
+        "batch": 128
+      },
+      "levels": {
+        "8": {
+          "repeats": 3,
+          "tok_s": 982.891,
+          "ttft_ms": 241.604,
+          "ttft_p95_ms": 394.065,
+          "task_p50_s": 7.584,
+          "task_p95_s": 11.113,
+          "failed": 0,
+          "requests": 360
+        },
+        "32": {
+          "repeats": 3,
+          "tok_s": 2192.324,
+          "ttft_ms": 582.574,
+          "ttft_p95_ms": 1015.737,
+          "task_p50_s": 12.779,
+          "task_p95_s": 17.852,
+          "failed": 0,
+          "requests": 1499
+        },
+        "64": {
+          "repeats": 3,
+          "tok_s": 2855.874,
+          "ttft_ms": 1031.114,
+          "ttft_p95_ms": 1944.235,
+          "task_p50_s": 19.982,
+          "task_p95_s": 28.595,
+          "failed": 0,
+          "requests": 3215
+        }
+      },
+      "explain": "tp=4, batch 128, token budget 16384: 100% (8: 100%)  <- served for this mix",
+      "not_served": null
+    },
+    "64=1": {
+      "served": {
+        "replicas": 2,
+        "tp": 2,
+        "batch": 64
+      },
+      "levels": {
+        "8": {
+          "repeats": 3,
+          "tok_s": 799.27,
+          "ttft_ms": 193.952,
+          "ttft_p95_ms": 363.594,
+          "task_p50_s": 9.822,
+          "task_p95_s": 12.711,
+          "failed": 0,
+          "requests": 352
+        },
+        "32": {
+          "repeats": 3,
+          "tok_s": 2170.361,
+          "ttft_ms": 483.015,
+          "ttft_p95_ms": 954.116,
+          "task_p50_s": 13.423,
+          "task_p95_s": 17.855,
+          "failed": 0,
+          "requests": 1486
+        },
+        "64": {
+          "repeats": 3,
+          "tok_s": 2986.739,
+          "ttft_ms": 909.836,
+          "ttft_p95_ms": 1676.2,
+          "task_p50_s": 19.062,
+          "task_p95_s": 27.321,
+          "failed": 0,
+          "requests": 3175
+        }
+      },
+      "explain": "2 replicas of tp=2, batch 64, token budget 16384: 100% (64: 100%)  <- served for this mix",
+      "not_served": null
+    }
+  },
+  "cut_short": {}
+}

@@ -1,0 +1,20 @@
+{
+ "server": "ready",
+ "flood_started": 1797243492.1225479,
+ "lead_s": 30.0,
+ "measures": {
+  "sched-priority": {
+   "levels": [
+    64
+   ],
+   "start_s": 30.0,
+   "end_s": 352.5,
+   "code": 0,
+   "repeats": 3
+  }
+ },
+ "stop_file_s": 352.5,
+ "flood_end_s": 355.8,
+ "flood_code": 0,
+ "flood_alone_s": 33.3
+}

@@ -1,0 +1,1 @@
+switch check: switch ok (10 switches, every canary passed, every gap within 15 s); 10 switches, gap median 5.9 s, max 8.2 s, leftover steady (+0 MiB), host memory peak 172.1 GiB (rss)
