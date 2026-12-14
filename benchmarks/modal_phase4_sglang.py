@@ -129,6 +129,7 @@ def parse(argv: Optional[List[str]] = None) -> argparse.Namespace:
 def cli(argv: Optional[List[str]] = None) -> int:
     """`python benchmarks/modal_phase4_sglang.py`: the dry run, without Modal. `modal run` starts the real one."""
     a = parse(argv)
+    phase4._this_repo_first()  # this repo's presets, as the launch path reads them
     try:
         p = params(**{k: getattr(a, k) for k in ("name", "model", "budget", "profile", "ramp", "contenders",
                                                  "ready_minutes", "phase_minutes")})

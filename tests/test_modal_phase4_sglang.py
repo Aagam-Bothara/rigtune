@@ -251,6 +251,16 @@ def test_the_dry_run_prints_the_plan_and_the_cost(monkeypatch, capsys):
     assert "results in /vol/runs/p4s-qwen3.5-9b-a100x4/" in text and "This tree: 9ed8a5c" in text
 
 
+def test_the_dry_run_reads_this_repos_presets_before_it_plans(monkeypatch, capsys):
+    launcher = _load("modal_phase4_sglang")
+    order = []
+    monkeypatch.setattr(launcher.phase4, "_this_repo_first", lambda: order.append("repo first"))
+    monkeypatch.setattr(launcher.phase4, "build_plan", lambda p, **kw: order.append("plan") or [])
+    monkeypatch.setattr(launcher.phase4, "source_version", lambda: "x")
+    assert launcher.cli(["--dry-run"]) == 0
+    assert order[:2] == ["repo first", "plan"]
+
+
 def test_the_vllm_entrypoint_refuses_the_sglang_engine():
     pytest.importorskip("modal")
     phase4 = _load("modal_phase4")
