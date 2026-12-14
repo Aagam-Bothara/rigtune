@@ -55,10 +55,11 @@ def test_the_plan_runs_every_step_in_order_with_the_agreed_commands():
     for order in ("fifo", "priority"):
         s = by[f"sched-{order}"]
         assert s.server == ["rigtune", "serve", "Qwen/Qwen3-8B", "--profile", mod.PROFILE, "--port", "9100",
-                            "--max-in-flight", "64", "--queue-order", order]
+                            "--max-in-flight", "48", "--queue-order", order]
+        assert "--queue-timeout" not in s.server  # its 30 s default: the 429s it gives are measured
         assert "--background-share" not in s.server  # left at its default
         assert s.flood == ["py", "/src/bench/background_flood.py", "--url", "http://127.0.0.1:9100", "--model",
-                           "Qwen/Qwen3-8B", "--users", "16", "--prompt-words", "3000", "--max-tokens", "256",
+                           "Qwen/Qwen3-8B", "--users", "32", "--prompt-words", "3000", "--max-tokens", "256",
                            "--duration", "2130", "--stop-file", f"/o/sched-{order}-flood.stop", "--priority",
                            "background", "--out", f"/o/sched-{order}-flood.json"]
         assert s.flood_stop == f"/o/sched-{order}-flood.stop"  # the harness creates it when the agents are done
@@ -233,6 +234,16 @@ def test_a_flood_that_ignores_its_stop_file_is_killed_and_the_step_fails(tmp_pat
     assert code == 124 and timing["flood_code"] == 124 and len(killed) == 1
     assert mod.run_beside_flood(mod.Step("ramp-x", "ramp", "t", 1, 1, measures=[("m", (8,), ["c"])]), None,
                                 lambda label, cmd: 124, lambda label: 0, kill, {}) == 124  # a measurement cut off
+
+
+def test_the_scheduler_load_is_set_so_the_queue_order_matters():
+    """About 51 agents in flight (13 Dec, 64 users) and the flood's users offer more than the cap admits."""
+    mod = _script()
+    p = mod.Params()
+    assert p.sched_level == 64 and 51 + p.flood_users > p.max_in_flight == 48 and p.flood_users == 32
+    s = next(s for s in mod.build_plan(mod.Params(max_in_flight=40, flood_users=8), levels=LEVELS)
+             if s.label == "sched-priority")
+    assert s.server[s.server.index("--max-in-flight") + 1] == "40" and s.flood[s.flood.index("--users") + 1] == "8"
 
 
 def test_the_cost_estimate_and_the_modal_timeout():

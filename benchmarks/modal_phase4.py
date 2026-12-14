@@ -95,10 +95,13 @@ class Params:
     budget: str = "30m"
     profile: str = ""
     sleep_tp: str = "2,4"
-    max_in_flight: int = 64
+    # The scheduler arm's load, set so that the queue order matters: 64 agent users kept about 51 requests in flight
+    # on 13 Dec, and with 32 flood users about 83 are offered against a cap of 48. rigtune serve's --queue-timeout
+    # stays at its 30 s: the background requests it refuses (429) are part of what is measured.
+    max_in_flight: int = 48
     sched_level: int = 64
     sched_traces: int = 3
-    flood_users: int = 16
+    flood_users: int = 32
     flood_prompt_words: int = 3000
     flood_max_tokens: int = 256
     sched_measure_minutes: float = 30.0
@@ -122,6 +125,7 @@ HELP = {
                "to serve instead of calibrating",
     "sleep_tp": "tensor-parallel sizes the sleep/wake check tries, comma-separated",
     "max_in_flight": "the scheduler arm's rigtune serve --max-in-flight, the same for FIFO and priority",
+    "flood_users": "background_flood.py --users: background requests kept in flight beside the agents",
     "sched_level": "agent users in the scheduler arm",
     "sched_traces": "held-out traces the scheduler arm measures, one repeat each, the same for both queue orders",
     "sched_measure_minutes": "the most the agents' measurement may take in each scheduler run; the flood's "
