@@ -20,10 +20,11 @@ In order:
      --profile names a profile on the volume (or a run directory holding one) to serve instead.
   c. The scheduler arm: `rigtune serve MODEL --profile P --max-in-flight N --queue-order fifo`, then the same with
      `--queue-order priority`. Each run starts benchmarks/background_flood.py (long prompts marked background) and,
-     once it has filled the queue, measures the agents with measure_endpoint.py --finish-sessions at one level: one
-     repeat per held-out trace, until the traces run out or the flood is about to end. The flood writes its result
-     only at its deadline, so the agents' measurement fills the flood's window rather than leave it running alone,
-     which would mix unloaded requests into the flood's figures. GET /rigtune/scheduler is saved at the end.
+     once it has filled the queue, measures the agents with measure_endpoint.py --finish-sessions at one level, one
+     repeat per held-out trace, the same traces for both orders. When the agents are done, the harness creates the
+     flood's --stop-file: the flood stops sending, finishes its requests in flight and writes its result, so its
+     figures cover the agents' measurement and little else. Its --duration only caps a flood the stop file never
+     reached. GET /rigtune/scheduler is saved at the end.
   d. A load ramp, 8 -> 64 -> 8 users, against one server per contender (rigtune, stock vLLM TP=4, stock vLLM DP=4)
      with no restart between phases: measure_endpoint.py once per phase, back to back, each with a label and a
      trace of its own. One call with --levels 8,64,8 would not do: it keys its results by level, so the second 8
@@ -52,8 +53,9 @@ import re
 import shlex
 import statistics
 import sys
+import time
 from dataclasses import asdict, dataclass, field, fields
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
     import modal
@@ -70,8 +72,8 @@ ORDERS = ("fifo", "priority")
 CONTENDERS = ("rigtune", "stock-tp", "stock-dp")
 USD_PER_GPU_HOUR = 2.69  # Modal's A100 80 GB list price, GPU only, as benchmarks/modal_overflow.py prices it
 HF_SECRET = ""  # no Modal secret: the default model is public
-FLOOD_LEAD_S = 30.0  # the flood runs alone this long first, so the agents arrive at a full queue
-FLOOD_TAIL_S = 30.0  # and the agents' measurement is stopped this long before the flood's deadline
+FLOOD_LEAD_S = 30.0   # the flood runs alone this long first, so the agents arrive at a full queue
+FLOOD_EXIT_S = 300.0  # after its stop file, the flood's requests in flight finish within this, or it is killed
 PROFILE = "{profile}"  # in a server's command: the profile step b calibrated, or --profile; filled in the container
 # rigtune serve's flag that picks, from a --layout auto profile, the layout that wins on a mix of loads given as
 # LEVEL=WEIGHT,... It is being built on the main branch; its name and form are taken from that plan.
@@ -81,7 +83,7 @@ TRAFFIC_MIX = "--traffic-mix"
 # 67-96 s (rigtune's two, started in turn, about 3 min), a level of agent traffic measured in about a minute, and a
 # 30 min calibration budget taking about an hour in all.
 EST = {"traces": 1.0, "engine_start": 2.5, "rigtune_start": 4.0, "phase": 1.5, "stop": 1.0,
-       "calibrate_per_budget": 2.0, "sleep_per_size": 6.0, "switch": 0.25}
+       "calibrate_per_budget": 2.0, "sleep_per_size": 6.0, "switch": 0.25, "sched_repeat": 2.0}
 
 
 @dataclass(frozen=True)
@@ -95,11 +97,11 @@ class Params:
     sleep_tp: str = "2,4"
     max_in_flight: int = 64
     sched_level: int = 64
-    sched_traces: int = 8
+    sched_traces: int = 3
     flood_users: int = 16
     flood_prompt_words: int = 3000
     flood_max_tokens: int = 256
-    flood_seconds: float = 600.0
+    sched_measure_minutes: float = 30.0
     ramp: str = "8,64,8"
     contenders: str = ",".join(CONTENDERS)
     ready_minutes: float = 15.0
@@ -121,8 +123,9 @@ HELP = {
     "sleep_tp": "tensor-parallel sizes the sleep/wake check tries, comma-separated",
     "max_in_flight": "the scheduler arm's rigtune serve --max-in-flight, the same for FIFO and priority",
     "sched_level": "agent users in the scheduler arm",
-    "sched_traces": "held-out traces the scheduler arm may measure, one repeat each, until the flood ends",
-    "flood_seconds": "background_flood.py --duration: the window the agents are measured in, and its cost",
+    "sched_traces": "held-out traces the scheduler arm measures, one repeat each, the same for both queue orders",
+    "sched_measure_minutes": "the most the agents' measurement may take in each scheduler run; the flood's "
+                             "--duration is capped a little past it",
     "ramp": "the load ramp's levels, in order, against one server",
     "contenders": "the ramp's servers, comma-separated: rigtune, stock-tp, stock-dp",
     "ready_minutes": "the most a server may take to answer /v1/models",
@@ -169,9 +172,8 @@ def validate(p: Params) -> None:
         raise ValueError("--ramp, --sched-level and --max-in-flight need levels of 1 or more")
     if p.sched_traces < 1:
         raise ValueError("--sched-traces must be 1 or more")
-    if p.flood_seconds < FLOOD_LEAD_S + FLOOD_TAIL_S + 60:
-        raise ValueError(f"--flood-seconds must leave the agents a minute: at least "
-                         f"{FLOOD_LEAD_S + FLOOD_TAIL_S + 60:g}")
+    if not p.sched_measure_minutes > 0 or p.flood_users < 1:
+        raise ValueError("--sched-measure-minutes and --flood-users must be above 0")
     bad_mix = [m for m in _mixes(p.layout_mixes) if not _MIX.match(m)]
     if bad_mix:
         raise ValueError(f"--layout-mixes: {bad_mix[0]!r} is not LEVEL=WEIGHT,... (e.g. 8=1 or 8=3,64=1)")
@@ -220,6 +222,7 @@ class Step:
     # (label, levels, command), run in turn against the server; each writes <label>.json
     measures: List[Tuple[str, Tuple[int, ...], List[str]]] = field(default_factory=list)
     measure_timeout_s: float = 0.0
+    flood_stop: str = ""     # the flood's --stop-file, created once the measurements are done
     fetch: str = ""          # a path fetched from the server at the end, saved as fetched(label, fetch)
 
 
@@ -286,7 +289,8 @@ def build_plan(p: Params, py: str = "python3", out: Optional[str] = None,
                           cmd=["rigtune", "recalibrate", p.model, "--backend", "vllm", "--layout", "auto",
                                "--workload", p.workload, "--workload-file", trace["calibrate"], "--budget", p.budget]))
 
-    window = p.flood_seconds - FLOOD_LEAD_S - FLOOD_TAIL_S
+    # The flood's --duration: only a cap, past the agents' longest measurement; the stop file ends it.
+    flood_cap_s = FLOOD_LEAD_S + p.sched_measure_minutes * 60 + FLOOD_EXIT_S
     for order in ORDERS:
         label = f"sched-{order}"
         measure = [py, f"{BENCH}/measure_endpoint.py", "--label", label, "--url", url, "--model", p.model,
@@ -297,15 +301,16 @@ def build_plan(p: Params, py: str = "python3", out: Optional[str] = None,
         steps.append(Step(
             label, "sched", f"c. scheduler arm, {order}: {p.sched_level} agent users beside {p.flood_users} "
                             f"background users, --max-in-flight {p.max_in_flight}",
-            EST["rigtune_start"] + p.flood_seconds / 60 + EST["stop"],
-            p.ready_minutes + p.flood_seconds / 60 + 17.0,
+            EST["rigtune_start"] + FLOOD_LEAD_S / 60 + p.sched_traces * EST["sched_repeat"] + 2 * EST["stop"],
+            p.ready_minutes + FLOOD_LEAD_S / 60 + p.sched_measure_minutes + FLOOD_EXIT_S / 60 + 3.0,
             server=["rigtune", "serve", p.model, "--profile", PROFILE, "--port", str(PORT), "--max-in-flight",
                     str(p.max_in_flight), "--queue-order", order],
             flood=[py, f"{BENCH}/background_flood.py", "--url", url, "--model", p.model, "--users", str(p.flood_users),
                    "--prompt-words", str(p.flood_prompt_words), "--max-tokens", str(p.flood_max_tokens),
-                   "--duration", f"{p.flood_seconds:g}", "--priority", "background", "--out",
-                   f"{out}/{label}-flood.json"],
-            measures=[(label, (p.sched_level,), measure)], measure_timeout_s=window, fetch="/rigtune/scheduler"))
+                   "--duration", f"{flood_cap_s:g}", "--stop-file", f"{out}/{label}-flood.stop", "--priority",
+                   "background", "--out", f"{out}/{label}-flood.json"],
+            flood_stop=f"{out}/{label}-flood.stop", measures=[(label, (p.sched_level,), measure)],
+            measure_timeout_s=p.sched_measure_minutes * 60, fetch="/rigtune/scheduler"))
 
     servers = {
         "rigtune": ["rigtune", "serve", p.model, "--profile", PROFILE, "--port", str(PORT)],
@@ -379,10 +384,12 @@ def render_plan(p: Params, steps: Sequence[Step], usd_per_gpu_hour: float = USD_
             lines.append("    server   " + _show(s.server, profile_text))
         if s.flood:
             lines.append("    flood    " + _show(s.flood, profile_text))
-            lines.append(f"    then, {FLOOD_LEAD_S:g} s later, until its traces run out or {FLOOD_TAIL_S:g} s before "
-                         f"the flood's deadline ({s.measure_timeout_s:g} s at most):")
+            lines.append(f"    then, {FLOOD_LEAD_S:g} s later, to its end ({s.measure_timeout_s / 60:g} min at most):")
         for label, _, cmd in s.measures:
             lines.append("    measure  " + _show(cmd, profile_text))
+        if s.flood_stop:
+            lines.append(f"    then     create {s.flood_stop}: the flood finishes its requests in flight and writes "
+                         f"its result (killed after {FLOOD_EXIT_S:g} s)")
         if s.fetch:
             lines.append(f"    fetch    GET http://127.0.0.1:{PORT}{s.fetch} -> {fetched(s.label, s.fetch)}")
     c = cost(p, steps, usd_per_gpu_hour)
@@ -450,7 +457,8 @@ def sched_summary(measure: Optional[dict], flood: Optional[dict], timing: Option
             "failed": _sum(m.get("failed") for m in got), "requests": _sum(m.get("requests") for m in got),
             "flood_tok_s": flood.get("tok_s"), "flood_latency_p95_s": flood.get("latency_p95_s"),
             "flood_ok": flood.get("ok"), "flood_failed": flood.get("failed"),
-            "flood_refused_429": flood.get("refused_429"), "flood_alone_s": timing.get("flood_alone_s")}
+            "flood_refused_429": flood.get("refused_429"), "flood_stopped_by_file": flood.get("stopped_by_file"),
+            "flood_alone_s": timing.get("flood_alone_s")}
 
 
 def phase_summary(measure: Optional[dict], level: int) -> Dict[str, Any]:
@@ -582,6 +590,10 @@ def tables(summary: Dict[str, Any]) -> str:
                        f"{_f(r['tasks_done'])} | {_f(r['tasks_unfinished'])} | {failed} | {_f(r['flood_tok_s'])} | "
                        f"{_f(r['flood_latency_p95_s'], 1)} | {_f(r['flood_refused_429'])} | "
                        f"{_f(r['flood_alone_s'], 0)} |")
+        capped = [o for o, r in summary["scheduler"].items() if r.get("flood_stopped_by_file") is False]
+        if capped:
+            out += ["", f"The flood beside {' and '.join(capped)} ended at its --duration cap, not at its stop file: "
+                        "it did not cover the whole of the agents' measurement."]
         out.append("")
     if summary["ramp"]:
         out += [f"## d. Load ramp {p['ramp'].replace(',', ' -> ')}, one server per contender", "",
@@ -618,6 +630,50 @@ def tables(summary: Dict[str, Any]) -> str:
 
 # -- the run, in the container ----------------------------------------------------------------------------------------
 
+def run_beside_flood(s: Step, start_flood: Optional[Callable[[], Any]], measure: Callable[[str, List[str]], int],
+                     repeats: Callable[[str], int], kill: Callable[[Any], None], timing: Dict[str, Any],
+                     lead_s: float = FLOOD_LEAD_S, exit_s: float = FLOOD_EXIT_S,
+                     sleep: Callable[[float], None] = time.sleep) -> int:
+    """A step's measurements in turn, each to its end; with a flood, the flood first and, once they are done, its
+    stop file: it stops sending, finishes its requests in flight and writes its result, or is killed after
+    `exit_s`. Returns the first code that is a failure of the step: 1 is not one, a measurement whose requests
+    partly failed, or a flood that got no answer, both of which the results show."""
+    import subprocess
+
+    t0 = time.time()
+    flood = None
+    stop_file = pathlib.Path(s.flood_stop) if s.flood_stop else None
+    if start_flood is not None:
+        if stop_file is not None:
+            stop_file.unlink(missing_ok=True)  # one left by a run cut off would stop this flood at once
+        flood = start_flood()
+        timing.update(flood_started=t0, lead_s=lead_s)
+        sleep(lead_s)
+    bad = 0
+    for label, levels, cmd in s.measures:
+        start = time.time()
+        code = measure(label, cmd)
+        timing.setdefault("measures", {})[label] = {
+            "levels": list(levels), "start_s": round(start - t0, 1), "end_s": round(time.time() - t0, 1),
+            "code": code, "repeats": repeats(label)}
+        bad = bad or (0 if code in (0, 1) else code)
+    if flood is not None:
+        if stop_file is not None:
+            stop_file.touch()
+            timing["stop_file_s"] = round(time.time() - t0, 1)
+        try:
+            fc = flood.wait(timeout=exit_s)
+        except subprocess.TimeoutExpired:
+            kill(flood)
+            fc = 124
+        timing["flood_end_s"] = round(time.time() - t0, 1)
+        timing["flood_code"] = fc
+        last = max((m["end_s"] for m in timing.get("measures", {}).values()), default=lead_s)
+        timing["flood_alone_s"] = round(lead_s + timing["flood_end_s"] - last, 1)
+        bad = bad or (0 if fc in (0, 1) else fc)
+    return bad
+
+
 def resolve_profile(path: pathlib.Path) -> Tuple[Optional[pathlib.Path], dict]:
     """A profile file, or the newest --layout auto profile under a directory (a run's, or a rigtune home's)."""
     if path.is_file():
@@ -647,7 +703,6 @@ def _run_impl(params: dict, volume) -> dict:
     import socket
     import subprocess
     import threading
-    import time
     import urllib.request
 
     p = Params(**params)
@@ -777,44 +832,20 @@ def _run_impl(params: dict, volume) -> dict:
         return len(data.get("runs", [])) if isinstance(data, dict) else 0
 
     def measure_all(s: Step, timing: Dict[str, Any]) -> int:
-        t0 = time.time()
-        flood = flood_log = None
-        deadline = None
-        if s.flood:
+        def start_flood() -> subprocess.Popen:
             print(f"=== {s.label} flood: {shlex.join(s.flood)} ===", flush=True)
-            flood_log = open(out / f"{s.label}-flood.log", "w", encoding="utf-8")
-            flood = subprocess.Popen(s.flood, env=env, stdout=flood_log, stderr=subprocess.STDOUT,
-                                     start_new_session=True)
-            timing.update(flood_started=t0, flood_seconds=p.flood_seconds, lead_s=FLOOD_LEAD_S)
-            time.sleep(FLOOD_LEAD_S)
-            deadline = t0 + p.flood_seconds - FLOOD_TAIL_S
-        bad = 0
-        for label, levels, cmd in s.measures:
-            start = time.time()
-            limit = s.measure_timeout_s if deadline is None else deadline - start
+            with open(out / f"{s.label}-flood.log", "w", encoding="utf-8") as log:  # the child keeps its own handle
+                return subprocess.Popen(s.flood, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+
+        def measure(label: str, cmd: List[str]) -> int:
             print(f"=== {label}: {shlex.join(cmd)} ===", flush=True)
-            code = run_group(cmd, limit, out / f"{label}.log")
+            code = run_group(cmd, s.measure_timeout_s, out / f"{label}.log")
             tail(out / f"{label}.log", 1500)
-            timing.setdefault("measures", {})[label] = {
-                "levels": list(levels), "start_s": round(start - t0, 1), "end_s": round(time.time() - t0, 1), "code": code,
-                "stopped_at_flood_end": code == 124 and deadline is not None,
-                "repeats": finished_repeats(out / f"{label}.json")}
-            # 1: some requests failed, which the results show; 124 beside a flood: stopped at its end, as planned,
-            # with every finished repeat kept.
-            planned = code in (0, 1) or (code == 124 and deadline is not None and finished_repeats(
-                out / f"{label}.json") > 0)
-            bad = bad or (0 if planned else code)
-        if flood is not None:
-            try:
-                fc = flood.wait(timeout=max(0.0, t0 + p.flood_seconds - time.time()) + 900)
-            except subprocess.TimeoutExpired:
-                kill_group(flood)
-                fc = 124
-            flood_log.close()
-            timing["flood_end_s"] = round(time.time() - t0, 1)
-            timing["flood_code"] = fc
-            last = max((m["end_s"] for m in timing.get("measures", {}).values()), default=FLOOD_LEAD_S)
-            timing["flood_alone_s"] = round(FLOOD_LEAD_S + timing["flood_end_s"] - last, 1)
+            return code
+
+        bad = run_beside_flood(s, start_flood if s.flood else None, measure,
+                               lambda label: finished_repeats(out / f"{label}.json"), kill_group, timing)
+        if s.flood:
             tail(out / f"{s.label}-flood.log", 600)
         return bad
 
@@ -977,7 +1008,8 @@ command -v vllm > /dev/null || { echo "no vllm command on PATH"; exit 1; }
              max_in_flight: int = _D.max_in_flight, sched_level: int = _D.sched_level,
              sched_traces: int = _D.sched_traces, flood_users: int = _D.flood_users,
              flood_prompt_words: int = _D.flood_prompt_words, flood_max_tokens: int = _D.flood_max_tokens,
-             flood_seconds: float = _D.flood_seconds, ramp: str = _D.ramp, contenders: str = _D.contenders,
+             sched_measure_minutes: float = _D.sched_measure_minutes, ramp: str = _D.ramp,
+             contenders: str = _D.contenders,
              ready_minutes: float = _D.ready_minutes, phase_minutes: float = _D.phase_minutes,
              layout_mixes: str = _D.layout_mixes, layout_levels: str = _D.layout_levels,
              layout_repeats: int = _D.layout_repeats, layout_measure_minutes: float = _D.layout_measure_minutes,

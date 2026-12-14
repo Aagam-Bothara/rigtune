@@ -34,7 +34,7 @@ def test_the_plan_runs_every_step_in_order_with_the_agreed_commands():
     mod = _script()
     steps = mod.build_plan(mod.Params(), py="py", out="/o", levels=LEVELS)
     labels = [s.label for s in steps]
-    assert labels == [f"trace-s{k}" for k in range(15)] + [
+    assert labels == [f"trace-s{k}" for k in range(10)] + [
         "sleep-wake", "switch-check", "calibrate", "sched-fifo", "sched-priority", "ramp-rigtune", "ramp-stock-tp", "ramp-stock-dp",
         "layout-8-1", "layout-64-1"]
     by = {s.label: s for s in steps}
@@ -59,12 +59,15 @@ def test_the_plan_runs_every_step_in_order_with_the_agreed_commands():
         assert "--background-share" not in s.server  # left at its default
         assert s.flood == ["py", "/src/bench/background_flood.py", "--url", "http://127.0.0.1:9100", "--model",
                            "Qwen/Qwen3-8B", "--users", "16", "--prompt-words", "3000", "--max-tokens", "256",
-                           "--duration", "600", "--priority", "background", "--out", f"/o/sched-{order}-flood.json"]
+                           "--duration", "2130", "--stop-file", f"/o/sched-{order}-flood.stop", "--priority",
+                           "background", "--out", f"/o/sched-{order}-flood.json"]
+        assert s.flood_stop == f"/o/sched-{order}-flood.stop"  # the harness creates it when the agents are done
         (label, level, cmd), = s.measures
         assert level == (64,) and _flag(cmd, "--levels") == "64" and "--finish-sessions" in cmd
         assert _flag(cmd, "--label") == label == f"sched-{order}" and _flag(cmd, "--clients") == "8"
-        assert len(_files(cmd)) == 8 and s.fetch == "/rigtune/scheduler"
-        assert s.measure_timeout_s == 600 - 30 - 30  # the agents stop before the flood does
+        assert len(_files(cmd)) == 3 and s.fetch == "/rigtune/scheduler"
+        # The agents run to their end, at most 30 min; the flood's --duration is only a cap past that.
+        assert s.measure_timeout_s == 1800 and 30 + 1800 + 300 == 2130
     assert _files(by["sched-fifo"].measures[0][2]) == _files(by["sched-priority"].measures[0][2])
 
     for contender in ("rigtune", "stock-tp", "stock-dp"):
@@ -112,7 +115,7 @@ def test_a_profile_given_skips_calibration_and_its_trace():
     ({"contenders": "rigtune,sglang"}, "unknown contender 'sglang'"),
     ({"sleep_tp": "2,8"}, "--sleep-tp"),
     ({"ramp": "8,0"}, "levels of 1 or more"),
-    ({"flood_seconds": 100.0}, "--flood-seconds"),
+    ({"sched_measure_minutes": 0.0}, "--sched-measure-minutes"),
     ({"budget": "soon"}, "--budget takes 90s, 10m or 1h"),
     ({"layout_mixes": "8=1;light"}, "'light' is not LEVEL=WEIGHT"),
     ({"layout_levels": "", "layout_mixes": "8=1"}, "--layout-levels"),
@@ -143,6 +146,7 @@ def test_the_dry_run_prints_every_command_and_the_cost_and_runs_nothing(monkeypa
                 assert mod._show(cmd, "<the profile step b calibrates>") in text
     assert "rigtune serve Qwen/Qwen3-8B --profile <the profile step b calibrates>" in text
     assert "GET http://127.0.0.1:9100/rigtune/scheduler" in text
+    assert "then     create /vol/runs/p4-qwen3-8b-a100x4/sched-fifo-flood.stop: the flood finishes" in text
     c = mod.cost(mod.Params(), steps, 3.0)
     assert c["usd"] == round(c["minutes"] / 60 * 4 * 3.0, 2) and c["limit_usd"] > c["usd"] > 0
     assert f"{c['gpu_hours']:.1f} GPU-hours" in text and f"${c['usd']:.0f} at $3 per GPU-hour" in text
@@ -167,13 +171,78 @@ def test_the_modal_entrypoint_takes_every_setting_the_plan_has():
     assert all(taken[f.name].default == f.default for f in dataclasses.fields(mod.Params))
 
 
+FLOOD = """
+import pathlib, sys, time
+stop, out, hang = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3] == "hang"
+deadline = time.monotonic() + 60
+while time.monotonic() < deadline and (hang or not stop.exists()):
+    time.sleep(0.02)
+out.write_text("written after the stop file")
+"""
+
+
+def _flood_step(mod, tmp_path, label="sched-fifo"):
+    return mod.Step(label, "sched", "t", 1.0, 1.0, server=["x"], flood=["flood"],
+                    flood_stop=str(tmp_path / f"{label}-flood.stop"),
+                    measures=[(label, (64,), ["measure"])], measure_timeout_s=60.0)
+
+
+def test_the_flood_runs_through_the_measurement_and_stops_at_its_stop_file(tmp_path):
+    import subprocess
+
+    mod = _script()
+    s = _flood_step(mod, tmp_path)
+    Path(s.flood_stop).write_text("")  # left by a run cut off: it must not stop the new flood at once
+    seen, timing = {}, {}
+
+    def start_flood():
+        seen["flood"] = subprocess.Popen([sys.executable, "-c", FLOOD, s.flood_stop, str(tmp_path / "flood.json"),
+                                          "run"])
+        return seen["flood"]
+
+    def measure(label, cmd):
+        seen["during"] = (seen["flood"].poll(), Path(s.flood_stop).exists())
+        return 1  # some agent requests failed: a result, not a failed step
+
+    code = mod.run_beside_flood(s, start_flood, measure, lambda label: 3, lambda proc: proc.kill(), timing,
+                                lead_s=0.0, exit_s=30.0, sleep=lambda x: None)
+    assert seen["during"] == (None, False)  # the flood was sending while the agents were measured
+    assert code == 0 and timing["flood_code"] == 0 and Path(s.flood_stop).exists()
+    assert (tmp_path / "flood.json").read_text() == "written after the stop file"
+    assert timing["measures"]["sched-fifo"]["repeats"] == 3 and timing["measures"]["sched-fifo"]["code"] == 1
+    assert timing["stop_file_s"] <= timing["flood_end_s"] and timing["flood_alone_s"] >= 0
+
+
+def test_a_flood_that_ignores_its_stop_file_is_killed_and_the_step_fails(tmp_path):
+    import subprocess
+
+    mod = _script()
+    s = _flood_step(mod, tmp_path)
+    killed, timing = [], {}
+
+    def start_flood():
+        return subprocess.Popen([sys.executable, "-c", FLOOD, s.flood_stop, str(tmp_path / "flood.json"), "hang"])
+
+    def kill(proc):
+        killed.append(proc.pid)
+        proc.kill()
+        proc.wait()
+
+    code = mod.run_beside_flood(s, start_flood, lambda label, cmd: 0, lambda label: 3, kill, timing,
+                                lead_s=0.0, exit_s=0.5, sleep=lambda x: None)
+    assert code == 124 and timing["flood_code"] == 124 and len(killed) == 1
+    assert mod.run_beside_flood(mod.Step("ramp-x", "ramp", "t", 1, 1, measures=[("m", (8,), ["c"])]), None,
+                                lambda label, cmd: 124, lambda label: 0, kill, {}) == 124  # a measurement cut off
+
+
 def test_the_cost_estimate_and_the_modal_timeout():
     mod = _script()
     steps = mod.build_plan(mod.Params(), levels=LEVELS)
     c = mod.cost(mod.Params(), steps)
-    # Traces 1 + sleep 2 x 6 + calibrate 2 x 30 + scheduler 2 x (4 + 10 + 1) + ramp (4 + 4.5 + 1) + 2 x (2.5 + 4.5 + 1)
-    # + layout 2 x (4 + 3 repeats x 3 levels x 1.5 + 1) + switch 2 x 2.5 + 11 loads x (1 + 0.25) + 1
-    assert c["minutes"] == pytest.approx(1 + 12 + 60 + 30 + 9.5 + 16 + 37 + 19.75, abs=0.05)
+    # Traces 1 + sleep 2 x 6 + calibrate 2 x 30 + scheduler 2 x (4 + 0.5 lead + 3 repeats x 2 + 2)
+    # + ramp (4 + 4.5 + 1) + 2 x (2.5 + 4.5 + 1) + layout 2 x (4 + 3 repeats x 3 levels x 1.5 + 1)
+    # + switch 2 x 2.5 + 11 loads x (1 + 0.25) + 1
+    assert c["minutes"] == pytest.approx(1 + 12 + 60 + 25 + 9.5 + 16 + 37 + 19.75, abs=0.05)
     assert c["usd"] == pytest.approx(c["minutes"] / 60 * 4 * 2.69, abs=0.01)
     reused = mod.build_plan(mod.Params(profile="/vol/p.json"))
     assert mod.cost(mod.Params(), reused)["minutes"] < c["minutes"] - 59  # no calibration
@@ -213,9 +282,9 @@ def test_the_tables_are_built_from_the_files_the_commands_write(tmp_path):
     _write(tmp_path / "sched-priority.json", _measure("sched-priority", 64, [
         _row(2700.0, 30.0, 60.0, 160, 0), _row(2650.0, 31.0, 61.0, 158, 0), _row(2690.0, 29.0, 70.0, 161, 0)]))
     _write(tmp_path / "sched-fifo-flood.json", {"tok_s": 1500.4, "latency_p95_s": 61.25, "ok": 300, "failed": 0,
-                                                "refused_429": 3})
+                                                "refused_429": 3, "stopped_by_file": True})
     _write(tmp_path / "sched-priority-flood.json", {"tok_s": 1210.0, "latency_p95_s": 95.0, "ok": 250, "failed": 0,
-                                                    "refused_429": 40})
+                                                    "refused_429": 40, "stopped_by_file": False})
     _write(tmp_path / "sched-fifo-timing.json", {"flood_alone_s": 45.2})
     for i, (level, tok) in enumerate([(8, 960.0), (64, 3010.0), (8, 940.0)]):
         _write(tmp_path / f"ramp-rigtune-p{i + 1}-{level}.json", _measure("x", level, [_row(tok)]))
@@ -240,6 +309,8 @@ def test_the_tables_are_built_from_the_files_the_commands_write(tmp_path):
     assert "| rigtune | 2 | 64 | 3,010 | 200 | 600 | 0.80 | 0/450 |" in text
     assert "| stock-tp | 2 | 64 | — | — | — | — | — |" in text
     assert "Steps that did not finish: ramp-stock-tp (code 3)" in text
+    assert "The flood beside priority ended at its --duration cap, not at its stop file" in text
+    assert fifo["flood_stopped_by_file"] is True
 
 
 def test_the_layout_arm_is_tabled_level_by_level_with_each_mix_side_by_side(tmp_path):
