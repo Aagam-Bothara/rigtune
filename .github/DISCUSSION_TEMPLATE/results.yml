@@ -1,0 +1,47 @@
+title: "[result] "
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for running it. A loss or a crash is as useful as a win. The verdict is the table
+        `rigtune compare ... --verdict` prints at the end.
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU and driver
+      placeholder: "RTX 4090 24 GB, driver 580.95"
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      placeholder: "Qwen/Qwen3-8B"
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: rigtune, vLLM and SGLang versions
+      placeholder: "rigtune 0.5.0, vLLM 0.33.0, no SGLang"
+  - type: input
+    id: command
+    attributes:
+      label: Command
+      placeholder: "rigtune compare Qwen/Qwen3-8B --workload sharegpt --speculative all --verdict"
+    validations:
+      required: true
+  - type: textarea
+    id: verdict
+    attributes:
+      label: Verdict
+      description: The verdict table rigtune printed, or the error if it failed.
+      render: markdown
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: What it picked, how long it took, anything surprising.

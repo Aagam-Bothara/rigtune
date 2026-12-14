@@ -97,6 +97,7 @@ curl localhost:8000/v1/chat/completions -H 'content-type: application/json' \
   -d '{"model":"Qwen/Qwen2.5-3B-Instruct","messages":[{"role":"user","content":"hi"}]}'
 ```
 
+- **See it on your own card:** `rigtune compare Qwen/Qwen3-8B --workload sharegpt --speculative all --verdict` measures rigtune's pick against stock vLLM on real chat prompts and prints a win/tie/loss verdict ([how, and how to share it](https://github.com/Aagam-Bothara/rigtune/blob/main/docs/try-it.md)).
 - **Your own traffic:** pass a sample of it with `--workload-file prompts.jsonl`, one prompt per line.
 - **The prefix form** takes `rigtune serve`'s options before the command (`rigtune --budget 1h vllm serve ...`), turns on `--speculative all`, and handles SGLang's `python -m sglang.launch_server ...` the same way.
 - **Another machine with the same GPU:** `rigtune bundle export <model> --out pick.tar.gz`, then `rigtune bundle import pick.tar.gz` there, which checks the machine first.
