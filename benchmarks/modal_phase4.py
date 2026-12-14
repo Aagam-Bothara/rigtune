@@ -54,7 +54,7 @@ import shlex
 import statistics
 import sys
 import time
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
@@ -374,12 +374,27 @@ def _show(cmd: Sequence[str], profile_text: str) -> str:
     return " ".join(profile_text if x == PROFILE else shlex.quote(x) for x in cmd)
 
 
+def warnings(p: Params) -> List[str]:
+    """What makes part of the run say less than it seems to: printed at the top of the plan, the dry run and the
+    summary. The run goes ahead regardless."""
+    out = []
+    if p.profile and _mixes(p.layout_mixes):
+        out.append("WARNING: --profile reuses an existing profile, but the layout arm (f) needs a fresh calibration. "
+                   "A profile made before per-layout tuning, such as 13 Dec's, holds an under-tuned tp=4, the very "
+                   "layout the arm re-measures, so its light-load rows would not show what a calibration picks now. "
+                   "Leave --profile out to calibrate, or pass --layout-mixes '' to skip the arm.")
+    return out
+
+
 def render_plan(p: Params, steps: Sequence[Step], usd_per_gpu_hour: float = USD_PER_GPU_HOUR,
-                hf_secret: str = HF_SECRET, gpu: str = "A100-80GB") -> str:
+                hf_secret: str = HF_SECRET, gpu: str = "A100-80GB", levels: Optional[Sequence[int]] = None) -> str:
     profile_text = (shlex.quote(p.profile) if p.profile.endswith(".json") else
                     f"<the newest --layout auto profile under {p.profile}>" if p.profile else
                     "<the profile step b calibrates>")
     lines = [f"Phase 4 plan {p.name!r}: {p.model} on {p.gpus}x {gpu}, results in /vol/runs/{p.name}/", ""]
+    loud = warnings(p)
+    for w in loud:
+        lines += ["!" * 100, w, "!" * 100, ""]
     for s in steps:
         lines.append(f"[{s.minutes:5.1f} min] {s.label}: {s.title}")
         if s.cmd:
@@ -404,6 +419,11 @@ def render_plan(p: Params, steps: Sequence[Step], usd_per_gpu_hour: float = USD_
               f"${c['usd']:.0f} at ${usd_per_gpu_hour:g} per GPU-hour (GPU only; Modal bills CPU and memory on top).",
               f"At most: {c['limit_hours']:.1f} h if every step ran to its limit (${c['limit_usd']:.0f}); the Modal "
               f"timeout is {modal_timeout_s(steps) / 3600:g} h."]
+    if loud:  # the reused profile's run is the cheaper one, but not the one whose layout arm means something
+        fresh = cost(p, build_plan(replace(p, profile=""), levels=levels), usd_per_gpu_hour)
+        lines[-2] = lines[-2].replace("Expected:", "Expected, reusing the profile:", 1)
+        lines.append(f"With calibration, the cost that applies to a meaningful layout arm: about "
+                     f"{fresh['minutes']:.0f} min = {fresh['gpu_hours']:.1f} GPU-hours, about ${fresh['usd']:.0f}.")
     return "\n".join(lines)
 
 
@@ -518,7 +538,7 @@ def summarize(out: pathlib.Path, p: Params, steps: Sequence[Step], codes: Dict[s
               skipped: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """Everything the run measured, read back from the files the plan's commands write."""
     summary: Dict[str, Any] = {"name": p.name, "model": p.model, "gpus": p.gpus, "params": asdict(p),
-                               "codes": codes, "skipped": skipped or {}, "profile": profile,
+                               "warnings": warnings(p), "codes": codes, "skipped": skipped or {}, "profile": profile,
                                "rigtune_pick": pick or {},
                                "sleep_wake": sleep_summary(_load(out / "sleep-wake.json")),
                                "switch": (switch_summary(_load(out / "switch.json"))
@@ -552,8 +572,9 @@ def _f(v: Any, digits: int = 0) -> str:
 def tables(summary: Dict[str, Any]) -> str:
     p = summary["params"]
     sw = summary["sleep_wake"]
-    out = [f"# Phase 4: {summary['model']} on {summary['gpus']} GPUs", "",
-           f"## a. Sleep/wake check: {sw['verdict'] or 'not run'}", "", str(sw.get("reason") or ""), ""]
+    out = [f"# Phase 4: {summary['model']} on {summary['gpus']} GPUs", ""]
+    out += [f"**{w}**\n" for w in summary.get("warnings") or []]
+    out += [f"## a. Sleep/wake check: {sw['verdict'] or 'not run'}", "", str(sw.get("reason") or ""), ""]
     if sw["per_tp"]:
         out += ["| TP | verdict | sleep s | wake s | residue GiB/GPU (max) | second engine util | second ready s |",
                 "|---|---|---|---|---|---|---|"]
@@ -610,8 +631,10 @@ def tables(summary: Dict[str, Any]) -> str:
                            f"{_f(r['ttft_p95_ms'])} | {_f(r['prefix_reuse'], 2)} | {failed} |")
         out.append("")
     if summary.get("layout"):
-        out += ["## f. Layout arm: one profile, served for each traffic mix", "",
-                "| users | traffic mix | layout served | repeats | tok/s | TTFT p50 ms | TTFT p95 ms | task p50 s | "
+        out += ["## f. Layout arm: one profile, served for each traffic mix", ""]
+        if (summary.get("params") or {}).get("profile"):
+            out += ["**Served from a reused profile, not a fresh calibration: see the warning at the top.**", ""]
+        out += ["| users | traffic mix | layout served | repeats | tok/s | TTFT p50 ms | TTFT p95 ms | task p50 s | "
                 "task p95 s | failed |", "|---|---|---|---|---|---|---|---|---|---|"]
         levels = sorted({int(lv) for r in summary["layout"].values() for lv in r["levels"]})
         for level in levels:

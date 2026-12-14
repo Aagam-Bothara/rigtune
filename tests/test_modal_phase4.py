@@ -246,6 +246,29 @@ def test_the_scheduler_load_is_set_so_the_queue_order_matters():
     assert s.server[s.server.index("--max-in-flight") + 1] == "40" and s.flood[s.flood.index("--users") + 1] == "8"
 
 
+def test_a_reused_profile_with_the_layout_arm_on_is_warned_about_loudly_but_not_refused(tmp_path, capsys):
+    mod = _script()
+    reused = mod.Params(profile="/vol/runs/mgpu-qwen3-8b-a100x4")
+    assert mod.warnings(mod.Params()) == [] and mod.warnings(mod.Params(profile="/p.json", layout_mixes="")) == []
+    (warning,) = mod.warnings(reused)
+    assert "the layout arm (f) needs a fresh calibration" in warning and "under-tuned tp=4" in warning
+
+    assert mod.cli(["--dry-run", "--profile", reused.profile]) == 0  # warned, still planned
+    text = capsys.readouterr().out
+    assert text.index(warning) < text.index("trace-s1")  # at the top, before any step
+    fresh = mod.cost(reused, mod.build_plan(mod.Params()))
+    assert "Expected, reusing the profile: about" in text
+    assert (f"With calibration, the cost that applies to a meaningful layout arm: about {fresh['minutes']:.0f} min = "
+            f"{fresh['gpu_hours']:.1f} GPU-hours, about ${fresh['usd']:.0f}.") in text
+    assert mod.cli(["--dry-run"]) == 0 and "WARNING" not in capsys.readouterr().out
+
+    summary = mod.summarize(tmp_path, reused, mod.build_plan(reused, out=str(tmp_path)), {})
+    assert summary["warnings"] == [warning]
+    text = mod.tables(summary)
+    assert text.index(f"**{warning}**") < text.index("## a.")
+    assert "**Served from a reused profile, not a fresh calibration: see the warning at the top.**" in text
+
+
 def test_the_cost_estimate_and_the_modal_timeout():
     mod = _script()
     steps = mod.build_plan(mod.Params(), levels=LEVELS)
