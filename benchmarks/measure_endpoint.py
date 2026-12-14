@@ -72,9 +72,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     def workload_for(k: int):
         if not files:
             return template
-        wl = workload_from_file(files[(k - 1) % len(files)], template=template, session_pool=a.session_pool,
-                                sessions=a.sessions)
-        return replace(wl, finish_sessions=True) if a.finish_sessions else wl
+        return workload_from_file(files[(k - 1) % len(files)], template=template, session_pool=a.session_pool,
+                                  sessions=a.sessions, finish_sessions=a.finish_sessions)
 
     tokenizer = None if a.tokenizer == "none" else (a.tokenizer or a.model)
     hooks = LlmtraceHooks(model_name=a.model, tokenizer_id=tokenizer,

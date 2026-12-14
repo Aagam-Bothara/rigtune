@@ -261,3 +261,23 @@ def test_the_benchmark_measures_task_times_with_sessions_finished(tmp_path):
     assert code == 0 and level["tasks_done"] >= 1 and level["tasks_unfinished"] == 0
     assert 0 < level["task_p50_s"] <= level["task_p95_s"]
     assert all(trial[k] == level[k] for k in ("task_p50_s", "task_p95_s", "tasks_done", "tasks_unfinished"))
+
+
+def test_a_session_file_deals_each_level_the_fillers_finish_mode_needs(tmp_path):
+    from rigtune.calibrate.workload import filler_sessions, get_workload, sessions_for, workload_from_file
+    from tests.test_explicit_replay import write_agent_file
+
+    trace = write_agent_file(tmp_path, n=3000, steps=5)
+    template = get_workload("long-concurrent")  # levels 8, 32, 64
+    plain = workload_from_file(trace, template=template)
+    finish = workload_from_file(trace, template=template, finish_sessions=True)
+    assert finish.finish_sessions and not plain.finish_sessions
+    assert finish.n_prompts > plain.n_prompts  # more sessions per level, for the fillers
+    top = max(template.concurrencies)
+    wanted = finish.level_requests(top)
+    full = finish.ensure_prompts() if not finish.session_list else finish
+    turns = sum(x.turns for x in full.session_list) / len(full.session_list)
+    need = (sessions_for(full.turn_budget(top), turns, full.pool_at(top))
+            + filler_sessions(top, full.pool_at(top), max(x.turns for x in full.session_list), turns))
+    assert full.n_prompts >= need and full.level_requests(top) == need  # every filler it asks for is there
+    assert wanted <= full.n_prompts
