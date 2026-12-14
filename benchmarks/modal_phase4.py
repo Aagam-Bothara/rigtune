@@ -729,13 +729,18 @@ def run_beside_flood(s: Step, start_flood: Optional[Callable[[], Any]], measure:
         timing.update(flood_started=t0, lead_s=lead_s)
         sleep(lead_s)
     bad = 0
-    for label, levels, cmd in s.measures:
-        start = time.time()
-        code = measure(label, cmd)
-        timing.setdefault("measures", {})[label] = {
-            "levels": list(levels), "start_s": round(start - t0, 1), "end_s": round(time.time() - t0, 1),
-            "code": code, "repeats": repeats(label)}
-        bad = bad or (0 if code in (0, 1) else code)
+    try:
+        for label, levels, cmd in s.measures:
+            start = time.time()
+            code = measure(label, cmd)
+            timing.setdefault("measures", {})[label] = {
+                "levels": list(levels), "start_s": round(start - t0, 1), "end_s": round(time.time() - t0, 1),
+                "code": code, "repeats": repeats(label)}
+            bad = bad or (0 if code in (0, 1) else code)
+    except BaseException:  # a measurement that broke, or the run stopped: the flood must not outlive it
+        if flood is not None and flood.poll() is None:
+            kill(flood)
+        raise
     if flood is not None:
         if stop_file is not None:
             stop_file.touch()
@@ -751,6 +756,13 @@ def run_beside_flood(s: Step, start_flood: Optional[Callable[[], Any]], measure:
         timing["flood_alone_s"] = round(lead_s + timing["flood_end_s"] - last, 1)
         bad = bad or (0 if fc in (0, 1) else fc)
     return bad
+
+
+def ports_used(p: Params) -> List[int]:
+    """Every port the run's servers and engines listen on, each of which must be free before a step: the servers', the
+    sleep/wake check's two per size, and the switch check's three."""
+    sizes = len(_ints(p.sleep_tp))
+    return [PORT, *range(SLEEP_PORT, SLEEP_PORT + 2 * sizes), SWITCH_PORT, SWITCH_PORT + 1, SWITCH_PORT + 2]
 
 
 def resolve_profile(path: pathlib.Path) -> Tuple[Optional[pathlib.Path], dict]:
@@ -774,6 +786,86 @@ def pick_of(profile: Optional[pathlib.Path], data: dict) -> Dict[str, Any]:
     return {"profile": str(profile), "layout": data.get("layout"), "replicas": data.get("replicas"),
             "tp": cfg.get("tp"), "batch": cfg.get("batch"), "disagg": data.get("disagg") is not None,
             "served_concurrency": data.get("served_concurrency")}
+
+
+# What a leftover of this run looks like on a process's command line. Not "rigtune serve": /usr/local/bin/rigtune
+# runs `python -c "...from rigtune.cli import main; main()" serve ...`, so every rigtune command shows that text; and
+# vLLM renames its engine core, workers and data-parallel coordinator (VLLM::EngineCore, VLLM::Worker_TP0,
+# VLLM::DPCoordinator), so their command lines no longer say vllm serve.
+LEFTOVERS = ("from rigtune.cli import main", "vllm serve", "vllm.entrypoints", "VLLM::", "EngineCore",
+             "background_flood.py", "measure_endpoint.py", "sleep_wake_check.py", "switch_check.py",
+             "make_agent_trace.py")
+# A pid nvidia-smi lists is killed only if this container's /proc has it and it looks like one of ours: in a
+# container nvidia-smi can list the host's pid space.
+GPU_PROCESS = ("vllm", "VLLM::", "python", "rigtune")
+
+
+def read_proc(root: str = "/proc") -> Dict[int, str]:
+    """Every process this container can see: pid -> its command line, NULs as spaces."""
+    seen: Dict[int, str] = {}
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return seen
+    for name in names:
+        if name.isdigit():
+            try:
+                with open(f"{root}/{name}/cmdline", "rb") as fh:
+                    seen[int(name)] = fh.read().replace(b"\0", b" ").decode("utf-8", errors="replace").strip()
+            except OSError:  # gone since the listing
+                continue
+    return seen
+
+
+def ancestors(pid: int, root: str = "/proc") -> List[int]:
+    """This process and every one above it: the harness itself, which a cleanup must never kill."""
+    chain = [pid]
+    while pid > 1:
+        try:
+            with open(f"{root}/{pid}/stat", encoding="ascii", errors="replace") as fh:
+                pid = int(fh.read().rsplit(")", 1)[1].split()[1])  # ppid, after the name in parentheses
+        except (OSError, ValueError, IndexError):
+            break
+        chain.append(pid)
+    return chain
+
+
+def cleanup_targets(procs: Dict[int, str], gpu_pids: Sequence[int], spare: Sequence[int]) -> List[int]:
+    """The pids to kill between steps: every process whose command line looks like a leftover of this run, and every
+    pid nvidia-smi lists that this container has and that looks like vLLM, Python or rigtune; never one in `spare`."""
+    found = {pid for pid, line in procs.items() if any(mark in line for mark in LEFTOVERS)}
+    found |= {pid for pid in gpu_pids if pid in procs and any(mark in procs[pid] for mark in GPU_PROCESS)}
+    return sorted(found - set(spare))
+
+
+def kill_group(proc, grace_s: float = 30.0) -> None:
+    """A process started in a session of its own, and everything in its group: SIGTERM, SIGKILL after `grace_s`.
+    Where there are no process groups (the tests on Windows), its tree by psutil."""
+    import signal
+    import subprocess
+
+    def group(sig) -> None:
+        try:
+            if hasattr(os, "killpg"):
+                os.killpg(proc.pid, sig)
+                return
+            import psutil
+
+            for child in psutil.Process(proc.pid).children(recursive=True):
+                child.kill()
+            proc.kill()
+        except Exception:  # gone already
+            pass
+
+    hard = getattr(signal, "SIGKILL", signal.SIGTERM)
+    for sig, wait in ((signal.SIGTERM, grace_s), (hard, 10.0)):
+        group(sig)
+        try:
+            proc.wait(timeout=wait)
+            group(hard)  # the leader is gone: anything left of its group goes too
+            return
+        except subprocess.TimeoutExpired:
+            continue
 
 
 class ContainerOps:
@@ -809,25 +901,8 @@ class ContainerOps:
             return subprocess.Popen(cmd, env=self.env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
 
     def kill_group(self, proc, grace_s: float = 30.0) -> None:
-        """The process and everything it started: each is started in a session of its own."""
-        import signal
-        import subprocess
-
-        for sig, wait in ((signal.SIGTERM, grace_s), (signal.SIGKILL, 10.0)):
-            try:
-                os.killpg(proc.pid, sig)
-            except (ProcessLookupError, PermissionError):
-                pass
-            try:
-                proc.wait(timeout=wait)
-                if sig == signal.SIGTERM:
-                    try:  # the leader is gone: anything left of its group goes too
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError):
-                        pass
-                return
-            except subprocess.TimeoutExpired:
-                continue
+        """The process and everything it started: each is started in a session of its own, so its group."""
+        kill_group(proc, grace_s)
 
     def run_group(self, cmd: List[str], timeout_s: float, log_path: pathlib.Path, grace_s: float = 30.0) -> int:
         import subprocess
@@ -840,18 +915,16 @@ class ContainerOps:
             return 124
 
     def kill_gpu_processes(self) -> None:
-        """Every engine and server left from a step: by the ids nvidia-smi lists, and by name, since in a container
-        nvidia-smi often lists none (rigtune starts its engines in sessions of their own)."""
+        """Every engine, server and load generator left from a step (see cleanup_targets), killed."""
         import signal
 
-        for pid in (int(x) for x in self.quick(["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"])
-                    .split() if x.strip().isdigit()):
+        gpu_pids = [int(x) for x in self.quick(["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"])
+                    .split() if x.strip().isdigit()]
+        for pid in cleanup_targets(read_proc(), gpu_pids, ancestors(os.getpid())):
             try:
                 os.kill(pid, signal.SIGKILL)
-            except Exception:
+            except (ProcessLookupError, PermissionError):
                 pass
-        for pattern in ("vllm serve", "vllm.entrypoints", "EngineCore", "rigtune serve", "rigtune recalibrate"):
-            self.quick(["pkill", "-9", "-f", pattern])
 
     @staticmethod
     def quick(cmd: List[str], timeout_s: float = 60.0) -> str:
@@ -911,10 +984,9 @@ class Runner:
     """The run in the container: every step of the plan in order, each finished one marked on the volume so that a
     run cut off and started again picks up where it stopped."""
 
-    PORTS = (PORT, SLEEP_PORT, SLEEP_PORT + 1, SWITCH_PORT, SWITCH_PORT + 1, SWITCH_PORT + 2)
-
     def __init__(self, p: Params, out: pathlib.Path, ops: Any, source: str = ""):
         self.p, self.out, self.ops, self.source = p, out, ops, source
+        self.ports = ports_used(p)
         self.home = out / "rigtune-home"
 
     def tail(self, path: pathlib.Path, n: int = 3000) -> None:
@@ -942,7 +1014,7 @@ class Runner:
             print(f"=== {s.label}: already done before a restart ===", flush=True)
             return code
         self.ops.kill_gpu_processes()
-        if not self.ops.gpus_free(self.PORTS):  # not marked done: a restart tries it again
+        if not self.ops.gpus_free(self.ports):  # not marked done: a restart tries it again
             print(f"=== {s.label}: GPUs or ports still busy after a cleanup; not run ===", flush=True)
             return 5
         print(f"=== {s.label}: {shlex.join(s.cmd)} ===", flush=True)
@@ -981,7 +1053,7 @@ class Runner:
             print(f"=== {s.label}: already measured before a restart ===", flush=True)
             return code
         self.ops.kill_gpu_processes()  # nothing of an earlier step may hold a GPU or the port
-        if not self.ops.gpus_free(self.PORTS):
+        if not self.ops.gpus_free(self.ports):
             print(f"=== {s.label}: GPUs or port {PORT} still busy after a cleanup; not measured ===", flush=True)
             return 5
         print(f"=== {s.label}: {shlex.join(server)} ===", flush=True)

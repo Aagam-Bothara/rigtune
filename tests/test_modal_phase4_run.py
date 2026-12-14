@@ -229,6 +229,92 @@ def test_a_command_that_hangs_or_is_missing_never_hangs_the_cleanup(monkeypatch)
     ops.kill_gpu_processes()  # nothing listed, nothing matched: returns
 
 
+def test_the_cleanup_picks_every_leftover_of_the_run_and_nothing_else():
+    mod = _script()
+    procs = {
+        1: "/sbin/init",
+        10: "/usr/local/bin/python -u /root/modal_phase4.py",  # the harness: spared as an ancestor
+        11: "/usr/bin/python3 -c import sys; sys.argv[0] = 'rigtune'; from rigtune.cli import main; main() serve "
+            "Qwen/Qwen3-8B --profile /vol/p.json --port 9100",
+        12: "/usr/bin/python3 /usr/local/bin/vllm serve Qwen/Qwen3-8B --port 9100",
+        13: "VLLM::EngineCore", 14: "VLLM::Worker_TP0", 15: "VLLM::DPCoordinator",
+        16: "/usr/bin/python3 /src/bench/background_flood.py --url http://127.0.0.1:9100",
+        17: "/usr/bin/python3 /src/bench/measure_endpoint.py --label sched-fifo",
+        18: "sshd: root@notty",
+        19: "/usr/bin/python3 -m some.tool",  # only nvidia-smi says it holds a GPU
+        20: "bash -c sleep 100",
+    }
+    assert mod.cleanup_targets(procs, gpu_pids=[19, 20, 4242], spare=[10, 1]) == [11, 12, 13, 14, 15, 16, 17, 19]
+    # 20 holds a GPU but is not ours; 4242 is a pid of the host's that this container cannot see.
+
+
+def test_proc_is_read_and_the_harness_and_its_ancestors_are_found(tmp_path):
+    mod = _script()
+    for pid, cmdline, stat in ((123, b"python3\0-u\0harness.py\0", "123 (python3) S 45 123 123"),
+                               (45, b"bash\0", "45 (bash (login)) S 1 45 45"), (1, b"init\0", "1 (init) S 0 1 1")):
+        (tmp_path / str(pid)).mkdir()
+        (tmp_path / str(pid) / "cmdline").write_bytes(cmdline)
+        (tmp_path / str(pid) / "stat").write_text(stat, encoding="ascii")
+    (tmp_path / "self").mkdir()
+    assert mod.read_proc(str(tmp_path)) == {123: "python3 -u harness.py", 45: "bash", 1: "init"}
+    assert mod.ancestors(123, str(tmp_path)) == [123, 45, 1]
+    assert mod.read_proc(str(tmp_path / "missing")) == {}
+
+
+def test_the_flood_is_killed_when_a_measurement_breaks(tmp_path):
+    mod = _script()
+    s = mod.Step("sched-fifo", "sched", "t", 1.0, 1.0, server=["x"], flood=["flood"],
+                 flood_stop=str(tmp_path / "stop"), measures=[("sched-fifo", (64,), ["measure"])])
+    flood, killed = FakeProc(["flood"]), []
+
+    def measure(label, cmd):
+        raise KeyboardInterrupt  # what a stop of the run looks like mid-measurement
+
+    try:
+        mod.run_beside_flood(s, lambda: flood, measure, lambda label: 0, killed.append, {}, sleep=lambda x: None)
+    except KeyboardInterrupt:
+        pass
+    assert killed == [flood]
+
+
+def test_every_port_the_engines_take_is_checked_free():
+    mod = _script()
+    assert mod.ports_used(mod.Params()) == [9100, 9200, 9201, 9202, 9203, 9300, 9301, 9302]
+    assert mod.ports_used(mod.Params(sleep_tp="")) == [9100, 9300, 9301, 9302]
+
+
+def test_kill_group_ends_a_real_process_tree(tmp_path):
+    import os
+    import time
+
+    import psutil
+
+    mod = _script()
+    pid_file = tmp_path / "worker.pid"
+    code = ("import subprocess, sys, time\n"
+            "w = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+            f"open({str(pid_file)!r}, 'w').write(str(w.pid))\n"
+            "time.sleep(120)\n")
+    ops = mod.ContainerOps(volume=None, env=dict(os.environ), py=sys.executable, ready_minutes=1.0)
+    proc = ops.popen([sys.executable, "-c", code], tmp_path / "server.log")
+    deadline = time.monotonic() + 30
+    while not (pid_file.exists() and pid_file.read_text().strip()) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    worker = int(pid_file.read_text())
+    mod.kill_group(proc, grace_s=5.0)
+
+    def gone(pid):
+        try:
+            return psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
+        except psutil.NoSuchProcess:
+            return True
+
+    deadline = time.monotonic() + 10
+    while not gone(worker) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert proc.poll() is not None and gone(worker)
+
+
 def test_a_run_started_again_picks_up_where_it_stopped(tmp_path):
     mod = _script()
     first, _, out = _run(mod, tmp_path)
