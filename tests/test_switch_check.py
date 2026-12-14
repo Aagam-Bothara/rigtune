@@ -237,12 +237,14 @@ def test_two_layouts_switch_back_and_forth_under_load(tmp_path, capsys):
     assert set(res["switches"][0]["canary"]) == {"heavy-a", "heavy-b"} and set(res["switches"][1]["canary"]) == {
         "light"}
 
-    # The heavy layout: two TP=2 engines on a half each, at vLLM's own sizing; the light one on all four, sized in
-    # bytes to what the sleepers left: (80000 - 2000 - 2048) / 80000 -> 0.90, and 0.90 x 80000 - 8192 MiB of KV.
+    # The heavy layout: two TP=2 engines on a half each, at 0.85 to leave the light one's leftover room when they
+    # wake; the light one on all four, sized in bytes to what the sleepers left: (80000 - 2000 - 2048) / 80000
+    # -> 0.90, and 0.90 x 80000 - 8192 MiB of KV.
     by_name = {e["CUDA_VISIBLE_DEVICES"]: c for c, e in zip(launcher.cmds, launcher.envs)}
     for devices in ("0,1", "2,3"):
         c = by_name[devices]
-        assert c[c.index("--tensor-parallel-size") + 1] == "2" and "--gpu-memory-utilization" not in c
+        assert c[c.index("--tensor-parallel-size") + 1] == "2" and c[c.index("--gpu-memory-utilization") + 1] == "0.85"
+        assert "--kv-cache-memory-bytes" not in c
     light = by_name["0,1,2,3"]
     assert light[light.index("--tensor-parallel-size") + 1] == "4"
     assert light[light.index("--gpu-memory-utilization") + 1] == "0.90"

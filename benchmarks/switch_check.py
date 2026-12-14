@@ -209,6 +209,7 @@ class SwitchCheck:
     def __init__(self, model: str, gpus: Sequence[int], out_dir: Path, port: int = 8400, cycles: int = 5,
                  load_seconds: float = 60.0, light_users: int = 8, heavy_users: int = 64, max_tokens: int = 128,
                  margin_mib: float = 2048.0, light_overhead_mib: float = 8192.0, max_util: float = 0.90,
+                 heavy_util: float = 0.85,
                  min_util: float = 0.75, size_by: str = "kv-bytes", max_gap_s: float = 15.0,
                  start_timeout_s: float = 900.0, request_timeout_s: float = 120.0, drain_timeout_s: float = 120.0,
                  drain_poll_s: float = 1.0, settle_s: float = 2.0, poll_s: float = 1.0, spike_window_s: float = 10.0,
@@ -219,7 +220,7 @@ class SwitchCheck:
         self.model, self.gpus, self.out_dir, self.cycles = model, list(gpus), out_dir, cycles
         self.load_seconds, self.max_tokens = load_seconds, max_tokens
         self.users = {"light": light_users, "heavy": heavy_users}
-        self.margin_mib, self.light_overhead_mib = margin_mib, light_overhead_mib
+        self.margin_mib, self.light_overhead_mib, self.heavy_util = margin_mib, light_overhead_mib, heavy_util
         self.max_util, self.min_util, self.size_by, self.max_gap_s = max_util, min_util, size_by, max_gap_s
         self.start_timeout_s, self.request_timeout_s = start_timeout_s, request_timeout_s
         self.drain_timeout_s, self.drain_poll_s = drain_timeout_s, drain_poll_s
@@ -364,7 +365,9 @@ class SwitchCheck:
         mem = res["memory_mib"]
         mem["total"] = {str(g): t for g, (_, t) in self.memory(self.gpus).items()}
         mem["baseline"] = self.read()
-        res["start_s"] = self.start(heavy)
+        # Below vLLM's 0.90: the heavy engines wake beside the light layout's leftover on every switch, and at 0.90
+        # their awake peak was about 73.5 GiB of an A100's 80.
+        res["start_s"] = self.start(heavy, self.heavy_util)
         mem["heavy_awake"] = self.read()
         for e in heavy:
             e.reference = self.canary(e)["text"]
@@ -480,7 +483,7 @@ class SwitchCheck:
             "layouts": {k: [{"engine": e.name, "gpus": e.gpus, "tp": e.tp, "port": e.port} for e in v]
                         for k, v in self.layouts.items()},
             "settings": {"load_seconds": self.load_seconds, "users": self.users, "max_tokens": self.max_tokens,
-                         "margin_mib": self.margin_mib, "max_gap_s": self.max_gap_s,
+                         "margin_mib": self.margin_mib, "heavy_util": self.heavy_util, "max_gap_s": self.max_gap_s,
                          "drain_poll_s": self.drain_poll_s, "extra_args": self.extra_args},
             "memory_mib": {}, "light_sizing": {}, "switches": [], "phases": [], "verdict": "switch failed",
             "reason": "interrupted before every cycle was run", "failed_at": None}
@@ -581,6 +584,8 @@ def parse(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--port", type=int, default=8400, help="the heavy engines take this and the next, the light the "
                                                           "one after")
     p.add_argument("--margin-gb", type=float, default=2.0, help="GiB per GPU kept free beside the light layout")
+    p.add_argument("--heavy-util", type=float, default=0.85,
+                   help="the heavy layout's --gpu-memory-utilization: room for the light layout's leftover when it wakes")
     p.add_argument("--light-overhead-gb", type=float, default=8.0,
                    help="GiB per GPU the light engine needs beside its KV cache (weights, CUDA graphs, activations)")
     p.add_argument("--size-by", choices=("kv-bytes", "util"), default="kv-bytes",
@@ -617,6 +622,7 @@ def main(argv: Optional[List[str]] = None, **inject: Any) -> int:
         signal.signal(signal.SIGTERM, stopped)
     settings = dict(port=a.port, cycles=a.cycles, load_seconds=a.load_seconds, light_users=a.light_users,
                     heavy_users=a.heavy_users, max_tokens=a.max_tokens, margin_mib=a.margin_gb * 1024,
+                    heavy_util=a.heavy_util,
                     light_overhead_mib=a.light_overhead_gb * 1024, size_by=a.size_by, min_util=a.min_util,
                     max_gap_s=a.max_gap, drain_poll_s=a.drain_poll_s, start_timeout_s=a.start_timeout,
                     extra_args=shlex.split(a.vllm_args))
