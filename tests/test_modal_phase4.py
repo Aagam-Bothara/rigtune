@@ -131,8 +131,12 @@ def test_settings_that_cannot_run_are_refused_before_anything_starts(change, mes
 def test_the_dry_run_prints_every_command_and_the_cost_and_runs_nothing(monkeypatch, capsys):
     mod = _script()
 
-    def refuse(*a, **k):
-        raise AssertionError("the dry run ran something")
+    import subprocess
+
+    def refuse(cmd, *a, **k):  # reading the tree's version is all it may run
+        if list(cmd[:2]) != ["git", "describe"]:
+            raise AssertionError(f"the dry run ran {cmd}")
+        return subprocess.CompletedProcess(cmd, 0, stdout="abc1234-dirty\n", stderr="")
 
     monkeypatch.setattr("subprocess.run", refuse)
     monkeypatch.setattr("subprocess.Popen", refuse)
@@ -152,7 +156,7 @@ def test_the_dry_run_prints_every_command_and_the_cost_and_runs_nothing(monkeypa
     assert c["usd"] == round(c["minutes"] / 60 * 4 * 3.0, 2) and c["limit_usd"] > c["usd"] > 0
     assert f"{c['gpu_hours']:.1f} GPU-hours" in text and f"${c['usd']:.0f} at $3 per GPU-hour" in text
     assert "Hugging Face token: none" in text and "hf_not_to_be_printed" not in text
-    assert "Nothing was run" not in text
+    assert "Nothing was run" not in text and "This tree: abc1234-dirty" in text
 
     assert mod.cli(["--dry-run", "--hf-secret", "hf-gated"]) == 0  # for a gated model: named, its value never shown
     text = capsys.readouterr().out
