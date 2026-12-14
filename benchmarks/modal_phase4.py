@@ -48,6 +48,7 @@ import argparse
 import base64
 import json
 import math
+import os
 import pathlib
 import re
 import shlex
@@ -724,49 +725,35 @@ def pick_of(profile: Optional[pathlib.Path], data: dict) -> Dict[str, Any]:
             "served_concurrency": data.get("served_concurrency")}
 
 
-def _run_impl(params: dict, volume) -> dict:
-    import os
-    import signal
-    import socket
-    import subprocess
-    import threading
-    import urllib.request
+class ContainerOps:
+    """What the run does to the machine it runs on: processes, GPUs, ports, HTTP and the volume. Runner drives the
+    run through this, so the tests can drive it through a fake."""
 
-    p = Params(**params)
-    out = pathlib.Path("/vol/runs") / p.name
-    out.mkdir(parents=True, exist_ok=True)
-    recorded = out / "params.json"
-    if recorded.exists() and json.loads(recorded.read_text(encoding="utf-8")) != asdict(p):
-        raise RuntimeError(f"runs/{p.name} holds a run with other settings ({recorded.read_text()}); use another --name")
-    recorded.write_text(json.dumps(asdict(p)), encoding="utf-8")
-    home = out / "rigtune-home"
-    env = {**os.environ, "RIGTUNE_HOME": str(home), "HF_HOME": "/vol/hf", "COLUMNS": "200",
-           "CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
-    py = pathlib.Path("/usr/local/bin/rigtune-python").read_text().strip()
-    steps = build_plan(p, py=py, out=str(out))
-    print(render_plan(p, steps), flush=True)
+    def __init__(self, volume, env: Dict[str, str], py: str, ready_minutes: float):
+        self.volume, self.env, self.py, self.ready_minutes = volume, env, py, ready_minutes
 
-    stop = threading.Event()
+    def commit(self) -> None:
+        self.volume.commit()
 
-    def every_five_minutes() -> None:  # a run cut off keeps what it had measured
-        while not stop.wait(300):
-            try:
-                volume.commit()
-            except Exception as exc:
-                print("commit failed:", exc, flush=True)
+    def sleep(self, s: float) -> None:
+        time.sleep(s)
 
-    threading.Thread(target=every_five_minutes, daemon=True).start()
+    def run_trace(self, cmd: List[str]) -> None:
+        import subprocess
 
-    def done_code(label: str):
-        done = out / f"{label}.done"
-        return int(done.read_text() or 0) if done.exists() else None
+        subprocess.run(cmd, env=self.env, check=True)
 
-    def mark(label: str, code: int) -> None:
-        (out / f"{label}.done").write_text(str(code))
-        volume.commit()
+    def popen(self, cmd: List[str], log_path: pathlib.Path):
+        import subprocess
 
-    def kill_group(proc: subprocess.Popen, grace_s: float = 30.0) -> None:
+        with open(log_path, "w", encoding="utf-8") as log:  # the child keeps its own handle
+            return subprocess.Popen(cmd, env=self.env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+
+    def kill_group(self, proc, grace_s: float = 30.0) -> None:
         """The process and everything it started: each is started in a session of its own."""
+        import signal
+        import subprocess
+
         for sig, wait in ((signal.SIGTERM, grace_s), (signal.SIGKILL, 10.0)):
             try:
                 os.killpg(proc.pid, sig)
@@ -783,18 +770,22 @@ def _run_impl(params: dict, volume) -> dict:
             except subprocess.TimeoutExpired:
                 continue
 
-    def run_group(cmd: List[str], timeout_s: float, log_path: pathlib.Path, grace_s: float = 30.0) -> int:
-        with open(log_path, "w", encoding="utf-8") as log:
-            proc = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-            try:
-                return proc.wait(timeout=max(1.0, timeout_s))
-            except subprocess.TimeoutExpired:
-                kill_group(proc, grace_s)
-                return 124
+    def run_group(self, cmd: List[str], timeout_s: float, log_path: pathlib.Path, grace_s: float = 30.0) -> int:
+        import subprocess
 
-    def kill_gpu_processes() -> None:
+        proc = self.popen(cmd, log_path)
+        try:
+            return proc.wait(timeout=max(1.0, timeout_s))
+        except subprocess.TimeoutExpired:
+            self.kill_group(proc, grace_s)
+            return 124
+
+    def kill_gpu_processes(self) -> None:
         """Every engine and server left from a step: by the ids nvidia-smi lists, and by name, since in a container
         nvidia-smi often lists none (rigtune starts its engines in sessions of their own)."""
+        import signal
+        import subprocess
+
         q = subprocess.run(["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"], capture_output=True,
                            text=True)
         for pid in (int(x) for x in q.stdout.split() if x.strip().isdigit()):
@@ -805,22 +796,27 @@ def _run_impl(params: dict, volume) -> dict:
         for pattern in ("vllm serve", "vllm.entrypoints", "EngineCore", "rigtune serve", "rigtune recalibrate"):
             subprocess.run(["pkill", "-9", "-f", pattern], capture_output=True)
 
-    def gpus_free(timeout_s: float = 180.0) -> bool:
+    def gpus_free(self, ports: Sequence[int], timeout_s: float = 180.0) -> bool:
+        import socket
+        import subprocess
+
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             q = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
                                capture_output=True, text=True)
             used = [int(x) for x in q.stdout.split() if x.strip().isdigit()]
             ports_free = True
-            for port in (PORT, SLEEP_PORT, SLEEP_PORT + 1, SWITCH_PORT, SWITCH_PORT + 1, SWITCH_PORT + 2):
-                with socket.socket() as s:
-                    ports_free = ports_free and s.connect_ex(("127.0.0.1", port)) != 0
+            for port in ports:
+                with socket.socket() as sock:
+                    ports_free = ports_free and sock.connect_ex(("127.0.0.1", port)) != 0
             if used and max(used) < 1024 and ports_free:
                 return True
             time.sleep(5)
         return False
 
-    def ready(proc: subprocess.Popen, deadline: float) -> str:
+    def ready(self, proc, deadline: float) -> str:
+        import urllib.request
+
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 return f"exited with code {proc.returncode}"
@@ -831,52 +827,11 @@ def _run_impl(params: dict, volume) -> dict:
             except Exception:
                 pass
             time.sleep(5)
-        return f"not ready after {p.ready_minutes:g} min"
+        return f"not ready after {self.ready_minutes:g} min"
 
-    def tail(path: pathlib.Path, n: int = 3000) -> None:
-        if path.exists():
-            print(path.read_text(encoding="utf-8", errors="replace")[-n:], flush=True)
+    def fetch(self, path: str, dest: pathlib.Path) -> None:
+        import urllib.request
 
-    def step(s: Step) -> int:
-        code = done_code(s.label)
-        if code is not None:
-            print(f"=== {s.label}: already done before a restart ===", flush=True)
-            return code
-        kill_gpu_processes()
-        if not gpus_free():  # not marked done: a restart tries it again
-            print(f"=== {s.label}: GPUs or ports still busy after a cleanup; not run ===", flush=True)
-            return 5
-        print(f"=== {s.label}: {shlex.join(s.cmd)} ===", flush=True)
-        # The sleep/wake check stops its own engines on SIGTERM; two minutes lets it.
-        code = run_group(s.cmd, s.limit_minutes * 60, out / f"{s.label}.log", grace_s=120.0)
-        tail(out / f"{s.label}.log")
-        kill_gpu_processes()  # whatever a step cut off at its limit left running
-        mark(s.label, code)
-        return code
-
-    def finished_repeats(path: pathlib.Path) -> int:
-        data = _load(path)
-        return len(data.get("runs", [])) if isinstance(data, dict) else 0
-
-    def measure_all(s: Step, timing: Dict[str, Any]) -> int:
-        def start_flood() -> subprocess.Popen:
-            print(f"=== {s.label} flood: {shlex.join(s.flood)} ===", flush=True)
-            with open(out / f"{s.label}-flood.log", "w", encoding="utf-8") as log:  # the child keeps its own handle
-                return subprocess.Popen(s.flood, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-
-        def measure(label: str, cmd: List[str]) -> int:
-            print(f"=== {label}: {shlex.join(cmd)} ===", flush=True)
-            code = run_group(cmd, s.measure_timeout_s, out / f"{label}.log")
-            tail(out / f"{label}.log", 1500)
-            return code
-
-        bad = run_beside_flood(s, start_flood if s.flood else None, measure,
-                               lambda label: finished_repeats(out / f"{label}.json"), kill_group, timing)
-        if s.flood:
-            tail(out / f"{s.label}-flood.log", 600)
-        return bad
-
-    def fetch(path: str, dest: pathlib.Path) -> None:
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{PORT}{path}", timeout=30) as r:
                 dest.write_text(json.dumps({"status": r.status, "body": json.loads(r.read() or b"null")}, indent=1),
@@ -884,72 +839,166 @@ def _run_impl(params: dict, volume) -> dict:
         except Exception as exc:
             dest.write_text(json.dumps({"error": f"{type(exc).__name__}: {exc}"}), encoding="utf-8")
 
-    def serve(s: Step, server: List[str]) -> int:
-        code = done_code(s.label)
+
+class Runner:
+    """The run in the container: every step of the plan in order, each finished one marked on the volume so that a
+    run cut off and started again picks up where it stopped."""
+
+    PORTS = (PORT, SLEEP_PORT, SLEEP_PORT + 1, SWITCH_PORT, SWITCH_PORT + 1, SWITCH_PORT + 2)
+
+    def __init__(self, p: Params, out: pathlib.Path, ops: Any):
+        self.p, self.out, self.ops = p, out, ops
+        self.home = out / "rigtune-home"
+
+    def tail(self, path: pathlib.Path, n: int = 3000) -> None:
+        if path.exists():
+            print(path.read_text(encoding="utf-8", errors="replace")[-n:], flush=True)
+
+    def done_code(self, label: str) -> Optional[int]:
+        done = self.out / f"{label}.done"
+        return int(done.read_text() or 0) if done.exists() else None
+
+    def mark(self, label: str, code: int) -> None:
+        (self.out / f"{label}.done").write_text(str(code))
+        self.ops.commit()
+
+    def step(self, s: Step) -> int:
+        code = self.done_code(s.label)
+        if code is not None:
+            print(f"=== {s.label}: already done before a restart ===", flush=True)
+            return code
+        self.ops.kill_gpu_processes()
+        if not self.ops.gpus_free(self.PORTS):  # not marked done: a restart tries it again
+            print(f"=== {s.label}: GPUs or ports still busy after a cleanup; not run ===", flush=True)
+            return 5
+        print(f"=== {s.label}: {shlex.join(s.cmd)} ===", flush=True)
+        # The sleep/wake and switch checks stop their own engines on SIGTERM; two minutes lets them.
+        code = self.ops.run_group(s.cmd, s.limit_minutes * 60, self.out / f"{s.label}.log", 120.0)
+        self.tail(self.out / f"{s.label}.log")
+        self.ops.kill_gpu_processes()  # whatever a step cut off at its limit left running
+        self.mark(s.label, code)
+        return code
+
+    def finished_repeats(self, path: pathlib.Path) -> int:
+        data = _load(path)
+        return len(data.get("runs", [])) if isinstance(data, dict) else 0
+
+    def measure_all(self, s: Step, timing: Dict[str, Any]) -> int:
+        def start_flood():
+            print(f"=== {s.label} flood: {shlex.join(s.flood)} ===", flush=True)
+            return self.ops.popen(s.flood, self.out / f"{s.label}-flood.log")
+
+        def measure(label: str, cmd: List[str]) -> int:
+            print(f"=== {label}: {shlex.join(cmd)} ===", flush=True)
+            code = self.ops.run_group(cmd, s.measure_timeout_s, self.out / f"{label}.log")
+            self.tail(self.out / f"{label}.log", 1500)
+            return code
+
+        bad = run_beside_flood(s, start_flood if s.flood else None, measure,
+                               lambda label: self.finished_repeats(self.out / f"{label}.json"), self.ops.kill_group,
+                               timing, sleep=self.ops.sleep)
+        if s.flood:
+            self.tail(self.out / f"{s.label}-flood.log", 600)
+        return bad
+
+    def serve(self, s: Step, server: List[str]) -> int:
+        code = self.done_code(s.label)
         if code is not None:
             print(f"=== {s.label}: already measured before a restart ===", flush=True)
             return code
-        kill_gpu_processes()  # nothing of an earlier step may hold a GPU or the port
-        if not gpus_free():
+        self.ops.kill_gpu_processes()  # nothing of an earlier step may hold a GPU or the port
+        if not self.ops.gpus_free(self.PORTS):
             print(f"=== {s.label}: GPUs or port {PORT} still busy after a cleanup; not measured ===", flush=True)
             return 5
         print(f"=== {s.label}: {shlex.join(server)} ===", flush=True)
-        log = open(out / f"{s.label}-server.log", "w", encoding="utf-8")
         proc = None
         timing: Dict[str, Any] = {}
         try:
-            proc = subprocess.Popen(server, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-            state = ready(proc, time.monotonic() + p.ready_minutes * 60)
+            proc = self.ops.popen(server, self.out / f"{s.label}-server.log")
+            state = self.ops.ready(proc, time.monotonic() + self.p.ready_minutes * 60)
             timing["server"] = state
             if state != "ready":
                 print(f"=== {s.label}: {state} ===", flush=True)
                 code = 3
             else:
-                code = measure_all(s, timing)
+                code = self.measure_all(s, timing)
                 if s.fetch:
-                    fetch(s.fetch, out / fetched(s.label, s.fetch))
+                    self.ops.fetch(s.fetch, self.out / fetched(s.label, s.fetch))
         except Exception as exc:
             print(f"=== {s.label}: {type(exc).__name__}: {exc} ===", flush=True)
             code = 6
         finally:
             if proc is not None:
-                kill_group(proc, 90.0)
-            kill_gpu_processes()  # engines a server started in process groups of their own
-            log.close()
-            (out / f"{s.label}-timing.json").write_text(json.dumps(timing, indent=1), encoding="utf-8")
-        tail(out / f"{s.label}-server.log", 2000)
-        mark(s.label, code)
+                self.ops.kill_group(proc, 90.0)
+            self.ops.kill_gpu_processes()  # engines a server started in process groups of their own
+            (self.out / f"{s.label}-timing.json").write_text(json.dumps(timing, indent=1), encoding="utf-8")
+        self.tail(self.out / f"{s.label}-server.log", 2000)
+        self.mark(s.label, code)
         return code
 
-    codes: Dict[str, Any] = {}
-    skipped: Dict[str, str] = {}  # steps not run, and why
-    profile, data = resolve_profile(pathlib.Path(p.profile)) if p.profile else (None, {})
-    if p.profile and profile is None:
-        print(f"=== --profile {p.profile}: no profile there; the rigtune steps will not run ===", flush=True)
-    for s in steps:
-        if s.kind == "trace":
-            if not pathlib.Path(s.creates).exists():  # written whole or not at all: never half a file after a restart
-                subprocess.run(s.cmd, env=env, check=True)
-                pathlib.Path(s.creates + ".part").rename(s.creates)
-                volume.commit()
-        elif s.kind == "switch" and switch_gate(out):
-            codes[s.label], skipped[s.label] = None, str(switch_gate(out))
-            print(f"=== {s.label}: not run, {skipped[s.label]} ===", flush=True)
-        elif s.kind in ("sleep", "switch", "calibrate"):
-            codes[s.label] = step(s)
-            if s.kind == "calibrate":
-                profile, data = resolve_profile(home / "profiles")
-        elif PROFILE in s.server and profile is None:  # sched, ramp and layout steps serve it
-            print(f"=== {s.label}: no profile to serve; not measured ===", flush=True)
-            codes[s.label] = None
-        else:
-            codes[s.label] = serve(s, [str(profile) if x == PROFILE else x for x in s.server])
-    stop.set()
-    summary = summarize(out, p, steps, codes, str(profile) if profile else None, pick_of(profile, data), skipped)
-    (out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    (out / "summary.md").write_text(tables(summary), encoding="utf-8")
-    volume.commit()
-    return summary
+    def run(self) -> Dict[str, Any]:
+        import threading
+
+        p, out = self.p, self.out
+        out.mkdir(parents=True, exist_ok=True)
+        recorded = out / "params.json"
+        if recorded.exists() and json.loads(recorded.read_text(encoding="utf-8")) != asdict(p):
+            raise RuntimeError(f"runs/{p.name} holds a run with other settings ({recorded.read_text()}); use another "
+                               "--name")
+        recorded.write_text(json.dumps(asdict(p)), encoding="utf-8")
+        steps = build_plan(p, py=self.ops.py, out=str(out))
+        print(render_plan(p, steps), flush=True)
+
+        stop = threading.Event()
+
+        def every_five_minutes() -> None:  # a run cut off keeps what it had measured
+            while not stop.wait(300):
+                try:
+                    self.ops.commit()
+                except Exception as exc:
+                    print("commit failed:", exc, flush=True)
+
+        threading.Thread(target=every_five_minutes, daemon=True).start()
+        codes: Dict[str, Any] = {}
+        skipped: Dict[str, str] = {}  # steps not run, and why
+        profile, data = resolve_profile(pathlib.Path(p.profile)) if p.profile else (None, {})
+        if p.profile and profile is None:
+            print(f"=== --profile {p.profile}: no profile there; the rigtune steps will not run ===", flush=True)
+        try:
+            for s in steps:
+                if s.kind == "trace":
+                    if not pathlib.Path(s.creates).exists():  # written whole or not at all, never half after a restart
+                        self.ops.run_trace(s.cmd)
+                        pathlib.Path(s.creates + ".part").rename(s.creates)
+                        self.ops.commit()
+                elif s.kind == "switch" and switch_gate(out):
+                    codes[s.label], skipped[s.label] = None, str(switch_gate(out))
+                    print(f"=== {s.label}: not run, {skipped[s.label]} ===", flush=True)
+                elif s.kind in ("sleep", "switch", "calibrate"):
+                    codes[s.label] = self.step(s)
+                    if s.kind == "calibrate":
+                        profile, data = resolve_profile(self.home / "profiles")
+                elif PROFILE in s.server and profile is None:  # sched, ramp and layout steps serve it
+                    print(f"=== {s.label}: no profile to serve; not measured ===", flush=True)
+                    codes[s.label] = None
+                else:
+                    codes[s.label] = self.serve(s, [str(profile) if x == PROFILE else x for x in s.server])
+        finally:
+            stop.set()
+        summary = summarize(out, p, steps, codes, str(profile) if profile else None, pick_of(profile, data), skipped)
+        (out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        (out / "summary.md").write_text(tables(summary), encoding="utf-8")
+        self.ops.commit()
+        return summary
+
+
+def _run_impl(params: dict, volume) -> dict:
+    p = Params(**params)
+    out = pathlib.Path("/vol/runs") / p.name
+    env = {**os.environ, "RIGTUNE_HOME": str(out / "rigtune-home"), "HF_HOME": "/vol/hf", "COLUMNS": "200",
+           "CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
+    py = pathlib.Path("/usr/local/bin/rigtune-python").read_text().strip()
+    return Runner(p, out, ContainerOps(volume, env, py, p.ready_minutes)).run()
 
 
 def write_local(summary: Dict[str, Any], repo: pathlib.Path = REPO) -> List[pathlib.Path]:

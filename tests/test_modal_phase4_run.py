@@ -1,0 +1,220 @@
+"""benchmarks/modal_phase4.py's run in the container, driven through fake operations: every command the plan holds is
+"run" by writing what the real one would write, so resuming, the gate on the switch check, cleanup and the flood's
+lifecycle can be checked without Modal, a GPU or a server."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+LEVELS = (8, 32, 64)
+
+
+def _script():
+    spec = importlib.util.spec_from_file_location("modal_phase4", ROOT / "benchmarks" / "modal_phase4.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _flag(cmd, name, default=None):
+    return cmd[cmd.index(name) + 1] if name in cmd else default
+
+
+class FakeProc:
+    def __init__(self, cmd, on_exit=None, hang=False):
+        self.cmd, self.on_exit, self.hang = cmd, on_exit, hang
+        self.pid, self.returncode, self.killed = 7000, None, False
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        if self.returncode is None:
+            if self.hang:
+                raise subprocess.TimeoutExpired(self.cmd, timeout)
+            self.returncode = self.on_exit() if self.on_exit else 0
+        return self.returncode
+
+
+def _measure_result(cmd):
+    levels = [int(x) for x in _flag(cmd, "--levels").split(",")]
+    files = [cmd[i + 1] for i, x in enumerate(cmd) if x == "--workload-file"] or [None]
+    row = {"tok_s": 1000.0, "ttft_ms": 200.0, "ttft_p95_ms": 600.0, "prefix_reuse": 0.8, "failed": 0,
+           "requests": 100, "task_p50_s": 20.0, "task_p95_s": 40.0, "tasks_done": 50, "tasks_unfinished": 0}
+    return {"label": _flag(cmd, "--label"), "levels": levels,
+            "runs": [{"repeat": k + 1, "file": f, "metrics": {"tok_s": 1000.0, "failed": 0, "requests": 100,
+                                                              "by_concurrency": {str(lv): row for lv in levels}}}
+                     for k, f in enumerate(files)]}
+
+
+class FakeOps:
+    """Each command writes what the real one writes; `calls` keeps what was run, in order."""
+
+    py = "py"
+
+    def __init__(self, out: Path, sleep_verdict="sleep", calibrate_code=0, ready_state="ready", flood_hangs=False):
+        self.out, self.sleep_verdict, self.calibrate_code = out, sleep_verdict, calibrate_code
+        self.ready_state, self.flood_hangs = ready_state, flood_hangs
+        self.calls, self.commits, self.killed = [], 0, []
+
+    def commit(self):
+        self.commits += 1
+
+    def sleep(self, s):
+        pass
+
+    def run_trace(self, cmd):
+        self.calls.append(("trace", _flag(cmd, "--seed")))
+        Path(_flag(cmd, "--out")).write_text("{}\n", encoding="utf-8")
+
+    def popen(self, cmd, log_path):
+        log_path.write_text(" ".join(cmd) + "\n", encoding="utf-8")
+        if cmd[1].endswith("background_flood.py"):
+            self.calls.append(("flood", Path(_flag(cmd, "--out")).name))
+            stop, out = Path(_flag(cmd, "--stop-file")), Path(_flag(cmd, "--out"))
+
+            def finish():  # what background_flood.py does once its stop file is there
+                out.write_text(json.dumps({"tok_s": 900.0, "latency_p95_s": 30.0, "ok": 40, "failed": 0,
+                                           "refused_429": 2, "stopped_by_file": stop.exists()}), encoding="utf-8")
+                self.calls.append(("flood-exit", stop.exists()))
+                return 0
+
+            return FakeProc(cmd, finish, hang=self.flood_hangs)
+        self.calls.append(("server", " ".join(cmd[:2]), _flag(cmd, "--queue-order") or _flag(cmd, "--traffic-mix")))
+        return FakeProc(cmd)
+
+    def kill_group(self, proc, grace_s=30.0):
+        proc.killed, proc.returncode = True, -9
+        self.killed.append(proc.cmd[1])
+
+    def run_group(self, cmd, timeout_s, log_path, grace_s=30.0):
+        log_path.write_text("ran\n", encoding="utf-8")
+        script = cmd[1]
+        if script.endswith("sleep_wake_check.py"):
+            self.calls.append(("sleep-wake",))
+            Path(_flag(cmd, "--out")).write_text(json.dumps({"verdict": self.sleep_verdict, "reason": "fake",
+                                                             "runs": {}}), encoding="utf-8")
+            return 0 if self.sleep_verdict == "sleep" else 1
+        if script.endswith("switch_check.py"):
+            self.calls.append(("switch",))
+            Path(_flag(cmd, "--out")).write_text(json.dumps({"verdict": "switch ok", "reason": "fake",
+                                                             "switches": [], "phases": []}), encoding="utf-8")
+            return 0
+        if cmd[:2] == ["rigtune", "recalibrate"]:
+            self.calls.append(("calibrate",))
+            profiles = self.out / "rigtune-home" / "profiles"
+            profiles.mkdir(parents=True, exist_ok=True)
+            (profiles / "auto.json").write_text(json.dumps({"layout": "auto", "replicas": 2, "config": {"tp": 2}}),
+                                                encoding="utf-8")
+            return self.calibrate_code
+        if script.endswith("measure_endpoint.py"):
+            self.calls.append(("measure", _flag(cmd, "--label")))
+            Path(_flag(cmd, "--out")).write_text(json.dumps(_measure_result(cmd)), encoding="utf-8")
+            return 0
+        raise AssertionError(f"no fake for {cmd}")
+
+    def kill_gpu_processes(self):
+        self.calls.append(("cleanup",))
+
+    def gpus_free(self, ports, timeout_s=180.0):
+        return True
+
+    def ready(self, proc, deadline):
+        return self.ready_state
+
+    def fetch(self, path, dest):
+        self.calls.append(("fetch", path))
+        dest.write_text(json.dumps({"status": 200, "body": {"classes": {}, "config": {"tp": 2}}}), encoding="utf-8")
+
+
+SMALL = dict(sched_traces=1, contenders="rigtune,stock-tp", layout_mixes="8=1", switch_cycles=1)
+
+
+def _run(mod, tmp_path, **kw):
+    p = mod.Params(**{**SMALL, **kw.pop("params", {})})
+    out = tmp_path / "runs" / p.name
+    ops = FakeOps(out, **kw)
+    return mod.Runner(p, out, ops).run(), ops, out
+
+
+def test_a_whole_run_writes_every_result_and_its_summary(tmp_path, capsys):
+    mod = _script()
+    summary, ops, out = _run(mod, tmp_path)
+
+    kinds = [c[0] for c in ops.calls if c[0] not in ("cleanup", "trace")]
+    assert kinds[:3] == ["sleep-wake", "switch", "calibrate"]  # a and g need no calibration, so they come first
+    assert ("server", "rigtune serve", "fifo") in ops.calls and ("server", "rigtune serve", "priority") in ops.calls
+    assert summary["codes"] == {"sleep-wake": 0, "switch-check": 0, "calibrate": 0, "sched-fifo": 0,
+                                "sched-priority": 0, "ramp-rigtune": 0, "ramp-stock-tp": 0, "layout-8-1": 0}
+    assert summary["scheduler"]["fifo"]["flood_tok_s"] == 900.0 and summary["scheduler"]["fifo"]["repeats"] == 1
+    assert summary["switch"]["verdict"] == "switch ok" and summary["rigtune_pick"]["replicas"] == 2
+    assert json.loads((out / "summary.json").read_text(encoding="utf-8"))["codes"] == summary["codes"]
+    assert (out / "summary.md").read_text(encoding="utf-8").startswith("# Phase 4")
+    assert all((out / f"{label}.done").read_text() == "0" for label in summary["codes"])
+    # Every step that holds the GPUs starts and ends with a cleanup of whatever an earlier one left.
+    for i, call in enumerate(ops.calls):
+        if call[0] in ("sleep-wake", "switch", "calibrate"):
+            assert ops.calls[i - 1] == ("cleanup",) and ops.calls[i + 1] == ("cleanup",)
+    assert ops.killed.count("serve") == 5  # every server stopped: 2 scheduler runs, 2 ramps, 1 layout
+    assert ops.commits >= len(summary["codes"])
+
+
+def test_a_run_started_again_picks_up_where_it_stopped(tmp_path):
+    mod = _script()
+    first, _, out = _run(mod, tmp_path)
+    p = mod.Params(**SMALL)
+    again = FakeOps(out)
+    second = mod.Runner(p, out, again).run()
+    assert [c for c in again.calls if c[0] != "cleanup"] == []  # nothing run twice: traces, checks, servers
+    assert second["codes"] == first["codes"] and second["scheduler"] == first["scheduler"]
+
+
+def test_a_run_with_other_settings_in_the_same_directory_is_refused(tmp_path):
+    mod = _script()
+    _, _, out = _run(mod, tmp_path)
+    try:
+        mod.Runner(mod.Params(**{**SMALL, "max_in_flight": 40}), out, FakeOps(out)).run()
+    except RuntimeError as exc:
+        assert "holds a run with other settings" in str(exc)
+    else:
+        raise AssertionError("a run with other settings was resumed")
+
+
+def test_the_switch_check_is_not_run_unless_the_sleep_check_said_sleep(tmp_path):
+    mod = _script()
+    summary, ops, _ = _run(mod, tmp_path, sleep_verdict="restart")
+    assert ("switch",) not in ops.calls and summary["codes"]["switch-check"] is None
+    assert summary["skipped"] == {"switch-check": "the sleep/wake check said 'restart'"}
+    assert "Not run: the sleep/wake check said 'restart'." in mod.tables(summary)
+
+
+def test_the_flood_starts_before_the_agents_and_stops_at_its_file_after_them(tmp_path):
+    mod = _script()
+    _, ops, out = _run(mod, tmp_path)
+    for order in ("fifo", "priority"):
+        flood = ops.calls.index(("flood", f"sched-{order}-flood.json"))
+        measure = ops.calls.index(("measure", f"sched-{order}"))
+        assert flood < measure < ops.calls.index(("flood-exit", True), flood)
+        timing = json.loads((out / f"sched-{order}-timing.json").read_text(encoding="utf-8"))
+        assert timing["flood_code"] == 0 and timing["server"] == "ready"
+        assert ops.calls.index(("fetch", "/rigtune/scheduler"), measure)
+
+
+def test_a_flood_that_hangs_is_killed_and_its_step_fails(tmp_path):
+    mod = _script()
+    summary, ops, _ = _run(mod, tmp_path, flood_hangs=True)
+    assert summary["codes"]["sched-fifo"] == 124 and ops.killed.count("/src/bench/background_flood.py") == 2
+
+
+def test_a_server_that_never_gets_ready_is_stopped_and_not_measured(tmp_path):
+    mod = _script()
+    summary, ops, _ = _run(mod, tmp_path, ready_state="exited with code 2")
+    assert all(summary["codes"][label] == 3 for label in ("sched-fifo", "ramp-rigtune", "layout-8-1"))
+    assert not [c for c in ops.calls if c[0] in ("measure", "flood")]
+    assert ops.killed.count("serve") == 5  # each started server is stopped all the same
