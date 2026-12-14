@@ -71,9 +71,9 @@ Load = Callable[[Sequence[str], threading.Event, threading.Event], List[Dict[str
 HostReader = Callable[[Sequence[int]], Dict[str, Any]]
 
 
-def engine_queue(metrics: str) -> Optional[int]:
-    """Requests an engine holds, running or waiting, from its Prometheus text (every series summed); None when it
-    reports either count not at all."""
+def engine_counts(metrics: str) -> Optional[Tuple[float, float]]:
+    """(running, waiting) requests from an engine's Prometheus text, every series summed; None when it reports either
+    count not at all."""
     totals: Dict[str, Optional[float]] = {"vllm:num_requests_running": None, "vllm:num_requests_waiting": None}
     for line in metrics.splitlines():
         if not line or line.startswith("#"):
@@ -84,9 +84,16 @@ def engine_queue(metrics: str) -> Optional[int]:
                 totals[name] = (totals[name] or 0.0) + float(line.rsplit(None, 1)[-1])
             except ValueError:
                 continue
-    if any(v is None for v in totals.values()):
+    running, waiting = totals["vllm:num_requests_running"], totals["vllm:num_requests_waiting"]
+    if running is None or waiting is None:
         return None
-    return int(sum(v for v in totals.values() if v is not None))
+    return running, waiting
+
+
+def engine_queue(metrics: str) -> Optional[int]:
+    """Requests an engine holds, running or waiting; None when it reports either count not at all."""
+    counts = engine_counts(metrics)
+    return None if counts is None else int(sum(counts))
 
 
 def host_memory(pids: Sequence[int]) -> Dict[str, Any]:
@@ -339,21 +346,27 @@ class SwitchCheck:
         return got
 
     def drain(self, engines: Sequence[Engine]) -> Dict[str, Any]:
-        """Until every engine says it holds no request, on two polls in a row."""
+        """Until every engine says it holds no request, on two polls in a row. Every poll's raw counts are kept:
+        {"polls": n, "seen": [{"t_s": ..., engine: [running, waiting]}, ...]}."""
         t0 = time.monotonic()
         quiet = polls = 0
+        seen: List[Dict[str, Any]] = []
         while True:
-            counts = {}
+            counts: Dict[str, Optional[int]] = {}
+            raw: Dict[str, Any] = {"t_s": round(time.monotonic() - t0, 3)}
             for e in engines:
                 status, text = self.http("GET", e.url + "/metrics", None, 10.0)
-                counts[e.name] = engine_queue(text) if status == 200 and isinstance(text, str) else None
+                pair = engine_counts(text) if status == 200 and isinstance(text, str) else None
+                raw[e.name] = list(pair) if pair is not None else None
+                counts[e.name] = None if pair is None else int(sum(pair))
+            seen.append(raw)
             polls += 1
             if any(v is None for v in counts.values()):
                 raise Failed(f"cannot judge the drain: no request counts in /metrics from "
                              f"{[n for n, v in counts.items() if v is None]}")
             quiet = quiet + 1 if not any(counts.values()) else 0
             if quiet >= 2:
-                return {"polls": polls}
+                return {"polls": polls, "seen": seen}
             if time.monotonic() - t0 > self.drain_timeout_s:
                 raise Failed(f"the engines did not drain within {self.drain_timeout_s:g} s: {counts}")
             self.sleep(self.drain_poll_s)

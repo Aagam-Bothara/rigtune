@@ -231,6 +231,8 @@ def test_two_layouts_switch_back_and_forth_under_load(tmp_path, capsys):
         assert s["gap_s"] == round(sum(s["steps_s"].values()), 3) and s["ok"]
         assert list(s["memory_mib"]) == list(s["steps_s"])  # every GPU read after every step
         assert s["drain"]["polls"] >= 2  # two quiet polls in a row, at the engine
+        last_two = s["drain"]["seen"][-2:]  # every poll's raw counts kept: running, waiting
+        assert all(poll[e] == [0.0, 0.0] for poll in last_two for e in poll if e != "t_s")
         for c in s["canary"].values():
             assert c["first_cached_tokens"] == 0 and c["second_cached_tokens"] > 0
             assert c["first_matches"] and c["second_matches"]
@@ -394,7 +396,7 @@ def test_the_engines_request_counts_are_read_from_vllm_metrics():
             'vllm:num_requests_running{engine="1",model_name="Qwen/Qwen3-8B"} 1.0\n'
             'vllm:num_requests_waiting{engine="0",model_name="Qwen/Qwen3-8B"} 2.0\n'
             'vllm:num_requests_waiting_by_reason{reason="capacity"} 9.0\n')
-    assert mod.engine_queue(text) == 6
+    assert mod.engine_queue(text) == 6 and mod.engine_counts(text) == (4.0, 2.0)
     assert mod.engine_queue('vllm:num_requests_running{engine="0"} 0.0\n') is None  # no waiting count: cannot judge
 
 
