@@ -50,6 +50,9 @@ def test_the_plan_is_a_smoke_test_the_traces_a_calibration_and_the_ramp():
     assert by["calibrate"].cmd == ["rigtune", "recalibrate", "Qwen/Qwen3.5-9B", "--backend", "sglang", "--layout",
                                    "auto", "--workload", "long-concurrent", "--workload-file",
                                    "/o/agent-s0-n480.jsonl", "--budget", "30m"]
+    vllm_calibrate = next(s for s in launcher.phase4.build_plan(launcher.phase4.Params(), levels=LEVELS, needs={
+        **NEEDS, "finish:64": 640, "finish:8,32,64": 1920}) if s.label == "calibrate")
+    assert by["calibrate"].limit_minutes == vllm_calibrate.limit_minutes == 120  # the layouts ignore --budget
     assert by["ramp-rigtune"].server == ["rigtune", "serve", "Qwen/Qwen3.5-9B", "--profile",
                                          launcher.phase4.PROFILE, "--port", "9100"]
     assert by["ramp-stock-sglang-tp"].server == by["smoke"].server

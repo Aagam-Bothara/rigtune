@@ -387,8 +387,10 @@ def _sglang_plan(p: Params, py: str, out: str, levels: Optional[Sequence[int]],
     trace: Dict[str, str] = {}
     steps += _trace_steps(seeds, py, out, trace)
     if not p.profile:
+        # The vLLM plan's limit: --budget bounds the single-GPU search, not the layouts after it (up to 9 multi-GPU
+        # trials on 4 GPUs, each starting engines), and a calibration cut off serves no profile.
         steps.append(Step("calibrate", "calibrate", f"3. calibrate --layout auto on SGLang, trace 0, budget {p.budget}",
-                          SGLANG_EST["calibrate_per_budget"] * budget_minutes(p.budget), 100.0,
+                          SGLANG_EST["calibrate_per_budget"] * budget_minutes(p.budget), 120.0,
                           cmd=["rigtune", "recalibrate", p.model, "--backend", "sglang", "--layout", "auto",
                                "--workload", p.workload, "--workload-file", trace["calibrate"], "--budget", p.budget]))
     steps += _ramp_steps(p, py, out, servers, trace, "4. ", SGLANG_EST)
