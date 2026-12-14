@@ -95,12 +95,18 @@ def test_the_router_command_is_one_sglang_router_0_3_2_takes():
     PyPI sdist into tests/fixtures/sglang_router-0.3.2-cli.json)."""
     launcher, steps = _plan()
     dp = next(s for s in steps if s.label == "ramp-stock-sglang-dp").server
-    takes = SGLANG_FLAGS | set(ROUTER["launch_server_router_flags"]) | set(ROUTER["launch_server_own_flags"])
+    takes = (SGLANG_FLAGS | set(ROUTER["launch_server_router_flags"]) | set(ROUTER["launch_server_unprefixed_flags"])
+             | set(ROUTER["launch_server_own_flags"]))
     assert not [x for x in dp if x.startswith("--") and x not in takes]
     assert _flag(dp, "--router-policy") in ROUTER["policy_choices"]
     assert _flag(dp, "--router-policy") == ROUTER["policy_default"] == "cache_aware"  # its default, made visible
     assert f"sglang-router=={ROUTER['version']}" in launcher.SGLANG_PIP and ROUTER["module"] == "sglang_router"
     assert "--router-dp-worker-base-port" in ROUTER["launch_server_own_flags"]
+    # Registered as written, without the prefix (router_args.py: "--worker-urls"): never --router-worker-urls.
+    assert ROUTER["launch_server_unprefixed_flags"] == ["--worker-urls"]
+    assert "--router-worker-urls" not in ROUTER["launch_server_router_flags"]
+    assert not {"--host", "--port", "--router-host", "--router-port"} & set(
+        ROUTER["launch_server_router_flags"] + ROUTER["launch_server_unprefixed_flags"])  # SGLang's own are used
     assert {"--router-policy", "--router-cache-threshold", "--router-request-timeout-secs"} <= set(
         ROUTER["launch_server_router_flags"])
 

@@ -4,7 +4,7 @@
  "module": "sglang_router",
  "sdist": "sglang_router-0.3.2.tar.gz",
  "sdist_sha256": "bdbea1d54cce879fb83d2885d01ee3c006f242d0adbbac806f2fb2b91a5fe73d",
- "how": "Read statically (ast) from the PyPI sdist, without running it: every add_argument in src/sglang_router/router_args.py RouterArgs.add_cli_args, named as the combined launcher (python -m sglang_router.launch_server) takes them, with the router- prefix; and the launcher's own add_argument calls in src/sglang_router/launch_server.py. Its server flags are SGLang's own (ServerArgs).",
+ "how": "Read statically (ast) from the PyPI sdist, without running it: every add_argument in src/sglang_router/router_args.py RouterArgs.add_cli_args, named as the combined launcher (python -m sglang_router.launch_server) takes them: those written f\"--{prefix}...\" with the router- prefix, those written as a plain string (--worker-urls) as they are, --host and --port left out (exclude_host_port: the launcher takes SGLang's own); and the launcher's own add_argument calls in src/sglang_router/launch_server.py. Its server flags are SGLang's own (ServerArgs).",
  "launch_server_router_flags": [
   "--router-api-key",
   "--router-assignment-mode",
@@ -100,8 +100,10 @@
   "--router-tokenizer-path",
   "--router-tool-call-parser",
   "--router-worker-startup-check-interval",
-  "--router-worker-startup-timeout-secs",
-  "--router-worker-urls"
+  "--router-worker-startup-timeout-secs"
+ ],
+ "launch_server_unprefixed_flags": [
+  "--worker-urls"
  ],
  "launch_server_own_flags": [
   "--router-dp-worker-base-port"
