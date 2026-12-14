@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **A simulation of the admission queue** (`benchmarks/sim_admission.py`): the real queue on a simulated clock
+  under open-loop agent tasks, free to run. In it, serving follow-ups first cut agent task p95 by 6-9% near the
+  slots' capacity and 15-18% past it, while a new task's first step waited up to about 19 s at p95 (2-9 s in
+  arrival order); a 30 s bonus held new tasks near the 30 s queue timeout, hence 10 s. A simulation, not a GPU
+  measurement; closed-loop calibration levels cannot show the effect at all.
 - **An ordered admission queue:** with `--max-in-flight`, waiting requests are now served by class, not only in
   arrival order (the new default; `--queue-order fifo` keeps arrival order). A request that continues a
   conversation (an assistant turn, a tool call or result in its history, or a Responses `previous_response_id`)
