@@ -290,6 +290,46 @@ def local_facts(p: Params) -> Dict[str, Any]:
     return _bench("phase4_facts").facts(p.workload, measurement_groups(p))
 
 
+def _trace_steps(seeds: Sequence[Tuple[str, int, int, str]], py: str, out: str,
+                 trace: Dict[str, str]) -> List[Step]:
+    """A step per agent trace, (key, seed, sessions, why) each; `trace` gets each key's path."""
+    steps = []
+    for key, seed, n, why in seeds:
+        path = trace[key] = f"{out}/agent-s{seed}-n{n}.jsonl"
+        # About 30 s per 1000 sessions to write (900 took 27 s on a shared desktop CPU), and some 0.55 MB each on
+        # the volume.
+        steps.append(Step(f"trace-s{seed}", "trace", f"agent trace, seed {seed}, {n} sessions ({why})",
+                          EST["trace_per_1000_sessions"] * n / 1000, 1.0 + 2.0 * n / 1000,
+                          cmd=[py, f"{BENCH}/make_agent_trace.py", "-n", str(n), "--seed", str(seed), "--out",
+                               path + ".part"], creates=path))
+    return steps
+
+
+def _ramp_steps(p: Params, py: str, out: str, servers: Dict[str, List[str]], trace: Dict[str, str], tag: str,
+                est: Dict[str, float]) -> List[Step]:
+    """The load ramp: one server per contender, measure_endpoint.py once per phase against it, back to back."""
+    gpus = ",".join(str(i) for i in range(p.gpus))
+    clients = str(2 * p.gpus)
+    url = f"http://127.0.0.1:{PORT}"
+    ramp = _ints(p.ramp)
+    steps = []
+    for c in _names(p.contenders):
+        measures = []
+        for i, level in enumerate(ramp):
+            label = f"ramp-{c}-p{i + 1}-{level}"
+            measures.append((label, (level,), [py, f"{BENCH}/measure_endpoint.py", "--label", label, "--url", url,
+                                            "--model", p.model, "--workload", p.workload, "--levels", str(level),
+                                            "--workload-file", trace[f"ramp-{i + 1}"], "--gpus", gpus, "--clients",
+                                            clients, "--out", f"{out}/{label}.json"]))
+        start = est["rigtune_start"] if c == "rigtune" else est["engine_start"]
+        steps.append(Step(f"ramp-{c}", "ramp", f"{tag}load ramp {' -> '.join(map(str, ramp))} users on {c}, "
+                                               "one server throughout",
+                          start + len(ramp) * est["phase"] + est["stop"],
+                          p.ready_minutes + len(ramp) * p.phase_minutes + 3.0,
+                          server=servers[c], measures=measures, measure_timeout_s=p.phase_minutes * 60))
+    return steps
+
+
 def build_plan(p: Params, py: str = "python3", out: Optional[str] = None, levels: Optional[Sequence[int]] = None,
                needs: Optional[Dict[str, int]] = None) -> List[Step]:
     """Every step of the run, in order, with the commands the container runs: the dry run prints this, and the
@@ -324,14 +364,7 @@ def build_plan(p: Params, py: str = "python3", out: Optional[str] = None, levels
         first, n = 1 + p.sched_traces + len(ramp), needs[_key(tuple(layout_levels), True)]
         seeds += [(f"layout-{k + 1}", first + k, n, f"layout repeat {k + 1}") for k in range(p.layout_repeats)]
     trace: Dict[str, str] = {}
-    for key, seed, n, why in seeds:
-        path = trace[key] = f"{out}/agent-s{seed}-n{n}.jsonl"
-        # About 30 s per 1000 sessions to write (900 took 27 s on a shared desktop CPU), and some 0.55 MB each on
-        # the volume.
-        steps.append(Step(f"trace-s{seed}", "trace", f"agent trace, seed {seed}, {n} sessions ({why})",
-                          EST["trace_per_1000_sessions"] * n / 1000, 1.0 + 2.0 * n / 1000,
-                          cmd=[py, f"{BENCH}/make_agent_trace.py", "-n", str(n), "--seed", str(seed), "--out",
-                               path + ".part"], creates=path))
+    steps += _trace_steps(seeds, py, out, trace)
 
     tps = _ints(p.sleep_tp)
     if tps:
@@ -389,20 +422,7 @@ def build_plan(p: Params, py: str = "python3", out: Optional[str] = None, levels
         "stock-dp": ["vllm", "serve", p.model, "--data-parallel-size", str(p.gpus), "--port", str(PORT),
                      "--enable-prompt-tokens-details"],
     }
-    for c in _names(p.contenders):
-        measures = []
-        for i, level in enumerate(ramp):
-            label = f"ramp-{c}-p{i + 1}-{level}"
-            measures.append((label, (level,), [py, f"{BENCH}/measure_endpoint.py", "--label", label, "--url", url,
-                                            "--model", p.model, "--workload", p.workload, "--levels", str(level),
-                                            "--workload-file", trace[f"ramp-{i + 1}"], "--gpus", gpus, "--clients",
-                                            clients, "--out", f"{out}/{label}.json"]))
-        start = EST["rigtune_start"] if c == "rigtune" else EST["engine_start"]
-        steps.append(Step(f"ramp-{c}", "ramp", f"d. load ramp {' -> '.join(map(str, ramp))} users on {c}, "
-                                               "one server throughout",
-                          start + len(ramp) * EST["phase"] + EST["stop"],
-                          p.ready_minutes + len(ramp) * p.phase_minutes + 3.0,
-                          server=servers[c], measures=measures, measure_timeout_s=p.phase_minutes * 60))
+    steps += _ramp_steps(p, py, out, servers, trace, "d. ", EST)
 
     # Which layout each mix serves, asked first (no GPU): a mix that serves a layout already measured is measured once.
     for mix in mixes:
