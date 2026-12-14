@@ -380,6 +380,22 @@ def test_a_run_started_again_picks_up_where_it_stopped(tmp_path):
     assert second["codes"] == first["codes"] and second["scheduler"] == first["scheduler"]
 
 
+def test_a_params_json_written_before_a_setting_existed_resumes_with_its_default(tmp_path):
+    """A run in flight wrote its params.json with the settings of its day: a restart from a newer tree, which has a
+    setting more, must take the missing one at its default rather than refuse the run."""
+    from dataclasses import asdict
+
+    mod = _script()
+    p = mod.Params(**SMALL)
+    out = tmp_path / "runs" / p.name
+    out.mkdir(parents=True)
+    old = {k: v for k, v in asdict(p).items() if k != "switch_load_seconds"}
+    (out / "params.json").write_text(json.dumps({**old, "sources": ["9ed8a5c"]}), encoding="utf-8")
+    mod.Runner(p, out, FakeOps(out)).run()  # not refused
+    recorded = json.loads((out / "params.json").read_text(encoding="utf-8"))
+    assert recorded["switch_load_seconds"] == p.switch_load_seconds and recorded["sources"] == ["9ed8a5c"]
+
+
 def test_a_run_with_other_settings_in_the_same_directory_is_refused(tmp_path):
     mod = _script()
     _, _, out = _run(mod, tmp_path)

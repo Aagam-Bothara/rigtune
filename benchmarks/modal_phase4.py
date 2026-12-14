@@ -1292,6 +1292,8 @@ class Runner:
         recorded = out / "params.json"
         before = json.loads(recorded.read_text(encoding="utf-8")) if recorded.exists() else None
         sources = list((before or {}).pop("sources", []))  # the code each start ran: not a setting
+        if before is not None:  # a setting added since it was written reads as its default
+            before = {**asdict(Params()), **before}
         if before is not None and before != asdict(p):
             raise RuntimeError(f"runs/{p.name} holds a run with other settings ({before}); use another --name")
         if self.source and self.source not in sources[-1:]:
