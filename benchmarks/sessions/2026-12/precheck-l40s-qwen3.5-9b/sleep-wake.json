@@ -1,0 +1,60 @@
+{
+ "model": "Qwen/Qwen3.5-9B",
+ "gpus": [
+  0,
+  1
+ ],
+ "tp": [
+  2
+ ],
+ "vllm": "0.33.0",
+ "level": 1,
+ "started": "2026-12-14T07:28:11+00:00",
+ "settings": {
+  "margin_mib": 2048.0,
+  "min_util": 0.75,
+  "max_util": 0.9,
+  "start_timeout_s": 600.0,
+  "extra_args": []
+ },
+ "runs": {
+  "2": {
+   "tp": 2,
+   "gpus": [
+    0,
+    1
+   ],
+   "ports": [
+    9200,
+    9201
+   ],
+   "timings_s": {
+    "final_release": 0.02
+   },
+   "memory_mib": {
+    "total": {
+     "0": 46068.0,
+     "1": 46068.0
+    },
+    "baseline": {
+     "0": 563.0,
+     "1": 563.9
+    }
+   },
+   "verdict": "restart",
+   "reason": "the first engine was not ready after 600 s",
+   "failed_step": "first engine start",
+   "stopped": [
+    {
+     "engine": "first",
+     "pid": 7,
+     "exit_code": -9,
+     "stop_s": 30.34
+    }
+   ],
+   "orphans": []
+  }
+ },
+ "verdict": "restart",
+ "reason": "tp 2, first engine start: the first engine was not ready after 600 s"
+}

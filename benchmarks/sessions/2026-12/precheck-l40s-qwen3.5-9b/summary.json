@@ -1,0 +1,246 @@
+{
+  "name": "precheck-l40s-qwen3.5-9b",
+  "params": {
+    "gpu": "L40S",
+    "model": "Qwen/Qwen3.5-9B",
+    "sleep_tp": "2",
+    "cycles": 2,
+    "load_seconds": 20.0,
+    "light_users": 4,
+    "heavy_users": 8,
+    "start_timeout": 600.0
+  },
+  "image": "vllm/vllm-openai:v0.33.0",
+  "codes": {
+    "sleep-wake": 1,
+    "switch": 1
+  },
+  "vllm": "0.33.0",
+  "sleep_wake": {
+    "verdict": "restart",
+    "reason": "tp 2, first engine start: the first engine was not ready after 600 s",
+    "runs": {
+      "2": {
+        "tp": 2,
+        "gpus": [
+          0,
+          1
+        ],
+        "ports": [
+          9200,
+          9201
+        ],
+        "timings_s": {
+          "final_release": 0.02
+        },
+        "memory_mib": {
+          "total": {
+            "0": 46068.0,
+            "1": 46068.0
+          },
+          "baseline": {
+            "0": 563.0,
+            "1": 563.9
+          }
+        },
+        "verdict": "restart",
+        "reason": "the first engine was not ready after 600 s",
+        "failed_step": "first engine start",
+        "stopped": [
+          {
+            "engine": "first",
+            "pid": 7,
+            "exit_code": -9,
+            "stop_s": 30.34
+          }
+        ],
+        "orphans": []
+      }
+    }
+  },
+  "switch": {
+    "model": "Qwen/Qwen3.5-9B",
+    "gpus": [
+      0,
+      1
+    ],
+    "cycles": 2,
+    "vllm": "0.33.0",
+    "started": "2026-12-14T07:38:45+00:00",
+    "layouts": {
+      "heavy": [
+        {
+          "engine": "heavy-a",
+          "gpus": [
+            0
+          ],
+          "tp": 1,
+          "port": 9300
+        },
+        {
+          "engine": "heavy-b",
+          "gpus": [
+            1
+          ],
+          "tp": 1,
+          "port": 9301
+        }
+      ],
+      "light": [
+        {
+          "engine": "light",
+          "gpus": [
+            0,
+            1
+          ],
+          "tp": 2,
+          "port": 9302
+        }
+      ]
+    },
+    "settings": {
+      "load_seconds": 20.0,
+      "users": {
+        "light": 4,
+        "heavy": 8
+      },
+      "max_tokens": 64,
+      "margin_mib": 2048.0,
+      "heavy_util": 0.85,
+      "max_gap_s": 15.0,
+      "drain_poll_s": 1.0,
+      "extra_args": []
+    },
+    "memory_mib": {
+      "total": {
+        "0": 46068.0,
+        "1": 46068.0
+      },
+      "baseline": {
+        "0": 563.0,
+        "1": 563.9
+      },
+      "heavy_awake": {
+        "0": 38028.3,
+        "1": 38029.2
+      },
+      "heavy_asleep": {
+        "0": 1756.3,
+        "1": 1757.2
+      },
+      "after_stop": {
+        "0": 563.0,
+        "1": 563.9
+      }
+    },
+    "light_sizing": {
+      "util": 0.9,
+      "size_by": "kv-bytes",
+      "overhead_mib": 8192.0,
+      "kv_cache_memory_bytes": 34885284659
+    },
+    "switches": [],
+    "phases": [],
+    "verdict": "switch failed",
+    "reason": "setup: the light layout did not start with --gpu-memory-utilization 0.90 --kv-cache-memory-bytes 34885284659: light exited with code 1 before it was ready: raise RuntimeError( (see switch-light.log)",
+    "failed_at": "setup",
+    "start_s": {
+      "heavy-a": 185.22,
+      "heavy-b": 185.22
+    },
+    "stopped": [
+      {
+        "engine": "heavy-a",
+        "pid": 699,
+        "exit_code": 0,
+        "stop_s": 0.77
+      },
+      {
+        "engine": "heavy-b",
+        "pid": 700,
+        "exit_code": 0,
+        "stop_s": 0.78
+      },
+      {
+        "engine": "light",
+        "pid": 1417,
+        "exit_code": 1,
+        "stop_s": 0.0
+      }
+    ],
+    "orphans": [],
+    "leftover_mib": [],
+    "creep_mib": null,
+    "creeps": false,
+    "gap_s": {
+      "max": null,
+      "median": null
+    },
+    "host_memory_peak": {
+      "source": "rss",
+      "gib": 74.39
+    }
+  },
+  "assumptions": [
+    {
+      "assumption": "POST /sleep?level=1 puts an engine to sleep (/is_sleeping says true)",
+      "status": "not reached",
+      "evidence": "the check stopped before this step"
+    },
+    {
+      "assumption": "GET /health answers 200 while an engine is asleep (a supervisor polling it keeps it)",
+      "status": "not reached",
+      "evidence": "no engine was put to sleep"
+    },
+    {
+      "assumption": "a level-1 sleep frees enough for a second engine at the --gpu-memory-utilization asked",
+      "status": "not reached",
+      "evidence": "the check stopped before this step"
+    },
+    {
+      "assumption": "a second engine starts and serves on the same GPUs beside a sleeping one",
+      "status": "not reached",
+      "evidence": "the check stopped before this step"
+    },
+    {
+      "assumption": "POST /wake_up wakes the engine, and it answers a prompt as before the sleep (temperature 0)",
+      "status": "not reached",
+      "evidence": "the check stopped before this step"
+    },
+    {
+      "assumption": "vLLM starts an engine given --kv-cache-memory-bytes and --gpu-memory-utilization together",
+      "status": "refuted",
+      "evidence": "setup: the light layout did not start with --gpu-memory-utilization 0.90 --kv-cache-memory-bytes 34885284659: light exited with code 1 before it was ready: raise RuntimeError( (see switch-light.log)"
+    },
+    {
+      "assumption": "vllm:num_requests_running and vllm:num_requests_waiting reach 0 once the load stops (the drain is judged at the engine)",
+      "status": "not reached",
+      "evidence": "no switch got this far"
+    },
+    {
+      "assumption": "POST /reset_prefix_cache succeeds on a drained engine",
+      "status": "not reached",
+      "evidence": "no switch got this far"
+    },
+    {
+      "assumption": "a woken engine's first answer reuses no cached tokens (prompt_tokens_details.cached_tokens is reported, and is 0)",
+      "status": "not reached",
+      "evidence": "no engine was woken and asked the canary"
+    },
+    {
+      "assumption": "a woken engine's first answer equals its answer before it first slept (temperature 0)",
+      "status": "not reached",
+      "evidence": "no engine was woken and asked the canary"
+    },
+    {
+      "assumption": "a woken engine's prefix cache works again (the repeated canary is served with cached tokens > 0)",
+      "status": "not reached",
+      "evidence": "no engine was woken and asked the canary"
+    },
+    {
+      "assumption": "sleeping engines leave the same leftover on the GPUs from cycle to cycle",
+      "status": "not reached",
+      "evidence": "fewer than two switches were made"
+    }
+  ]
+}
