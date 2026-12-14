@@ -1,0 +1,111 @@
+{
+ "model": "Qwen/Qwen3.5-9B",
+ "gpus": [
+  0,
+  1
+ ],
+ "tp": [
+  2
+ ],
+ "vllm": "0.33.0",
+ "level": 1,
+ "started": "2026-12-14T08:00:00+00:00",
+ "settings": {
+  "margin_mib": 2048.0,
+  "min_util": 0.75,
+  "max_util": 0.9,
+  "start_timeout_s": 600.0,
+  "extra_args": []
+ },
+ "runs": {
+  "2": {
+   "tp": 2,
+   "gpus": [
+    0,
+    1
+   ],
+   "ports": [
+    9200,
+    9201
+   ],
+   "timings_s": {
+    "first_start": 289.31,
+    "first_request": 0.362,
+    "sleep": 3.14,
+    "second_start": 143.14,
+    "second_request": 0.373,
+    "second_stop": 0.84,
+    "second_release": 0.02,
+    "wake": 2.17,
+    "request_after_wake": 0.36,
+    "final_release": 0.02
+   },
+   "memory_mib": {
+    "total": {
+     "0": 81920.0,
+     "1": 81920.0
+    },
+    "baseline": {
+     "0": 743.5,
+     "1": 743.5
+    },
+    "awake": {
+     "0": 75425.1,
+     "1": 75425.1
+    },
+    "asleep": {
+     "0": 4761.1,
+     "1": 4761.1
+    },
+    "freed": {
+     "0": 70664.0,
+     "1": 70664.0
+    },
+    "residue": {
+     "0": 4017.6,
+     "1": 4017.6
+    },
+    "both": {
+     "0": 77756.8,
+     "1": 77756.8
+    },
+    "awake_again": {
+     "0": 75449.1,
+     "1": 75449.1
+    }
+   },
+   "verdict": "sleep",
+   "reason": "every step worked",
+   "failed_step": null,
+   "answer_before_sleep": "Thinking Process:\n\n1.  **Analyze the Request:**\n    *   Input: A list of inventory notes for 24 shelves, each containing",
+   "health_while_asleep": 200,
+   "second_util": 0.9,
+   "stopped": [
+    {
+     "engine": "second",
+     "pid": 740,
+     "exit_code": 0,
+     "stop_s": 0.84
+    },
+    {
+     "engine": "first",
+     "pid": 7,
+     "exit_code": 0,
+     "stop_s": 0.98
+    }
+   ],
+   "wake_form": "plain",
+   "wake_attempts": [
+    {
+     "call": "/wake_up",
+     "status": 200,
+     "body": "{'status': 'awake', 'tags': None}"
+    }
+   ],
+   "answer_after_wake": "Thinking Process:\n\n1.  **Analyze the Request:**\n    *   Input: A list of inventory notes for 24 shelves, each containing",
+   "orphans": []
+  }
+ },
+ "verdict": "sleep",
+ "reason": "every step worked at every size, and the second engine fitted"
+}
