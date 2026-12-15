@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Correction: the 4-GPU Qwen4-35B-A3B run of 14 December was on H200s, not H100s.** H100s were requested and H200s
+  were allocated, and the results were labelled with the request. The three setups compared ran on the same four
+  cards, so the differences between them stand; the speeds are an H200's. The README and the 0.6.0 notes below are
+  corrected. The one-GPU Qwen4 results were on an H100, as labelled.
 - **The memory plan counts KV heads copied by tensor parallelism:** past one GPU per KV head the engines copy heads
   instead of splitting them, so the attention layers' KV cache per GPU stops shrinking; the plan divided it by the
   tensor-parallel size all the same. For Qwen4-35B-A3B's attention layers (2 KV heads) at tp=4 it counted half of
@@ -16,7 +20,7 @@ The release behind the 14 December results. A multi-GPU calibration now picks th
 users it measured, weighed alike, not the busiest level's winner (on 4x A100 that winner, two replicas of TP=2, was
 19% slower than TP=4 at 8 users); `--traffic-mix` serves the layout best for a mix of load; an ordered admission
 queue serves agents' follow-up turns first (on 4x A100, 64 agents beside 32 background users: agent tasks finished
-in 29 s median against 43 s in arrival order); and trials can measure agent task completion time. On 4x H100 with
+in 29 s median against 43 s in arrival order); and trials can measure agent task completion time. On 4x H200 with
 Qwen4-35B-A3B on ShareGPT conversations, rigtune served 22% more than stock vLLM's tensor parallelism and 35% more
 than its data parallelism at 64 users, and tied at 8 ([sessions](benchmarks/sessions/2026-12/)).
 
