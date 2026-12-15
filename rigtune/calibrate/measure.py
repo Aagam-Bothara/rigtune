@@ -1892,7 +1892,7 @@ def run_trial(
     if counter is None:
         counter = TokenCounter.for_model(hooks.tokenizer_id, trust_remote_code=hooks.trust_remote_code)
     workload.ensure_prompts()
-    if counter.available and not workload.fitted:
+    if not workload.fitted:
         workload.fit_prompts(counter)
     prompt_tokens = workload.measured_prompt_tokens(counter) or 0
     if warmup:
@@ -1903,7 +1903,7 @@ def run_trial(
         # the busiest level ran first, that spike landed on the level that is scored.
         top = max(workload.concurrencies)
         small = Workload(
-            n_prompts=max(2, top), prefill_tokens=workload.prefill_tokens,
+            n_prompts=max(2, top), prefill_tokens=workload.longest_sent,
             decode_tokens=min(16, workload.decode_tokens), concurrencies=(top,), seed=workload.seed + 1,
             # Same shared prefix as the real prompts, so the warmup leaves it cached as production would.
             shared_prefix_tokens=workload.shared_prefix_tokens, prefix_text=workload.prefix_text, prefix_fixed=True,
@@ -1948,6 +1948,8 @@ def run_trial(
             doctor.settle(hooks.gpu_ids, lv.summary.slowdown is not None, sleep)
             lv = _healthier(lv, measure(k + 2 * rounds, c, tail))
         m, s = lv.m, lv.summary
+        if m.sessions_cut:
+            workload.stopped_sessions()
         if on_level is not None:  # every request of the level as kept, the close call's too, for the record
             on_level(c, lv.outcomes)
         if lv.idle is not None:

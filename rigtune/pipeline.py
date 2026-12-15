@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from rigtune import __version__, engines, selfcheck
 from rigtune import cache as profile_cache
 from rigtune.backends import BaseBackend, registry as backend_registry
+from rigtune.backends.base import CTX_GRID
 from rigtune.calibrate import doctor
 from rigtune.calibrate.objectives import (
     CUSTOM,
@@ -966,6 +967,18 @@ def accuracy_gate_for(opts: SearchOptions, feasible: List[Config]):
     return gate
 
 
+def _candidates(backend: BaseBackend, hw: HardwareDescriptor, model: PreparedModel, min_ctx: int) -> List[Config]:
+    """The backend's grid, with the context a very long workload needs instead of the model's maximum.
+
+    Past the largest standard size, ctx_grid offers only the model's maximum: a 150k-token workload on a model that
+    reaches 1M was planned at 1M, which fits on nothing, and refused."""
+    grid = backend.candidate_configs(hw, model, min_ctx=min_ctx)
+    if min_ctx <= CTX_GRID[-1]:
+        return grid
+    need = -(-min_ctx // 4096) * 4096
+    return [c.model_copy(update={"ctx": min(c.ctx, need)}) for c in grid]
+
+
 def prepare_and_plan(
     hw: HardwareDescriptor,
     spec: ModelSpec,
@@ -1011,7 +1024,7 @@ def prepare_and_plan(
             elif speculative_all and prepared.drafts_mode == "verified":
                 result.notes.append(f"{name}: Hub not asked for optional EAGLE3/MTP inspection; "
                                     "rigtune recalibrate with --hub on can add these methods")
-            grid = backend.candidate_configs(hw, prepared, min_ctx=min_ctx)
+            grid = _candidates(backend, hw, prepared, min_ctx)
             if not grid:
                 raise RuntimeError(
                     f"model max context {prepared.arch.max_position_embeddings} < workload minimum {min_ctx}"
@@ -1191,10 +1204,10 @@ def keeping_seed(hw: HardwareDescriptor, plan: PlanResult, reg: Dict[str, BaseBa
                          "command and its changes are measured on it")
             continue
         if "context" in keep:
-            grid = (be.candidate_configs(hw, pm, min_ctx=max(workload.min_ctx, seed.ctx))
-                    or be.candidate_configs(hw, pm, min_ctx=workload.min_ctx))
+            grid = (_candidates(be, hw, pm, max(workload.min_ctx, seed.ctx))
+                    or _candidates(be, hw, pm, workload.min_ctx))
         elif own and "kv" in keep and seed.kv_dtype != "auto":
-            grid = be.candidate_configs(hw, pm, min_ctx=workload.min_ctx)
+            grid = _candidates(be, hw, pm, workload.min_ctx)
         else:
             grid = [c for c, _ in kept]
         update: Dict[str, Any] = {}
@@ -1264,7 +1277,7 @@ def seed_proposals_for(hw: HardwareDescriptor, plan: "PlanResult", reg: Dict[str
             return []
 
     gib = hw.gpu.vram_total_bytes / (1 << 30) if hw.gpu else 0.0
-    found, notes = propose(seed, model.arch, gib, workload.prefill_tokens, max(workload.concurrencies, default=0),
+    found, notes = propose(seed, model.arch, gib, workload.longest_sent, max(workload.concurrencies, default=0),
                            offered, refusal=lambda cfg: backend.config_refusal(cfg, model))
     return [(p.rule, p.config, p.because) for p in found], [f"seed: {n}" for n in notes]
 
@@ -1464,6 +1477,7 @@ def calibrate(
     notes += doctor.findings([r.metrics for r in search.results])
     notes.append(f"calibration took {elapsed:.0f}s over {trials} trials")
     notes.append(f"workload: {workload.describe()}")
+    notes += [f"workload: {line}" for line in workload.left_out]
     backend = reg[winner.config.backend]
     prepared = plan.prepared[winner.config.backend]
     served = scored_level(winner, search.results, objective, constraints)

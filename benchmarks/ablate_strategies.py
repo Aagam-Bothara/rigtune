@@ -64,6 +64,7 @@ def main() -> int:
     ap.add_argument("--workload-file", type=Path, default=None,
                     help="your own prompts (JSONL), as for `rigtune compare`; the first --workloads name is the "
                          "template for concurrency and latency ceilings")
+    ap.add_argument("--max-prompt-tokens", type=int, help="as `rigtune --max-prompt-tokens`, for --workload-file")
     ap.add_argument("--objective", default="balanced")
     ap.add_argument("--results", type=Path, default=Path("benchmarks/results"))
     ap.add_argument("--out", type=Path, default=Path("benchmarks/ablation"))
@@ -81,7 +82,8 @@ def main() -> int:
     spec = ModelSpec(hf_id=args.model)
     args.out.mkdir(parents=True, exist_ok=True)
     failures = 0
-    workloads = ([workload_from_file(args.workload_file, get_workload(args.workloads[0]))] if args.workload_file
+    workloads = ([workload_from_file(args.workload_file, get_workload(args.workloads[0]),
+                                     max_prompt_tokens=args.max_prompt_tokens)] if args.workload_file
                  else [get_workload(n) for n in args.workloads])
     for wl in workloads:
         wl_name = wl.name

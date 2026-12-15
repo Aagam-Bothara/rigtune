@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **A `--workload-file` with long prompts is no longer cut without a word:** prompts past 32,768 tokens were cut to
+  that, sessions stopped before one, and only each session's first 8 turns were replayed, none of which was said. The
+  limits stay (one huge prompt would make every configuration reserve its context), but rigtune now warns, with how
+  many prompts or sessions each one affects, and the profile and comparison files record it. It also says when the
+  model's own tokenizer finds prompts longer than their length in characters suggested. `--max-prompt-tokens N` sizes
+  the job for prompts up to N tokens; such a workload has a name, and so a profile, of its own. A job that needs more
+  than 131,072 tokens of context is planned at what it needs, not at the model's maximum, which often fitted nothing.
 - **The memory plan counts KV heads copied by tensor parallelism:** past one GPU per KV head the engines copy heads
   instead of splitting them, so the attention layers' KV cache per GPU stops shrinking; the plan divided it by the
   tensor-parallel size all the same. For Qwen4-35B-A3B's attention layers (2 KV heads) at tp=4 it counted half of
