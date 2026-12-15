@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **The memory plan counts KV heads copied by tensor parallelism:** past one GPU per KV head the engines copy heads
+  instead of splitting them, so the attention layers' KV cache per GPU stops shrinking; the plan divided it by the
+  tensor-parallel size all the same. For Qwen4-35B-A3B's attention layers (2 KV heads) at tp=4 it counted half of
+  what each GPU holds, so a layout that could not fit might have been tried; its linear-attention state does split,
+  and is planned as before. Gemma 4 12B is affected from tp=2 (one KV head on its full-attention layers). A DFlash or
+  DSpark drafter is counted over its own KV heads. Plans at tp=1, and for a model whose every attention layer has a
+  multiple of tp KV heads, are unchanged. Reported by a reader with an 8-GPU node.
+
 ## 0.6.0 (2026-12-14)
 
 The release behind the 14 December results. A multi-GPU calibration now picks the layout best over every level of

@@ -10,9 +10,9 @@ import pytest
 import rigtune.backends.vllm as vl
 from rigtune import headsearch, speculative
 from rigtune.backends.vllm import AMPERE_FP8_KV, INT8_KV, VllmBackend
-from rigtune.memory import estimate
+from rigtune.memory import MemoryModel, estimate
 from rigtune.models import ArchInfo, Config, ModelSpec, PreparedModel
-from tests.test_hybrid_memory import qwen35
+from tests.test_hybrid_memory import gemma4, qwen35
 
 FIXTURES = Path(__file__).parent / "fixtures" / "heads"
 DFLASH, DSPARK = "z-lab/Qwen3-8B-DFlash-b16", "deepseek-ai/dspark_qwen3_8b_block7"
@@ -83,7 +83,8 @@ def test_vllm_records_the_drafters_it_loads_with_what_plans_them(found_on_the_hu
     pm = _qwen3_8b()
     notes = VllmBackend().find_second_models(pm)
     assert pm.spec_repos == {"dflash": DFLASH, "dspark": DSPARK}
-    assert pm.spec_facts[DFLASH] == {"k": 15, "lookahead": 16, "kv_elements": 10240, "needs_v2": False}
+    assert pm.spec_facts[DFLASH] == {"k": 15, "lookahead": 16, "kv_elements": 10240,
+                                      "kv_by_heads": {8: 10240}, "needs_v2": False}
     assert pm.spec_revisions[DFLASH] == "d" * 40  # the commit whose config was checked
     assert pm.spec_bytes[DSPARK] == 2_200_000_000
     assert any("drafting 15 tokens a step" in n for n in notes)
@@ -116,6 +117,37 @@ def test_the_planner_counts_a_drafter_s_weights_and_layers(found_on_the_hub, hw_
     assert drafting.weights - plain.weights == 2_100_000_000
     # Five drafter layers of the target's shape beside its 36: 41/36 of the KV.
     assert drafting.kv_cache == pytest.approx(plain.kv_cache * 41 / 36, rel=1e-6)
+
+
+@pytest.mark.parametrize("engine", ["vllm", "sglang"])
+def test_tensor_parallelism_splits_a_drafter_over_its_own_heads(engine, hw_a100):
+    """Gemma 4 12B has one KV head on its full layers, z-lab's drafter for it 8: from tp=2 the target's head is copied
+    and the drafter's are split, so the drafter's share per GPU halves with each doubling up to tp=8, then stays."""
+    from rigtune.backends import get_backend
+
+    repo = "z-lab/gemma4-12B-it-DFlash"
+    assert speculative.drafter_kv_by_heads(_config(repo)) == {8: 10240}
+    assert speculative.drafter_kv_by_heads(_config("deepseek-ai/dspark_gemma4_12b_block7")) == {1: 5 * 2 * 512}
+    pm = gemma4(engine)
+    pm.spec_facts[repo] = {"k": 15, "lookahead": 16, "kv_elements": 10240, "kv_by_heads": {8: 10240}}
+    cfg = Config(backend=engine, quant="bf16", ctx=4096, batch=64, spec_decode=f"dflash:{repo}:15")
+    mm = MemoryModel(runtime_workspace=0, kv_tokens_fn=lambda c: c.ctx * c.batch, device="gpu",
+                     extra_layers_fn=get_backend(engine).memory_model(hw_a100).extra_layers_fn)
+    dense = pm.model_copy(update={"arch": pm.arch.model_copy(update={
+        "full_attention_layers": None, "full_kv_heads": None, "full_head_dim": None, "num_kv_heads": 1,
+        "head_dim": 512})})  # every layer as Gemma 4's full ones, so nothing but the drafter sets the difference
+
+    def drafter(tp):
+        c = cfg.model_copy(update={"tp": tp})
+        return (estimate(hw_a100, dense, c, mm).kv_cache
+                - estimate(hw_a100, dense, c.model_copy(update={"spec_decode": None}), mm).kv_cache)
+
+    whole = 10240 * 2 * 4096 * 64  # its elements per token, in bf16, for every token
+    layer = 2 * 1 * 512 * 2 * 4096 * 64  # one of the target's layers on one GPU, at any tp: what it is rounded up to
+    for tp in (1, 2, 4, 8, 16):
+        held = whole // min(tp, 8)
+        assert held <= drafter(tp) < held + layer, tp
+    assert drafter(1) == whole and drafter(2) == whole // 2
 
 
 def test_on_a_hybrid_model_a_drafter_holds_a_state_per_token_it_drafts():

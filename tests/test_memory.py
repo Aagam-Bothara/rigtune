@@ -23,6 +23,28 @@ def test_estimate_components_match_formula(hw_a100, prepared_vllm):
     assert est.feasible
 
 
+def test_kv_heads_held_copies_each_head_past_one_per_gpu():
+    from rigtune.memory import kv_heads_held
+
+    assert [kv_heads_held(8, tp) for tp in (1, 2, 4, 8)] == [8, 8, 8, 8]  # 8 heads split evenly
+    assert [kv_heads_held(2, tp) for tp in (1, 2, 4, 8)] == [2, 2, 4, 8]  # past tp=2, every GPU keeps a whole head
+    assert kv_heads_held(4, 8) == 8 and kv_heads_held(3, 2) == 4 and kv_heads_held(2, 0) == 2
+
+
+def test_tensor_parallel_kv_per_gpu_stops_shrinking_past_the_kv_heads(hw_a100, prepared_vllm):
+    mm = MemoryModel(runtime_workspace=1 * GiB, kv_tokens_fn=lambda c: c.ctx * c.batch, device="gpu")
+
+    def kv(model, tp):
+        return estimate(hw_a100, model, Config(backend="vllm", quant="bf16", ctx=4096, batch=64, tp=tp), mm).kv_cache
+
+    total = kv(prepared_vllm, 1)  # Llama 3.2 3B: 8 KV heads, split evenly up to tp=8
+    assert [kv(prepared_vllm, tp) for tp in (2, 4, 8)] == [total // 2, total // 4, total // 8]
+    two = prepared_vllm.model_copy(update={"arch": prepared_vllm.arch.model_copy(update={"num_kv_heads": 2})})
+    total = kv(two, 1)  # 2 KV heads, as Qwen4-35B-A3B has: past tp=2 each GPU holds a whole one
+    assert [kv(two, tp) for tp in (2, 4, 8)] == [total // 2, total // 2, total // 2]
+    assert two.arch.num_kv_heads == 2  # the plan leaves the model as it was
+
+
 def test_budget_is_capped_by_gpu_memory_utilization(hw_rtx4090, prepared_vllm):
     cfg = Config(backend="vllm", quant="bf16", ctx=2048, batch=16, gpu_memory_utilization=0.5)
     mm = VllmBackend().memory_model(hw_rtx4090)

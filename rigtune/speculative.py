@@ -286,6 +286,7 @@ def record_block_drafters(prepared: PreparedModel, engine: str, kinds: Iterable[
             prepared.spec_bytes[cand.repo] = int(cand.size_bytes)
         prepared.spec_facts[cand.repo] = {"k": tokens[0], "lookahead": tokens[1],
                                           "kv_elements": drafter_kv_elements(cand.config),
+                                          "kv_by_heads": drafter_kv_by_heads(cand.config),
                                           "needs_v2": drafter_needs_v2(cand.config)}
         if cand.sha:  # launched at the commit whose config was checked
             prepared.spec_revisions[cand.repo] = cand.sha
@@ -606,10 +607,19 @@ def drafter_tokens(config: Dict[str, Any], kind: str) -> Optional[Tuple[int, int
 
 
 def drafter_kv_elements(config: Dict[str, Any]) -> Optional[int]:
-    """KV elements a drafter holds per token across its attention layers (2 x KV heads x head size x layers), from its
-    config.json (the speculators format keeps them under transformer_layer_config); None when it does not say. vLLM
-    gives every drafter attention layer a KV spec of its own in the target's pool (v1/worker/gpu/attn_utils.py lines
-    136-152, is_draft)."""
+    """KV elements a drafter holds per token across its attention layers (drafter_kv_by_heads, summed); None when its
+    config does not say."""
+    by_heads = drafter_kv_by_heads(config)
+    return sum(by_heads.values()) if by_heads else None
+
+
+def drafter_kv_by_heads(config: Dict[str, Any]) -> Optional[Dict[int, int]]:
+    """KV elements a drafter holds per token across its attention layers (2 x KV heads x head size x layers), by the
+    number of KV heads they are split over, from its config.json (the speculators format keeps them under
+    transformer_layer_config); None when it does not say. vLLM gives every drafter attention layer a KV spec of its
+    own in the target's pool (v1/worker/gpu/attn_utils.py lines 136-152, is_draft). By heads, because tensor
+    parallelism splits a drafter over its own heads, not the target's (memory.kv_heads_held; SGLang 0.5.23
+    dflash_utils.py line 131, draft_model_config.get_num_kv_heads(tp_size))."""
     from rigtune.heads import is_speculators
 
     if not isinstance(config, dict):
@@ -630,9 +640,13 @@ def drafter_kv_elements(config: Dict[str, Any]) -> Optional[int]:
     full_dim = layer.get("global_head_dim")
     if isinstance(types, list) and len(types) == layers and isinstance(full_dim, int) and full_dim > 0:
         full_heads = layer.get("num_global_key_value_heads") if layer.get("attention_k_eq_v") else None
-        full = 2 * (full_heads if isinstance(full_heads, int) and full_heads > 0 else kv_heads) * full_dim
-        return sum(full if t == "full_attention" else 2 * kv_heads * head_dim for t in types)
-    return 2 * kv_heads * head_dim * layers
+        full_heads = full_heads if isinstance(full_heads, int) and full_heads > 0 else kv_heads
+        out: Dict[int, int] = {}
+        for t in types:
+            heads_, dim = (full_heads, full_dim) if t == "full_attention" else (kv_heads, head_dim)
+            out[heads_] = out.get(heads_, 0) + 2 * heads_ * dim
+        return out
+    return {kv_heads: 2 * kv_heads * head_dim * layers}
 
 
 # DFlash drafters vLLM v0.33.0 runs on Model Runner V2 only (config/vllm.py _is_dflash_candidate_draft, lines
