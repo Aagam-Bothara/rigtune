@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **A `--workload-file` with long prompts is no longer cut without a word:** prompts past 32,768 tokens were cut to
+  that, sessions stopped before one, and only each session's first 8 turns were replayed, none of which was said. The
+  limits stay (one huge prompt would make every configuration reserve its context), but rigtune now warns, with how
+  many prompts or sessions each one affects, and the profile and comparison files record it. It also says when the
+  model's own tokenizer finds prompts longer than their length in characters suggested. `--max-prompt-tokens N` sizes
+  the job for prompts up to N tokens; such a workload has a name, and so a profile, of its own. A job that needs more
+  than 131,072 tokens of context is planned at what it needs, not at the model's maximum, which often fitted nothing.
+- **`--overload N` measures setups whose KV cache is smaller than the load:** vLLM and SGLang make requests wait when
+  their cache is full, so a bulk job can overload it on purpose, but the planner refused such setups before measuring
+  them. `--overload 2` plans for half the cache it otherwise asks for, never less than one full-length request. Every
+  setup still gets the same users, and each level records how full the cache got, how many requests waited and, on
+  vLLM, how many were pushed out and restarted. Not yet run on a GPU.
+- **A long-context job of few users is no longer refused for slots it doesn't use:** when a precision doesn't fit at
+  vLLM's and SGLang's smallest batch of 16 and the job never sends more than 8 requests at once, it is planned at 8.
 - **Correction: the 4-GPU Qwen4-35B-A3B run of 14 December was on H200s, not H100s.** H100s were requested and H200s
   were allocated, and the results were labelled with the request. The three setups compared ran on the same four
   cards, so the differences between them stand; the speeds are an H200's. The README and the 0.6.0 notes below are

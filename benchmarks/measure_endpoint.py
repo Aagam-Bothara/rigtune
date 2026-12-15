@@ -40,6 +40,7 @@ def parse(argv: Optional[List[str]] = None) -> argparse.Namespace:
                         "repeat each")
     p.add_argument("--sessions", action="store_true", help="replay the file as sessions")
     p.add_argument("--session-pool", type=int)
+    p.add_argument("--max-prompt-tokens", type=int, help="as `rigtune --max-prompt-tokens`, for --workload-file")
     p.add_argument("--finish-sessions", action="store_true",
                    help="let sessions already started run to their end once a level's turn budget is spent, so agent "
                         "task completion time counts every session started (Workload.finish_sessions)")
@@ -76,7 +77,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not files:
             return template
         return workload_from_file(files[(k - 1) % len(files)], template=template, session_pool=a.session_pool,
-                                  sessions=a.sessions, finish_sessions=a.finish_sessions)
+                                  sessions=a.sessions, finish_sessions=a.finish_sessions,
+                                  max_prompt_tokens=a.max_prompt_tokens)
 
     tokenizer = None if a.tokenizer == "none" else (a.tokenizer or a.model)
     hooks = LlmtraceHooks(model_name=a.model, tokenizer_id=tokenizer,
@@ -88,7 +90,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         started = time.time()
         m = run_trial(a.url.rstrip("/"), hooks, wl, request_timeout=a.timeout, clients=a.clients)
         runs.append({"repeat": k, "started": started, "file": str(files[(k - 1) % len(files)]) if files else None,
-                     "metrics": m.model_dump(mode="json")})
+                     **({"left_out": wl.left_out} if wl.left_out else {}), "metrics": m.model_dump(mode="json")})
         tasks = (f", agent tasks p50 {m.task_p50_s:.1f} s / p95 {m.task_p95_s:.1f} s ({m.tasks_done} finished, "
                  f"{m.tasks_unfinished} not)" if m.task_p50_s is not None else "")
         print(f"{a.label} repeat {k}: {m.tok_s:.0f} tok/s at its best level, {m.failed}/{m.requests} failed{tasks}",

@@ -544,6 +544,9 @@ class TrialMetrics(BaseModel):
     # what a session profile records for the drift watch, from the level its winning trial was scored at.
     prompt_tokens_seen: Dict[str, int] = Field(default_factory=dict)
     turns_seen: Dict[str, float] = Field(default_factory=dict)
+    # --overload only (calibrate/pressure.py): `cache_peak` (0-1), `waiting_peak` (requests waiting at once) and
+    # `preempted`, each when the engine reported it. Kept per concurrency level.
+    cache_pressure: Dict[str, float] = Field(default_factory=dict)
     # Trials with a KV-cache tier only (calibrate/measure.py _tier_stats); empty or None on every other trial.
     # Cached prompt tokens by where they came from: SGLang's own split per reply ("device", "host",
     # "storage"), else vLLM's /metrics counters ("device", and "tier" for host and disk: vLLM does not split).
@@ -625,6 +628,8 @@ class TrialMetrics(BaseModel):
             data.pop("client_bound", None)
         if not data.get("suspect"):
             data.pop("suspect", None)
+        if not data.get("cache_pressure"):
+            data.pop("cache_pressure", None)
         return data
 
     # A trial is not invalidated by a couple of degenerate requests. Small models sometimes emit

@@ -1162,7 +1162,7 @@ class StagedSearch:
             if self.constraints.tpot_ceiling_ms is not None:
                 kwargs["tpot_ceiling_ms"] = self.constraints.tpot_ceiling_ms
             p = self.predictor.best_level(  # type: ignore[attr-defined]
-                self.models[cfg.backend], cfg, wl.prefill_tokens, wl.decode_tokens, wl.concurrencies, ceiling,
+                self.models[cfg.backend], cfg, wl.longest_sent, wl.decode_tokens, wl.concurrencies, ceiling,
                 **kwargs,
             )
             return float(p.tok_s)
