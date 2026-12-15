@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.6.1 (2026-12-15)
+
+Long and overloaded jobs are measured as they are. rigtune says what it leaves out of a long workload file, and
+`--max-prompt-tokens` sends more of it; `--overload` measures setups that queue on purpose; and a long-context job of
+few users is planned for the slots it uses. Checked with tests on Windows and Linux; none of it has run on a GPU yet.
 
 - **A `--workload-file` with long prompts is no longer cut without a word:** prompts past 32,768 tokens were cut to
   that, sessions stopped before one, and only each session's first 8 turns were replayed, none of which was said. The
