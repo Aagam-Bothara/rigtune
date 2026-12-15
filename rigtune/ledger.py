@@ -240,7 +240,7 @@ def files(base: Optional[Path] = None) -> List[Path]:
 
 _TEXT_SETTINGS = ("prefix_text", "session_system")  # text a workload sends: in the fingerprint by hash only
 _STATE = ("fitted", "prefix_fixed", "longest_prompt")  # what sizing the prompts found, not what was asked for
-_SINCE = ("max_prompt_tokens",)  # settings added later: in the fingerprint only when set, so earlier ones still match
+_SINCE = ("max_prompt_tokens", "overload")  # settings added later: in the fingerprint only when set, so earlier ones still match
 
 
 def workload_summary(workload: Any) -> Dict[str, Any]:

@@ -9,6 +9,13 @@
   model's own tokenizer finds prompts longer than their length in characters suggested. `--max-prompt-tokens N` sizes
   the job for prompts up to N tokens; such a workload has a name, and so a profile, of its own. A job that needs more
   than 131,072 tokens of context is planned at what it needs, not at the model's maximum, which often fitted nothing.
+- **`--overload N` measures setups whose KV cache is smaller than the load:** vLLM and SGLang make requests wait when
+  their cache is full, so a bulk job can overload it on purpose, but the planner refused such setups before measuring
+  them. `--overload 2` plans for half the cache it otherwise asks for, never less than one full-length request. Every
+  setup still gets the same users, and each level records how full the cache got, how many requests waited and, on
+  vLLM, how many were pushed out and restarted. Not yet run on a GPU.
+- **A long-context job of few users is no longer refused for slots it doesn't use:** when a precision doesn't fit at
+  vLLM's and SGLang's smallest batch of 16 and the job never sends more than 8 requests at once, it is planned at 8.
 - **The memory plan counts KV heads copied by tensor parallelism:** past one GPU per KV head the engines copy heads
   instead of splitting them, so the attention layers' KV cache per GPU stops shrinking; the plan divided it by the
   tensor-parallel size all the same. For Qwen4-35B-A3B's attention layers (2 KV heads) at tp=4 it counted half of

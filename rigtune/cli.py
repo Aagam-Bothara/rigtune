@@ -281,6 +281,13 @@ def _trace(which: str) -> None:
     console.print(view.render())
 
 
+def _overload(wl, overload: Optional[float]):
+    """The workload with --overload on it, from which planning, the trials and the profile's name all read it."""
+    from dataclasses import replace
+
+    return replace(wl, overload=overload) if overload and overload > 1 else wl
+
+
 def _workload(name: str, file: Optional[Path] = None, sessions: bool = False, session_pool: Optional[int] = None,
               session_turns: Optional[int] = None, history: Optional[str] = None,
               session_system: Optional[Path] = None, max_prompt_tokens: Optional[int] = None):
@@ -422,6 +429,9 @@ HISTORY_OPT = typer.Option(
 MAX_PROMPT_OPT = typer.Option(None, "--max-prompt-tokens", min=64,
                               help="With --workload-file: size the job for prompts up to this many tokens (default: the "
                                    "file's longest, at most 32768). Longer prompts are cut, and sessions stop there")
+OVERLOAD_OPT = typer.Option(None, "--overload", min=1.0,
+                            help="vLLM, SGLang: also try setups whose KV cache holds only 1/N of what rigtune otherwise "
+                                 "plans for (2 = half), and record how full it got. For jobs that may queue")
 SESSION_SYSTEM_OPT = typer.Option(None, "--session-system",
                                   help="Session files: a text file whose contents are every session's system prompt, "
                                        "in place of the file's own")
@@ -1057,6 +1067,7 @@ def plan(
     session_pool: Optional[int] = SESSION_POOL_OPT,
     session_turns: Optional[int] = SESSION_TURNS_OPT,
     max_prompt_tokens: Optional[int] = MAX_PROMPT_OPT,
+    overload: Optional[float] = OVERLOAD_OPT,
     history: Optional[str] = HISTORY_OPT,
     session_system: Optional[Path] = SESSION_SYSTEM_OPT,
     as_json: bool = typer.Option(False, "--json"),
@@ -1072,12 +1083,13 @@ def plan(
 
     wl = _workload(workload, workload_file, sessions, session_pool, session_turns, history, session_system,
                    max_prompt_tokens)
+    wl = _overload(wl, overload)
     hw = _probe()
     spec = ModelSpec(hf_id=model, trust_remote_code=trust_remote_code)
     if drafts == "verified" or draft:
         from rigtune.pairing import pin_target
         spec = pin_target(spec, draft=draft, hub=hub)
-    candidates, reg = select(hw, spec, force=backend)
+    candidates, reg = select(hw, spec, force=backend, workload=wl if wl.overload else None)
     if not candidates:
         err.print("[red]no candidate backends for this machine/model[/]")
         raise typer.Exit(2)
@@ -1130,6 +1142,7 @@ def bench(
     session_pool: Optional[int] = SESSION_POOL_OPT,
     session_turns: Optional[int] = SESSION_TURNS_OPT,
     max_prompt_tokens: Optional[int] = MAX_PROMPT_OPT,
+    overload: Optional[float] = OVERLOAD_OPT,
     history: Optional[str] = HISTORY_OPT,
     session_system: Optional[Path] = SESSION_SYSTEM_OPT,
     backend: Optional[str] = typer.Option(None, "--backend"),
@@ -1184,6 +1197,7 @@ def bench(
 
     wl = _workload(workload, workload_file, sessions, session_pool, session_turns, history, session_system,
                    max_prompt_tokens)
+    wl = _overload(wl, overload)
     objective, cons, ttft_percentile, max_accuracy_loss = _goal(
         objective, optimise, limit, ttft_ceiling, ttft_percentile, tok_s_floor, tpot_ceiling, wl, arrival_rate,
         strict_constraints, eval_set, max_accuracy_loss, gpu_hourly_usd, kwh_usd)
@@ -1255,6 +1269,7 @@ def recalibrate(
     session_pool: Optional[int] = SESSION_POOL_OPT,
     session_turns: Optional[int] = SESSION_TURNS_OPT,
     max_prompt_tokens: Optional[int] = MAX_PROMPT_OPT,
+    overload: Optional[float] = OVERLOAD_OPT,
     history: Optional[str] = HISTORY_OPT,
     session_system: Optional[Path] = SESSION_SYSTEM_OPT,
     backend: Optional[str] = typer.Option(None, "--backend"),
@@ -1300,6 +1315,7 @@ def recalibrate(
 
     wl = _workload(workload, workload_file, sessions, session_pool, session_turns, history, session_system,
                    max_prompt_tokens)
+    wl = _overload(wl, overload)
     objective, cons, ttft_percentile, max_accuracy_loss = _goal(
         objective, optimise, limit, ttft_ceiling, ttft_percentile, tok_s_floor, tpot_ceiling, wl, arrival_rate,
         strict_constraints, eval_set, max_accuracy_loss, gpu_hourly_usd, kwh_usd)
@@ -1339,6 +1355,7 @@ def compare(
     session_pool: Optional[int] = SESSION_POOL_OPT,
     session_turns: Optional[int] = SESSION_TURNS_OPT,
     max_prompt_tokens: Optional[int] = MAX_PROMPT_OPT,
+    overload: Optional[float] = OVERLOAD_OPT,
     history: Optional[str] = HISTORY_OPT,
     session_system: Optional[Path] = SESSION_SYSTEM_OPT,
     eval_workload_file: Optional[Path] = typer.Option(
@@ -1442,6 +1459,7 @@ def compare(
 
     wl = _workload(workload, workload_file, sessions, session_pool, session_turns, history, session_system,
                    max_prompt_tokens if workload_file or not eval_workload_file else None)  # it may be for the other file
+    wl = _overload(wl, overload)
     objective, cons, ttft_percentile, max_accuracy_loss = _goal(
         objective, optimise, limit, ttft_ceiling, ttft_percentile, tok_s_floor, tpot_ceiling, wl, arrival_rate,
         strict_constraints, eval_set, max_accuracy_loss, gpu_hourly_usd, kwh_usd)
@@ -1458,6 +1476,7 @@ def compare(
     # Held-out prompts are read before calibrating, so a bad file fails in seconds rather than after the search.
     eval_wl = _workload(workload, eval_workload_file, sessions, session_pool, session_turns, history, session_system,
                         max_prompt_tokens) if eval_workload_file else wl
+    eval_wl = _overload(eval_wl, overload)
     # So are added rows. The expert rows' labels (`*-expert-*`) are reserved whether or not --expert is given,
     # so a label means the same row in every results file.
     extra: dict = {}
@@ -1896,6 +1915,7 @@ def serve(
     session_pool: Optional[int] = SESSION_POOL_OPT,
     session_turns: Optional[int] = SESSION_TURNS_OPT,
     max_prompt_tokens: Optional[int] = MAX_PROMPT_OPT,
+    overload: Optional[float] = OVERLOAD_OPT,
     history: Optional[str] = HISTORY_OPT,
     session_system: Optional[Path] = SESSION_SYSTEM_OPT,
     port: int = typer.Option(8000, "--port"),
@@ -2060,6 +2080,7 @@ def serve(
         raise typer.BadParameter(str(exc)) from None
     wl = _workload(workload, workload_file, sessions, session_pool, session_turns, history, session_system,
                    max_prompt_tokens)
+    wl = _overload(wl, overload)
     if mix is not None and profile_file is None and set(mix) - set(wl.concurrencies):
         raise typer.BadParameter(f"levels {', '.join(str(n) for n in sorted(set(mix) - set(wl.concurrencies)))} "
                                  f"are not measured by this workload ({', '.join(map(str, wl.concurrencies))} users)",

@@ -24,12 +24,13 @@ from rigtune.calibrate.objectives import (
     parse_goal,
     resolve_goal,
 )
+from rigtune.calibrate.pressure import NOTE as PRESSURE_NOTE, allow_overload, pressure_note
 from rigtune.calibrate.search import ProgressFn, StagedSearch, SubprocessTrialRunner, TrialRunner
 from rigtune.calibrate.workload import Workload, get_workload, with_minimum_requests
 from rigtune.hardware import hardware_hash, llmtrace_version, probe
 from rigtune.hfconfig import resolve_revision
 from rigtune.ledger import Ledger, LedgerRunner
-from rigtune.memory import plan as memory_plan
+from rigtune.memory import MemoryModel, plan as memory_plan
 from rigtune.models import (
     Config,
     GiB,
@@ -225,6 +226,8 @@ class SearchOptions:
             out["keep"] = "+".join(k for k in KEEPS if k in self.keep)
         if self.kv_tier != "off":
             out["tier"] = self.kv_tier
+        if workload is not None and workload.overload:  # picked among configurations the plan otherwise leaves out
+            out["overload"] = f"{workload.overload:g}"
         if self.arrival_rate is not None:  # picked for one rate; J/token profiles keep their names
             out["rate"] = f"{self.arrival_rate:g}rps"
             if not self.rate_check:  # a profile without the check's evidence is not served where it was asked for
@@ -857,6 +860,7 @@ def select(
     per-request cached tokens, so what prefix reuse each trial achieved is measured; no other launch arguments
     change."""
     reg = backend_registry(report_reuse=report_reuse or bool(workload is not None and workload.sessions))
+    allow_overload(reg, workload.overload if workload is not None else None)
     return select_backends(hw, spec, reg, force=force), reg
 
 
@@ -979,6 +983,21 @@ def _candidates(backend: BaseBackend, hw: HardwareDescriptor, model: PreparedMod
     return [c.model_copy(update={"ctx": min(c.ctx, need)}) for c in grid]
 
 
+SMALLEST_BATCH = 16  # the fewest requests at once vLLM's and SGLang's grids plan for
+
+
+def _small_batches(hw: HardwareDescriptor, model: PreparedModel, grid: List[Config], mm: MemoryModel,
+                   workload: Optional[Workload]) -> List[Config]:
+    """The grid with batch 8 in place of 16 for each precision of which nothing fits, when the job never sends more
+    than 8 requests at once: a long-context job of a few users was refused for slots it does not use. A precision
+    that fits at 16 keeps its grid, since spare slots cost a trial nothing and an extra batch size would."""
+    if workload is None or max(workload.concurrencies, default=0) > SMALLEST_BATCH // 2:
+        return grid
+    fits = {c.quant for c, _ in memory_plan(hw, model, grid, mm)}
+    return [c if c.quant in fits or c.batch != SMALLEST_BATCH or c.n_gpu_layers is not None
+            else c.model_copy(update={"batch": SMALLEST_BATCH // 2}) for c in grid]
+
+
 def prepare_and_plan(
     hw: HardwareDescriptor,
     spec: ModelSpec,
@@ -1029,6 +1048,7 @@ def prepare_and_plan(
                 raise RuntimeError(
                     f"model max context {prepared.arch.max_position_embeddings} < workload minimum {min_ctx}"
                 )
+            grid = _small_batches(hw, prepared, grid, backend.memory_model(hw), workload)
             kept = memory_plan(hw, prepared, grid, backend.memory_model(hw))
             if prepared.drafts_mode == "verified" and kept:
                 from rigtune.pairing import immutable_revision, is_local
@@ -1219,8 +1239,9 @@ def keeping_seed(hw: HardwareDescriptor, plan: PlanResult, reg: Dict[str, BaseBa
         for c in grid:
             g = c.model_copy(update={**update, "ctx": max(c.ctx, seed.ctx)} if "context" in keep else update)
             given.setdefault(g.key(), g)
-        feasible[name] = [(c, e) for c, e in memory_plan(hw, pm, list(given.values()), be.memory_model(hw))
-                          if keeps(c)]
+        mm = be.memory_model(hw)
+        feasible[name] = [(c, e) for c, e in memory_plan(
+            hw, pm, _small_batches(hw, pm, list(given.values()), mm, workload), mm) if keeps(c)]
     held = []
     if "precision" in keep:
         held.append(f"weight precision ({seed.quant})")
@@ -1475,6 +1496,8 @@ def calibrate(
         notes.append(TEXT_ONLY_NOTE)
     trials =sum(1 for r in search.results if not r.metrics.open_loop)  # the rate check is a check, not a trial
     notes += doctor.findings([r.metrics for r in search.results])
+    if pressed := pressure_note(winner.metrics):
+        notes.append(pressed)
     notes.append(f"calibration took {elapsed:.0f}s over {trials} trials")
     notes.append(f"workload: {workload.describe()}")
     notes += [f"workload: {line}" for line in workload.left_out]
@@ -1717,8 +1740,15 @@ def _resolve_phased(spec: ModelSpec, objective: str, force_backend: Optional[str
     profile = calibrate_disaggregated(hw, spec, objective, base, reg, workload=workload, constraints=constraints,
                                       phases=phases, connector=kv_connector, progress=progress, power_mode=power_mode,
                                       log_dir=profile_cache.logs_dir() / spec.safe_id)
+    _drop_pressure_note(profile, base)
     profile_cache.save(profile, spec)
     return profile
+
+
+def _drop_pressure_note(profile: Profile, base: Profile) -> None:
+    """Leave out what --overload noted of `base`, one engine's cache, when the profile serves another arrangement."""
+    if (profile.config.key(), profile.replicas, profile.disagg) != (base.config.key(), base.replicas, base.disagg):
+        profile.notes = [n for n in profile.notes if not n.startswith(PRESSURE_NOTE)]
 
 
 def _resolve_layout(spec: ModelSpec, objective: str, force_backend: Optional[str], recalibrate: bool,
@@ -1750,6 +1780,7 @@ def _resolve_layout(spec: ModelSpec, objective: str, force_backend: Optional[str
     say("layout")
     profile = calibrate_layout(hw, objective, base, reg, layout, workload=workload, constraints=constraints,
                                progress=progress, log_dir=profile_cache.logs_dir() / spec.safe_id)
+    _drop_pressure_note(profile, base)
     if single is not options:
         profile.options = {**profile.options, "tier": options.kv_tier}  # cached where it is looked up
         profile.notes.append(f"--kv-tier {options.kv_tier} was not tried under --layout {layout}: a KV-cache "

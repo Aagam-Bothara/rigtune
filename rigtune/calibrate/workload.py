@@ -138,6 +138,9 @@ class Workload:
     # --max-prompt-tokens, and the file's longest prompt by a count of characters when the option may have made
     # prefill_tokens, the room planned for, larger than any prompt sent.
     max_prompt_tokens: Optional[int] = None
+    # --overload: configurations whose KV cache holds only 1/overload of what the planner otherwise asks for are
+    # measured too, and each level's cache use is recorded (calibrate/pressure.py). The load itself is unchanged.
+    overload: Optional[float] = None
     longest_prompt: Optional[int] = None
 
     def __post_init__(self) -> None:
@@ -411,6 +414,7 @@ class Workload:
             **(self._session_spec(served) if self.sessions else {}),
             **({"arrival_rate_rps": self.arrival_rate_rps} if self.arrival_rate_rps is not None else {}),
             **({"left_out": list(self.left_out)} if self.left_out else {}),
+            **({"overload": self.overload} if self.overload else {}),
         }
 
     def _session_spec(self, served: Optional[object] = None) -> Dict[str, object]:

@@ -28,6 +28,7 @@ import httpx
 from rigtune.backends.base import LlmtraceHooks
 from rigtune.calibrate import doctor
 from rigtune.calibrate.datasets import CHARS_PER_TOKEN, Session, Step
+from rigtune.calibrate.pressure import CacheWatch
 from rigtune.calibrate.tokens import TokenCounter, worst_source
 from rigtune.calibrate.workload import TURN_OVERHEAD, Workload
 from rigtune.models import AnswerStats, HostPressure, Remeasured, TrialMetrics
@@ -1709,6 +1710,9 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
     counters = _prefix_counters(base_url, hooks) if workload.sessions else None  # outside the measured window
     windows: List[Any] = []  # one telemetry window per run of requests, each opened as its requests go out
     closed: List[Any] = []
+    watch = CacheWatch(base_url, hooks.metrics_path, hooks.headers) if workload.overload else None
+    if watch is not None:
+        watch.start()
     try:
         outcomes, wall = drive(level)
         own = outcomes  # the level's own prompts, the same for every configuration
@@ -1724,6 +1728,8 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
         if windows and tail(_metrics_from(outcomes, wall, c, hooks.tier_report)):
             tel = windows[-1]
             tel.mark()
+            if watch is not None:
+                watch.stop()  # its readings are not part of the idle card; after the mark, nor of the level's energy
             if idle_tail_s > IDLE_WINDOW_S:  # the final second, read on its own, is the idle power
                 sleep(idle_tail_s - IDLE_WINDOW_S)
                 tel.mark_idle()
@@ -1732,8 +1738,12 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
                 sleep(idle_tail_s)
             tailed = True
     finally:
-        _close(windows, closed)
+        _close(windows, closed)  # before the last reading, which would count as the level's time
+        if watch is not None:
+            watch.stop()
     m = _metrics_from(outcomes, wall, c, hooks.tier_report)
+    if watch is not None:
+        m.cache_pressure = watch.summary()
     if answers:
         m.answers = answer_stats(own)
     if counters is not None:
@@ -1889,6 +1899,8 @@ def run_trial(
     throughput (that is the load the server would actually be run at); energy per token
     is total joules / total tokens across all levels; peak memory is the max.
     """
+    if workload.overload:  # a request waits for a cache holding 1/overload of the plan's, so it may take as much longer
+        request_timeout *= workload.overload
     if counter is None:
         counter = TokenCounter.for_model(hooks.tokenizer_id, trust_remote_code=hooks.trust_remote_code)
     workload.ensure_prompts()
