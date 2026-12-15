@@ -25,7 +25,7 @@ from rigtune.backends.base import (
 )
 from rigtune.hfconfig import dtype_bytes, kv_element_bytes, load_arch
 from rigtune.introspect import OWN_DRAFTER_FILE
-from rigtune.memory import HybridKV, MemoryModel, estimate
+from rigtune.memory import HybridKV, MemoryModel, estimate, kv_heads_held
 from rigtune.models import ArchInfo, Config, GiB, HardwareDescriptor, ModelSpec, PreparedModel
 from rigtune.hardware import engine_gpu_indices, nvlink_between, nvlink_on_any_gpu
 from rigtune.quantized import INT4_METHODS, INT8_METHODS, PREQUANTIZED, as_stored, hf_weight_options, stored_quant
@@ -382,6 +382,9 @@ def vllm_drafter_layers(cfg: Config, model: PreparedModel) -> int:
     if found is None:
         return 0
     elements = found[1].get("kv_elements")
+    by_heads = found[1].get("kv_by_heads")
+    if by_heads and cfg.tp > 1:  # `model` carries the target's heads as the GPUs hold them (memory.estimate): so here
+        elements = sum(n // heads * kv_heads_held(heads, cfg.tp) for heads, n in by_heads.items())
     arch = model.arch
     per_layer = 2 * (arch.full_kv_heads or arch.num_kv_heads) * (arch.full_head_dim or arch.head_dim)
     return _cdiv(elements, per_layer) if elements and per_layer else 0

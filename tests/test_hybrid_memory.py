@@ -18,7 +18,7 @@ from rigtune.backends.sglang import SglangBackend, sglang_default_chunk
 from rigtune.backends.vllm import VllmBackend, vllm_default_batched_tokens, vllm_hybrid_kv
 from rigtune.hfconfig import arch_from_config
 from rigtune.memlog import parse_sglang, parse_vllm
-from rigtune.memory import MemoryModel, estimate, kv_cache_bytes, plan
+from rigtune.memory import HybridKV, MemoryModel, estimate, kv_cache_bytes, plan
 from rigtune.models import Config, GiB, ModelSpec, PreparedModel
 from tests.conftest import LLAMA_3B_CONFIG, make_hw
 
@@ -435,3 +435,21 @@ def test_profile_notes_for_speculation_skip_dense_models(hw_rtx4090):
     hybrid = PlanResult(hw=hw_rtx4090, spec=ModelSpec(hf_id="x"), candidates=["vllm"],
                         prepared={"vllm": qwen35(weights={"bf16": 19_306_201_056})})
     assert spec_state_notes_for(hw_rtx4090, reg, hybrid, pick, SearchOptions(speculative=False)) == []
+
+
+def test_tensor_parallel_copies_attention_heads_but_splits_the_recurrent_state(hw_a100):
+    # Qwen3.5-9B: 4 KV heads on its full-attention layers and a recurrent state on its linear ones. Past tp=4 the
+    # heads are copied, so the attention part per GPU stays as it was, while the state keeps splitting.
+    m, mm = qwen35(), VllmBackend().memory_model(hw_a100)
+    kv = {tp: estimate(hw_a100, m, cfg(tp=tp), mm).kv_cache for tp in (2, 4, 8)}
+    assert kv[4] == pytest.approx(kv[2] / 2, rel=1e-6)  # 4 heads over 4 GPUs: an even split
+    assert kv[4] / 2 < kv[8] < kv[4]
+    # Gemma 4's full layers carry KV heads of their own (full_kv_heads): they are held the same way
+    g = gemma4()
+    assert g.arch.full_kv_heads and g.arch.full_kv_heads < 8
+    plain = MemoryModel(runtime_workspace=0, kv_tokens_fn=lambda c: c.ctx * c.batch, device="gpu",
+                        hybrid_fn=lambda c, a: HybridKV(state_slots=0))
+    full, sliding = 4096 * 64 * g.arch.full_kv_bytes_per_token(2), 1024 * 64 * g.arch.sliding_kv_bytes_per_token(2)
+    assert g.arch.sliding_window == 1024 and g.arch.num_kv_heads == 8
+    for tp in (1, 2, 8):  # one head on the full layers: whole on every GPU; 8 on the sliding ones: split
+        assert estimate(hw_a100, g, cfg(tp=tp), plain).kv_cache == pytest.approx(full + sliding / tp, abs=2)

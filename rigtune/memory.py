@@ -65,6 +65,16 @@ def _round_up(n: float, block: int) -> int:
     return math.ceil(n / block) * block if block > 1 else math.ceil(n)
 
 
+def kv_heads_held(heads: int, tp: int) -> int:
+    """KV heads a `tp`-way tensor-parallel engine holds over all its GPUs together. Each GPU holds ceil(heads / tp)
+    of them, so past tp = heads every head is copied to tp / heads GPUs (vLLM and SGLang replicate KV heads so) and
+    the attention layers' KV cache per GPU stops shrinking: Qwen4-35B-A3B has 2, and at tp=4 each GPU holds one, half
+    of that cache and not a quarter. (Both engines refuse a tp that neither divides the heads nor is divided by
+    them.)"""
+    tp = max(tp, 1)
+    return -(-max(heads, 1) // tp) * tp
+
+
 def kv_cache_bytes(model: PreparedModel, cfg: Config, kv_tokens: int,
                    hybrid: Optional[HybridKV] = None) -> int:
     """KV cache (plus recurrent state) for `kv_tokens` tokens resident across cfg.batch sequences.
@@ -171,6 +181,13 @@ def estimate(
     weights = model.weights_for(cfg.quant)
     if mm.extra_weights_fn is not None:
         weights += int(mm.extra_weights_fn(cfg, model))
+    if cfg.tp > 1:  # the KV heads as the engine's GPUs hold them, copies included (kv_heads_held);
+        # before a drafter's layers are counted in the target's, which hold heads of their own
+        arch = model.arch
+        held = {"num_kv_heads": kv_heads_held(arch.num_kv_heads, cfg.tp)}
+        if arch.full_kv_heads:
+            held["full_kv_heads"] = kv_heads_held(arch.full_kv_heads, cfg.tp)
+        model = model.model_copy(update={"arch": arch.model_copy(update=held)})
     extra_layers = int(mm.extra_layers_fn(cfg, model)) if mm.extra_layers_fn is not None else 0
     if extra_layers > 0:  # planned as the target's own full-attention layers, which the engine's groups pad alike
         arch = model.arch
@@ -187,7 +204,8 @@ def estimate(
         weights = int(weights * frac)
         kv = int(kv * frac)
 
-    # Tensor parallel: weights and KV are sharded across GPUs; workspace and margin stay per GPU.
+    # Tensor parallel: weights and KV are sharded across GPUs (the KV as its heads are held, above, so a head copied
+    # to several GPUs counts on each), and recurrent state evenly; workspace and margin stay per GPU.
     if cfg.tp > 1:
         weights //= cfg.tp
         kv //= cfg.tp
