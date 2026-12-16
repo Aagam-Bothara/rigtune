@@ -792,6 +792,56 @@ def test_group_h_push_names_unreadable_old_tag_and_missing_search_index_model_an
     assert res.bytes_downloaded <= 3000
 
 
+@pytest.mark.parametrize("num_hostile", [2, 5, 20])
+def test_m1_hostile_accounts_with_many_off_main_picks_cannot_block_pull(num_hostile: int):
+    # M1: 2, 5, or 20 hostile accounts each publishing 11 off-main admitted=True picks (filling > 20 results)
+    # must NOT block pull OWNER/MODEL when an honest pick exists, and must drop each hostile publisher
+    # after its first failed pin check so commit_on_main isn't hammered!
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+
+    for a in range(num_hostile):
+        repo_id = f"hostile{a:02d}/rigtune-qwen"
+        bad_picks = {}
+        for j in range(11):
+            # Mix bogus model revisions and bogus same-owner draft revisions across accounts.
+            if a % 2 == 0:
+                d = json.loads(_entry(admitted=True, title=f"h{a}-p{j}").to_json().decode("utf-8"))
+                d["model"]["revision"] = f"{a:02x}{j:02x}" + "f" * 36
+                bad_picks[f"p{j:02d}"] = parse(json.dumps(d).encode("utf-8"))
+            else:
+                bad_picks[f"p{j:02d}"] = _entry(
+                    admitted=True,
+                    title=f"h{a}-d{j}",
+                    spec_decode="eagle3:Qwen/Qwen3-8B-eagle3:3",
+                    spec_revision=f"{a:02x}{j:02x}" + "e" * 36,
+                )
+        files = {f"picks/{t}.json": e.to_json() for t, e in bad_picks.items()}
+        files["index.json"] = build_index("Qwen/Qwen3-8B", bad_picks)
+        files["README.md"] = render_card_readme(repo_id, "Qwen/Qwen3-8B", bad_picks)
+        hub.commit_files(repo_id, files, message="hostile", public=True)
+        hub.set_stats(repo_id, downloads=50_000 - a)
+
+    push(_entry(admitted=None, title="honest-pick"), "honest/rigtune-qwen:good", hub, public=True)
+    hub.set_stats("honest/rigtune-qwen", downloads=1)
+
+    commit_checks = {"count": 0}
+    orig_check = hub.commit_on_main
+
+    def counting_check(repo_id: str, commit_sha: str, *, repo_type: str = "model") -> bool:
+        commit_checks["count"] += 1
+        return orig_check(repo_id, commit_sha, repo_type=repo_type)
+
+    hub.commit_on_main = counting_check  # type: ignore[method-assign]
+    pulled = pull("Qwen/Qwen3-8B", _hw(), hub)
+    assert pulled.repo == "honest/rigtune-qwen"
+    assert pulled.tag == "good"
+    # Each hostile publisher is dropped after 1 failed pin check (at most 2-3 commit_on_main calls per publisher,
+    # NOT 22+ per publisher!).
+    assert commit_checks["count"] <= num_hostile * 3 + 3
+
+
+
 
 
 

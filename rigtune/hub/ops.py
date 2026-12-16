@@ -507,7 +507,30 @@ def search(
     )
 
 
-def _verify_entry_pins(entry: HubEntry, hub: Hub, ref_label: str) -> None:
+def _commit_on_main_cached(
+    hub: Hub,
+    repo_id: str,
+    commit_sha: str,
+    *,
+    repo_type: str,
+    cache: Optional[Dict[Tuple[str, str, str], bool]] = None,
+) -> bool:
+    key = (repo_type, repo_id.lower(), commit_sha)
+    if cache is not None and key in cache:
+        return cache[key]
+    ok = hub.commit_on_main(repo_id, commit_sha, repo_type=repo_type)
+    if cache is not None:
+        cache[key] = ok
+    return ok
+
+
+def _verify_entry_pins(
+    entry: HubEntry,
+    hub: Hub,
+    ref_label: str,
+    *,
+    commit_cache: Optional[Dict[Tuple[str, str, str], bool]] = None,
+) -> None:
     """Require every pinned model and draft commit SHA to be in its repository's main branch history."""
     from rigtune import speculative
 
@@ -523,15 +546,21 @@ def _verify_entry_pins(entry: HubEntry, hub: Hub, ref_label: str) -> None:
         if pair in seen:
             continue
         seen.add(pair)
-        if not hub.commit_on_main(repo, sha, repo_type="model"):
+        if not _commit_on_main_cached(hub, repo, sha, repo_type="model", cache=commit_cache):
             raise HubError(
                 f"refused pick {ref_label}: commit {sha} for {repo} is not in its main branch history"
             )
 
 
-def _verify_dataset_commit(repo_id: str, commit: str, hub: Hub) -> None:
+def _verify_dataset_commit(
+    repo_id: str,
+    commit: str,
+    hub: Hub,
+    *,
+    commit_cache: Optional[Dict[Tuple[str, str, str], bool]] = None,
+) -> None:
     """Require the pick repository's own commit SHA to be in its main branch history."""
-    if not hub.commit_on_main(repo_id, commit, repo_type="dataset"):
+    if not _commit_on_main_cached(hub, repo_id, commit, repo_type="dataset", cache=commit_cache):
         raise HubError(
             f"refused pick from {repo_id}@{commit}: commit {commit} is not in {repo_id}'s main branch history"
         )
@@ -546,8 +575,9 @@ def _pull_exact_tag(
     *,
     versions: Dict[str, str],
     allow_third_party_draft: bool,
+    commit_cache: Optional[Dict[Tuple[str, str, str], bool]] = None,
 ) -> Pulled:
-    _verify_dataset_commit(repo_id, commit, hub)
+    _verify_dataset_commit(repo_id, commit, hub, commit_cache=commit_cache)
     raw = hub.download_bytes(repo_id, f"picks/{tag}.json", revision=commit, max_bytes=MAX_ENTRY_BYTES)
     entry = parse(raw)
     digest = hashlib.sha256(raw).hexdigest()
@@ -555,7 +585,7 @@ def _pull_exact_tag(
     if entry_fit.level == "no":
         reasons = "; ".join(entry_fit.reasons) or "incompatible hardware or engine"
         raise HubError(f"refused pick {repo_id}:{tag}@{commit[:12]}: {reasons}")
-    _verify_entry_pins(entry, hub, f"{repo_id}:{tag}@{commit[:12]}")
+    _verify_entry_pins(entry, hub, f"{repo_id}:{tag}@{commit[:12]}", commit_cache=commit_cache)
     return Pulled(
         entry=entry,
         repo=repo_id,
@@ -581,11 +611,13 @@ def pull(
     ver_map = versions or {}
 
     if parsed.kind == "model":
+        # Do not cap pull's candidate pool at search's 20-row display limit: pull may try every
+        # pick collected by search so hostile accounts cannot fill the first 20 slots and hide good picks.
         matches = search(
             parsed.repo,
             hw,
             hub,
-            limit=20,
+            limit=MAX_SEARCH_DOWNLOADS,
             versions=ver_map,
             allow_third_party_draft=allow_third_party_draft,
         )
@@ -610,7 +642,12 @@ def pull(
                 f"(closest {best.ref}: {reasons}){cut_note}"
             )
         skipped: List[Tuple[str, str]] = []
+        failed_authors: set[str] = set()
+        commit_cache: Dict[Tuple[str, str, str], bool] = {}
         for chosen in usable:
+            author_key = chosen.author.lower()
+            if author_key in failed_authors:
+                continue
             ref_label = f"{chosen.repo}:{chosen.tag}@{chosen.commit}"
             try:
                 pulled = _pull_exact_tag(
@@ -621,10 +658,12 @@ def pull(
                     hub,
                     versions=ver_map,
                     allow_third_party_draft=allow_third_party_draft,
+                    commit_cache=commit_cache,
                 )
             except HubError as exc:
-                logger.info("passing over hub pick %s: %s", ref_label, exc)
+                logger.info("passing over hub pick %s (dropping remaining picks from %s): %s", ref_label, chosen.author, exc)
                 skipped.append((ref_label, str(exc)))
+                failed_authors.add(author_key)
                 continue
             return replace(pulled, skipped=tuple(skipped))
         summary = "; ".join(f"{r}: {why}" for r, why in skipped)
