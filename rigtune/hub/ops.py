@@ -765,7 +765,8 @@ def pull(
 
     # Specific pick reference: resolve commit SHA FIRST so every download is immutable (anti-TOCTOU).
     commit = hub.resolve_commit(parsed.repo, parsed.revision or "main")
-    _verify_dataset_commit(parsed.repo, commit, hub)
+    ref_commit_cache: Dict[Tuple[str, str, str], bool] = {}
+    _verify_dataset_commit(parsed.repo, commit, hub, commit_cache=ref_commit_cache)
     if parsed.tag is not None:
         return _pull_exact_tag(
             parsed.repo,
@@ -775,6 +776,7 @@ def pull(
             hub,
             versions=ver_map,
             allow_third_party_draft=allow_third_party_draft,
+            commit_cache=ref_commit_cache,
         )
 
     # Commit-only reference (`owner/repo@<sha>`): read index.json at that commit and pick best fit.
@@ -808,7 +810,7 @@ def pull(
         assert chosen.fit is not None
         ref_label = f"{parsed.repo}:{chosen.tag}@{commit}"
         try:
-            _verify_entry_pins(chosen.entry, hub, ref_label)
+            _verify_entry_pins(chosen.entry, hub, ref_label, commit_cache=ref_commit_cache)
         except HubError as exc:
             logger.info("passing over hub pick %s: %s", ref_label, exc)
             skipped_at.append((ref_label, str(exc)))

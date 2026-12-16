@@ -1028,6 +1028,26 @@ def test_s4_two_unreadable_picks_do_not_lock_repo_and_never_drop_silently():
     assert sorted(idx["picks"].keys()) == ["c", "d"]
 
 
+def test_small1_plain_pull_lists_dataset_history_once():
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    push(_entry(model_id="Qwen/Qwen3-8B"), "alice/rigtune-qwen:a100", hub, public=True)
+
+    dataset_checks: list[tuple[str, str]] = []
+    orig_check = hub.commit_on_main
+
+    def counting_check(repo_id: str, commit_sha: str, *, repo_type: str = "model") -> bool:
+        if repo_type == "dataset":
+            dataset_checks.append((repo_id, commit_sha))
+        return orig_check(repo_id, commit_sha, repo_type=repo_type)
+
+    hub.commit_on_main = counting_check  # type: ignore[method-assign]
+    pulled = pull("alice/rigtune-qwen:a100", _hw(), hub)
+    assert pulled.tag == "a100"
+    assert len(dataset_checks) == 1
+
+
+
 
 
 
