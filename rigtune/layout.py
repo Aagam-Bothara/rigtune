@@ -36,7 +36,7 @@ from rigtune.calibrate.objectives import (METRICS, Constraints, MixScore, Ranked
                                           ranked_level, resolve_goal, strict_refusal, variant_key)
 from rigtune.calibrate.workload import Workload, with_minimum_requests
 from rigtune.disagg import ProcessServer, _free_ports, nvidia_gpus
-from rigtune.models import (Config, GPUInfo, HardwareDescriptor, MemoryEstimate, PreparedModel, Profile,
+from rigtune.models import (ArchInfo, Config, GPUInfo, HardwareDescriptor, MemoryEstimate, PreparedModel, Profile,
                             TrialMetrics, TrialResult)
 from rigtune.quantized import is_stored
 from rigtune.serve.affinity import POLL_S
@@ -266,22 +266,58 @@ def _tp_devices(hw: HardwareDescriptor) -> List[GPUInfo]:
     return ordered
 
 
-def _tp_width_allowed(model: PreparedModel, tp: int) -> bool:
-    """Check the attention and feed-forward splits before considering how much memory they save."""
+def _fp8_split_reason(a: ArchInfo, tp: int) -> Optional[str]:
+    """Check ordinary block FP8 shards without relying on backend-specific scale refinement or padding."""
+    if a.tp_fp8_block is None:
+        return None
+    if not a.tp_fp8_block:
+        return "unknown FP8 block shape"
+    block_n, block_k = a.tp_fp8_block
+    # Merged gate/up outputs and expert weights must align even on one GPU. Row-parallel
+    # input alignment applies only when split (vLLM fp8_utils.py:1318-1373, SGLang fp8.py:592-610,1584-1601).
+    for width in a.tp_intermediate_sizes:
+        shard = width // tp
+        if shard % block_n or (tp > 1 and shard % block_k):
+            return f"cannot verify FP8 gate/up and down projections with intermediate shard {shard}"
+
+    heads = a.num_attention_heads // tp
+    if a.mla_head_dim is not None:
+        if tp == 1:  # MLA's Q and KV expansion projections are separate, unsharded matrices here.
+            return None
+        nope, rope, value = a.tp_mla_dims
+        if not (nope and rope and value):
+            return "unknown FP8 MLA projection dimensions"
+        # deepseek_v2.py (vLLM:1031-1112, SGLang:2051-2162) shards the B and output projections.
+        if heads * (nope + rope) % block_n or heads * (nope + value) % block_n or heads * value % block_k:
+            return "cannot verify FP8 MLA Q, KV and output projection alignment"
+    else:
+        # A copied K or V head is still a full output partition of the merged QKV matrix.
+        for kv, dim in ((a.num_kv_heads, a.head_dim), (a.full_kv_heads, a.full_head_dim or a.head_dim)):
+            if kv is None:
+                continue
+            q, k = heads * dim, max(1, kv // tp) * dim
+            if q % block_n or k % block_n or (tp > 1 and q % block_k):
+                return "cannot verify FP8 QKV and output projection alignment"
+    return None
+
+
+def _tp_width_reason(model: PreparedModel, tp: int) -> Optional[str]:
+    """Return the first split we cannot establish before considering memory savings."""
     a = model.arch
     if a.num_attention_heads <= 0 or a.num_attention_heads % tp:
-        return False
+        return "query heads do not split evenly"
     if a.mla_head_dim is None:
-        # GQA heads split evenly, or each head is copied onto the same number of ranks.
         for heads in (a.num_kv_heads, a.full_kv_heads):
             if heads is not None and (heads <= 0 or (heads % tp and tp % heads)):
-                return False
-    # SGLang 0.5.23 srt/models/deepseek_v2.py:714-718 limits even ordinary TP to the expert count.
-    elif model.backend == "sglang" and a.routed_experts and tp > a.routed_experts:
-        return False
-    # vLLM 0.33.0 model_executor/layers/fused_moe/config.py:1352 and SGLang
-    # srt/layers/moe/fused_moe_triton/layer.py:427 shard each expert's intermediate dimension.
-    return all(width % tp == 0 for width in a.tp_intermediate_sizes)
+                return "KV heads cannot split or replicate evenly"
+    if tp > 1 and any(n <= 0 or n % tp for n in a.tp_linear_heads):
+        return "linear attention key or value heads are missing or do not split evenly"
+    # SGLang deepseek_v2.py:714-718 and deepseek.py:119-124 check this independently of attention.
+    if model.backend == "sglang" and a.routed_experts and tp > a.routed_experts:
+        return "more ranks than routed experts"
+    if any(width % tp for width in a.tp_intermediate_sizes):
+        return "an MLP or expert intermediate width does not split evenly"
+    return _fp8_split_reason(a, tp)
 
 
 def smallest_tp_plan(
@@ -305,7 +341,9 @@ def smallest_tp_plan(
     machine = backend.memory_model(hw)
     ranks = []
     for tp in range(1, len(gpus) + 1):
-        if not _tp_width_allowed(model, tp):
+        reason = _tp_width_reason(model, tp)
+        if reason:
+            logger.info("Skipping %s TP%d: %s", backend.name, tp, reason)
             continue
         candidates: Dict[str, Config] = {}
         for c in grid:

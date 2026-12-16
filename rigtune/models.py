@@ -201,6 +201,10 @@ class ArchInfo(BaseModel):
     # Needed only while finding an initial TP width from a freshly prepared checkpoint.
     tp_intermediate_sizes: Tuple[int, ...] = Field(default=(), exclude=True)
     routed_experts: Optional[int] = Field(default=None, exclude=True)
+    tp_linear_heads: Tuple[int, ...] = Field(default=(), exclude=True)
+    # None means no block quantization. An empty tuple means the declared shape is invalid.
+    tp_fp8_block: Optional[Tuple[int, ...]] = Field(default=None, exclude=True)
+    tp_mla_dims: Tuple[int, int, int] = Field(default=(0, 0, 0), exclude=True)  # non-rotary QK, rotary QK, V
 
     @model_serializer(mode="wrap")
     def _omit_unset_mla(self, handler) -> Dict[str, Any]:

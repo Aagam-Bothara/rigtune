@@ -160,23 +160,42 @@ def _mla_layout(outer: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[str, Any]:
     return {"mla_head_dim": rank + rope}
 
 
-def _tp_intermediate_sizes(cfg: Dict[str, Any]) -> Tuple[int, ...]:
-    """Count the units a TP split must divide, using whole blocks for block FP8 projections."""
-    sizes = []
-    for key in ("intermediate_size", "moe_intermediate_size"):
-        width = cfg.get(key)
-        if type(width) is int and width > 0:
-            sizes.append(width)
+def _tp_constraints(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Keep checkpoint split dimensions separate from cache sizing and saved profile fields."""
+    def positive(key: str) -> int:
+        n = cfg.get(key)
+        return n if type(n) is int and n > 0 else 0
+
+    names = set(cfg.get("architectures") or ())
+    deepseek = bool(names & _MLA_DECODERS or cfg.get("model_type") in _MLA_TYPES)
+    # Both deepseek_v2 decoders choose experts by layer index (vLLM:1293, SGLang:2788).
+    # A zero dense prefix alone does not rule out intervening dense layers.
+    experts = positive("n_routed_experts")
+    # Transformers DeepseekV3Config defaults to 256 experts. An explicit null still means dense.
+    if cfg.get("model_type") == "deepseek_v3" and "n_routed_experts" not in cfg:
+        experts = 256
+    all_routed = (deepseek and experts and cfg.get("first_k_dense_replace") == 0
+                  and cfg.get("moe_layer_freq", 1) == 1)
+    keys = ["moe_intermediate_size", "shared_expert_intermediate_size"]
+    if not all_routed:
+        keys.append("intermediate_size")
+    out: Dict[str, Any] = {
+        "tp_intermediate_sizes": tuple(n for k in keys if (n := positive(k))),
+        "routed_experts": experts or None,
+    }
+    linear = ("linear_num_key_heads", "linear_num_value_heads")
+    layers = cfg.get("layer_types")
+    if (not layers or "linear_attention" in layers) and any(k in cfg for k in linear):
+        out["tp_linear_heads"] = tuple(positive(k) for k in linear)
+
     quant = cfg.get("quantization_config")
     blocks = quant.get("weight_block_size") if isinstance(quant, dict) and quant.get("quant_method") == "fp8" else None
-    # vLLM 0.33.0 model_executor/layers/quantization/utils/fp8_utils.py:1354-1373 and SGLang 0.5.23
-    # srt/layers/quantization/fp8.py:1583-1601. Do not rely on optional scale refinement or padding.
-    if isinstance(blocks, (list, tuple)):
-        for width in tuple(sizes):
-            for block in blocks:
-                if type(block) is int and block > 0:
-                    sizes.append(width // block if width % block == 0 else 1)
-    return tuple(sizes)
+    if blocks is not None:
+        valid = (isinstance(blocks, (list, tuple)) and len(blocks) == 2
+                 and all(type(n) is int and n > 0 for n in blocks))
+        out["tp_fp8_block"] = tuple(blocks) if valid else ()
+        out["tp_mla_dims"] = tuple(positive(k) for k in ("qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim"))
+    return out
 
 
 def arch_from_config(cfg: Dict[str, Any], *, for_tp: bool = False) -> ArchInfo:
@@ -224,8 +243,7 @@ def arch_from_config(cfg: Dict[str, Any], *, for_tp: bool = False) -> ArchInfo:
         checkpoint_quant=quant.describe() if quant else None,
         stored_as=quant.label if quant else None,
         loop_extra_layers=loop_extra_layers(cfg, layers),
-        tp_intermediate_sizes=_tp_intermediate_sizes(cfg) if for_tp else (),
-        routed_experts=cfg.get("n_routed_experts") if for_tp else None,
+        **(_tp_constraints(cfg) if for_tp else {}),
         **_mla_layout(outer, cfg),
         **hybrid_layout(cfg, layers, dtype),
     )

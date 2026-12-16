@@ -91,7 +91,8 @@ def test_unshardable_projection_or_fp8_block_rules_out_an_apparent_fit(hw_a100, 
     be = VllmBackend()
     # 12 heads allow TP3. 4096 and 2048 do not. For block FP8, 768/4 = 192 is not block-aligned.
     blocked = "quantization_config" in dims
-    pm = checkpoint(tmp_path, be, 200 if blocked else 150, dict(V3, num_attention_heads=12, **dims))
+    raw = dict(V3, num_attention_heads=16 if blocked else 12, v_head_dim=128, **dims)
+    pm = checkpoint(tmp_path, be, 200 if blocked else 150, raw)
     count = 4 if blocked else 3
     assert not layout.smallest_tp_plan(machine(hw_a100, *([79] * count)), pm, [row(be)], be)
 
@@ -163,7 +164,7 @@ def test_every_rank_must_support_the_requested_precision(hw_a100, backend):
 
 def test_dense_fp8_projection_shard_must_contain_whole_blocks(hw_a100, tmp_path):
     be = VllmBackend()
-    raw = dict(V3, intermediate_size=1920, moe_intermediate_size=2048,
+    raw = dict(V3, v_head_dim=128, intermediate_size=1920, moe_intermediate_size=2048,
                quantization_config={"quant_method": "fp8", "weight_block_size": [128, 128]})
     pm = checkpoint(tmp_path, be, 100, raw)
     pm.weights_bytes = {"ckpt-fp8": 100 * GiB}
@@ -211,3 +212,97 @@ def test_only_visible_card_sets_hybrid_cache_defaults(hw_a100, monkeypatch, back
     cfg = row(be, ctx=4096, prefix_cache=False, gpu_memory_utilization=0.90)
     [(kept, est)] = layout.smallest_tp_plan(hw, model(be, 24, load(GEMMA4)), [cfg], be)
     assert kept.tp == 1 and est.kv_cache == kv
+
+
+BLOCK_FP8 = {"quant_method": "fp8", "activation_scheme": "dynamic", "weight_block_size": [128, 128]}
+
+
+@pytest.mark.parametrize("backend", [VllmBackend, SglangBackend])
+def test_unaligned_fp8_expert_fails_even_on_one_gpu(hw_a100, tmp_path, backend):
+    be = backend()
+    raw = dict(V3, n_routed_experts=256, intermediate_size=1024, moe_intermediate_size=700,
+               quantization_config=BLOCK_FP8)
+    hw_a100.gpu.compute_capability = (8, 9)
+    assert not layout.smallest_tp_plan(hw_a100, checkpoint(tmp_path, be, 40, raw), [row(be)], be)
+
+
+@pytest.mark.parametrize("backend", [VllmBackend, SglangBackend])
+@pytest.mark.parametrize("dims", [
+    {"num_attention_heads": 12, "v_head_dim": 128},  # Q = 3 * 192
+    {"num_attention_heads": 12, "qk_nope_head_dim": 64, "v_head_dim": 128},  # KV = 3 * 192
+    {"num_attention_heads": 12, "qk_nope_head_dim": 64, "v_head_dim": 64},  # O = 3 * 64
+])
+def test_block_fp8_requires_aligned_attention_shards(hw_a100, tmp_path, backend, dims):
+    be = backend()
+    hw = machine(hw_a100, 79, 79, 79, 79)
+    for gpu in hw.gpus:
+        gpu.compute_capability = (8, 9)
+    raw = dict(V3, intermediate_size=2048, moe_intermediate_size=1024, quantization_config=BLOCK_FP8, **dims)
+    assert not layout.smallest_tp_plan(hw, checkpoint(tmp_path, be, 200, raw), [row(be)], be)
+    raw["num_attention_heads"] = 16  # Four heads per rank align all three projections.
+    [(cfg, _)] = layout.smallest_tp_plan(hw, checkpoint(tmp_path, be, 200, raw), [row(be)], be)
+    assert cfg.tp == 4
+
+
+@pytest.mark.parametrize("dims", [{"num_key_value_heads": 4, "head_dim": 64},
+                                  {"num_key_value_heads": 4, "head_dim": 128}])
+def test_block_fp8_checks_each_kv_projection(hw_a100, tmp_path, dims):
+    be = SglangBackend()
+    raw = dict(architectures=["Qwen3ForCausalLM"], num_attention_heads=16, intermediate_size=2048,
+               quantization_config=BLOCK_FP8, **dims)
+    hw = machine(hw_a100, 79, 79, 79, 79)
+    kept = layout.smallest_tp_plan(hw, checkpoint(tmp_path, be, 200, raw), [row(be)], be)
+    assert [c.tp for c, _ in kept] == ([4] if dims["head_dim"] == 128 else [])
+
+
+@pytest.mark.parametrize("broken", [{"weight_block_size": [128]}, {"weight_block_size": [0, 128]}, {}])
+def test_unverified_block_or_mla_projection_skips_with_reason(hw_a100, tmp_path, caplog, broken):
+    be = VllmBackend()
+    raw = dict(V3, intermediate_size=2048, quantization_config=dict(BLOCK_FP8, **broken))
+    # The V3 fixture has no v_head_dim. Neither a malformed block nor a missing value width proves a split.
+    with caplog.at_level("INFO"):
+        assert not layout.smallest_tp_plan(machine(hw_a100, 79, 79), checkpoint(tmp_path, be, 100, raw), [row(be)], be)
+    assert "TP2" in caplog.text and "FP8" in caplog.text
+
+
+@pytest.mark.parametrize("backend", [VllmBackend, SglangBackend])
+@pytest.mark.parametrize("dims", [
+    dict(architectures=["Qwen3_5ForCausalLM"], intermediate_size=12288,
+         linear_num_key_heads=16, linear_num_value_heads=32),
+    dict(architectures=["Qwen3NextForCausalLM"], linear_num_key_heads=16, linear_num_value_heads=48),
+    dict(architectures=["Qwen3NextForCausalLM"], linear_num_key_heads=12, linear_num_value_heads=32),
+    dict(architectures=["Qwen2MoeForCausalLM"], moe_intermediate_size=1536, shared_expert_intermediate_size=2048),
+])
+def test_linear_heads_and_shared_experts_can_rule_out_tp3(hw_a100, tmp_path, backend, dims):
+    be = backend()
+    raw = dict(num_attention_heads=24, num_key_value_heads=6, **dims)
+    # 6 KV heads also prevent TP4.
+    hw = machine(hw_a100, 79, 79, 79, 79)
+    assert not layout.smallest_tp_plan(hw, checkpoint(tmp_path, be, 150, raw), [row(be)], be)
+
+
+@pytest.mark.parametrize("arch", ["DeepseekV2ForCausalLM", "DeepseekForCausalLM"])
+def test_sglang_expert_limit_is_independent_of_attention(hw_a100, tmp_path, arch):
+    be = SglangBackend()
+    raw = dict(architectures=[arch], num_attention_heads=24, num_key_value_heads=6, n_routed_experts=1,
+               qk_nope_head_dim=0, qk_rope_head_dim=0, kv_lora_rank=None)
+    assert not layout.smallest_tp_plan(machine(hw_a100, 79, 79), checkpoint(tmp_path, be, 100, raw), [row(be)], be)
+
+
+@pytest.mark.parametrize("backend", [VllmBackend, SglangBackend])
+@pytest.mark.parametrize("routed,freq,expected", [(256, 1, 3), (256, 2, 4), (None, 1, 4)])
+def test_ignore_unused_dense_width_only_for_pure_deepseek_moe(hw_a100, tmp_path, backend, routed, freq, expected):
+    be = backend()
+    raw = dict(V3, num_attention_heads=12, first_k_dense_replace=0, n_routed_experts=routed, moe_layer_freq=freq,
+               intermediate_size=1000, moe_intermediate_size=1536)
+    hw = machine(hw_a100, 79, 79, 79, 79)
+    [(c, _)] = layout.smallest_tp_plan(hw, checkpoint(tmp_path, be, 150, raw), [row(be)], be)
+    assert c.tp == expected
+
+
+def test_v3_default_experts_and_no_dense_prefix_allow_tp3(hw_a100, tmp_path):
+    be = VllmBackend()
+    raw = dict(V3, num_attention_heads=12, first_k_dense_replace=0, intermediate_size=1000, moe_intermediate_size=1536)
+    [(cfg, _)] = layout.smallest_tp_plan(machine(hw_a100, 79, 79, 79, 79),
+                                         checkpoint(tmp_path, be, 150, raw), [row(be)], be)
+    assert cfg.tp == 3
