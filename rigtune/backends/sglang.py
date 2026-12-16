@@ -681,6 +681,24 @@ def sglang_graph_bytes(cfg: Config, vram_bytes: int, version: Optional[str]) -> 
                                             cfg.tp, version, second_model=second)
 
 
+def early_pool_fraction(cfg: Config, total: int, free: int, version: Optional[str]) -> float:
+    """MLA/DCP size KV before capture. Mirror 0.5.23 memory_hook.py:281-328,357-399,
+    including the unsplit prefill chunk. The pool takes a fraction of pre-load free
+    memory (kv_cache_configurator.py:2990-3007), and the CLI renders two decimals.
+    """
+    available = min(total, free)
+    if available <= 0:
+        return 0.0
+    cap = kernels.sglang_default_decode_cap(total / 2**20, cfg.batch, cfg.tp, version) or min(cfg.batch, 512)
+    chunk = cfg.prefill_budget or sglang_default_chunk(total, version)
+    mib = 512 + 1.5 * max(2048, chunk) + 128 * cfg.tp + 2 * cap
+    if cfg.dcp == 1:  # prefill graphs possible for MLA without DCP
+        mib += 1536
+    outside = max(10 * GiB if total > 60 * GiB else 0,
+                  int(mib * 2**20) + sglang_graph_bytes(cfg, total, version))
+    return max(0, (available - outside) * 100 // available) / 100
+
+
 class SglangBackend(BaseBackend):
     name = "sglang"
     runtime_workspace_bytes = int(2.0 * GiB)  # CUDA graphs for many batch sizes + radix cache metadata

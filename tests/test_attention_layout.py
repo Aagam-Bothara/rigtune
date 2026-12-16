@@ -194,3 +194,22 @@ def test_different_skips_each_report_only_their_own_reason(eight):
     notes = measure(eight, Busy()).notes
     assert "DCP skipped: no evenly replicated KV heads" in notes
     assert "attention DP skipped: reserved for verified MoE models" in notes
+
+
+def test_early_pool_leaves_graph_and_activation_room_on_every_rank(eight):
+    from tests.test_parallel import mla
+
+    hw, base = eight
+    hw.backends["sglang"] = hw.backends["vllm"].model_copy(update={"version": "0.5.23"})
+    hw.gpus[-1].vram_free_bytes = 70 * 2**30
+    base.config.backend = base.backend = base.prepared.backend = "sglang"
+    base.backend_version = "0.5.23"
+    base.prepared.arch = mla(routed_experts=64)
+    base.config.batch, base.config.gpu_memory_utilization = 512, .90
+    runner = Busy()
+    out = measure(eight, runner)
+    # 70 GiB free. DCP leaves 14.5 GiB. DP8 also leaves 18 GiB for DP and 1.5 for prefill.
+    assert [c.gpu_memory_utilization for c in runner.calls if c.dcp > 1] == [.79]
+    assert [c.gpu_memory_utilization for c in runner.calls if c.attn_dp > 1] == [.51]
+    assert out.config.gpu_memory_utilization == .51 and base.config.gpu_memory_utilization == .90
+    assert out.launch_args[out.launch_args.index("--mem-fraction-static") + 1] == "0.51"

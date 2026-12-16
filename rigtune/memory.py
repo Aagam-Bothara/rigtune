@@ -297,6 +297,12 @@ def estimate(
     reserve_fits = True
     if cfg.gpu_memory_utilization is not None and hw.gpu is not None and mm.device == "gpu":
         reserve_fits = cfg.gpu_memory_utilization * hw.gpu.vram_total_bytes <= available
+        if mla and cfg.backend == "sglang" and (cfg.dcp > 1 or cfg.attn_dp > 1):
+            # These automatic layouts leave graphs and activations OUTSIDE the static
+            # pool. Test both limits without charging those graphs against it again.
+            static = int(cfg.gpu_memory_utilization * min(available, hw.gpu.vram_total_bytes))
+            budget = min(int(BUDGET_FRACTION * available), static + workspace + margin)
+            reserve_fits = static > 0
 
     return MemoryEstimate(
         config_key=cfg.key(),

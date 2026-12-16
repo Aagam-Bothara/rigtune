@@ -953,6 +953,17 @@ def split_devices(hw: HardwareDescriptor, width: int) -> List[GPUInfo]:
     return devices if len(devices) == width and all(g.cc >= (8, 0) for g in devices) else []
 
 
+def _split_fraction(hw: HardwareDescriptor, model: PreparedModel, cfg: Config) -> Config:
+    if cfg.backend != "sglang" or not model.arch.mla_head_dim:
+        return cfg
+    from rigtune.backends.sglang import early_pool_fraction
+
+    cap = cfg.gpu_memory_utilization if cfg.gpu_memory_utilization is not None else 1.0
+    for g in split_devices(hw, cfg.tp):
+        cap = min(cap, early_pool_fraction(cfg, g.vram_total_bytes, g.vram_free_bytes, hw.backend_version("sglang")))
+    return cfg.model_copy(update={"gpu_memory_utilization": cap})
+
+
 def _split_fit(hw: HardwareDescriptor, model: PreparedModel, backend: BaseBackend, cfg: Config) -> Optional[str]:
     """A smaller KV pool alone does not prove every shard fits its actual GPU."""
     from rigtune.memory import estimate
@@ -965,9 +976,9 @@ def _split_fit(hw: HardwareDescriptor, model: PreparedModel, backend: BaseBacken
     devices = split_devices(hw, cfg.tp)
     if not devices:
         return "requires a known group of Ampere or newer NVIDIA GPUs"
-    mm = backend.memory_model(hw)
     for g in devices:
         rank = hw.model_copy(update={"gpus": [g]})
+        mm = backend.memory_model(rank)
         if cfg.quant not in backend.supported_quants(rank) or not estimate(rank, model, cfg, mm).feasible:
             return f"cannot verify fit and precision on GPU {g.index}"
     return None
@@ -1026,6 +1037,8 @@ def _split_trials(hw: HardwareDescriptor, model: PreparedModel, backend: BaseBac
         notes.append("DCP skipped: " + options.reason_for("DCP"))
     else:
         proposed, why = _dcp_trial(row, options.dcp)
+        if proposed is not None:
+            proposed = _split_fraction(hw, model, proposed)
         if proposed is None:
             notes.append(f"DCP skipped: {why}")
         elif problem := _split_fit(hw, model, backend, proposed):
@@ -1050,7 +1063,7 @@ def _split_trials(hw: HardwareDescriptor, model: PreparedModel, backend: BaseBac
         for a in reversed(options.attn_dp):
             if a > target or users < 2 * a:
                 continue
-            candidate = row.config.model_copy(update={"attn_dp": a})
+            candidate = _split_fraction(hw, model, row.config.model_copy(update={"attn_dp": a}))
             if problem := _split_fit(hw, model, backend, candidate):
                 reason = problem
                 continue

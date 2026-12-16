@@ -113,3 +113,9 @@ def test_attention_dp_decode_graph_reserve(vram, batch, reserve_mib):
     assert sglang.sglang_graph_bytes(cfg, total, "0.5.23") == 0
     split = cfg.model_copy(update={"attn_dp": 4})
     assert sglang.sglang_graph_bytes(split, total, "0.5.23") == reserve_mib * 1024**2
+
+
+@pytest.mark.parametrize("vram,version", [(0, "0.5.23"), (24, "unknown")])
+def test_unknown_graph_cap_budgets_the_largest_graph(vram, version):
+    cfg = Config(backend="sglang", quant="bf16", tp=8, batch=512, attn_dp=8)
+    assert sglang.sglang_graph_bytes(cfg, vram * 2**30, version) == 18 * 2**30
