@@ -1207,6 +1207,13 @@ def tune_agents(
     if pick is None:
         console.print("No recommendation. No tested setting cleared both runs and the comparison with defaults.")
         raise typer.Exit(1)
+    if pick.users == top:
+        advice = []
+        if top == max_agents:
+            advice.append("raise --max-agents")
+        if top == len(sessions):
+            advice.append("supply more sessions")
+        console.print("More agents may work. To test higher loads, " + " and ".join(advice) + ".")
     if result.next_load is not None:
         high = result.next_load
         console.print(f"Tested loads in agents: {pick.users} passed, {high} {result.rejected[high]}.")

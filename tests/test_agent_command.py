@@ -199,3 +199,17 @@ def test_slow_start_does_not_consume_measurements_and_estimate_precedes_launch(j
     assert run.exit_code == 0, run.output
     assert run.output.index("1200") < run.output.index("LAUNCH")
     assert "after readiness" in run.output
+
+
+@pytest.mark.parametrize("ceiling", [4, 45])
+def test_passing_highest_available_load_is_no_maximum(job, monkeypatch, ceiling):
+    args, _ = job
+
+    async def trial(url, model, sessions, users, limits, **kw):
+        return [0.2] * len(sessions)
+
+    monkeypatch.setattr(agent_replay, "replay", trial)
+    run = CliRunner().invoke(app, args + ["--max-agents", str(ceiling)])
+    assert run.exit_code == 0 and "More agents may work" in run.output
+    assert ("raise --max-agents" in run.output) == (ceiling == 4)
+    assert ("more sessions" in run.output) == (ceiling == 45)
