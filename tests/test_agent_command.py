@@ -1,0 +1,103 @@
+"""The recommended command must reproduce the admission policy that actually passed."""
+
+import json
+import shlex
+from contextlib import contextmanager
+
+import pytest
+from typer.testing import CliRunner
+
+from rigtune import agent_engine, agent_replay
+from rigtune.cli import app
+
+
+@pytest.fixture
+def job(tmp_path, monkeypatch):
+    tasks = tmp_path / "tasks.jsonl"
+    tasks.write_text("".join(json.dumps({"session": str(i), "messages": [{"role": "user", "content": str(i)}]})
+                             + "\n" for i in range(40)), encoding="utf-8")
+    profile = tmp_path / "our pick.json"
+    profile.touch()
+    started = []
+
+    @contextmanager
+    def engine(model, path, deadline):
+        started.append((model, path))
+        yield "http://engine", "served"
+
+    monkeypatch.setattr(agent_engine, "agent_engine", engine)
+    args = ["tune-agents", "org/m", "--profile", str(profile), "--within", "60", "--max-agents", "4",
+            "--workload-file", str(tasks)]
+    return args, started
+
+
+def test_one_engine_command_matches_verified_winner(job, monkeypatch):
+    args, started = job
+
+    async def trial(url, model, sessions, users, limits, *, deadline, max_tokens):
+        assert (url, model, max_tokens) == ("http://engine", "served", 512)
+        return [None if users == 4 and not limits.active else 60.0] * len(sessions)
+
+    monkeypatch.setattr(agent_replay, "replay", trial)
+    run = CliRunner().invoke(app, args)
+    assert run.exit_code == 0, run.output
+    assert len(started) == 1
+    assert "20/20 on time" in run.output and "0/20 on time" in run.output
+    assert "Defaults passed up to 2" in run.output and "4 agents" in run.output and "holdout" in run.output
+    cmd = next(line for line in run.output.splitlines() if line.startswith("rigtune serve "))
+    assert shlex.split(cmd) == ["rigtune", "serve", "org/m", "--profile", args[3],
+                                "--max-in-flight", "2", "--queue", "4", "--queue-order", "priority"]
+
+
+def test_real_proxy_default_win_and_no_holdout(job, monkeypatch):
+    import httpx
+
+    args, started = job
+    calls = []
+
+    async def reply(self, request):
+        calls.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]})
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", reply)
+    from pathlib import Path
+
+    tasks = Path(args[-1])
+    tasks.write_text("\n".join(tasks.read_text().splitlines()[:20]))
+    run = CliRunner().invoke(app, args)
+    assert run.exit_code == 0, run.output
+    assert len(started) == 1 and len(calls) == 80 and len({c["cache_salt"] for c in calls}) == 4
+    assert "unconfirmed" in run.output and "Defaults passed up to 4" in run.output
+    cmd = next(line for line in run.output.splitlines() if line.startswith("rigtune serve "))
+    assert shlex.split(cmd) == ["rigtune", "serve", "org/m", "--profile", args[3]]
+
+
+def test_too_few_tasks_does_not_start_the_engine_or_give_a_load(job):
+    from pathlib import Path
+
+    args, started = job
+    tasks = Path(args[-1])
+    tasks.write_text("\n".join(tasks.read_text().splitlines()[:19]))
+    run = CliRunner().invoke(app, args)
+    assert run.exit_code == 2 and not started
+    assert "at least 20" in run.output and "rigtune serve " not in run.output
+
+
+def test_timeout_before_a_valid_pair_shows_partial_count_but_no_command(job, monkeypatch):
+    args, _ = job
+
+    async def incomplete(*a, **kw):
+        return [0.1, None, None, None]
+
+    monkeypatch.setattr(agent_replay, "replay", incomplete)
+    run = CliRunner().invoke(app, args)
+    assert run.exit_code == 1
+    assert "1/4 on time" in run.output and "incomplete" in run.output and "budget" in run.output
+    assert "rigtune serve " not in run.output
+
+
+@pytest.mark.parametrize("option,value", [("--within", "nan"), ("--budget", "inf"), ("--within", "0")])
+def test_deadlines_have_to_be_positive_and_finite(job, option, value):
+    args, started = job
+    run = CliRunner().invoke(app, args + [option, value])
+    assert run.exit_code == 2 and not started and option.lstrip("-") in run.output

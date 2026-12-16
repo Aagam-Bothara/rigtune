@@ -1139,6 +1139,67 @@ def plan(
 
 
 @app.command()
+def tune_agents(
+    model: str = typer.Argument(...),
+    profile: Path = typer.Option(..., "--profile", exists=True, dir_okay=False, help="Saved single-engine profile"),
+    workload_file: Path = typer.Option(..., "--workload-file", exists=True, dir_okay=False,
+                                      help="Recorded tasks in session JSONL, at least 20"),
+    within: float = typer.Option(..., "--within", help="Seconds for a whole task, met by at least 95% of starts"),
+    max_agents: int = typer.Option(32, "--max-agents", min=1, help="Largest simultaneous burst to try"),
+    budget: float = typer.Option(600, "--budget", help="Seconds for engine startup and measurements"),
+    max_tokens: int = typer.Option(512, "--max-tokens", min=1, help="Output cap for steps without their own limit"),
+) -> None:
+    """Measure which bursts of agent tasks finish on time and print the matching serve command."""
+    import asyncio
+
+    from rigtune.agent_engine import agent_engine
+    from rigtune.agent_replay import replay
+    from rigtune.agent_tuner import levels, search
+    from rigtune.calibrate.datasets import read_sessions
+
+    for name, value in (("within", within), ("budget", budget)):
+        if not math.isfinite(value) or value <= 0:
+            raise typer.BadParameter(f"{name} must be finite and above zero", param_hint="--" + name)
+    try:
+        sessions = read_sessions(workload_file, force=True)
+        next(levels(len(sessions), max_agents))  # reject a small sample before starting a server
+        deadline = time.monotonic() + budget
+        with agent_engine(model, profile, deadline) as (url, served):
+            async def measure(tasks, users, limits):
+                return await replay(url, served, tasks, users, limits, deadline=deadline, max_tokens=max_tokens)
+
+            result = asyncio.run(search(sessions, max_agents, within, deadline, measure))
+    except TimeoutError:
+        err.print("The budget expired before measurement. Increase --budget.")
+        raise typer.Exit(1) from None
+    except (OSError, ValueError) as exc:
+        err.print(str(exc), markup=False)
+        raise typer.Exit(2) from None
+
+    console.print(f"Goal: at least 95% of started tasks finish within {within} seconds. Simultaneous bursts only.")
+    for row in result.runs:
+        policy = f"priority, {row.slots} slots" if row.slots else "defaults"
+        verdict = "pass" if row.passed else "incomplete" if row.started < row.planned else "miss"
+        console.print(f"{row.users} agents, {policy}, {row.stage}: {row.on_time}/{row.started} on time ({verdict})")
+    if result.timed_out:
+        console.print("Search budget exhausted. Only completed comparisons can qualify.")
+    if result.default is not None:
+        console.print(f"Defaults passed up to {result.default} agents among the tested bursts.")
+    else:
+        console.print("No passing default burst verified.")
+    pick = result.chosen
+    if pick is None:
+        console.print("No recommendation. No tested setting cleared both runs and the comparison with defaults.")
+        raise typer.Exit(1)
+    check = "confirmed on holdout tasks" if pick.stage == "holdout" else "repeat only, unconfirmed on fresh tasks"
+    console.print(f"Recommended for {pick.users} agents in a burst ({check}).")
+    command = ["rigtune", "serve", model, "--profile", str(profile.resolve())]
+    if pick.slots:
+        command += ["--max-in-flight", str(pick.slots), "--queue", str(pick.users), "--queue-order", "priority"]
+    console.print(shlex.join(command), markup=False, soft_wrap=True)
+
+
+@app.command()
 def bench(
     model: str,
     objective: Optional[str] = typer.Option(None, "--objective", callback=_objective, help=OBJECTIVE_HELP),

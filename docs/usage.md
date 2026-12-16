@@ -286,6 +286,36 @@ Each command is started once and runs every job, because starting an engine is m
 
 Not yet run on a GPU.
 
+### How many agent tasks finish on time?
+
+```sh
+rigtune tune-agents org/model --profile pick.json --workload-file tasks.jsonl --within 60 --max-agents 32 --budget 600
+```
+
+Give it a saved profile for the model and a [session file](#workloads). One session is one task.
+The command starts that profile once, measures simultaneous bursts through the serving proxy and prints
+a matching `rigtune serve` command. It changes no saved pick. This measures bursts without background
+traffic. It has been tested with stand-ins only, without a GPU.
+
+- The target here is **at least 95% of started tasks finished within 60 seconds each**, including queue time.
+  Every step must return a nonempty completed answer. Errors, refusals, truncated answers and unfinished tasks
+  miss the deadline. This checks completion, not answer quality. The sample fraction does not guarantee future service.
+- Supply at least 20 tasks. The search starts at the ceiling or the file size, whichever is smaller,
+  and halves the load down to one, lowering it as needed to fit complete waves. Each setting gets the same
+  waves in file order, at least 20 starts, with recorded history or complete recorded requests.
+  The driver waits for each wave to finish. It uses non-streamed chat at temperature zero and
+  `--max-tokens 512` unless the step has its own cap. A new cache salt isolates each trial's prefixes.
+- Unlimited admission is the default. At two or more agents the rival uses priority order, half the
+  burst size in slots rounded down, and a queue as large as the burst. If either passes, both run again
+  in reverse order on unused tasks when enough remain. A repeat on the same tasks is marked unconfirmed.
+  Both runs must pass. Priority wins only if its worse run beats the better default by more than one
+  on-time task and more than 2% of starts. These are conservative margins, not statistical confidence bounds.
+  The recommendation covers tested loads only. With no verified comparison there is no command.
+- `--budget` is in seconds for startup and trials. On expiry, completed comparisons stand. A blocking
+  preparation or health check and shutdown can take longer. Use an ordinary single-engine vLLM 0.33.0 or
+  SGLang 0.5.23 profile that passes the serving checks. Tensor parallelism is fine. Extra flags, cache
+  tiers, power or clock settings, vLLM suffix and SGLang n-gram speculation are excluded.
+
 ### Search options
 
 The [benchmarks](benchmarks.md) show where the GPU gain comes from: fewer bytes per weight, since every decode step reads all of them. The first four options follow that lead, and the fifth adds GPUs. Each one adds a calibration stage on the current leader (and on any engine within 10% of it, or further behind when it offers a strategy the leader's engine lacks: on an RTX 4090 SGLang led in fp8, and only vLLM has speculative decoding), and the objective decides whether the leader changes, so a strategy that loses on your machine is measured and dropped rather than assumed.
