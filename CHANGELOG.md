@@ -7,7 +7,8 @@
   every job at every load; the table shows the winner of each job, ties within the noise between runs, where more users
   stopped adding throughput, and the one setup closest to the best everywhere. What every setup is sent is fixed
   before the first one starts, and secrets in a command are hidden wherever rigtune shows or saves it. `--check-answers gsm8k`
-  also grades every setup's answers, and one that may be worse than the first setup cannot win. `--dry-run` checks the
+  also grades every setup's answers, and one that may be worse than the first setup cannot win.
+  `--improve JOB` tunes the setup that won a job and measures rigtune's version beside the others. `--dry-run` checks the
   file and starts nothing. Not yet run on a GPU.
 - **Models too big for one GPU can be calibrated:** with `--layout auto` (or `tp`), a model no single GPU holds is
   searched on the fewest GPUs that do, then compared with the other ways to split it; it was refused before any of them

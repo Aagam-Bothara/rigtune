@@ -2365,6 +2365,11 @@ def recipes_run(
     check_items: int = typer.Option(300, "--check-items", min=0, help="With --check-answers: the first N questions "
                                                                       "(0 = all)"),
     max_accuracy_loss: float = MAX_LOSS_OPT,
+    improve: Optional[str] = typer.Option(
+        None, "--improve", help="A job: then tune the setup that won it at its busiest load, starting from its command, "
+                                "and measure rigtune's version beside the others"),
+    improve_budget: str = typer.Option("30m", "--improve-budget", callback=_duration,
+                                       help="With --improve: stop tuning after about this long (10m, 1h)"),
     out: Optional[Path] = typer.Option(None, "--out", help="Results file (default recipe-results/FILE-TIME.json)"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Check the file and say what would run, and start nothing"),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
@@ -2377,7 +2382,7 @@ def recipes_run(
 
     try:
         jobs, setups = rc.read_file(file, model)
-        runs = rc.plan_runs(jobs, repeats)
+        runs = rc.plan_runs(jobs, repeats, improve)
     except rc.RecipeError as exc:
         err.print(f"[red]{escape(str(exc))}[/]", soft_wrap=True)
         raise typer.Exit(2) from None
@@ -2408,6 +2413,12 @@ def recipes_run(
         console.print(f"  {escape(r.job.name)} at {r.users} users: {r.workloads[0].n_prompts} "
                       f"{'conversations' if r.workloads[0].sessions else 'requests'} a run, for "
                       f"{_RECIPE_GOAL[r.job.goal]}")
+    tuning = next((r for r in runs if r.tune is not None), None)
+    if tuning is not None:
+        console.print(f"  then the winner of {escape(tuning.job.name)} at {tuning.users} users is tuned, for at most "
+                      f"{improve_budget / 60:g} min, "  # type: ignore[operator]
+                      + ("on prompts of its own" if tuning.tune_apart else
+                         "on the prompts it is measured on: the file has too few for both"))
     for line in rc.warnings_for(setups, runs):
         err.print(f"[yellow]{escape(line)}[/]", soft_wrap=True)
     path = out or Path("recipe-results") / f"{file.stem}-{time.strftime('%Y%m%d-%H%M%S')}.json"
@@ -2433,9 +2444,10 @@ def recipes_run(
         raise typer.Exit(2) from None
     path.parent.mkdir(parents=True, exist_ok=True)
     cells: list = []
+    improved: dict = {}
 
     def text() -> str:
-        return json.dumps(rc.record(cells, setups, runs, repeats, hw, answers), indent=1)
+        return json.dumps(rc.record(cells, setups, runs, repeats, hw, answers, improved), indent=1)
 
     try:
         with open(path, "x", encoding="utf-8") as fh:  # this run's from here on, before an hour is spent on it
@@ -2452,23 +2464,67 @@ def recipes_run(
         finally:
             part.unlink(missing_ok=True)
 
+    def measure(some, keep) -> None:
+        rc.measure(some, runs, [g.index for g in hw.gpus if g.vendor == "nvidia"],
+                   log_dir=profile_cache.logs_dir() / "recipes", say=lambda line: console.print(escape(line)),
+                   save=lambda so_far: save([*keep, *so_far]), answers=answers)
+
     stopped = False
     try:
-        rc.measure(setups, runs, [g.index for g in hw.gpus if g.vendor == "nvidia"],
-                   log_dir=profile_cache.logs_dir() / "recipes", say=lambda line: console.print(escape(line)), save=save,
-                   answers=answers)
+        measure(setups, [])
+        if tuning is not None:
+            _print_recipes(cells, jobs, repeats, answers)
+            mine = _improve_recipe(rc, tuning, setups, cells, answers, hw, improve_budget)
+            if mine is not None:
+                improved.update(recipe=mine[0].name, improved_from=mine[1], job=tuning.job.name, users=tuning.users,
+                                tuned_on="its own prompts" if tuning.tune_apart else "the prompts it is measured on")
+                setups.append(mine[0])
+                measure([mine[0]], list(cells))
     except KeyboardInterrupt:
         stopped = True
         if cells:
             save(list(cells))  # it may have come while they were being saved
         console.print("interrupted; what was measured before that:")
     if cells:
-        _print_recipes(cells, jobs, repeats, answers)
+        if tuning is None or improved or stopped:  # else it is above, and nothing was added to it
+            _print_recipes(cells, jobs, repeats, answers)
+        if improved:
+            mine = setups[-1]
+            console.print(f"{escape(mine.name)} is {escape(improved['improved_from'])} as tuned for "
+                          f"{escape(tuning.job.name)}: {escape(mine.shown)}", soft_wrap=True)
         console.print(f"results: {path}", soft_wrap=True)
     if stopped:
         raise typer.Exit(130)
     if all(c.error for c in cells):
         raise typer.Exit(1)
+
+
+def _improve_recipe(rc, tuning, setups, cells, answers, hw, budget_s):
+    """(rigtune's version of the setup that won the job, that setup's name), or None, saying why."""
+    from rich.markup import escape
+
+    from rigtune.goals import GoalError
+
+    job = tuning.job
+    won = next((v.best for v in rc.judge(cells, [job], answers.barred() if answers is not None else None)
+                if v.users == tuning.users), None)
+    if won is None:
+        console.print(f"nothing to improve: no setup won {escape(job.name)} at {tuning.users} users")
+        return None
+    base = next(s for s in setups if s.name == won)
+    name = "rigtune" if all(s.name != "rigtune" for s in setups) else "rigtune-tuned"
+    console.print(f"tuning {escape(won)} for {escape(job.name)} at {tuning.users} users")
+    try:
+        mine = rc.improve(base, tuning, hw, name, budget_s, progress=_progress)
+    except KeyboardInterrupt:
+        raise
+    except (rc.RecipeError, GoalError, RuntimeError, ValueError) as exc:  # the table above stands without it
+        err.print(f"[yellow]{escape(rc._scrub(str(exc), base))}[/]", soft_wrap=True)
+        return None
+    if mine is None:
+        console.print(f"rigtune found nothing better than {escape(won)} for {escape(job.name)}")
+        return None
+    return mine, won
 
 
 _RECIPE_GOAL = {"tok_s": "the most tokens per second", "tpot_ms": "the fastest stream",

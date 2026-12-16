@@ -282,6 +282,7 @@ Each command is started once and runs every job, because starting an engine is m
 - Results are saved after every setup to `recipe-results/` (or `--out`, which must not exist yet), with the commands less their secrets and no prompt text. An engine's own error, which can quote a prompt, is shown on your screen and not saved. Keys, tokens and passwords are hidden by their names, so check a command that carries one under an unusual name. The engines' own logs, under rigtune's home, hold whatever the engines print. Ctrl+C stops the engine and keeps what was measured.
 
 - **`--check-answers gsm8k`** (or a [labelled JSONL file](#labelled-eval-sets)) also grades every setup's answers, once, after its speed runs and on the same engine. The first setup in the file is the reference, so start with the one you trust. A setup cannot win a job unless its answers are shown to be within `--max-accuracy-loss` points (3 by default) of the reference's, at 95% confidence: with few questions (`--check-items`, 300 by default) even a setup as good may not be shown to be. Without the option only speed is compared, so a setup with another precision or model may win on speed and lose on quality.
+- **`--improve JOB`** then tunes the setup that won that job at its busiest load: a calibration that starts from its command, for the job's goal and limits, for at most `--improve-budget` (30m). rigtune's version gets its own row, measured like the others, and its command is printed. It is tuned on lines of the file no run is measured on where there are enough for both, and rigtune says when there are not. With `--check-answers` it must hold up to the first setup's answers too. Unlike measuring, tuning reads the command into rigtune's own settings, so a command with a flag [`--seed`](#cli) refuses (such as `--data-parallel-size`) is measured but not improved.
 
 Not yet run on a GPU.
 
@@ -463,7 +464,7 @@ rigtune serve <model> [--objective X | --optimise METRIC] [--limit "METRIC<=N"].
                 [--eval-set gsm8k|FILE] [--max-accuracy-loss POINTS] [--eval-items N] [--eval-attempts N] [--report-reuse] [--kv-tier off|auto]
                 [--sessions] [--session-pool N] [--session-turns N] [--history generated|recorded] [--session-system FILE]
                 [--max-prompt-tokens N] [--overload N]
-rigtune recipes run FILE [MODEL] [--repeats N] [--out FILE] [--dry-run] [--check-answers gsm8k|FILE] [--check-items N] [--max-accuracy-loss POINTS]   # your commands on your jobs, one start each
+rigtune recipes run FILE [MODEL] [--repeats N] [--out FILE] [--dry-run] [--check-answers gsm8k|FILE] [--check-items N] [--max-accuracy-loss POINTS] [--improve JOB] [--improve-budget 30m]   # your commands on your jobs, one start each
 rigtune version               # print the rigtune version
 rigtune explain <model|file>  # what a drop-in or --seed calibration changed; each --layout at each load
 rigtune probe                 # print HardwareDescriptor

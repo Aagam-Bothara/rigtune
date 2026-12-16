@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -946,6 +947,123 @@ def test_answers_are_graded_once_a_setup_after_its_runs_and_not_when_it_failed(t
     assert "answers" not in R.record(cells, setups, runs, 2, hw_a100)
 
 
+# ---- improving the setup that won
+
+def _calibration_prompts(wl):
+    """Everything a calibration can send of a level: its prompts, a close call's, and both again when in doubt."""
+    from rigtune.calibrate.measure import _level_workload
+
+    return [p for k in range(R.TUNE_PARTS) for p in _level_workload(wl.ensure_prompts(), k, TokenCounter()).prompts]
+
+
+@pytest.mark.parametrize("make, name", [(_prompts, "bulk.jsonl"), (_chats, "agents.jsonl")])
+def test_a_setup_is_tuned_on_prompts_no_run_is_measured_on(tmp_path, make, name):
+    make(tmp_path, 400)
+    jobs = _jobs(tmp_path, x={"prompts": name, "users": [4, 8]}, y={"prompts": name, "users": 4})
+    runs = R.plan_runs(jobs, 2, improve="x")
+    assert [r.tune is not None for r in runs] == [False, True, False] and runs[1].tune_apart  # at its busiest load
+    tune, measured = runs[1].tune, {p for r in runs for wl in r.workloads for p in wl.ensure_prompts().prompts}
+    asked = _calibration_prompts(tune)
+    assert tune.concurrencies == (8,) and tune.n_prompts >= 8 and len(asked) == len(set(asked)) == R.TUNE_PARTS * tune.n_prompts
+    assert not measured & set(asked) and tune.overload is None
+    assert all(r.tune is None for r in R.plan_runs(jobs, 2))
+    with pytest.raises(R.RecipeError, match="no job of that name .there is x, y."):
+        R.plan_runs(jobs, 2, improve="z")
+
+
+def test_a_file_too_small_for_both_is_tuned_on_what_is_measured_and_says_so(tmp_path):
+    _prompts(tmp_path, 60)
+    small = _jobs(tmp_path, x={"prompts": "bulk.jsonl", "users": 8})
+    [run] = R.plan_runs(small, 3, improve="x")
+    assert run.tune_apart and all(wl.n_prompts == 9 for wl in run.workloads)  # 60 - 4 x 8, in three
+    assert run.tune.n_prompts == 8 and len(set(_calibration_prompts(run.tune))) == 32  # what the runs left, in four
+    [run] = R.plan_runs(small, 4, improve="x")
+    assert not run.tune_apart and run.tune.sample_offset == 0 and run.tune.name.endswith("-u8-tune4s")
+    assert run.tune.name != R.plan_runs(small, 3, improve="x")[0].tune.name  # no profile of one answers for the other
+
+
+@pytest.fixture
+def calibrated(monkeypatch, tmp_path_factory, no_network):
+    """A calibration's trials by FakeRunner: fp8 is faster than bf16, and a larger batch than a smaller one."""
+    from rigtune import pipeline
+    from tests.test_objectives_and_search import FakeRunner
+
+    monkeypatch.setenv("RIGTUNE_HOME", str(tmp_path_factory.mktemp("h")))  # short: Windows stops a path at 260
+    made = []
+
+    def runner(*a, **kw):
+        made.append((FakeRunner(), kw.get("workload"), os.environ.get("MY_FLAG")))
+        return made[-1][0]
+
+    monkeypatch.setattr(pipeline, "SubprocessTrialRunner", runner)
+    return made
+
+
+def _improve(tmp_path, hw, command, **job):
+    _prompts(tmp_path)
+    jobs, [base] = R.read_file(_file(tmp_path, {"x": {**JOB, **job}}, {"mine": command}))
+    [run] = R.plan_runs(jobs, 1, improve="x")
+    return base, R.improve(base, run, hw, "rigtune", 600.0)
+
+
+LLAMA = "meta-llama/Llama-3.2-3B-Instruct"
+
+
+def test_a_better_setup_is_found_from_the_command_and_can_be_launched(tmp_path, hw_a100, calibrated):
+    base, mine = _improve(tmp_path, hw_a100, f"MY_FLAG=7 API_KEY=s3cret vllm serve {LLAMA} --dtype bfloat16 "
+                                             "--max-num-seqs 16 --max-model-len 4096")
+    assert mine.name == "rigtune" and mine.engine == "vllm" and mine.model == LLAMA and "--quantization" in mine.args
+    assert "--port" not in mine.args and mine.env["MY_FLAG"] == "7" and mine.tokenizer == base.tokenizer
+    assert "s3cret" not in mine.shown and "s3cret" in mine.hidden and R.launch_spec(mine, 5).args[-1] == "5"
+    [(runner, wl, flag)] = calibrated
+    assert runner.calls and wl.concurrencies == (8,) and flag == "7" and "MY_FLAG" not in os.environ
+
+
+def test_the_goal_and_limits_of_the_job_are_the_calibrations(tmp_path, hw_a100):
+    asked = {}
+
+    class Enough(Exception):
+        pass
+
+    def resolve(spec, objective, **kw):
+        asked.update(kw, spec=spec, objective=objective)
+        raise Enough
+
+    _prompts(tmp_path)
+    for goal, limits, objective, text in (("throughput", [], "throughput", None),
+                                          ("throughput", ["ttft_p95_ms<=2000"], "balanced", None),
+                                          ("stream speed", ["tok_s>=500"], "custom", "tpot_ms")):
+        jobs, [base] = R.read_file(_file(tmp_path, {"x": {**JOB, "goal": goal, "limits": limits}},
+                                         {"mine": "/opt/vllm serve org/m --revision abc --trust-remote-code"}))
+        [run] = R.plan_runs(jobs, 1, improve="x")
+        with pytest.raises(Enough):
+            R.improve(base, run, hw_a100, "r", 600.0, resolve=resolve)
+        cons = asked["constraints"]
+        assert asked["objective"] == objective and (text or "") in (cons.goal or "") and bool(cons.goal) == bool(text)
+        assert asked["options"].budget_s == 600.0 and asked["options"].seed.startswith("vllm serve org/m")
+        assert (asked["spec"].revision, asked["spec"].trust_remote_code) == ("abc", True) and asked["workload"] is run.tune
+        assert objective != "balanced" or cons.ttft_ceiling_ms == 2000
+
+
+def test_a_command_that_is_already_best_is_not_measured_again(tmp_path, hw_a100, monkeypatch, calibrated):
+    from rigtune import pipeline
+
+    real = pipeline.resolve_profile
+
+    def seed_wins(*a, **kw):
+        p = real(*a, **kw)
+        p.config = next(r.config for r in p.calibration_table if r.stage == "seed")
+        return p
+
+    monkeypatch.setattr(pipeline, "resolve_profile", seed_wins)
+    assert _improve(tmp_path, hw_a100, f"vllm serve {LLAMA} --max-model-len 4096")[1] is None
+
+
+def test_a_command_a_calibration_cannot_start_from_says_why(tmp_path, hw_a100):
+    with pytest.raises(R.RecipeError, match="mine cannot be improved: --data-parallel-size changes"):
+        _improve(tmp_path, hw_a100, "vllm serve org/m --data-parallel-size 2")
+
+
 # ---- the whole command, with real processes
 
 STUB = '''"""Stands in for SGLang, started by a real command line: one short answer a request, after --delay seconds."""
@@ -1052,6 +1170,56 @@ def test_the_fastest_setup_does_not_win_on_wrong_answers(stub, monkeypatch, hw_c
     assert few.exit_code == 2 and "50 questions cannot show" in few.output
 
 
+def _improving(stub, monkeypatch, hw_cpu, improve, *more, recipes=None):
+    import rigtune.hardware as hwmod
+    from rigtune.cli import app
+
+    monkeypatch.setattr(hwmod, "probe", lambda: hw_cpu)
+    monkeypatch.setattr(R, "improve", improve)
+    _prompts(stub)
+    base = "python -m sglang.launch_server --model-path MODEL"
+    file = _file(stub, recipes=recipes or {"slow": base + " --delay 0.3 --says 4", "mine": base + " --delay 0.12 --says 4"})
+    out = stub / "o.json"
+    r = CliRunner().invoke(app, ["recipes", "run", str(file), "org/nothing", "--repeats", "1", "--out", str(out),
+                                 "--improve", "bulk", "--improve-budget", "5m", *more])
+    return r, json.loads(out.read_text(encoding="utf-8")) if out.exists() else None
+
+
+def test_the_winner_is_tuned_and_measured_beside_the_others(stub, monkeypatch, hw_cpu):
+    asked = []
+
+    def improve(base, run, hw, name, budget_s, progress):
+        asked.append((base.name, run.job.name, run.users, budget_s))
+        return dataclasses.replace(base, name=name, args=tuple("0.0" if a == "0.12" else a for a in base.args),
+                                   shown="python ... tuned")
+
+    r, data = _improving(stub, monkeypatch, hw_cpu, improve)
+    assert r.exit_code == 0, r.output
+    assert asked == [("mine", "bulk", 8, 300.0)] and "for at most 5 min, on prompts of its own" in r.output
+    assert "bulk at 8 users: mine gives the most" in r.output and "bulk at 8 users: rigtune gives the most" in r.output
+    assert "rigtune is mine as tuned for bulk: python ... tuned" in r.output
+    assert [c["recipe"] for c in data["cells"]] == ["slow", "mine", "rigtune"] and all(not c["error"] for c in data["cells"])
+    assert data["improved"] == {"recipe": "rigtune", "improved_from": "mine", "job": "bulk", "users": 8,
+                                "tuned_on": "its own prompts"} and "rigtune" in data["recipes"]
+
+
+def test_a_tuning_that_finds_nothing_or_fails_leaves_the_results_as_they_were(stub, monkeypatch, hw_cpu):
+    def fails(base, *a, **kw):
+        raise RuntimeError("memory planner left no feasible configuration")
+
+    for improve, said in ((lambda *a, **kw: None, "found nothing better than mine"), (fails, "memory planner left")):
+        (stub / "o.json").unlink(missing_ok=True)
+        r, data = _improving(stub, monkeypatch, hw_cpu, improve)
+        assert r.exit_code == 0 and said in r.output and r.output.count("bulk at 8 users: mine gives") == 1
+        assert [c["recipe"] for c in data["cells"]] == ["slow", "mine"] and "improved" not in data
+
+
+def test_nothing_is_tuned_when_no_setup_won(stub, monkeypatch, hw_cpu):
+    r, _ = _improving(stub, monkeypatch, hw_cpu, lambda *a, **kw: pytest.fail("tuned"),
+                      recipes={"broken": "python -m sglang.launch_server --model-path m --broken"})
+    assert r.exit_code == 1 and "nothing to improve: no setup won bulk at 8 users" in r.output
+
+
 def test_results_are_never_written_over_a_file(stub):
     from rigtune.cli import app
 
@@ -1065,8 +1233,6 @@ def test_results_are_never_written_over_a_file(stub):
 
 
 def test_a_save_that_fails_keeps_the_results_before_it(stub, monkeypatch, hw_cpu):
-    import os
-
     import rigtune.hardware as hwmod
     from rigtune.cli import app
 

@@ -17,6 +17,7 @@ not a result.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import json
@@ -407,13 +408,24 @@ class Run:
     users: int
     workloads: List[Workload]  # one per repeat, each on prompts of its own
     frozen: bool = False  # freeze() has fixed what they send
+    tune: Optional[Workload] = None  # --improve: this job at this load, for calibrating its best setup on
+    tune_apart: bool = False  # on a part of the file no run is measured on
 
 
-def plan_runs(jobs: Sequence[Job], repeats: int) -> List[Run]:
+TUNE_PARTS = 4  # what a calibration draws of a level: its prompts, a close call's, and both again when in doubt
+
+
+def plan_runs(jobs: Sequence[Job], repeats: int, improve: Optional[str] = None) -> List[Run]:
     """Every job at every load, with each repeat's part of its file. The parts never overlap, across jobs that share
     a file too: a prompt sent twice to one engine is served from its cache the second time. A file too small for that
-    sends fewer requests a run, and one too small to reach its load at all is refused."""
+    sends fewer requests a run, and one too small to reach its load at all is refused.
+
+    With `improve`, the job of that name gets prompts to calibrate on as well (Run.tune, at its busiest load): a part
+    of the file of its own where that leaves every run its users, else the runs' own."""
     from rigtune.calibrate import datasets
+
+    if improve is not None and improve not in [j.name for j in jobs]:
+        raise RecipeError(f"--improve {improve}: no job of that name (there is {', '.join(j.name for j in jobs)})")
 
     runs: List[Run] = []
     pools: Dict[Tuple[str, bool], List[Run]] = {}
@@ -446,7 +458,11 @@ def plan_runs(jobs: Sequence[Job], repeats: int) -> List[Run]:
                               f"every run takes at least {repeats * sum(least)} ({repeats} repeats): add {kind}, or "
                               "lower \"users\" or --repeats")
         counts = [max(n, _chats_for(r) if sessions else r.workloads[0].n_prompts) for n, r in zip(least, sharing)]
-        while repeats * sum(counts) > have:  # whichever has the most above its least gives way
+        tuned = max((r for r in sharing if r.job.name == improve), key=lambda r: r.users, default=None)
+        spare = TUNE_PARTS * tuned.users if tuned is not None else 0
+        if repeats * sum(least) + spare > have:
+            spare = 0
+        while repeats * sum(counts) > have - spare:  # whichever has the most above its least gives way
             j = max(range(len(counts)), key=lambda x: counts[x] - least[x])
             counts[j] -= 1
         offset = 0
@@ -455,6 +471,14 @@ def plan_runs(jobs: Sequence[Job], repeats: int) -> List[Run]:
             run.workloads = [dataclasses.replace(first, n_prompts=n, prompts=[], session_list=[], token_counts=[],
                                                  fitted=False, sample_offset=offset + k * n) for k in range(repeats)]
             offset += repeats * n
+        if tuned is not None:
+            n = counts[sharing.index(tuned)]
+            tuned.tune_apart = spare > 0
+            tuned.tune = dataclasses.replace(
+                tuned.workloads[0], overload=None, n_prompts=min(n, (have - offset) // TUNE_PARTS) if spare else n,
+                sample_offset=offset if spare else tuned.workloads[0].sample_offset,
+                # A calibration of this load on this part of the file: no other's profile answers for it.
+                name=f"{tuned.workloads[0].name}-u{tuned.users}-tune{repeats}{'' if spare else 's'}")
     return runs
 
 
@@ -948,6 +972,59 @@ def one_for_all(cells: Sequence[Cell], verdicts: Sequence[Verdict]) -> Optional[
     return min(options, key=lambda o: o[1]) if options else None
 
 
+def improve(base: Setup, run: Run, hw: Any, name: str, budget_s: Optional[float] = None,
+            progress: Optional[Callable] = None, resolve: Optional[Callable] = None) -> Optional[Setup]:
+    """rigtune's own version of a setup for one job: a calibration that starts from its command (`--seed`), on the
+    job's prompts at its busiest load, for its goal and limits. None when the command itself came out best. Raises
+    RecipeError for a command a calibration cannot start from: here it is read into rigtune's settings, unlike when it
+    is measured as written."""
+    from rigtune.backends import get_backend
+    from rigtune.goals import limit_text
+    from rigtune.goals import resolve as resolve_goal
+    from rigtune.models import ModelSpec
+    from rigtune.pipeline import SearchOptions, resolve_profile
+    from rigtune.seed import parse_command
+
+    command = shlex.join([*(["vllm"] if Path(base.args[0]).name == "vllm" else base.args[:1]), *base.args[1:]])
+    try:
+        seed = parse_command(command)
+    except ValueError as exc:
+        raise RecipeError(f"{base.name} cannot be improved: {exc}") from None
+    wl = run.tune
+    goal = resolve_goal(None, run.job.goal, [limit_text(x) for x in run.job.limits], ttft_ceiling=None,
+                        ttft_percentile=95, tok_s_floor=None, tpot_ceiling=None, workload_ttft_ms=wl.ttft_ceiling_ms,
+                        workload_tpot_ms=None)
+    with _environment(base.env):
+        profile = (resolve or resolve_profile)(
+            ModelSpec(hf_id=seed.model, revision=seed.revision, trust_remote_code=base.trust_remote_code),
+            goal.objective, force_backend=base.engine, workload=wl, constraints=goal.constraints, hw=hw,
+            progress=progress, options=SearchOptions(seed=command, budget_s=budget_s,
+                                                     ttft_percentile=goal.ttft_percentile))
+        if any(r.stage == "seed" and r.config.key() == profile.config.key() for r in profile.calibration_table):
+            return None
+        spec = get_backend(profile.backend).launch_spec(
+            profile.config, (profile.prepared_all or {}).get(profile.backend) or profile.prepared, 0)
+    env = " ".join(f"{k}={shlex.quote(v)}" for k, v in {**base.env, **spec.env}.items())
+    tuned = read_command(name, f"{env} {shlex.join(spec.args)}".strip())
+    return dataclasses.replace(tuned, tokenizer=base.tokenizer, tokenizer_revision=base.tokenizer_revision,
+                               hidden=tuple(dict.fromkeys([*tuned.hidden, *base.hidden])), notes=())
+
+
+@contextlib.contextmanager
+def _environment(env: Dict[str, str]):
+    """The command's own variables (its GPUs, its Hub token) while rigtune launches engines in its place."""
+    before = {k: os.environ.get(k) for k in env}
+    os.environ.update(env)
+    try:
+        yield
+    finally:
+        for k, v in before.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def saturation(cells: Sequence[Cell], jobs: Sequence[Job]) -> List[str]:
     """For a job measured at several loads, where more users stopped adding throughput, per setup."""
     out = []
@@ -965,7 +1042,7 @@ def saturation(cells: Sequence[Cell], jobs: Sequence[Job]) -> List[str]:
 
 
 def record(cells: Sequence[Cell], setups: Sequence[Setup], runs: Sequence[Run], repeats: int, hw: Any,
-           answers: Optional[Answers] = None) -> Dict[str, Any]:
+           answers: Optional[Answers] = None, improved: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """The results file: every repeat's measurements, the commands without their secrets, and no prompt text."""
     from rigtune import __version__
 
@@ -981,6 +1058,7 @@ def record(cells: Sequence[Cell], setups: Sequence[Setup], runs: Sequence[Run], 
         "cells": [{"recipe": c.setup, "job": c.job, "users": c.users, "error": c.reason,
                    "from_requests": c.own, "runs": [_saved(m) for m in c.runs]} for c in cells],
         **({"answers": answers.record()} if answers is not None else {}),
+        **({"improved": improved} if improved else {}),
     }
 
 
