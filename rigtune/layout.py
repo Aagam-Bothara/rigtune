@@ -21,6 +21,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import math
+import os
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -35,7 +36,9 @@ from rigtune.calibrate.objectives import (METRICS, Constraints, MixScore, Ranked
                                           ranked_level, resolve_goal, strict_refusal, variant_key)
 from rigtune.calibrate.workload import Workload, with_minimum_requests
 from rigtune.disagg import ProcessServer, _free_ports, nvidia_gpus
-from rigtune.models import Config, HardwareDescriptor, PreparedModel, Profile, TrialMetrics, TrialResult
+from rigtune.models import (Config, GPUInfo, HardwareDescriptor, MemoryEstimate, PreparedModel, Profile,
+                            TrialMetrics, TrialResult)
+from rigtune.quantized import is_stored
 from rigtune.serve.affinity import POLL_S
 from rigtune.serve.hybrid import SpilloverTarget
 from rigtune.serve.proxy import create_app
@@ -243,6 +246,91 @@ class ReplicaSupervisor:
 # Memory fraction for tensor-parallel engines. NCCL's buffers and the sharded engine's extra graphs
 # live outside the planner's model: at 0.95, a 2-way engine ran out of memory on each of two A40s.
 TP_MAX_GPU_MEMORY_UTILIZATION = 0.90
+
+
+def _tp_devices(hw: HardwareDescriptor) -> List[GPUInfo]:
+    """Restore CUDA's requested order after hardware.visible_gpus filtered the probe in NVML order."""
+    gpus = nvidia_gpus(hw)
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible is None:
+        return gpus
+    ordered: List[GPUInfo] = []
+    for token in visible.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        matches = [g for g in gpus if str(g.index) == token or (g.uuid and g.uuid.startswith(token))]
+        if len(matches) != 1 or matches[0] in ordered:
+            return []  # an ambiguous UUID or repeated device cannot establish a fit
+        ordered.append(matches[0])
+    return ordered
+
+
+def _tp_width_allowed(model: PreparedModel, tp: int) -> bool:
+    """Check the attention and feed-forward splits before considering how much memory they save."""
+    a = model.arch
+    if a.num_attention_heads <= 0 or a.num_attention_heads % tp:
+        return False
+    if a.mla_head_dim is None:
+        # GQA heads split evenly, or each head is copied onto the same number of ranks.
+        for heads in (a.num_kv_heads, a.full_kv_heads):
+            if heads is not None and (heads <= 0 or (heads % tp and tp % heads)):
+                return False
+    # SGLang 0.5.23 srt/models/deepseek_v2.py:714-718 limits even ordinary TP to the expert count.
+    elif model.backend == "sglang" and a.routed_experts and tp > a.routed_experts:
+        return False
+    # vLLM 0.33.0 model_executor/layers/fused_moe/config.py:1352 and SGLang
+    # srt/layers/moe/fused_moe_triton/layer.py:427 shard each expert's intermediate dimension.
+    return all(width % tp == 0 for width in a.tp_intermediate_sizes)
+
+
+def smallest_tp_plan(
+    hw: HardwareDescriptor,
+    model: PreparedModel,
+    grid: Sequence[Config],
+    backend: BaseBackend,
+) -> List[Tuple[Config, MemoryEstimate]]:
+    """Give an unseeded search its first fitting grid, at one width only. Never launch or widen a user command.
+
+    Use the engine's visible card order. Keep the estimate with least room to spare for each
+    survivor. A model that leaves a card idle can still be the smallest fitting split.
+    """
+    from rigtune.memory import plan
+
+    gpus = _tp_devices(hw)
+    if not gpus or not backend.supports_tp or backend.name != model.backend:
+        return []
+    mm = backend.memory_model(hw)  # preserve the whole machine's calibration and any overload wrapper
+    for tp in range(1, len(gpus) + 1):
+        if not _tp_width_allowed(model, tp):
+            continue
+        candidates: Dict[str, Config] = {}
+        for c in grid:
+            if c.tp != 1 or c.backend != backend.name or c.quant not in model.weights_bytes:
+                continue
+            cfg = c if tp == 1 else _replica_cfg(c.model_copy(update={"tp": tp}))
+            if not backend.known_failure(cfg) and not backend.config_refusal(cfg, model):
+                candidates.setdefault(cfg.key(), cfg)  # different fractions can meet at the TP cap
+
+        remaining = list(candidates.values())
+        limiting: Dict[str, MemoryEstimate] = {}
+        for gpu in gpus[:tp]:
+            if not remaining:
+                break
+            rank = hw.model_copy(update={"gpus": [gpu]})
+            if hw.gpu and gpu.compute_capability != hw.gpu.compute_capability:
+                # The grid used the first card's precisions. Check the others before assigning them a shard.
+                supported = backend.supported_quants(rank)
+                remaining = [c for c in remaining if is_stored(c.quant) or c.quant in supported]
+            rows = plan(rank, model, remaining, mm)
+            remaining = [c for c, _ in rows]
+            for _, est in rows:
+                prior = limiting.get(est.config_key)
+                if prior is None or est.budget - est.total < prior.budget - prior.total:
+                    limiting[est.config_key] = est
+        if remaining:
+            return [(c, limiting[c.key()]) for c in remaining]
+    return []
 
 
 def tp_candidates(cfg: Config, n: int) -> List[Config]:

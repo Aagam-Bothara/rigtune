@@ -198,6 +198,10 @@ class ArchInfo(BaseModel):
     mla_head_dim: Optional[int] = None
     mla_unknown: Optional[str] = None
 
+    # Needed only while finding an initial TP width from a freshly prepared checkpoint.
+    tp_intermediate_sizes: Tuple[int, ...] = Field(default=(), exclude=True)
+    routed_experts: Optional[int] = Field(default=None, exclude=True)
+
     @model_serializer(mode="wrap")
     def _omit_unset_mla(self, handler) -> Dict[str, Any]:
         """Keep old profiles byte-identical and preserve the geometry when a prepared model is reloaded."""

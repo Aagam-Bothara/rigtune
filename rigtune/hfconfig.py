@@ -160,8 +160,27 @@ def _mla_layout(outer: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[str, Any]:
     return {"mla_head_dim": rank + rope}
 
 
-def arch_from_config(cfg: Dict[str, Any]) -> ArchInfo:
-    """Build ArchInfo from a raw config.json dict. Handles nested text_config (multimodal)."""
+def _tp_intermediate_sizes(cfg: Dict[str, Any]) -> Tuple[int, ...]:
+    """Count the units a TP split must divide, using whole blocks for block FP8 projections."""
+    sizes = []
+    for key in ("intermediate_size", "moe_intermediate_size"):
+        width = cfg.get(key)
+        if type(width) is int and width > 0:
+            sizes.append(width)
+    quant = cfg.get("quantization_config")
+    blocks = quant.get("weight_block_size") if isinstance(quant, dict) and quant.get("quant_method") == "fp8" else None
+    # vLLM 0.33.0 model_executor/layers/quantization/utils/fp8_utils.py:1354-1373 and SGLang 0.5.23
+    # srt/layers/quantization/fp8.py:1583-1601. Do not rely on optional scale refinement or padding.
+    if isinstance(blocks, (list, tuple)):
+        for width in tuple(sizes):
+            for block in blocks:
+                if type(block) is int and block > 0:
+                    sizes.append(width // block if width % block == 0 else 1)
+    return tuple(sizes)
+
+
+def arch_from_config(cfg: Dict[str, Any], *, for_tp: bool = False) -> ArchInfo:
+    """Read the text architecture. Only checkpoint preparation needs the extra TP split constraints."""
     from rigtune.introspect import mtp_layers, own_block_drafter, own_drafter_fold_bytes, quantization
 
     outer = cfg
@@ -205,6 +224,8 @@ def arch_from_config(cfg: Dict[str, Any]) -> ArchInfo:
         checkpoint_quant=quant.describe() if quant else None,
         stored_as=quant.label if quant else None,
         loop_extra_layers=loop_extra_layers(cfg, layers),
+        tp_intermediate_sizes=_tp_intermediate_sizes(cfg) if for_tp else (),
+        routed_experts=cfg.get("n_routed_experts") if for_tp else None,
         **_mla_layout(outer, cfg),
         **hybrid_layout(cfg, layers, dtype),
     )
@@ -634,7 +655,7 @@ def _from_local_files(arch: ArchInfo, root: Path) -> ArchInfo:
 def load_arch(spec: ModelSpec, token: Optional[str] = None) -> ArchInfo:
     from rigtune.introspect import OWN_DRAFTER_FILE
 
-    arch = arch_from_config(fetch_config(spec, token=token))
+    arch = arch_from_config(fetch_config(spec, token=token), for_tp=True)
     if os.path.isdir(spec.hf_id):
         return _from_local_files(arch, Path(spec.hf_id))
     exact, arch.checkpoint_bytes, listing = hub_weights(spec, token=token)
