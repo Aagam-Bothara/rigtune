@@ -292,29 +292,44 @@ Not yet run on a GPU.
 rigtune tune-agents org/model --profile pick.json --workload-file tasks.jsonl --within 60 --max-agents 32 --budget 600
 ```
 
-Give it a saved profile for the model and a [session file](#workloads). One session is one task.
-The command starts that profile once, measures simultaneous bursts through the serving proxy and prints
-a matching `rigtune serve` command. It changes no saved pick. This measures bursts without background
-traffic. It has been tested with stand-ins only, without a GPU.
+This asks how many agents can work at once while **at least 95% of their tasks finish within 60 seconds each**.
+Use a saved profile and a [session file](#workloads) with at least 20 tasks. One session is one task.
+The command starts one engine, compares settings through the serving proxy, and prints a matching
+`rigtune serve` command when a setting qualifies. It changes no saved pick. Tested with stand-ins only, without a GPU.
 
-- The target here is **at least 95% of started tasks finished within 60 seconds each**, including queue time.
-  Every step must return a nonempty completed answer. Errors, refusals, truncated answers and unfinished tasks
-  miss the deadline. This checks completion, not answer quality. The sample fraction does not guarantee future service.
-- Supply at least 20 tasks. The search starts at the ceiling or the file size, whichever is smaller,
-  and halves the load down to one, lowering it as needed to fit complete waves. Each setting gets the same
-  waves in file order, at least 20 starts, with recorded history or complete recorded requests.
-  The driver waits for each wave to finish. It uses non-streamed chat at temperature zero and
-  `--max-tokens 512` unless the step has its own cap. A new cache salt isolates each trial's prefixes.
-- Unlimited admission is the default. At two or more agents the rival uses priority order, half the
-  burst size in slots rounded down, and a queue as large as the burst. If either passes, both run again
-  in reverse order on unused tasks when enough remain. A repeat on the same tasks is marked unconfirmed.
-  Both runs must pass. Priority wins only if its worse run beats the better default by more than one
-  on-time task and more than 2% of starts. These are conservative margins, not statistical confidence bounds.
-  The recommendation covers tested loads only. With no verified comparison there is no command.
-- `--budget` is in seconds for startup and trials. On expiry, completed comparisons stand. A blocking
-  preparation or health check and shutdown can take longer. Use an ordinary single-engine vLLM 0.33.0 or
-  SGLang 0.5.23 profile that passes the serving checks. Tensor parallelism is fine. Extra flags, cache
-  tiers, power or clock settings, vLLM suffix and SGLang n-gram speculation are excluded.
+**What the count means.** At 32 agents, 32 clients keep working until the last judged task ends.
+A client may be waiting in the serving queue. A slot limits requests reaching the engine at once.
+As each task ends, its client takes the next task in file order. Once all judged tasks have started,
+clients take unscored copies with separate cache salts to keep the load up. The tuner drains outstanding
+requests before the next setting. A failed filler can invalidate the load. There is no separate background job.
+
+- Each setting gets the same ordered list of judged tasks at a load, one per agent or 20, whichever is larger.
+  Every judged start counts. Time includes queueing and all steps. The report groups misses by cause,
+  including slowness, queue refusal, HTTP status, empty replies, token limits and unfinished work.
+  It checks completion only. It does not assess answer quality or guarantee future performance.
+- Replay uses recorded history or complete recorded requests, non-streamed chat at temperature zero and
+  `--max-tokens 512` unless a step has its own cap. A fresh salt isolates each trial's cached prefixes.
+- The first load is the smaller of `--max-agents` and the number of sessions. The tuner halves the load
+  to find a pass, then tests between a pass and a higher miss down to one agent if time allows.
+  It reports the best tested load, the next higher rejection when known, and the default's own result.
+  Passing the ceiling means more might work.
+- Unlimited admission is the default. At two or more agents the tuner also tries priority order with half
+  as many slots. If defaults miss or this rival misses by one task, it also tries three quarters and the
+  profile's `--max-in-flight measured` value. Fractions round down. It skips duplicate limits and those
+  at or above the agent count. Each priority setting has a queue the size of the agent count.
+- If any setting passes, the settings run again in reverse order. Confirmation uses sessions outside the search
+  and all earlier confirmations. With too few unused sessions, the report labels a repeat as unconfirmed.
+  The same setting must pass both runs. Defaults win at equal capacity. A tuned setting's worse run must beat
+  the better default by more than one on-time task and more than 2% of starts.
+- Before launch, the tuner estimates the first comparison assuming every task takes the requested time.
+  Startup has a separate 900-second allowance. `--budget` starts at readiness and includes one unscored
+  synthetic warm-up at the top load. Additional trials, slower tasks and draining can use up the budget.
+  Only completed comparisons qualify. Blocking preparation, health checks and shutdown can take longer.
+
+Use a single-engine vLLM 0.33.0 or SGLang 0.5.23 profile that passes the serving checks. Tensor parallelism
+and ordinary tool and reasoning parser flags are supported. The command shows retained flag names only.
+It rejects flags that can change the server or share cached state, KV tiers, power or clock overrides,
+vLLM suffix speculation and SGLang n-gram speculation.
 
 ### Search options
 
