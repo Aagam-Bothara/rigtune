@@ -434,3 +434,27 @@ def test_default_dcp_runs_ordinary_search(hw_a100, spec):
     runner = FakeRunner()
     calibrate(hw_a100, spec, "throughput", planned, reg, runner=runner, options=SearchOptions(seed=seed))
     assert len(runner.calls) > 1
+
+
+@pytest.mark.parametrize("backend,field,flag", [
+    ("vllm", "dcp", "--decode-context-parallel-size"),
+    ("sglang", "dcp", "--dcp-size"),
+    ("vllm", "attn_dp", "--data-parallel-size"),
+    ("sglang", "attn_dp", "--attn-dp-size"),
+])
+def test_explain_shows_changed_split(hw_a100, backend, field, flag):
+    from rigtune.explain import explain
+    from rigtune.models import TrialMetrics, TrialResult
+
+    seed = Config(backend=backend, quant="bf16", tp=4)
+    trial = TrialResult(config=seed, stage="seed", metrics=TrialMetrics(tok_s=120, requests=8, output_tokens=80))
+    p = Profile(rigtune_version="0.7", hardware_hash="local", hardware=hw_a100, model_id="M",
+                backend=backend, backend_version="0.33.0" if backend == "vllm" else "0.5.23",
+                objective="throughput", config=seed.model_copy(update={field: 2}),
+                launch_args=[], calibration_table=[trial])
+    p.calibration_table.append(trial.model_copy(update={"config": p.config, "stage": "layout"}))
+    lines = explain(p)
+    assert not any("without this change" in line for line in lines)
+    assert any(flag in line and "1 -> 2" in line for line in lines), lines
+    if backend == "vllm" and field == "attn_dp":
+        assert any("--tensor-parallel-size" in line and "4 -> 2" in line for line in lines)

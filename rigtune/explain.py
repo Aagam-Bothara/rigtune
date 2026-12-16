@@ -24,6 +24,8 @@ FIELDS = (
     ("spec_decode", "speculative decoding", {"vllm": "--speculative-config", "sglang": "--speculative-algorithm"}),
     ("spec_head_quant", "drafter head precision", {}),
     ("tp", "tensor parallel", {"vllm": "--tensor-parallel-size", "sglang": "--tp-size"}),
+    ("dcp", "decode context parallel", {"vllm": "--decode-context-parallel-size", "sglang": "--dcp-size"}),
+    ("attn_dp", "attention groups", {"vllm": "--data-parallel-size", "sglang": "--attn-dp-size"}),
     ("kv_tier", "KV-cache tier", {}),
     ("kernels", "kernel settings", {}),
     ("text_only", "text only", {"vllm": "--language-model-only"}),
@@ -60,8 +62,15 @@ def _label(field: str, words: str, flags: dict, engine: str) -> str:
 def changes(seed: Config, pick: Config) -> List[Tuple[str, str, Any, Any]]:
     """(field, label, the command's value, the pick's) for each setting the pick has otherwise than the command.
     A pass-through flag is a field of its own, `extra.<name>`."""
-    out = [(f, _label(f, words, flags, pick.backend), getattr(seed, f), getattr(pick, f))
-           for f, words, flags in FIELDS if getattr(seed, f) != getattr(pick, f)]
+    def value(cfg: Config, field: str):
+        if field == "tp" and cfg.backend == "vllm":
+            from rigtune.parallel import attention_groups
+
+            return cfg.tp // attention_groups(cfg)  # the launch flag is per group
+        return getattr(cfg, field)
+
+    out = [(f, _label(f, words, flags, pick.backend), value(seed, f), value(pick, f))
+           for f, words, flags in FIELDS if value(seed, f) != value(pick, f)]
     for k in sorted(set(seed.extra) | set(pick.extra)):
         if seed.extra.get(k) != pick.extra.get(k):
             out.append((f"extra.{k}", "--" + k.replace("_", "-"), seed.extra.get(k), pick.extra.get(k)))
@@ -143,8 +152,10 @@ def explain(profile: Profile) -> List[str]:
         line = f"  {label}: {_value(was)} -> {_value(now)}"
         # A number only where it means what it says: tok/s was the goal, one engine, and a trial ran the pick with
         # this one setting as the command has it, on the same footing as the pick.
+        # A vLLM group change at the same physical width also changes the TP flag.
+        coupled = pick.backend == "vllm" and field in ("tp", "attn_dp") and pick.attn_dp != seed.attn_dp
         pair = (_pair(profile, pick.key(), _without(pick, seed, field).key())
-                if len(changed) > 1 and one_engine and profile.objective == "throughput" else None)
+                if not coupled and len(changed) > 1 and one_engine and profile.objective == "throughput" else None)
         if pair and pair[1]:
             line += f"  (without this change: {pair[1]:.0f} tok/s, {pair[0] / pair[1] - 1:+.0%} with it)"
         warning = _warning(field, was, now)
