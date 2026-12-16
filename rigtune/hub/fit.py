@@ -360,19 +360,29 @@ def _check_backend_capabilities(
             no_reasons,
             f"vllm requires prefill_budget ({cfg.prefill_budget}) >= batch ({cfg.batch})",
         )
-    kv_frac = 1.0 if entry.engine.name.startswith("llamacpp") else 0.25
-    # Conservative 1 KiB/token lower bound (every real LLM uses >= 28 KiB/token KV).
+    is_llamacpp = entry.engine.name.startswith("llamacpp")
+    kv_frac = 1.0 if is_llamacpp else 0.25
+    # Conservative 1 KiB/token lower bound. llama.cpp allocates ctx * batch slots up front, while paged
+    # engines (vLLM, SGLang) only need room for active tokens — so defer paged engines to "close" and
+    # let rigtune's real memory planner decide after pull.
     min_kv_bytes = int(cfg.ctx * cfg.batch * kv_frac * 1024)
     if entry.engine.name.endswith("-cpu"):
         pool_bytes = hw.cpu.ram_total_bytes
     else:
         pool_bytes = sum(g.vram_total_bytes for g in used_gpus[: max(1, cfg.tp)])
     if pool_bytes > 0 and min_kv_bytes > pool_bytes:
-        _append_unique(
-            no_reasons,
-            f"ctx={cfg.ctx} with batch={cfg.batch} exceeds physical memory lower bound "
-            f"(>= {min_kv_bytes / GiB:.0f} GiB KV > {pool_bytes / GiB:.0f} GiB available)",
-        )
+        if is_llamacpp:
+            _append_unique(
+                no_reasons,
+                f"ctx={cfg.ctx} with batch={cfg.batch} exceeds physical memory lower bound for llama.cpp "
+                f"(>= {min_kv_bytes / GiB:.0f} GiB KV > {pool_bytes / GiB:.0f} GiB available)",
+            )
+        else:
+            _append_unique(
+                close_reasons,
+                f"large ctx={cfg.ctx} with batch={cfg.batch} on {entry.engine.name}; "
+                "memory planner will verify exact KV fit",
+            )
 
     # 5. Known engine failure combinations.
     failure = backend.known_failure(cfg)

@@ -403,10 +403,10 @@ def test_fit_catches_disk_first_kv_tier_mixed_gpus_incompatible_spec_and_kernels
 
 def test_fit_refuses_impossible_ctx_batch_own_dspark_on_vllm_033_and_invalid_kv_tier_combos():
     # Group G:
-    # 1. ctx=2M with batch=4096 on an 80 GiB GPU cannot be "same" (physically impossible KV footprint).
+    # 1. ctx=2M with batch=4096 on an 80 GiB GPU cannot be "same" (deferred to "close" for memory planner).
     huge = _entry(settings={"ctx": 2_000_000, "batch": 4096, "prefill_budget": 16384})
     res_huge = fit(huge, _hw(), {})
-    assert res_huge.level == "no"
+    assert res_huge.level == "close"
     assert any("ctx" in r.lower() or "batch" in r.lower() or "memory" in r.lower() for r in res_huge.reasons)
 
     # 2. Checkpoint's own DSpark (dspark:7) on vLLM 0.33.0 or 0.34.0 must NOT be "same" (requires vLLM main post-0.34).
@@ -472,6 +472,38 @@ def test_fit_missing_disk_budget_and_triton_fp8_kernel_refusals(monkeypatch):
     res_triton = fit(triton_fp8, _hw(cc=(8, 0), version="0.33.0"), {})
     assert res_triton.level == "no"
     assert any("triton" in r.lower() or "8.9" in r for r in res_triton.reasons)
+
+
+def test_m3_paged_engines_return_close_for_large_ctx_batch_while_llamacpp_refuses():
+    # M3: plain vLLM/SGLang on H100 with ctx=1,010,000 and batch=1024 (e.g. Qwen2.5-7B-Instruct-1M)
+    # pages KV cache and needs room for one full request, so fit() must say "close" (not "no" and not "same")
+    # and leave the exact decision to rigtune's memory planner.
+    h100_1m = _entry(
+        hardware={"gpu_name": "NVIDIA H100 80GB HBM3", "compute_capability": [9, 0], "vram_gib": 80},
+        settings={"ctx": 1_010_000, "batch": 1024, "prefill_budget": 16384},
+    )
+    hw_h100 = _hw(name="NVIDIA H100 80GB HBM3", cc=(9, 0), vram_gib=80)
+    res_vllm = fit(h100_1m, hw_h100, {})
+    assert res_vllm.level == "close"
+    assert any("memory planner" in r.lower() or "ctx" in r.lower() for r in res_vllm.reasons)
+
+    # SGLang also pages KV cache -> "close", not "no".
+    sg_1m = _entry(
+        hardware={"gpu_name": "NVIDIA H100 80GB HBM3", "compute_capability": [9, 0], "vram_gib": 80},
+        engine={"name": "sglang", "version": "0.5.23", "libs": {}},
+        settings={"ctx": 1_010_000, "batch": 1024, "prefill_budget": 16384},
+    )
+    res_sg = fit(sg_1m, _hw(name="NVIDIA H100 80GB HBM3", cc=(9, 0), vram_gib=80, backend="sglang", version="0.5.23", libs={}), {})
+    assert res_sg.level == "close"
+
+    # llama.cpp allocates ctx * batch slots up front -> still "no"!
+    llama_huge = _entry(
+        engine={"name": "llamacpp-cuda", "version": "b5000", "libs": {}},
+        settings={"quant": "Q4_K_M", "ctx": 1_010_000, "batch": 1024, "prefill_budget": None, "gpu_memory_utilization": None},
+    )
+    res_llama = fit(llama_huge, _hw(backend="llamacpp-cuda", version="b5000", libs={}), {})
+    assert res_llama.level == "no"
+
 
 
 
