@@ -83,13 +83,13 @@ def _checked_model(profile: Profile, model: str) -> PreparedModel:
 def _remaining(deadline: float) -> float:
     left = deadline - monotonic()
     if left <= 0:
-        raise TimeoutError("the budget ran out before the engine was ready")
+        raise TimeoutError("the engine startup deadline expired")
     return left
 
 
 @contextmanager
 def agent_engine(model: str, profile_path: Path, deadline: float) -> Iterator[Tuple[str, Profile]]:
-    """Yield the upstream URL and checked profile. Startup shares the comparison's monotonic deadline."""
+    """Yield the upstream URL and checked profile. Only startup uses this deadline."""
     _remaining(deadline)
     try:
         profile = Profile.model_validate_json(profile_path.read_text(encoding="utf-8"))

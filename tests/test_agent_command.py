@@ -171,3 +171,31 @@ def test_show_miss_counts_but_never_the_engine_error_or_prompt(job, monkeypatch)
     for why in ("HTTP 400=1", "HTTP 429=1", "token limit=1", "empty=17"):
         assert why in run.output
     assert "queue refused" not in run.output
+
+
+def test_slow_start_does_not_consume_measurements_and_estimate_precedes_launch(job, monkeypatch):
+    from rigtune import agent_tuner, cli
+
+    args, _ = job
+    now = [1.0]
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(agent_tuner, "monotonic", lambda: now[0])
+    engine = agent_engine.agent_engine
+
+    @contextmanager
+    def slow(*args):
+        print("LAUNCH")
+        now[0] += 300
+        with engine(*args) as outcome:
+            yield outcome
+
+    async def trial(url, model, sessions, users, limits, *, deadline, max_tokens):
+        assert deadline == 311
+        return [0.1] * len(sessions)
+
+    monkeypatch.setattr(agent_engine, "agent_engine", slow)
+    monkeypatch.setattr(agent_replay, "replay", trial)
+    run = CliRunner().invoke(app, args + ["--budget", "10"])
+    assert run.exit_code == 0, run.output
+    assert run.output.index("1200") < run.output.index("LAUNCH")
+    assert "after readiness" in run.output

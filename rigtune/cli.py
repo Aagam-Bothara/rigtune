@@ -1146,7 +1146,7 @@ def tune_agents(
                                       help="Recorded tasks in session JSONL, at least 20"),
     within: float = typer.Option(..., "--within", help="Seconds for a whole task, met by at least 95% of starts"),
     max_agents: int = typer.Option(32, "--max-agents", min=1, help="Most concurrent agents to try"),
-    budget: float = typer.Option(600, "--budget", help="Seconds for engine startup and measurements"),
+    budget: float = typer.Option(600, "--budget", help="Seconds after engine readiness for warm-up and trials"),
     max_tokens: int = typer.Option(512, "--max-tokens", min=1, help="Output cap for steps without their own limit"),
 ) -> None:
     """Measure how many concurrent agents finish tasks on time and print the matching serve command."""
@@ -1162,9 +1162,16 @@ def tune_agents(
             raise typer.BadParameter(f"{name} must be finite and above zero", param_hint="--" + name)
     try:
         sessions = read_sessions(workload_file, force=True)
-        next(levels(len(sessions), max_agents))  # reject a small sample before starting a server
-        deadline = time.monotonic() + budget
-        with agent_engine(model, profile, deadline) as (url, pick_profile):
+        top, count = next(levels(len(sessions), max_agents))
+        trials = 4 if top > 1 else 2
+        estimate = trials * math.ceil(count / top) * within
+        console.print(f"Search budget after readiness is {budget:g} s, including warm-up.")
+        console.print(f"First load at {top} agents with confirmation ({trials} trials of {count} tasks) "
+                      f"would take about {estimate:g} s if every task took {within:g} s. "
+                      "Warm-up, filler drain, extra settings and other loads take additional time.")
+        # Give startup its own allowance, matching the serve supervisor.
+        with agent_engine(model, profile, time.monotonic() + 900) as (url, pick_profile):
+            deadline = time.monotonic() + budget
             served = pick_profile.prepared.spec.hf_id
             if kept := extra_flags(pick_profile):
                 console.print("Kept profile flags " + ", ".join(kept), markup=False)
@@ -1174,13 +1181,14 @@ def tune_agents(
 
             result = asyncio.run(search(sessions, max_agents, within, deadline, measure))
     except TimeoutError:
-        err.print("The budget expired before measurement. Increase --budget.")
+        err.print("Engine startup timed out. Check the engine log and model files.")
         raise typer.Exit(1) from None
     except (OSError, ValueError) as exc:
         err.print(str(exc), markup=False)
         raise typer.Exit(2) from None
 
-    console.print(f"Goal: at least 95% of started tasks finish within {within} seconds. Agents keep working until all judged tasks finish.")
+    console.print(f"Goal: at least 95% of started tasks finish within {within} seconds. "
+                  "Agents keep working until all judged tasks finish.")
     for row in result.runs:
         policy = f"priority, {row.slots} slots" if row.slots else "defaults"
         verdict = "pass" if row.passed else "incomplete" if not row.complete else "miss"
