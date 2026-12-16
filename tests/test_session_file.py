@@ -212,6 +212,8 @@ def test_a_level_of_long_sessions_draws_one_for_every_user(tmp_path):
     p = _conversations(tmp_path, n=200, turns=40)
     wl = workload_from_file(p, replace(get_workload("chat"), concurrencies=(16,)), turns_cap=40).ensure_prompts()
     assert wl.n_prompts >= 16 and wl.level_requests(16) == 16
+    assert wl.name.endswith("-t40-full")  # a profile from before was of 5 users, and is not served for 16
     short = workload_from_file(_conversations(tmp_path, n=200, turns=3, name="short.jsonl"),
                                replace(get_workload("chat"), concurrencies=(16,))).ensure_prompts()
     assert short.level_requests(16) == 64  # as before: twice its turns' worth
+    assert short.name.endswith("-sessions")  # and its name, so its profiles still serve

@@ -2402,23 +2402,46 @@ def recipes_run(
     for line in rc.warnings_for(setups, runs):
         err.print(f"[yellow]{escape(line)}[/]", soft_wrap=True)
     path = out or Path("recipe-results") / f"{file.stem}-{time.strftime('%Y%m%d-%H%M%S')}.json"
-    if path.exists():  # it may be the recipes file, or a job's prompts
+
+    def taken() -> None:  # it may be the recipes file, a job's prompts, or another run's results
         err.print(f"[red]{escape(str(path))} already exists, and results are never written over a file; "
                   "choose another --out[/]", soft_wrap=True)
         raise typer.Exit(2)
+
+    if path.exists():
+        taken()
     if dry_run:
         return
     from rigtune import cache as profile_cache
     from rigtune.hardware import probe as _probe
 
     hw = _probe()
+    try:
+        for line in rc.freeze(runs, rc.counter_for(setups[0])):
+            err.print(f"[yellow]{escape(line)}[/]", soft_wrap=True)
+    except rc.RecipeError as exc:
+        err.print(f"[red]{escape(str(exc))}[/]", soft_wrap=True)
+        raise typer.Exit(2) from None
     path.parent.mkdir(parents=True, exist_ok=True)
-
     cells: list = []
+
+    def text() -> str:
+        return json.dumps(rc.record(cells, setups, runs, repeats, hw, answers), indent=1)
+
+    try:
+        with open(path, "x", encoding="utf-8") as fh:  # this run's from here on, before an hour is spent on it
+            fh.write(text())
+    except FileExistsError:
+        taken()
 
     def save(so_far) -> None:
         cells[:] = so_far
-        path.write_text(json.dumps(rc.record(cells, setups, runs, repeats, hw, answers), indent=1), encoding="utf-8")
+        part = path.with_name(path.name + ".part")
+        try:  # whole or not at all: a full disk or Ctrl+C leaves the results of the setups before
+            part.write_text(text(), encoding="utf-8")
+            os.replace(part, path)
+        finally:
+            part.unlink(missing_ok=True)
 
     stopped = False
     try:
@@ -2427,6 +2450,8 @@ def recipes_run(
                    answers=answers)
     except KeyboardInterrupt:
         stopped = True
+        if cells:
+            save(list(cells))  # it may have come while they were being saved
         console.print("interrupted; what was measured before that:")
     if cells:
         _print_recipes(cells, jobs, repeats, answers)

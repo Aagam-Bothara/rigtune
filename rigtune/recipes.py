@@ -27,6 +27,7 @@ import shlex
 import statistics
 import sys
 import time
+import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -60,6 +61,7 @@ _SECRET_NAME = re.compile(r"(^|[^a-z])(api)?(key|token|secret|password|passwd|pa
                           r"([-_.]?(id|b|password))?$", re.I)
 _OPEN_ENV = re.compile(r"(CUDA|NVIDIA|VLLM|SGLANG|NCCL|UCX|OMP|PYTORCH|TORCH|TRITON|FLASHINFER|RAY|MKL)_|LD_LIBRARY_PATH$|"
                        r"HF_(HOME|HUB_\w+)$|TOKENIZERS_PARALLELISM$")
+_PAIR = re.compile(r"""["']([^"']+)["']\s*:\s*["']?([^"',}\]\s]+)""")  # a key and its value, in text like JSON
 _USERINFO = re.compile(r"(?<=://)[^/@\s]+(?=@)")
 HIDDEN = "***"
 
@@ -94,6 +96,7 @@ class Setup:
     tokenizer: str
     env: Dict[str, str] = field(default_factory=dict)
     trust_remote_code: bool = False
+    tokenizer_revision: Optional[str] = None
     ctx: Optional[int] = None  # its context flag, for a warning before anything starts
     shown: str = ""
     notes: Tuple[str, ...] = ()
@@ -182,6 +185,10 @@ def read_file(path: Path, model: Optional[str] = None) -> Tuple[List[Job], List[
 # --------------------------------------------------------------------------- a command, as written
 
 
+_NOT_HTTP = {"uds": "has the server listen on a socket file", "grpc": "starts a gRPC server",
+             "grpc-mode": "starts a gRPC server", "headless": "starts no API server"}
+
+
 @functools.lru_cache(maxsize=None)
 def _options(engine: str) -> frozenset:
     """Every option the newest checked release of the engine takes, as its own parser listed them."""
@@ -228,13 +235,12 @@ def _hide(name: str, value: str, hidden: List[str]) -> str:
     if _SECRET_NAME.search(name):
         hidden.append(value)
         return HIDDEN
-    if value[:1] in "{[":
+    if value.lstrip()[:1] in ("{", "["):
         try:
-            data = json.loads(value)
-        except ValueError:
-            data = None
-        if isinstance(data, (dict, list)):
-            return json.dumps(_hide_in(data, hidden))
+            return json.dumps(_hide_in(json.loads(value), hidden))
+        except ValueError:  # vLLM also takes 10G for a number: what cannot be read cannot be shown in part
+            hidden += [value, *(v for k, v in _PAIR.findall(value) if _SECRET_NAME.search(k))]
+            return HIDDEN
     for part in _USERINFO.findall(value):
         hidden += [part, *part.split(":")[1:]]
     return _USERINFO.sub(HIDDEN, value)
@@ -292,7 +298,8 @@ def read_command(name: str, command: Any, model: Optional[str] = None) -> Setup:
     args, shown = list(head), list(head)  # the launch, and the same with its secrets hidden
     notes: List[str] = []
     hidden: List[str] = []
-    found: Dict[str, List[str]] = {}
+    found: Dict[str, List[str]] = {}  # the last of each, as both engines' parsers have it
+    trust = False
     loose: List[str] = []  # words that belong to no flag: the model, where the command gives it on its own
     i = 0
     while i < len(rest):
@@ -313,9 +320,8 @@ def read_command(name: str, command: Any, model: Optional[str] = None) -> Setup:
         if is_tls(full):
             raise RecipeError(f"{where}: --{full} makes the server answer in HTTPS, which changes nothing that is "
                               "measured; leave it out")
-        if full == "uds":
-            raise RecipeError(f"{where}: --uds has the server listen on a socket file, where rigtune cannot reach it; "
-                              "leave it out")
+        if full in _NOT_HTTP:
+            raise RecipeError(f"{where}: --{full} {_NOT_HTTP[full]}, and rigtune measures over HTTP; leave it out")
         if full in ("host", "port"):  # one value; a word after it is the model's
             loose += values[1:]
             args += values[1:]
@@ -326,9 +332,13 @@ def read_command(name: str, command: Any, model: Optional[str] = None) -> Setup:
             notes.append(f"--{full} is left out: only rigtune talks to this server, on this machine")
             continue
         if full in ("hf-token", "token") and values:  # without one, the engine uses the saved login: left as it is
-            hidden += values
-            env.setdefault("HF_TOKEN", values[0])
+            hidden += [*values, *([env["HF_TOKEN"]] if env.get("HF_TOKEN") else [])]
+            env["HF_TOKEN"] = values[0]  # over a variable of that name, as in the engine
             continue
+        if full == "model-type":  # SGLang's, of one value: a word after it is the model's
+            loose += values[1:]
+        if full in ("trust-remote-code", "no-trust-remote-code"):  # the last one counts
+            trust = full == "trust-remote-code"
         found[full] = values
         args += group
         secret = full in SECRET[engine] or full == "watermark-config"
@@ -361,7 +371,9 @@ def read_command(name: str, command: Any, model: Optional[str] = None) -> Setup:
     ctx = first_of("max-model-len", "context-length")
     return Setup(name=name, engine=engine, args=tuple(args), model=used, served=first_of("served-model-name") or used,
                  tokenizer=first_of("tokenizer-path", "tokenizer") or used, env=env,
-                 trust_remote_code="trust-remote-code" in found, notes=tuple(notes),
+                 trust_remote_code=trust, notes=tuple(notes),
+                 tokenizer_revision=first_of("tokenizer-revision") or (
+                     None if first_of("tokenizer-path", "tokenizer") not in (None, used) else first_of("revision")),
                  shown=" ".join([*said, *(a if a == HIDDEN else shlex.quote(a) for a in shown)]),
                  hidden=tuple(dict.fromkeys(h for h in hidden if len(h) > 2)),
                  ctx=int(ctx) if ctx and ctx.isdigit() else None)
@@ -394,6 +406,7 @@ class Run:
     job: Job
     users: int
     workloads: List[Workload]  # one per repeat, each on prompts of its own
+    frozen: bool = False  # freeze() has fixed what they send
 
 
 def plan_runs(jobs: Sequence[Job], repeats: int) -> List[Run]:
@@ -460,22 +473,72 @@ def freeze(runs: Sequence[Run], counter: Any) -> List[str]:
     the text, cut by `counter` where it is too long, and for conversations every turn of the ones drawn. Returns what
     is worth saying of it."""
     said: List[str] = []
+    sent: List[str] = []
     for run in runs:
+        dropped = 0
         for wl in run.workloads:
             wl.ensure_prompts()
             if wl.sessions:
+                dropped += _stop_long_ones(wl, counter)
+                if len(wl.session_list) < run.users:
+                    raise RecipeError(f"job {run.job.name!r}: only {len(wl.session_list)} of a run's conversations have "
+                                      f"a turn that fits {wl.prefill_tokens} tokens, fewer "
+                                      f"than its {run.users} users: raise \"max_prompt_tokens\" or lower \"users\"")
                 # Run to the end of them all: at a budget of turns, a quicker setup would reach different ones.
                 wl.level_turns = sum(len(s.steps) for s in wl.session_list)
+                # Already stopped, so replay does not: it would ask each setup's own count of tokens.
+                # The warm-up still sizes its prompts by the job's limit (Workload.longest_sent).
+                wl.longest_prompt, wl.prefill_tokens = wl.prefill_tokens, sys.maxsize
+                sent += [repr(s.steps) for s in wl.session_list]
             else:
                 wl.fit_prompts(counter)
+                sent += [repr(x) for x in wl.prompts]
             wl.fitted = True  # cut for every setup alike; a setup's own tokenizer does not cut it again
-    for job in {r.job.name: r.job for r in runs}.values():
-        mine = [wl for r in runs if r.job.name == job.name for wl in r.workloads]
-        sent = [repr(x) for wl in mine for x in ([s.steps for s in wl.session_list] if wl.sessions else wl.prompts)]
-        if len(set(sent)) < len(sent):
-            said.append(f"{job.name}: {len(sent) - len(set(sent))} of the {len(sent)} {_kind(mine[0])} sent to a setup "
-                        "repeat another's text, after any cut, so its cache serves part of them")
+        run.frozen = True
+        if dropped:
+            said.append(f"{run.job.name} at {run.users} users: conversations stop before a prompt longer than the job's "
+                        f"limit, which leaves out {dropped} turns, the same for every setup")
+    if len(set(sent)) < len(sent):
+        said.append(f"{len(sent) - len(set(sent))} of the {len(sent)} prompts or conversations sent to a setup repeat "
+                    "another's text, after any cut, so its cache may serve part of them")
     return said
+
+
+def _stop_long_ones(wl: Workload, counter: Any) -> int:
+    """Cut each conversation before its first prompt over the job's limit, and drop one with nothing measured left:
+    the rule replay applies (calibrate/measure.py), decided once, by one tokenizer and the file's own answers instead
+    of by what each setup reports. Returns the turns left out."""
+    from rigtune.calibrate.measure import _LiveSession
+
+    kept, dropped = [], 0
+    for session in wl.session_list:
+        state, n = _LiveSession(session), 0
+        for step in session.steps:
+            messages = state.request()
+            if state.next_prompt_tokens(messages, counter, wl.chars_per_token) > wl.prefill_tokens:
+                break
+            state.history = messages[1 if session.system and not step.explicit else 0:] + [
+                {"role": "assistant", "content": step.answer or ""}]
+            state.step += 1
+            n += 1
+        steps = session.steps[:n]
+        dropped += len(session.steps) - n
+        if any(not s.primer for s in steps):
+            if n < len(session.steps):
+                steps = (*steps[:-1], dataclasses.replace(steps[-1], answer=None, chain=False))
+            kept.append(dataclasses.replace(session, steps=tuple(steps)))
+        else:
+            dropped += n
+    wl.session_list, wl.prompts, wl.n_prompts = kept, [s.first_turn for s in kept], len(kept)
+    return dropped
+
+
+def counter_for(setup: Setup) -> Any:
+    """The setup's own tokenizer, at the commit and with the trust its command gives."""
+    from rigtune.calibrate.tokens import TokenCounter
+
+    return TokenCounter.for_model(setup.tokenizer, token=setup.env.get("HF_TOKEN"),
+                                  trust_remote_code=setup.trust_remote_code, revision=setup.tokenizer_revision)
 
 
 def _kind(wl: Workload) -> str:
@@ -511,7 +574,7 @@ class Cell:
     job: str
     users: int
     runs: List[TrialMetrics] = field(default_factory=list)
-    latency_ms: List[Optional[float]] = field(default_factory=list)  # each repeat's median time for a whole answer
+    own: List[Dict[str, Optional[float]]] = field(default_factory=list)  # each repeat, read from its requests (_own)
     error: Optional[str] = None
     reason: Optional[str] = None
 
@@ -521,10 +584,10 @@ class Cell:
 
     def _value(self, metric: str, k: int) -> Optional[float]:
         m = self.runs[k]
-        if metric == "request_latency_ms":  # measured; the objective's own is an estimate from means
-            return self.latency_ms[k] if k < len(self.latency_ms) else None
-        if metric == "ttft_p95_ms" and m.failed > 0.05 * m.requests:
-            return None  # more than one request in twenty had no first token: there is no 95th percentile of it
+        if k < len(self.own) and metric in self.own[k]:
+            return self.own[k][metric]
+        if metric == "request_latency_ms":
+            return None  # the objective's own is an estimate from means
         return METRICS[metric].read(m)
 
     def values(self, metric: str) -> List[float]:
@@ -565,13 +628,11 @@ def measure(setups: Sequence[Setup], runs: Sequence[Run], gpu_ids: Sequence[int]
     cell so far after each setup, and when interrupted, so a lost run keeps what was measured."""
     from rigtune.calibrate.doctor import shared_floor
     from rigtune.calibrate.measure import run_trial
-    from rigtune.calibrate.tokens import TokenCounter
 
     process, trial = process or _process, trial or run_trial
-    if counter is None:
-        counter = TokenCounter.for_model(setups[0].tokenizer, trust_remote_code=setups[0].trust_remote_code)
-    for line in freeze(runs, counter):
-        say(line)
+    if not all(r.frozen for r in runs):
+        for line in freeze(runs, counter if counter is not None else counter_for(setups[0])):
+            say(line)
     repeats = len(runs[0].workloads)
     cells: List[Cell] = []
     for n, setup in enumerate(setups, 1):
@@ -597,31 +658,47 @@ def measure(setups: Sequence[Setup], runs: Sequence[Run], gpu_ids: Sequence[int]
             hooks = LlmtraceHooks(model_name=_served_name(url, setup), tokenizer_id=setup.tokenizer,
                                   gpu_ids=list(gpu_ids), metrics_path="/metrics" if setup.engine == "vllm" else None,
                                   trust_remote_code=setup.trust_remote_code)
+            counts = counter if counter is not None else counter_for(setup)  # its answers' tokens
             for k in range(repeats):
                 for cell, run in zip(mine, runs):
                     if cell.error is None:
-                        _one(cell, run, k, url, hooks, proc, trial, lambda line: say(_scrub(line, setup)))
+                        _one(cell, run, k, url, hooks, proc, trial, lambda line: say(_scrub(line, setup)), counts)
                     if not proc.alive():
                         raise _why(f"the engine stopped during {cell.job} at {cell.users} users", proc, log)
             if answers is not None and any(c.error is None for c in mine):  # last: it changes nothing measured
                 say("  checking its answers")
                 answers.grade(setup, url, hooks.model_name, max(r.users for r in runs))
         except Exception as exc:
-            logger.debug("setup %s", setup.name, exc_info=True)
+            logger.debug("setup %s: %s", setup.name, _scrub(traceback.format_exc(), setup))
             failure = (_scrub(str(exc) or type(exc).__name__, setup), getattr(exc, "reason", type(exc).__name__))
             say(f"  {setup.name}: {failure[0]}")
         except BaseException:  # Ctrl+C: what it had not finished is not a result
             failure = ("interrupted", "interrupted")
             raise
         finally:
-            if proc is not None:
-                proc.stop()
-            for cell in mine:  # a cell short of its repeats is not a result, whatever it has
-                cell.error = _scrub(cell.error, setup) if cell.error else None
-                if failure and len(cell.runs) < repeats:
-                    cell.fail(*failure)
-            save(cells)
+            try:
+                if proc is not None:
+                    _stop(proc)
+            finally:  # whatever happened to the engine, what was measured is kept
+                for cell in mine:  # a cell short of its repeats is not a result, whatever it has
+                    cell.error = _scrub(cell.error, setup) if cell.error else None
+                    if failure and len(cell.runs) < repeats:
+                        cell.fail(*failure)
+                save(cells)
     return cells
+
+
+def _stop(proc: Any) -> None:
+    """Stop the engine, through an impatient second Ctrl+C too: half-stopped, it would keep the GPU."""
+    interrupted: Optional[KeyboardInterrupt] = None
+    for _ in range(5):
+        try:
+            proc.stop()
+            break
+        except KeyboardInterrupt as exc:
+            interrupted = exc
+    if interrupted is not None:
+        raise interrupted
 
 
 def _scrub(text: str, setup: Setup) -> str:
@@ -666,18 +743,33 @@ def _why(what: str, proc: Any, log: Optional[Path]) -> _Failure:
 
 
 def _busiest(outcomes: Sequence[Any]) -> Optional[int]:
-    """The most requests in flight at once, of those that say when they were sent (a conversation's do)."""
+    """The most requests in flight at once, the failed ones too; None when none says when it was sent."""
     sent = [o for o in outcomes if o.skipped is None and o.started_s is not None]
-    edges = sorted([(o.started_s, 1) for o in sent] + [(o.started_s + o.duration_s, -1) for o in sent])
+    # At one instant, starts before ends: a request that took no measurable time was still one of them.
+    edges = sorted([(o.started_s, 0, 1) for o in sent] + [(o.started_s + o.duration_s, 1, -1) for o in sent])
     now = most = 0
-    for _, step in edges:
+    for _, _, step in edges:
         now += step
         most = max(most, now)
     return most if sent else None
 
 
+def _own(outcomes: Sequence[Any]) -> Dict[str, Optional[float]]:
+    """What a job is judged by that the level's summary has otherwise: the median time of a whole answer, measured
+    (its own is an estimate from means), and the p95 of the first token over every request sent, where one that failed
+    never had a token (its own is over those that succeeded). Nothing without the requests themselves."""
+    asked = [o for o in outcomes if o.skipped is None and not o.primer]
+    if not asked:
+        return {}
+    took = [o.duration_s * 1000 for o in asked if o.ok]
+    first = sorted(o.ttft_s * 1000 for o in asked if o.ok)
+    at = int(round(0.95 * (len(asked) - 1)))
+    return {"request_latency_ms": statistics.median(took) if took else None,
+            "ttft_p95_ms": first[at] if at < len(first) else None}
+
+
 def _one(cell: Cell, run: Run, k: int, url: str, hooks: LlmtraceHooks, proc: Any, trial: Callable[..., TrialMetrics],
-         say: Callable[[str], None]) -> None:
+         say: Callable[[str], None], counter: Any = None) -> None:
     """One repeat of one job at one load on the running engine."""
     wl, kept = run.workloads[k], []
     try:
@@ -685,23 +777,21 @@ def _one(cell: Cell, run: Run, k: int, url: str, hooks: LlmtraceHooks, proc: Any
         # what one setup's replay leaves on a workload is not the next one's.
         got = trial(url, hooks, dataclasses.replace(wl, prompts=list(wl.prompts), session_list=list(wl.session_list),
                                                     left_out=[]), pid=proc.pid, warmup=k == 0,
-                    request_timeout=REQUEST_TIMEOUT_S, on_level=lambda c, outcomes: kept.extend(outcomes))
+                    request_timeout=REQUEST_TIMEOUT_S, on_level=lambda c, outcomes: kept.extend(outcomes),
+                    counter=counter)
     except Exception as exc:
         cell.fail(f"{type(exc).__name__}: {exc}", type(exc).__name__)
         say(f"  {cell.job} at {cell.users} users: {cell.error}")
         return
     level = got.by_concurrency.get(str(run.users), got)
     cell.runs.append(level)
-    took = [o.duration_s * 1000 for o in kept if o.ok and not o.primer]
-    cell.latency_ms.append(statistics.median(took) if took else None)
-    busiest = _busiest(kept) if wl.sessions else None
+    cell.own.append(_own(kept))
+    busiest = _busiest(kept)
     if not level.ok:
         summary = level.failure_summary()
         cell.fail(summary, summary.partition(": ")[0] + "".join(f": {_plain(e)}" for e in level.errors[:1]))
     elif busiest is not None and busiest < run.users:
-        cut = f": {level.sessions_cut} conversations were stopped before a prompt that was too long" \
-            if level.sessions_cut else ""
-        cell.fail(f"only {busiest} of {run.users} users were ever busy at once{cut}")
+        cell.fail(f"only {busiest} of {run.users} users were ever busy at once")
     say(f"  {cell.job} at {cell.users} users: {cell.error or f'{level.tok_s:,.0f} tok/s'}")
 
 
@@ -889,7 +979,7 @@ def record(cells: Sequence[Cell], setups: Sequence[Setup], runs: Sequence[Run], 
                   "workload": r.workloads[0].name, f"{_kind(r.workloads[0])}_per_run": r.workloads[0].n_prompts,
                   **({"left_out": r.workloads[0].left_out} if r.workloads[0].left_out else {})} for r in runs],
         "cells": [{"recipe": c.setup, "job": c.job, "users": c.users, "error": c.reason,
-                   "latency_p50_ms": c.latency_ms, "runs": [_saved(m) for m in c.runs]} for c in cells],
+                   "from_requests": c.own, "runs": [_saved(m) for m in c.runs]} for c in cells],
         **({"answers": answers.record()} if answers is not None else {}),
     }
 

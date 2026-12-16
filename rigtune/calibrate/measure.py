@@ -517,7 +517,7 @@ class RequestOutcome:
     filler: bool = False
     lcp: Optional[float] = None  # an explicit step's Step.lcp and Step.new, from the file
     new: Optional[float] = None
-    started_s: Optional[float] = None  # perf_counter when it was sent (session replay): for a chain's latency
+    started_s: Optional[float] = None  # perf_counter when it was sent: for a chain's latency, and the load reached
     live: int = 0  # sessions live when it was dispatched
     request_chars: int = 0  # length of the request's messages, rendered for comparison
     reusable_chars: int = 0  # how much of that is a prefix of what the engine saw before (see _SessionScheduler)
@@ -572,15 +572,22 @@ async def _one_request(
     cached_tokens: Optional[int] = None
     by_source: Dict[str, int] = {}
     finish: Optional[str] = None
+
+    def failed(why: str) -> RequestOutcome:  # it held its place in the load until now
+        return RequestOutcome(ok=False, error=why, duration_s=time.perf_counter() - t0, started_s=t0)
+
     try:
         async with client.stream("POST", url, json=body, timeout=timeout) as resp:
             if resp.status_code != 200:
                 text = (await resp.aread()).decode(errors="replace")[:300]
-                return RequestOutcome(ok=False, error=f"HTTP {resp.status_code}: {text}")
+                return failed(f"HTTP {resp.status_code}: {text}")
             async for line in resp.aiter_lines():
                 obj = _parse_sse_line(line)
                 if obj is None:
                     continue
+                if obj.get("error"):  # an engine that fails after its first token says so here, under HTTP 200
+                    why = obj["error"]
+                    return failed(f"stream error: {why.get('message') if isinstance(why, dict) else why}"[:300])
                 choices = obj.get("choices") or []
                 if choices:
                     ch = choices[0]
@@ -603,10 +610,10 @@ async def _one_request(
                         cached_tokens = details["cached_tokens"]
                 by_source = _cached_by_source(obj) or by_source
     except (httpx.HTTPError, asyncio.TimeoutError) as exc:
-        return RequestOutcome(ok=False, error=f"{type(exc).__name__}: {exc}")
+        return failed(f"{type(exc).__name__}: {exc}")
     end = time.perf_counter()
     if first is None:
-        return RequestOutcome(ok=False, error="no tokens produced")
+        return failed("no tokens produced")
     # Exact count: server usage > model tokenizer > chunk count (approximate).
     if usage_tokens:
         tokens, source = usage_tokens, "usage"
@@ -619,7 +626,7 @@ async def _one_request(
     return RequestOutcome(ok=True, ttft_s=first - t0, duration_s=end - t0, tokens=tokens, token_source=source,
                           prompt_tokens=prompt_tokens, cached_tokens=cached_tokens,
                           cached_by_source=by_source, text="".join(pieces) if keep_text else "",
-                          finish_reason=finish)
+                          finish_reason=finish, started_s=t0)
 
 
 REPEAT_GRAM = 4  # words per n-gram when measuring how much an answer repeats itself

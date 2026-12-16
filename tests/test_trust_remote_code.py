@@ -254,3 +254,15 @@ def test_every_command_that_launches_or_plans_offers_the_flag():
         result = runner.invoke(cli.app, [command, "--help"], env={"COLUMNS": "200"})
         assert result.exit_code == 0, result.output
         assert "--trust-remote-code" in result.output, command
+
+
+def test_a_tokenizer_at_one_commit_is_not_taken_for_another(monkeypatch):
+    from rigtune.calibrate.tokens import TokenCounter
+
+    loaded = []
+    monkeypatch.setattr(TokenCounter, "_cache", {})
+    monkeypatch.setattr(TokenCounter, "_load", classmethod(
+        lambda cls, hf_id, token, **kw: loaded.append(kw) or cls(len, name=str(kw.get("revision")))))
+    names = [TokenCounter.for_model("org/m", revision=r).name for r in ("a", "b", None, "a")]
+    assert names == ["a", "b", "None", "a"] and len(loaded) == 3
+    assert loaded[2] == {"trust_remote_code": False}  # the call is as it was without one

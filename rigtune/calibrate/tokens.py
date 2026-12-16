@@ -45,22 +45,26 @@ class TokenCounter:
 
     @classmethod
     def for_model(cls, hf_id: Optional[str], token: Optional[str] = None,
-                  trust_remote_code: bool = False) -> "TokenCounter":
+                  trust_remote_code: bool = False, revision: Optional[str] = None) -> "TokenCounter":
         if not hf_id:
             return cls()
         key = f"{hf_id}#trust-remote-code" if trust_remote_code else hf_id
+        key += f"@{revision}" if revision else ""
         if key in cls._cache:
             return cls._cache[key]
-        counter = cls._load(hf_id, token, trust_remote_code=trust_remote_code)
+        counter = cls._load(hf_id, token, trust_remote_code=trust_remote_code,
+                            **({"revision": revision} if revision else {}))
         cls._cache[key] = counter
         return counter
 
     @classmethod
-    def _load(cls, hf_id: str, token: Optional[str], trust_remote_code: bool = False) -> "TokenCounter":
+    def _load(cls, hf_id: str, token: Optional[str], trust_remote_code: bool = False,
+              revision: Optional[str] = None) -> "TokenCounter":
+        pin = {"revision": revision} if revision else {}
         try:
             from transformers import AutoTokenizer  # type: ignore
 
-            tok = AutoTokenizer.from_pretrained(hf_id, token=token, trust_remote_code=trust_remote_code)
+            tok = AutoTokenizer.from_pretrained(hf_id, token=token, trust_remote_code=trust_remote_code, **pin)
             return cls(lambda s: len(tok.encode(s, add_special_tokens=False)), name=f"transformers:{hf_id}")
         except Exception as exc:
             logger.debug("transformers tokenizer unavailable for %s: %s", hf_id, exc)

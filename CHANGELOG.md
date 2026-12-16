@@ -11,9 +11,15 @@
   file and starts nothing. Not yet run on a GPU.
 - **A level of long conversations reaches the users it says:** a session file replayed at more than about 12 turns a
   conversation (`--session-turns`; the default is 8) drew too few conversations for its users, so a level of 16 users
-  on 40-turn conversations had 5 busy. It now draws at least one per user. Calibrations at the default are unchanged.
-- **vLLM loads the EAGLE-3 head that was checked:** its launch left out the head's commit, so a head updated since the
-  check was loaded instead.
+  on 40-turn conversations had 5 busy. It now draws at least one per user. Calibrations at the default are unchanged, unless a file chains long runs of
+  requests (`"chain": true`), which had the same fault. An affected workload has a new name, so a profile calibrated
+  on the lighter load is calibrated again instead of served.
+- **An answer that breaks off counts as a failed request:** an engine that fails after its first token says so inside
+  a reply that began as a success, and rigtune counted what had arrived as an answer, a quick one.
+- **`rigtune serve` stops when asked with several engines:** it cancelled its poll of their queues once and waited,
+  and a cancellation that arrives inside a network call can be lost, so now and then the server never stopped.
+- **The EAGLE-3 head that was checked is the one loaded:** the search dropped the head's commit, and vLLM's launch left
+  it out when it had one, so a head updated since the check was loaded instead.
 
 ## 0.6.1 (2026-12-15)
 

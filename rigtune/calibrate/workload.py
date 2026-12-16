@@ -668,6 +668,8 @@ def _session_workload(p: Path, sessions: List[Session], t: Workload, session_poo
     budgets = [turn_budget(c, per_slot, pc, per_session) for c, pc in zip(t.concurrencies, pools)]
     longest_turns = max(s.turns for s in replayed)
     # finish mode's fillers, as level_requests counts them, so each level is dealt sessions enough for them too
+    if any(sessions_for(b, mean_turns, pc) < c for c, b, pc in zip(t.concurrencies, budgets, pools)):
+        name += "-full"  # before 0.7 such a level drew too few sessions for its users: its profiles are another load's
     want = max(max(c, sessions_for(b, mean_turns, pc))
                + (filler_sessions(c, pc, longest_turns, mean_turns) if finish_sessions else 0)
                for c, b, pc in zip(t.concurrencies, budgets, pools))
