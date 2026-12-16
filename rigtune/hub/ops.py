@@ -57,6 +57,8 @@ MAX_BAD_PICKS_PER_AUTHOR = 2
 MAX_SEARCH_REPOS = 60
 MAX_SEARCH_DOWNLOADS = 120
 MAX_SEARCH_BYTES = 4 * 1024 * 1024
+MAX_INDEX_BYTES_PER_AUTHOR = 512 * 1024
+MAX_PICK_BYTES_PER_AUTHOR = 256 * 1024
 MAX_SEARCH_LIST_LIMIT = 1000
 _FIT_RANK = {"same": 0, "close": 1, "no": 2}
 
@@ -352,41 +354,64 @@ def search(
                 repo_queue.append(by_author[author_key][round_idx])
 
     author_downloads: Dict[str, int] = {}
+    author_index_bytes: Dict[str, int] = {}
+    author_pick_bytes: Dict[str, int] = {}
     author_bad_picks: Dict[str, int] = {}
     repos_scanned = 0
     total_downloads = 0
-    total_bytes = 0
+    index_bytes_used = 0
+    pick_bytes_used = 0
+    index_byte_budget = max(1, MAX_SEARCH_BYTES // 2)
+    pick_byte_budget = max(1, MAX_SEARCH_BYTES - index_byte_budget)
 
     def _download_bounded(
-        repo_id: str, filename: str, commit: str, max_bytes: int, author_key: str
+        repo_id: str,
+        filename: str,
+        commit: str,
+        max_bytes: int,
+        author_key: str,
+        *,
+        phase: Literal["index", "pick"],
     ) -> Optional[bytes]:
-        nonlocal total_downloads, total_bytes
+        nonlocal total_downloads, index_bytes_used, pick_bytes_used
         if total_downloads >= MAX_SEARCH_DOWNLOADS:
             _note_cut(f"download cap ({MAX_SEARCH_DOWNLOADS} files) reached")
             return None
-        if total_bytes >= MAX_SEARCH_BYTES:
-            _note_cut(f"byte cap ({MAX_SEARCH_BYTES // (1024 * 1024)} MiB) reached")
-            return None
         if author_downloads.get(author_key, 0) >= MAX_DOWNLOADS_PER_AUTHOR:
             return None
-        remaining = MAX_SEARCH_BYTES - total_bytes
-        if remaining <= 0:
-            _note_cut(f"byte cap ({MAX_SEARCH_BYTES // (1024 * 1024)} MiB) reached")
+        if phase == "index":
+            phase_budget = index_byte_budget
+            remaining_phase = index_byte_budget - index_bytes_used
+            remaining_author = MAX_INDEX_BYTES_PER_AUTHOR - author_index_bytes.get(author_key, 0)
+        else:
+            phase_budget = pick_byte_budget
+            remaining_phase = pick_byte_budget - pick_bytes_used
+            remaining_author = MAX_PICK_BYTES_PER_AUTHOR - author_pick_bytes.get(author_key, 0)
+        if remaining_phase <= 0:
+            _note_cut(f"{phase} byte cap ({phase_budget} bytes) reached")
+            return None
+        if remaining_author <= 0:
             return None
         total_downloads += 1
         author_downloads[author_key] = author_downloads.get(author_key, 0) + 1
-        cap = min(max_bytes, remaining)
+        cap = min(max_bytes, remaining_phase, remaining_author)
         try:
             data = hub.download_bytes(repo_id, filename, revision=commit, max_bytes=cap)
         except HubError:
-            if remaining < max_bytes:
-                _note_cut(f"byte cap ({MAX_SEARCH_BYTES} bytes) reached")
+            if cap < max_bytes:
+                if remaining_phase <= remaining_author:
+                    _note_cut(f"{phase} byte cap ({phase_budget} bytes) reached")
                 return None
             raise
-        total_bytes += len(data)
+        if phase == "index":
+            index_bytes_used += len(data)
+            author_index_bytes[author_key] = author_index_bytes.get(author_key, 0) + len(data)
+        else:
+            pick_bytes_used += len(data)
+            author_pick_bytes[author_key] = author_pick_bytes.get(author_key, 0) + len(data)
         return data
 
-    # Phase 1: scan index.json across publishers in round-robin order, reserving budget for pick downloads.
+    # Phase 1: scan index.json across publishers in round-robin order with dedicated download & byte budgets.
     index_budget = min(MAX_SEARCH_REPOS, max(1, MAX_SEARCH_DOWNLOADS // 2))
     Candidate = Tuple[Tuple[int, int, int, int, str], HubRepo, str, str]
     pick_queues: Dict[str, List[Candidate]] = {}
@@ -398,16 +423,20 @@ def search(
         if total_downloads >= MAX_SEARCH_DOWNLOADS:
             _note_cut(f"download cap ({MAX_SEARCH_DOWNLOADS} files) reached")
             break
-        if total_bytes >= MAX_SEARCH_BYTES:
-            _note_cut(f"byte cap ({MAX_SEARCH_BYTES // (1024 * 1024)} MiB) reached")
+        if index_bytes_used >= index_byte_budget:
+            _note_cut(f"index byte cap ({index_byte_budget} bytes) reached")
             break
         author_key = repo.author.lower()
         if author_downloads.get(author_key, 0) >= MAX_DOWNLOADS_PER_AUTHOR:
             continue
+        if author_index_bytes.get(author_key, 0) >= MAX_INDEX_BYTES_PER_AUTHOR:
+            continue
         repos_scanned += 1
         try:
             commit = repo.sha if repo.sha else hub.resolve_commit(repo.repo_id, "main")
-            idx_bytes = _download_bounded(repo.repo_id, "index.json", commit, MAX_INDEX_BYTES, author_key)
+            idx_bytes = _download_bounded(
+                repo.repo_id, "index.json", commit, MAX_INDEX_BYTES, author_key, phase="index"
+            )
             if idx_bytes is None:
                 continue
             idx = parse_index(idx_bytes)
@@ -422,7 +451,7 @@ def search(
             score = _index_pick_score(meta, hw, ver_map, tag)
             pick_queues.setdefault(author_key, []).append((score, repo, commit, tag))
 
-    # Phase 2: download full pick JSONs round-robin across publishers, best index-scored picks first!
+    # Phase 2: download full pick JSONs round-robin across publishers with a separate pick byte budget.
     for author_key in pick_queues:
         pick_queues[author_key].sort(key=lambda item: (item[0], -item[1].downloads, item[1].repo_id))
 
@@ -436,8 +465,8 @@ def search(
         if total_downloads >= MAX_SEARCH_DOWNLOADS:
             _note_cut(f"download cap ({MAX_SEARCH_DOWNLOADS} files) reached")
             break
-        if total_bytes >= MAX_SEARCH_BYTES:
-            _note_cut(f"byte cap ({MAX_SEARCH_BYTES // (1024 * 1024)} MiB) reached")
+        if pick_bytes_used >= pick_byte_budget:
+            _note_cut(f"pick byte cap ({pick_byte_budget} bytes) reached")
             break
 
         next_authors: List[str] = []
@@ -445,21 +474,25 @@ def search(
             if total_downloads >= MAX_SEARCH_DOWNLOADS:
                 _note_cut(f"download cap ({MAX_SEARCH_DOWNLOADS} files) reached")
                 break
-            if total_bytes >= MAX_SEARCH_BYTES:
-                _note_cut(f"byte cap ({MAX_SEARCH_BYTES // (1024 * 1024)} MiB) reached")
+            if pick_bytes_used >= pick_byte_budget:
+                _note_cut(f"pick byte cap ({pick_byte_budget} bytes) reached")
                 break
             if author_bad_picks.get(author_key, 0) >= MAX_BAD_PICKS_PER_AUTHOR:
                 continue
             if author_downloads.get(author_key, 0) >= MAX_DOWNLOADS_PER_AUTHOR:
+                continue
+            if author_pick_bytes.get(author_key, 0) >= MAX_PICK_BYTES_PER_AUTHOR:
                 continue
             queue = pick_queues[author_key]
             if not queue:
                 continue
             _score, repo, commit, tag = queue.pop(0)
             try:
-                raw = _download_bounded(repo.repo_id, f"picks/{tag}.json", commit, MAX_ENTRY_BYTES, author_key)
+                raw = _download_bounded(
+                    repo.repo_id, f"picks/{tag}.json", commit, MAX_ENTRY_BYTES, author_key, phase="pick"
+                )
                 if raw is None:
-                    break
+                    continue
                 entry = parse(raw)
             except Exception as exc:
                 logger.debug("skipping invalid pick %s:%s: %s", repo.repo_id, tag, exc)
@@ -503,7 +536,7 @@ def search(
         repos_listed=len(raw_repos),
         repos_scanned=repos_scanned,
         downloads_used=total_downloads,
-        bytes_downloaded=total_bytes,
+        bytes_downloaded=index_bytes_used + pick_bytes_used,
     )
 
 

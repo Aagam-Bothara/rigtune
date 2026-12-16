@@ -841,6 +841,85 @@ def test_m1_hostile_accounts_with_many_off_main_picks_cannot_block_pull(num_host
     assert commit_checks["count"] <= num_hostile * 3 + 3
 
 
+def test_m2_large_padded_indexes_and_padded_picks_cannot_starve_honest_publishers():
+    # M2 Case 1: 6 hostile accounts with 17 space-padded ~350 KiB indexes + 2 honest publishers with most downloads.
+    hub1 = FakeHub()
+    hub1.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    e_ok = _entry(model_id="Qwen/Qwen3-8B", title="honest")
+    for i in range(2):
+        push(e_ok, f"honest{i}/rigtune-qwen:ok", hub1, public=True)
+        hub1.set_stats(f"honest{i}/rigtune-qwen", downloads=100_000 - i)
+
+    padded_idx = build_index("Qwen/Qwen3-8B", {"p": e_ok}) + (b" " * (500 * 1024))
+    readme_tag = render_card_readme("hostile/x", "Qwen/Qwen3-8B", {"p": e_ok})
+    created = 0
+    for a in range(6):
+        for r in range(3):
+            if created >= 17:
+                break
+            rid = f"padhostile{a}/repo-{r}"
+            hub1.commit_files(
+                rid,
+                {"index.json": padded_idx, "picks/p.json": e_ok.to_json(), "README.md": readme_tag},
+                message="padded",
+                public=True,
+            )
+            hub1.set_stats(rid, downloads=50_000 - created)
+            created += 1
+
+    res1 = search("Qwen/Qwen3-8B", _hw(), hub1, limit=20)
+    repos1 = {f.repo for f in res1}
+    assert "honest0/rigtune-qwen" in repos1
+    assert "honest1/rigtune-qwen" in repos1
+
+    # M2 Case 2 (harder mix): 10 hostile accounts with HIGHER downloads and ~480 KiB padded indexes,
+    # while 2 honest publishers have the LOWEST downloads and normal 1 KiB indexes.
+    hub2 = FakeHub()
+    hub2.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    huge_idx = build_index("Qwen/Qwen3-8B", {"p": e_ok}) + (b" " * (480 * 1024))
+    for a in range(10):
+        rid = f"bloated{a:02d}/rigtune-qwen"
+        hub2.commit_files(
+            rid,
+            {"index.json": huge_idx, "picks/p.json": b"{bad", "README.md": readme_tag},
+            message="bloated",
+            public=True,
+        )
+        hub2.set_stats(rid, downloads=90_000 - a)
+    for i in range(2):
+        push(e_ok, f"smallhonest{i}/rigtune-qwen:ok", hub2, public=True)
+        hub2.set_stats(f"smallhonest{i}/rigtune-qwen", downloads=2 - i)
+
+    res2 = search("Qwen/Qwen3-8B", _hw(), hub2, limit=20)
+    repos2 = {f.repo for f in res2}
+    assert "smallhonest0/rigtune-qwen" in repos2
+    assert "smallhonest1/rigtune-qwen" in repos2
+    assert res2.truncated is True
+
+    # M2 Case 3 (padded picks in Phase 2): 6 hostile accounts with space-padded 60 KiB picks + honest pick.
+    hub3 = FakeHub()
+    hub3.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    d_bad = json.loads(e_ok.to_json().decode("utf-8"))
+    d_bad["model"]["revision"] = "f" * 40
+    padded_pick = json.dumps(d_bad).encode("utf-8") + (b" " * (60 * 1024))
+    for a in range(6):
+        rid = f"bigpick{a}/rigtune-qwen"
+        picks = {f"p{j:02d}": e_ok for j in range(10)}
+        files = {f"picks/{t}.json": padded_pick for t in picks}
+        files["index.json"] = build_index("Qwen/Qwen3-8B", picks)
+        files["README.md"] = render_card_readme(rid, "Qwen/Qwen3-8B", picks)
+        hub3.commit_files(rid, files, message="big picks", public=True)
+        hub3.set_stats(rid, downloads=50_000 - a)
+    push(e_ok, "honest/rigtune-qwen:ok", hub3, public=True)
+    hub3.set_stats("honest/rigtune-qwen", downloads=1)
+
+    res3 = search("Qwen/Qwen3-8B", _hw(), hub3, limit=100)
+    assert any(f.repo == "honest/rigtune-qwen" for f in res3)
+    pulled3 = pull("Qwen/Qwen3-8B", _hw(), hub3)
+    assert pulled3.repo == "honest/rigtune-qwen"
+
+
+
 
 
 
