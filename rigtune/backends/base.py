@@ -69,6 +69,7 @@ class LaunchSpec:
     # environment nor `env` already sets the variable, and never recorded. Profiles, verdicts and the golden launch
     # commands carry `env` alone, so no local path reaches them and a setting here changes no configuration.
     runtime_env: Dict[str, str] = field(default_factory=dict)
+    shown: Optional[str] = None  # the command as a log may print it, when its arguments hold a secret (recipes.py)
 
 
 class Process:
@@ -110,7 +111,7 @@ class Process:
             stdout = self._log_fh
         else:
             stdout = subprocess.DEVNULL
-        logger.info("launch: %s", " ".join(self.spec.args))
+        logger.info("launch: %s", self.spec.shown if self.spec.shown is not None else " ".join(self.spec.args))
         kwargs = {}
         if sys.platform != "win32":
             kwargs["start_new_session"] = True  # own process group so we can kill children

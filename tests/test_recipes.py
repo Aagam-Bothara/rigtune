@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import sys
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import StreamingResponse
 from typer.testing import CliRunner
 
 from rigtune import recipes as R
@@ -15,6 +18,7 @@ from rigtune.calibrate.tokens import TokenCounter
 from rigtune.models import TrialMetrics
 
 ROOT = Path(__file__).resolve().parent.parent
+ASK_ITS_NAME = R._served_name  # the real one: most tests here replace it
 
 
 def _prompts(tmp_path, n=400, name="bulk.jsonl"):
@@ -146,20 +150,73 @@ def test_a_bare_program_is_the_one_rigtune_launches_engines_with(monkeypatch):
     assert program("vllm serve m") == "/v/vllm"
 
 
-@pytest.mark.parametrize("flag", ["--api-key s3cret", "--api-key=s3cret", "--api_key s3cret", "--api-k s3cret"])
+@pytest.mark.parametrize("flag", ["--api-key s3cret", "--api-key=s3cret", "--api_key s3cret", "--api-k s3cret",
+                                  "--api-key s3cret s3cret2", "--api s3cret"])
 def test_a_client_key_is_left_out_and_never_shown(flag):
     s = R.read_command("a", f"vllm serve org/m {flag} --max-num-seqs 4")
+    assert "s3cret" in s.hidden  # known, so it is kept out of whatever the engine says
+    s = dataclasses.replace(s, hidden=())
     assert list(s.args) == ["vllm", "serve", "org/m", "--max-num-seqs", "4"]
     assert "s3cret" not in repr(s) and "--api-key is left out" in s.notes[0]
 
 
-def test_a_hub_token_goes_to_the_environment_and_other_secrets_are_refused():
+def test_a_hub_token_goes_to_the_environment():
     s = R.read_command("a", "MY_API_KEY=s3cret vllm serve org/m --hf-token hf_s3cret")
     assert s.env == {"MY_API_KEY": "s3cret", "HF_TOKEN": "hf_s3cret"} and "hf-token" not in " ".join(s.args)
-    assert s.shown == "MY_API_KEY=*** HF_TOKEN=*** vllm serve org/m"
-    with pytest.raises(R.RecipeError) as e:
-        R.read_command("a", "python -m sglang.launch_server --model-path m --watermark-key s3cret")
-    assert "--watermark-key carries a secret" in str(e.value) and "s3cret" not in str(e.value)
+    assert s.shown == "MY_API_KEY=*** HF_TOKEN=*** vllm serve org/m" and {"s3cret", "hf_s3cret"} <= set(s.hidden)
+    bare = R.read_command("a", "vllm serve org/m --hf-token -tp 2 --max-num-seqs 4")  # the saved login
+    assert list(bare.args) == ["vllm", "serve", "org/m", "--hf-token", "-tp", "2", "--max-num-seqs", "4"] and not bare.env
+
+
+@pytest.mark.parametrize("command, shown", [
+    ("vllm serve org/m --watermark-config '{\"key\": 987654321}'", "vllm serve org/m --watermark-config ***"),
+    ("python -m sglang.launch_server --model-path m --watermark-key 987654321",
+     "python -m sglang.launch_server --model-path m --watermark-key ***"),
+    ("vllm serve org/m --x-y '{\"a\": [{\"bucket\": \"b\", \"secret_key\": 987654321, \"n\": 5}]}'",
+     "vllm serve org/m --x-y '{\"a\": [{\"bucket\": \"b\", \"secret_key\": \"***\", \"n\": 5}]}'"),
+    ("vllm serve org/m --kv-transfer-config.extra.access_key 987654321", "vllm serve org/m "
+     "--kv-transfer-config.extra.access_key ***"),
+    ("HTTPS_PROXY=http://me:987654321@host CUDA_VISIBLE_DEVICES=0 vllm serve org/m",
+     "HTTPS_PROXY=*** CUDA_VISIBLE_DEVICES=0 vllm serve org/m"),
+    ("vllm serve org/m --otlp-traces-endpoint http://me:987654321@host/x",
+     "vllm serve org/m --otlp-traces-endpoint 'http://***@host/x'"),
+    ("VLLM_SECRET_KEY=987654321 vllm serve org/m", "VLLM_SECRET_KEY=*** vllm serve org/m"),
+])
+def test_a_secret_is_launched_but_hidden_wherever_it_is_written(command, shown):
+    s = R.read_command("a", command)
+    assert s.shown == shown and "987654321" in " ".join([*s.args, *s.env.values()])
+    assert "987654321" not in R._scrub("ValueError: bad value 987654321", s)
+    assert R.launch_spec(s, 1).shown == shown
+
+
+def test_the_launch_line_a_log_prints_is_the_one_without_secrets(tmp_path, caplog):
+    from rigtune.backends.base import LaunchSpec, Process
+
+    for spec, line in ((LaunchSpec(args=[sys.executable, "-c", "pass"], shown="python ***"), "launch: python ***"),
+                       (LaunchSpec(args=[sys.executable, "-c", "pass"]), f"launch: {sys.executable} -c pass")):
+        caplog.clear()
+        with caplog.at_level("INFO"):
+            proc = Process(spec, 1, "http://127.0.0.1:9/health").start()
+            proc.stop()
+        assert line in [r.getMessage() for r in caplog.records]
+
+
+def test_a_key_in_the_environment_does_not_lock_rigtune_out(monkeypatch):
+    s = R.read_command("a", "VLLM_API_KEY=s3cret vllm serve org/m")
+    assert R.launch_spec(s, 1).env == {"VLLM_API_KEY": ""} and "VLLM_API_KEY" not in s.shown and s.notes
+    monkeypatch.setenv("VLLM_API_KEY", "s3cret")
+    assert R.launch_spec(R.read_command("a", "vllm serve org/m"), 1).env == {"VLLM_API_KEY": ""}
+    assert R.launch_spec(R.read_command("a", "sglang serve org/m"), 1).env == {}
+
+
+def test_the_model_is_found_where_the_engines_take_it():
+    assert R.read_command("a", "sglang serve org/m --tp-size 2").model == "org/m"
+    assert R.read_command("a", "vllm serve --port 8000 org/m --dtype auto").model == "org/m"
+    assert R.read_command("a", "vllm serve org/m --served short").served == "short"
+    with pytest.raises(R.RecipeError, match="write MODEL right after `vllm serve`"):
+        R.read_command("a", "vllm serve --dtype bfloat16 org/m")
+    with pytest.raises(R.RecipeError, match="--uds"):
+        R.read_command("a", "vllm serve org/m --uds /tmp/s")
 
 
 # ---- what each run sends
@@ -208,19 +265,13 @@ def test_conversations_are_not_shared_between_runs_either(tmp_path):
     assert all(r.workloads[0].sessions for r in runs) and len(ids) == len(set(ids))
 
 
-def test_long_conversations_still_come_one_per_user(tmp_path):
-    """Few long conversations hold a level's turns, but a user without one sends nothing."""
-    _chats(tmp_path, 60, turns=40)
-    [run] = R.plan_runs(_jobs(tmp_path, a={"prompts": "agents.jsonl", "users": 16, "session_turns": 40}), 3)
-    assert run.workloads[0].n_prompts >= 16
-
-
 def test_a_jobs_own_limits_on_its_prompts_are_used_and_its_cache_is_watched(tmp_path):
     _chats(tmp_path, 120, turns=12)
     [run] = R.plan_runs(_jobs(tmp_path, a={"prompts": "agents.jsonl", "users": 4, "session_turns": 10,
                                            "max_prompt_tokens": 9000}), 1)
     wl = run.workloads[0]
     assert (wl.turns_cap, wl.prefill_tokens, wl.overload, wl.concurrencies) == (10, 9000, 1.0, (4,))
+    assert wl.history == "recorded"  # every setup is sent the file's answers, not its own
 
 
 def test_a_context_the_job_may_not_fit_is_said_first(tmp_path):
@@ -234,8 +285,18 @@ def test_a_context_the_job_may_not_fit_is_said_first(tmp_path):
 
 # ---- measuring
 
+@pytest.fixture(autouse=True)
+def _no_models_endpoint(monkeypatch, request):
+    """Stand-in engines answer no HTTP; the tests that start real ones ask them."""
+    if "stub" not in request.fixturenames:
+        monkeypatch.setattr(R, "_served_name", lambda url, setup: setup.served)
+
+
 class Engine:
     """A stand-in for a launched server."""
+
+    def start(self):
+        return self
 
     def __init__(self, ready=True, dies_after=None, log=""):
         self.ready, self.left, self.log, self.stopped, self.pid = ready, dies_after, log, 0, 1
@@ -279,23 +340,24 @@ def test_each_setup_starts_once_and_runs_every_job_interleaved(tmp_path):
         engines.append((setup.name, Engine()))
         return engines[-1][1]
 
-    def trial(url, hooks, wl, pid, warmup, request_timeout):
-        order.append((engines[-1][0], wl.concurrencies[0], wl.sample_offset, warmup, hooks.metrics_path))
+    def trial(url, hooks, wl, pid, warmup, request_timeout, on_level):
+        order.append((engines[-1][0], wl.concurrencies[0], tuple(wl.prompts), warmup, hooks.metrics_path))
         return TrialMetrics(by_concurrency={str(wl.concurrencies[0]): _level()})
 
     runs = R.plan_runs(jobs, 2)
-    cells = R.measure(setups, runs, [], start=start, trial=trial, save=lambda c: saves.append(len(c)))
+    cells = R.measure(setups, runs, [], counter=TokenCounter(), process=start, trial=trial, save=lambda c: saves.append(len(c)))
     assert [n for n, _ in engines] == ["a", "b"] and all(e.stopped == 1 for _, e in engines) and saves == [2, 4]
     assert [(u, w) for _, u, _, w, _ in order[:4]] == [(8, True), (4, True), (8, False), (4, False)]
     assert {m for _, _, _, _, m in order[:4]} == {"/metrics"} and {m for _, _, _, _, m in order[4:]} == {None}
     assert [x[1:4] for x in order[:4]] == [x[1:4] for x in order[4:]]  # the same prompts for every setup
+    assert len({x[2] for x in order[:4]}) == 4  # and prompts of its own for every repeat
     assert all(len(c.runs) == 2 and c.error is None for c in cells)
 
 
 def test_a_setup_that_does_not_start_fails_alone(tmp_path):
     jobs, setups = _two(tmp_path)
     engines = {"a": Engine(ready=False, log="torch.OutOfMemoryError: CUDA out of memory"), "b": Engine()}
-    cells = R.measure(setups, R.plan_runs(jobs, 1), [], start=lambda s, p, log: engines[s.name],
+    cells = R.measure(setups, R.plan_runs(jobs, 1), [], counter=TokenCounter(), process=lambda s, p, log: engines[s.name],
                       trial=lambda *a, **kw: _level())
     assert [c.error for c in cells] == ["it did not start: out of memory"] * 2 + [None] * 2
     assert engines["a"].stopped == 1
@@ -303,7 +365,7 @@ def test_a_setup_that_does_not_start_fails_alone(tmp_path):
 
 def test_a_setup_that_stops_part_way_keeps_only_what_it_finished(tmp_path):
     jobs, setups = _two(tmp_path)
-    cells = R.measure(setups[:1], R.plan_runs(jobs, 1), [], start=lambda *a: Engine(dies_after=0),
+    cells = R.measure(setups[:1], R.plan_runs(jobs, 1), [], counter=TokenCounter(), process=lambda *a: Engine(dies_after=0),
                       trial=lambda *a, **kw: _level())
     assert cells[0].error is None and cells[1].error.startswith("the engine stopped during x at 8 users")
 
@@ -318,7 +380,7 @@ def test_failed_requests_or_a_crashed_run_fail_that_job_and_no_other(tmp_path):
             raise OSError("gone")
         return _level()
 
-    cells = R.measure(setups, R.plan_runs(jobs, 2), [], start=lambda *a: Engine(), trial=trial)
+    cells = R.measure(setups, R.plan_runs(jobs, 2), [], counter=TokenCounter(), process=lambda *a: Engine(), trial=trial)
     assert [(c.job, c.error) for c in cells] == [
         ("x", "8/8 requests failed: HTTP 400"), ("y", None), ("x", "8/8 requests failed: HTTP 400"), ("y", "OSError: gone")]
     assert len(cells[0].runs) == 1  # not sent again
@@ -328,7 +390,7 @@ def test_a_program_that_is_not_there_is_said_plainly(tmp_path):
     jobs, _ = _two(tmp_path)
     setup = R.read_command("a", str(tmp_path / "no" / "vllm") + " serve org/m") if sys.platform != "win32" else \
         R.Setup("a", "vllm", (str(tmp_path / "no" / "vllm"), "serve", "org/m"), "org/m", "org/m", "org/m")
-    [x, y] = R.measure([setup], R.plan_runs(jobs, 1), [])
+    [x, y] = R.measure([setup], R.plan_runs(jobs, 1), [], counter=TokenCounter())
     assert "could not be started" in x.error and x.error == y.error
 
 
@@ -336,8 +398,13 @@ def test_a_program_that_is_not_there_is_said_plainly(tmp_path):
 
 def _cells(**values):
     """{setup: {(job, users): [levels] or an error}}"""
-    return [R.Cell(s, j, u, *(([], v) if isinstance(v, str) else (v, None))) for s, at in values.items()
-            for (j, u), v in at.items()]
+    out = []
+    for s, at in values.items():
+        for (j, u), v in at.items():
+            out.append(R.Cell(s, j, u, [] if isinstance(v, str) else v))
+            if isinstance(v, str):
+                out[-1].fail(v)
+    return out
 
 
 def _job(name="x", users=(8,), goal="tok_s", limits=()):
@@ -354,6 +421,10 @@ def test_the_best_median_wins_and_runs_that_overlap_are_a_tie():
     assert (v.best, v.ties, v.why_not) == ("a", ["b"], {"d": "failed: boom"})
     close = _cells(a={at: [_level(100)]}, b={at: [_level(98.5)]}, c={at: [_level(97)]})
     assert R.judge(close, [_job()])[0].ties == ["b"]  # within 2%, whatever the spread
+    edge = _cells(a={at: [_level(100)] * 3}, b={at: [_level(98)] * 3})  # 1 - 98 / 100 is a hair over 0.02
+    assert R.judge(edge, [_job()])[0].ties == ["b"]
+    skewed = _cells(a={at: [_level(10), _level(10), _level(100)]}, b={at: [_level(20)] * 3})  # the median, not the mean
+    assert R.judge(skewed, [_job()])[0].best == "b" and skewed[0].read("tok_s") == 10
 
 
 def test_a_stream_goal_prefers_less_time_per_token():
@@ -385,17 +456,15 @@ def test_the_setup_closest_to_the_best_everywhere_is_named_with_its_worst_gap():
     assert R.one_for_all(broken, R.judge(broken, jobs)) is None
 
 
-def test_the_load_past_which_a_setup_gains_nothing_is_said():
-    cells = _cells(a={("x", 8): [_level(100)], ("x", 16): [_level(180)], ("x", 32): [_level(182)], ("x", 64): [_level(300)]},
-                   b={("x", 8): [_level(100)], ("x", 16): "boom", ("x", 32): [_level(150)], ("x", 64): [_level(200)]})
-    said = R.saturation(cells, [_job(users=(8, 16, 32, 64))])
-    assert said == ["x: a stopped gaining past 16 users (180 tok/s, then 182 at 32)"]
+def test_a_setup_gains_nothing_past_a_load_only_if_no_later_one_does_better():
+    users = (8, 16, 32, 64)
+    loads = {"flat": (100, 180, 182, 181), "dip": (100, 180, 182, 300), "falls": (100, 90, 80, 70)}
+    cells = _cells(**{n: {("x", u): [_level(t)] for u, t in zip(users, at)} for n, at in loads.items()},
+                   broken={("x", 8): [_level(100)], **{("x", u): "boom" for u in users[1:]}})
+    assert R.saturation(cells, [_job(users=users)]) == [
+        "x: flat gained nothing past 16 users (180 tok/s, then at most 182, at 32)",
+        "x: falls gained nothing past 8 users (100 tok/s, then at most 90, at 16)"]
     assert R.saturation(cells, [_job(users=(8,))]) == []
-
-
-def test_only_the_first_load_that_gained_nothing_is_said():
-    flat = _cells(a={("x", u): [_level(t)] for u, t in ((8, 100), (16, 101), (32, 102))})
-    assert len(R.saturation(flat, [_job(users=(8, 16, 32))])) == 1
 
 
 def test_a_metric_one_repeat_lacks_is_not_read_from_the_others():
@@ -418,13 +487,214 @@ def test_the_table_says_speed_per_user_and_how_far_behind(monkeypatch):
 
     from rigtune import cli
 
-    shown = Console(width=200, record=True, quiet=False)
+    shown = Console(width=260, record=True, quiet=False)
     monkeypatch.setattr(cli, "console", shown)
     at = ("x", 8)
-    cli._print_recipes(_cells(a={at: [_level(1000, tpot=8)]}, b={at: [_level(750, tpot=10)]}, c={at: "boom"}), [_job()], 1)
-    rows = [r for r in shown.export_text().splitlines() if " a " in r or " b " in r or " c " in r]
-    assert "125.0" in rows[0] and "best" in rows[0]
+    a = [_level(1000, tpot=8, cache_peak=c, waiting_peak=w) for c, w in ((0.25, 1), (0.75, 3), (0.5, 2))]
+    a[0].failed, a[1].client_bound = 2, True
+    cli._print_recipes(_cells(a={at: a}, b={at: [_level(750, tpot=10)] * 3}, c={at: "boom"}), [_job()], 3)
+    text = shown.export_text()
+    rows = [r for r in text.splitlines() if " a " in r or " b " in r or " c " in r]
+    assert "125.0" in rows[0] and "best" in rows[0] and "75%" in rows[0] and " 3 " in rows[0]
+    assert "2 of 24 requests failed" in rows[0] and "load generator" in rows[0] and "cache and waiting are the highest" in text
     assert "100.0" in rows[1] and "25% behind" in rows[1] and "failed: boom" in rows[2]
+
+
+# ---- the same work for every setup, at the load it says
+
+def _replay(tmp_path, jobs, setups, delay=lambda name, body: 0.0, answer="x y", repeats=1, counter=None, monkeypatch=None):
+    """Measure with the real load generator against a local server; returns the cells and, per setup, the bodies sent
+    (warm-ups aside) and the most in flight."""
+    import asyncio
+
+    from tests.test_measure_and_proxy import _Server
+
+    sent, state = {}, {"now": 0, "most": {}, "name": None}
+    app = FastAPI()
+
+    async def reply(req: Request):
+        body = await req.json()
+        name = state["name"]
+        if body.get("max_tokens") != 16:
+            sent.setdefault(name, []).append(json.dumps(body.get("messages") or body.get("prompt")))
+
+        async def gen():
+            state["now"] += 1
+            state["most"][name] = max(state["most"].get(name, 0), state["now"])
+            try:
+                await asyncio.sleep(0.02 + delay(name, body))
+                text = answer(name) if callable(answer) else answer
+                yield f"data: {json.dumps({'choices': [{'text': text, 'delta': {'content': text}}]})}\n\n"
+                yield f"data: {json.dumps({'choices': [], 'usage': {'completion_tokens': 2, 'prompt_tokens': 9}})}\n\n"
+                yield "data: [DONE]\n\n"
+            finally:
+                state["now"] -= 1
+
+        return StreamingResponse(gen(), media_type="text/event-stream")
+
+    app.post("/v1/completions")(reply)
+    app.post("/v1/chat/completions")(reply)
+    with _Server(app) as server:
+        port = int(server.url.rsplit(":", 1)[1])
+        monkeypatch.setattr(R, "free_port", lambda: port)
+
+        def process(setup, p, log):
+            state["name"] = setup.name
+            return Engine()
+
+        cells = R.measure(setups, R.plan_runs(jobs, repeats), [], process=process, counter=counter or TokenCounter())
+    return cells, sent, state["most"]
+
+
+def _ab(tmp_path, **job):
+    return R.read_file(_file(tmp_path, {"x": job}, {"a": "sglang serve org/m", "b": "sglang serve org/m"}))
+
+
+def test_long_conversations_keep_every_user_busy(tmp_path, monkeypatch):
+    _chats(tmp_path, 40, turns=12)
+    jobs, setups = _ab(tmp_path, prompts="agents.jsonl", users=8, session_turns=12)
+    [cell, _], sent, most = _replay(tmp_path, jobs, setups, monkeypatch=monkeypatch)
+    assert cell.error is None and most["a"] == 8 and len(sent["a"]) == 16 * 12  # 2 conversations a user, to their end
+
+
+def test_a_setups_speed_and_answers_do_not_change_what_it_is_sent(tmp_path, monkeypatch):
+    _chats(tmp_path, 40, turns=5)
+    jobs, setups = _ab(tmp_path, prompts="agents.jsonl", users=4, session_turns=5)
+    cells, sent, _ = _replay(tmp_path, jobs, setups, monkeypatch=monkeypatch, repeats=2, answer=lambda name: f"from {name}",
+                             delay=lambda name, body: 0.05 if name == "b" and len(body["messages"]) == 1 else 0.0)
+    assert [c.error for c in cells] == [None, None]
+    assert sorted(sent["a"]) == sorted(sent["b"]) and len(sent["a"]) == len(set(sent["a"])) == 2 * 8 * 5
+
+
+def test_recorded_requests_are_the_same_for_every_setup_too(tmp_path, monkeypatch):
+    p = tmp_path / "agent.jsonl"
+    p.write_text("".join(json.dumps({"session": str(i), "requests": [
+        {"messages": [{"role": "user", "content": f"{i}.{j}"}]} for j in range(6)]}) + "\n" for i in range(10)),
+        encoding="utf-8")
+    jobs, setups = _ab(tmp_path, prompts="agent.jsonl", users=2)
+    cells, sent, _ = _replay(tmp_path, jobs, setups, monkeypatch=monkeypatch,
+                             delay=lambda name, body: 0.08 if name == "b" and body["messages"][0]["content"] == "7.0" else 0)
+    assert [c.error for c in cells] == [None, None] and sorted(sent["a"]) == sorted(sent["b"])
+
+
+def test_long_prompts_are_cut_once_for_every_setup(tmp_path, monkeypatch):
+    p = tmp_path / "long.jsonl"
+    p.write_text("".join(json.dumps({"prompt": f"{i:03d}" + "a" * 397}) + "\n" for i in range(16)), encoding="utf-8")
+    jobs, setups = _ab(tmp_path, prompts="long.jsonl", users=4, max_prompt_tokens=64)
+    counters = iter([TokenCounter(encode=len, name="one"), TokenCounter(encode=lambda t: len(t) // 4, name="four")])
+    monkeypatch.setattr(TokenCounter, "for_model", classmethod(lambda cls, *a, **kw: next(counters)))
+    _, sent, _ = _replay(tmp_path, jobs, setups, monkeypatch=monkeypatch, counter=TokenCounter(encode=len, name="one"))
+    assert sorted(sent["a"]) == sorted(sent["b"]) and max(len(json.loads(x)) for x in sent["a"]) <= 64
+
+
+def test_a_load_that_was_never_reached_is_not_a_result(tmp_path, monkeypatch):
+    p = tmp_path / "s.jsonl"
+    p.write_text("".join(json.dumps({"session": str(i), "messages": [
+        {"role": "user", "content": "x" if i == 0 else "a" * 500}]}) + "\n" for i in range(8)), encoding="utf-8")
+    jobs, setups = _ab(tmp_path, prompts="s.jsonl", users=8, max_prompt_tokens=64)
+    [cell, _], _, _ = _replay(tmp_path, jobs, setups, monkeypatch=monkeypatch)
+    assert cell.error == ("only 1 of 8 users were ever busy at once: 7 conversations were stopped before a prompt that "
+                          "was too long")
+    assert R.judge([cell], jobs)[0].best is None
+
+
+def test_prompts_that_become_the_same_text_are_said(tmp_path):
+    p = tmp_path / "same.jsonl"
+    p.write_text("".join(json.dumps({"prompt": "a" * 256 + str(i)}) + "\n" for i in range(32)), encoding="utf-8")
+    runs = R.plan_runs(_jobs(tmp_path, x={"prompts": "same.jsonl", "users": 4, "max_prompt_tokens": 64}), 2)
+    [said] = R.freeze(runs, TokenCounter())
+    assert said.startswith("x: 31 of the 32 prompts sent to a setup repeat another's text")
+    _prompts(tmp_path)
+    assert R.freeze(R.plan_runs(_jobs(tmp_path, x=JOB), 2), TokenCounter()) == []
+
+
+# ---- what a number means, and what is saved
+
+def test_a_whole_answers_time_is_measured_not_estimated(tmp_path, monkeypatch):
+    from rigtune.calibrate.measure import RequestOutcome
+
+    jobs, setups = _two(tmp_path, x={**JOB, "goal": "request_latency_ms"})
+    took = {"/metrics": [0.05] * 12 + [1.05] * 4, None: [0.15] * 16}
+
+    def trial(url, hooks, wl, on_level, **kw):
+        failed = [RequestOutcome(ok=False, duration_s=90.0, error="HTTP 500")] * 40  # not an answer
+        on_level(8, [RequestOutcome(ok=True, duration_s=t) for t in took[hooks.metrics_path]] + failed)
+        return _level()
+
+    cells = R.measure(setups, R.plan_runs(jobs, 1), [], counter=TokenCounter(), process=lambda *a: Engine(), trial=trial)
+    assert [c.read("request_latency_ms") for c in cells] == [50.0, 150.0] and R.judge(cells, jobs)[0].best == "a"
+
+
+def test_a_p95_is_unknown_when_more_than_one_in_twenty_failed():
+    at = ("x", 16)
+    few, many = _level(ttft=40), _level(ttft=40)
+    few.requests, few.failed, many.requests, many.failed = 64, 3, 64, 6
+    cells = _cells(few={at: [few]}, many={at: [many]})
+    [v] = R.judge(cells, [_job(users=(16,), limits=["ttft_p95_ms<=200"])])
+    assert v.best == "few" and v.why_not == {"many": "ttft_p95_ms unknown, 6 of 64 requests failed, limit <=200"}
+
+
+def test_an_engines_own_words_are_shown_but_not_saved(tmp_path, hw_a100):
+    jobs, _ = _two(tmp_path, x=JOB)
+    setup = R.read_command("a", "vllm serve org/m --some-token s3cret1")
+    runs = R.plan_runs(jobs, 1)
+
+    def trial(*a, **kw):
+        m = _level(ok=False)
+        m.errors = ['HTTP 400: {"message": "invalid prompt: PRIVATE s3cret1"}']
+        return m
+
+    for engine in (dict(process=lambda *a: Engine(), trial=trial),
+                   dict(process=lambda *a: Engine(ready=False, log="RuntimeError: PRIVATE s3cret1"))):
+        lines = []
+        cells = R.measure([setup], runs, [], counter=TokenCounter(), say=lines.append, **engine)
+        saved = json.dumps(R.record(cells, [setup], runs, 1, hw_a100))
+        assert "PRIVATE" in cells[0].error and "PRIVATE" in "".join(lines) and "PRIVATE" not in saved
+        assert "s3cret1" not in cells[0].error + "".join(lines) + saved
+        assert "8/8 requests failed: HTTP 400" in saved or "it did not start: RuntimeError" in saved
+
+
+@pytest.mark.parametrize("when", ["start", "trial"])
+def test_an_interrupt_stops_the_engine_and_keeps_what_was_finished(tmp_path, when):
+    jobs, setups = _two(tmp_path)
+    saved, engine = [], Engine()
+    if when == "start":
+        def start():
+            raise KeyboardInterrupt
+
+        engine.start = start
+    seen = []
+
+    def trial(*a, **kw):
+        seen.append(1)
+        if len(seen) == 2:
+            raise KeyboardInterrupt
+        return _level()
+
+    with pytest.raises(KeyboardInterrupt):
+        R.measure(setups, R.plan_runs(jobs, 1), [], counter=TokenCounter(), process=lambda *a: engine, trial=trial,
+                  save=lambda c: saved.append([x.error for x in c]))
+    assert engine.stopped == 1
+    assert saved == [["interrupted", "interrupted"] if when == "start" else [None, "interrupted"]]
+
+
+def test_the_name_the_server_gives_its_model_is_used():
+    from tests.test_measure_and_proxy import _Server
+
+    def answers(names):
+        return lambda: {"data": [{"id": n} for n in names]}
+
+    s = R.read_command("a", "vllm serve org/m --config x.yaml")
+    for served, want in ((["other"], "other"), (["z", "org/m"], "org/m"), ([], "org/m")):
+        app = FastAPI()
+        app.get("/v1/models")(answers(served))
+        with _Server(app) as server:
+            assert ASK_ITS_NAME(server.url, s) == want
+    locked = FastAPI()
+    locked.get("/v1/models")(lambda: Response(status_code=401))
+    with _Server(locked) as server, pytest.raises(R._Failure, match="asks for an API key"):
+        ASK_ITS_NAME(server.url, s)
+    assert ASK_ITS_NAME("http://127.0.0.1:9", s) == "org/m"
 
 
 # ---- the whole command, with real processes
@@ -447,6 +717,10 @@ uvicorn.run(app, host="127.0.0.1", port=int(argv[argv.index("--port", argv.index
 
 @pytest.fixture
 def stub(tmp_path, monkeypatch):
+    from rich.console import Console
+
+    from rigtune import cli
+
     package = tmp_path / "engine" / "sglang"
     package.mkdir(parents=True)
     (package / "__init__.py").write_text("", encoding="utf-8")
@@ -458,6 +732,8 @@ def stub(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.delenv("SGLANG_PYTHON", raising=False)
     monkeypatch.setattr(R, "STARTUP_TIMEOUT_S", 60.0)
+    monkeypatch.setattr(cli, "console", Console(width=200))  # whatever the terminal the tests run in
+    monkeypatch.setattr(cli, "err", Console(stderr=True, width=200))
     return tmp_path
 
 
@@ -471,8 +747,7 @@ def test_the_command_end_to_end(stub, monkeypatch, hw_cpu):
     file = _file(stub, {"bulk": {"prompts": "bulk.jsonl", "users": [2, 4]}},
                  {"slow": base + " --delay 0.01", "fast": base + " --delay 0.0", "broken": base + " --broken"})
     out = stub / "out.json"
-    r = CliRunner().invoke(app, ["recipes", "run", str(file), "org/nothing", "--repeats", "2", "--out", str(out)],
-                           env={"COLUMNS": "200"})
+    r = CliRunner().invoke(app, ["recipes", "run", str(file), "org/nothing", "--repeats", "2", "--out", str(out)])
     assert r.exit_code == 0, r.output
     started = [json.loads(x) for x in (stub / "started.jsonl").read_text(encoding="utf-8").splitlines()]
     assert len(started) == 3 and all(a[:2] == ["--model-path", "org/nothing"] for a in started)
@@ -487,11 +762,40 @@ def test_the_command_end_to_end(stub, monkeypatch, hw_cpu):
     assert "s3cret" not in everything and "prompt 1 " not in everything
 
 
+def test_results_are_never_written_over_a_file(stub):
+    from rigtune.cli import app
+
+    prompts = _prompts(stub)
+    file = _file(stub)
+    for target in (file, prompts):
+        before = target.read_bytes()
+        r = CliRunner().invoke(app, ["recipes", "run", str(file), "org/m", "--repeats", "1", "--out", str(target)])
+        assert r.exit_code == 2 and "already exists" in r.output and target.read_bytes() == before
+    assert not (stub / "started.jsonl").exists()
+
+
+def test_ctrl_c_prints_what_was_measured(stub, monkeypatch, hw_cpu):
+    import rigtune.hardware as hwmod
+    from rigtune.cli import app
+
+    monkeypatch.setattr(hwmod, "probe", lambda: hw_cpu)
+    _prompts(stub)
+
+    def measure(setups, runs, gpu_ids, save, **kw):
+        save(_cells(a={("bulk", 8): [_level(100)]}))
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(R, "measure", measure)
+    out = stub / "o.json"
+    r = CliRunner().invoke(app, ["recipes", "run", str(_file(stub)), "org/m", "--out", str(out)])
+    assert r.exit_code == 130 and "interrupted" in r.output and "a gives the most tokens" in r.output and out.exists()
+
+
 def test_a_dry_run_starts_nothing(stub):
     from rigtune.cli import app
 
     _prompts(stub)
-    r = CliRunner().invoke(app, ["recipes", "run", str(_file(stub)), "org/m", "--dry-run"], env={"COLUMNS": "200"})
+    r = CliRunner().invoke(app, ["recipes", "run", str(_file(stub)), "org/m", "--dry-run"])
     assert r.exit_code == 0 and "vllm serve org/m --max-num-seqs 128" in r.output and "32 requests a run" in r.output
     assert not (stub / "started.jsonl").exists() and not (stub / "recipe-results").exists()
     bad = CliRunner().invoke(app, ["recipes", "run", str(_file(stub)), "--dry-run"])

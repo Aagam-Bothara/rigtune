@@ -2364,7 +2364,7 @@ def recipes_run(
         jobs, setups = rc.read_file(file, model)
         runs = rc.plan_runs(jobs, repeats)
     except rc.RecipeError as exc:
-        err.print(f"[red]{escape(str(exc))}[/]")
+        err.print(f"[red]{escape(str(exc))}[/]", soft_wrap=True)
         raise typer.Exit(2) from None
     console.print(f"{len(setups)} setups, each started once for {len(runs) * repeats} runs ({repeats} of every job "
                   "and load)")
@@ -2375,24 +2375,38 @@ def recipes_run(
                       f"{'conversations' if r.workloads[0].sessions else 'requests'} a run, for "
                       f"{_RECIPE_GOAL[r.job.goal]}")
     for line in rc.warnings_for(setups, runs):
-        err.print(f"[yellow]{escape(line)}[/]")
+        err.print(f"[yellow]{escape(line)}[/]", soft_wrap=True)
+    path = out or Path("recipe-results") / f"{file.stem}-{time.strftime('%Y%m%d-%H%M%S')}.json"
+    if path.exists():  # it may be the recipes file, or a job's prompts
+        err.print(f"[red]{escape(str(path))} already exists, and results are never written over a file; "
+                  "choose another --out[/]", soft_wrap=True)
+        raise typer.Exit(2)
     if dry_run:
         return
     from rigtune import cache as profile_cache
     from rigtune.hardware import probe as _probe
 
     hw = _probe()
-    path = out or Path("recipe-results") / f"{file.stem}-{time.strftime('%Y%m%d-%H%M%S')}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    def save(cells) -> None:
+    cells: list = []
+
+    def save(so_far) -> None:
+        cells[:] = so_far
         path.write_text(json.dumps(rc.record(cells, setups, runs, repeats, hw), indent=1), encoding="utf-8")
 
-    cells = rc.measure(setups, runs, [g.index for g in hw.gpus if g.vendor == "nvidia"],
-                       log_dir=profile_cache.logs_dir() / "recipes", say=lambda line: console.print(escape(line)),
-                       save=save)
-    _print_recipes(cells, jobs, repeats)
-    console.print(f"results: {path}", soft_wrap=True)
+    stopped = False
+    try:
+        rc.measure(setups, runs, [g.index for g in hw.gpus if g.vendor == "nvidia"],
+                   log_dir=profile_cache.logs_dir() / "recipes", say=lambda line: console.print(escape(line)), save=save)
+    except KeyboardInterrupt:
+        stopped = True
+        console.print("interrupted; what was measured before that:")
+    if cells:
+        _print_recipes(cells, jobs, repeats)
+        console.print(f"results: {path}", soft_wrap=True)
+    if stopped:
+        raise typer.Exit(130)
     if all(c.error for c in cells):
         raise typer.Exit(1)
 
@@ -2410,9 +2424,10 @@ def _print_recipes(cells, jobs, repeats: int) -> None:
 
     verdicts = rc.judge(cells, jobs)
     at = {(c.setup, c.job, c.users): c for c in cells}
-    t = Table(title=f"Median of {repeats} runs" if repeats > 1 else "One run each")
-    for col in ("job", "users", "setup", "tok/s", "tok/s per user", "first token p50 ms", "p95 ms", "cache peak",
-                "waiting", "result"):
+    t = Table(title=f"Median of {repeats} runs; cache and waiting are the highest of them" if repeats > 1
+              else "One run each")
+    for col in ("job", "users", "setup", "tok/s", "stream tok/s", "first token p50 ms", "p95 ms", "cache peak",
+                "waiting peak", "result"):
         t.add_column(col, justify="left" if col in ("job", "setup", "result") else "right", overflow="fold")
     for v in verdicts:
         row = [c for c in cells if (c.job, c.users) == (v.job, v.users)]
@@ -2424,6 +2439,11 @@ def _print_recipes(cells, jobs, repeats: int) -> None:
             said = ("[bold green]best[/]" if c.setup == v.best else "tie" if c.setup in v.ties
                     else f"[red]{escape(v.why_not[c.setup])}[/]" if c.setup in v.why_not
                     else f"{rc.behind(c, at[v.best, v.job, v.users], v.metric):.0%} behind")
+            failed, sent = c.lost
+            if failed and not c.error:
+                said += f", {failed} of {sent} requests failed"
+            if any(m.client_bound for m in c.runs) and not c.error:
+                said += ", held back by rigtune's own load generator"
             t.add_row(escape(v.job) if i == 0 else "", str(v.users) if i == 0 else "", escape(c.setup),
                       _fmt(read("tok_s"), 0), _fmt(1000 / tpot if tpot else None, 1), _fmt(read("ttft_p50_ms"), 0),
                       _fmt(read("ttft_p95_ms"), 0), f"{cache:.0%}" if cache is not None else "",
