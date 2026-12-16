@@ -2,16 +2,52 @@
 
 from contextlib import contextmanager
 import logging
+import re
 from pathlib import Path
 from time import monotonic
 from typing import Iterator, Tuple
 
-from rigtune import cache
+from rigtune import cache, seed
 from rigtune.backends import Process, free_port, get_backend
 from rigtune.hardware import probe
-from rigtune.models import PreparedModel, Profile
+from rigtune.models import PreparedModel, Profile, flag_name
 
 logger = logging.getLogger(__name__)
+
+
+# Both parsers accept abbreviations. Check normalized names before rendering or printing any of them.
+_COMMON = """
+host port served-model-name model tool-server grpc-port nnodes node-rank data-parallel-size
+ssl-keyfile ssl-certfile ssl-ca-certs enable-ssl-refresh
+""".split()
+_BLOCKED = {
+    "vllm": """
+    kv-transfer-config ec-transfer-config kv-offloading-size kv-offloading-backend speculative-config spec-method
+    uds grpc root-path middleware headless api-server-count distributed-executor-backend master-addr master-port
+    device-ids data-parallel-rank data-parallel-size-local data-parallel-address data-parallel-external-lb
+    """.split(),
+    "sglang": """
+    enable-hierarchical-cache enable-hicache hicache-storage-backend enable-lmcache lmcache-config-file
+    enable-flexkv flexkv-config-file enable-unified-cache-external-linker unified-cache-external-linker-backend
+    radix-cache-backend speculative-algorithm model-path fastapi-root-path smg-grpc-mode grpc-mode
+    smg-http-sidecar-port grpc-http-sidecar-port disaggregation-mode decoupled-spec-role encoder-only
+    use-ray dist-init-addr nccl-init-addr gated-launch-port dp-size
+    """.split(),
+}
+
+
+def extra_flags(profile: Profile) -> list[str]:
+    """Keep ordinary agent flags. Never display their values, even when rejecting one."""
+    backend = profile.backend
+    banned = _COMMON + _BLOCKED[backend] + list(seed.SECRET[backend])
+    active = {k: v for k, v in profile.config.extra.items() if v is not None and v is not False}
+    for key in active:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", key):
+            raise ValueError("choose a profile with valid extra flag names")
+        name = flag_name(key).replace("_", "-")
+        if seed.is_tls(name) or any(option.startswith(name) for option in banned):
+            raise ValueError(f"remove extra flag --{name} to keep one isolated local server")
+    return seed.passed_through(active)
 
 
 def _checked_model(profile: Profile, model: str) -> PreparedModel:
@@ -27,8 +63,9 @@ def _checked_model(profile: Profile, model: str) -> PreparedModel:
         raise ValueError("chat cache isolation has only been checked on vLLM 0.33.0 and SGLang 0.5.23")
     if profile.replicas != 1 or profile.disagg is not None:
         raise ValueError("choose a profile with one engine, optionally using tensor parallelism")
-    if cfg.kv_tier is not None or cfg.extra:
-        raise ValueError("choose a profile without a KV tier or extra engine flags that could share cached prompts")
+    if cfg.kv_tier is not None:
+        raise ValueError("choose a profile without a KV tier")
+    extra_flags(profile)
     if cfg.power_limit_w is not None or cfg.sm_clock_mhz is not None:
         raise ValueError("choose a profile without a power or clock setting")
     # These proposers keep their own cross-request history, beyond the prefix cache salt.
@@ -51,8 +88,8 @@ def _remaining(deadline: float) -> float:
 
 
 @contextmanager
-def agent_engine(model: str, profile_path: Path, deadline: float) -> Iterator[Tuple[str, str]]:
-    """Yield the upstream URL and served model name. Startup shares the comparison's monotonic deadline."""
+def agent_engine(model: str, profile_path: Path, deadline: float) -> Iterator[Tuple[str, Profile]]:
+    """Yield the upstream URL and checked profile. Startup shares the comparison's monotonic deadline."""
     _remaining(deadline)
     try:
         profile = Profile.model_validate_json(profile_path.read_text(encoding="utf-8"))
@@ -83,6 +120,6 @@ def agent_engine(model: str, profile_path: Path, deadline: float) -> Iterator[Tu
         _remaining(deadline)
         if not ready:
             raise ValueError(f"{profile.backend} stopped before becoming ready, see {log}")
-        yield url, prepared.spec.hf_id
+        yield url, profile
     finally:
         proc.stop()

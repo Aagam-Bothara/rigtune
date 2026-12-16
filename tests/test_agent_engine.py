@@ -81,7 +81,8 @@ def test_launches_the_profile_once_with_its_served_name_and_reuse_settings(run, 
         pick.workload_spec = {"sessions": True}
     else:
         pick.options = {"reuse": "on"}
-    with run.launch() as (url, served):
+    with run.launch() as (url, profile):
+        served = profile.prepared.spec.hf_id
         assert url == "http://127.0.0.1:17341" and run.health == url + "/health"
         args = run.spec.args
         assert "other/weights" in args and args[args.index("--served-model-name") + 1] == served == pick.model_id
@@ -182,3 +183,35 @@ def test_no_free_port_is_a_safe_launch_error(run, monkeypatch):
         pytest.fail()
     assert "private details" not in str(error.value)
     assert not run.events
+
+
+@pytest.mark.parametrize("backend", ["vllm", "sglang"])
+def test_keep_agent_tool_and_reasoning_flags(run, pick, backend):
+    pick.backend = pick.config.backend = pick.prepared.backend = backend
+    pick.backend_version = pick.hardware.backend_version(backend)
+    pick.config.extra = {"tool_call_parser": "hermes" if backend == "vllm" else "qwen",
+                         "reasoning_parser": "qwen3"}
+    if backend == "vllm":
+        pick.config.extra["enable_auto_tool_choice"] = True
+    with run.launch():
+        args = run.spec.args
+        assert args[args.index("--tool-call-parser") + 1] == pick.config.extra["tool_call_parser"]
+        assert args[args.index("--reasoning-parser") + 1] == "qwen3"
+        assert ("--enable-auto-tool-choice" in args) == (backend == "vllm")
+
+
+@pytest.mark.parametrize("backend,flags", [
+    ("vllm", "kv-transfer-config kv_offloading_size ec-transfer-config kv_trans speculative_config uds headless grpc"),
+    ("sglang", "enable_hicache enable-hica hicache_storage_backend enable_lmcache enable-flexkv grpc-mode "
+               "unified-cache-external-linker-config speculative_algorithm radix-cache-backend fastapi_root_path"),
+])
+def test_refuse_sharing_and_server_overrides_by_name_only(run, pick, backend, flags):
+    pick.backend = pick.config.backend = pick.prepared.backend = backend
+    pick.backend_version = pick.hardware.backend_version(backend)
+    for name in flags.split() + ["port", "hos", "served-model-name", "tool_server"]:
+        pick.config.extra = {name: "NEVER_SHOW"}
+        with pytest.raises(ValueError) as err, run.launch():
+            pytest.fail("unsafe profile started")
+        assert "--" + name.replace("_", "-") in str(err.value)
+        assert "NEVER_SHOW" not in str(err.value)
+    assert run.events == []

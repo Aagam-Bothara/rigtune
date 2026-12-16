@@ -3,6 +3,7 @@
 import json
 import shlex
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
@@ -23,7 +24,10 @@ def job(tmp_path, monkeypatch):
     @contextmanager
     def engine(model, path, deadline):
         started.append((model, path))
-        yield "http://engine", "served"
+        yield "http://engine", SimpleNamespace(
+            prepared=SimpleNamespace(spec=SimpleNamespace(hf_id="served")), backend="vllm",
+            config=SimpleNamespace(extra={"tool_call_parser": "PRIVATE_VALUE", "disable_log_stats": False}, batch=8),
+        )
 
     monkeypatch.setattr(agent_engine, "agent_engine", engine)
     args = ["tune-agents", "org/m", "--profile", str(profile), "--within", "60", "--max-agents", "4",
@@ -49,6 +53,8 @@ def test_one_engine_command_matches_verified_winner(job, monkeypatch):
     run = CliRunner().invoke(app, args)
     assert run.exit_code == 0, run.output
     assert len(started) == 1
+    assert "--tool-call-parser" in run.output and "PRIVATE_VALUE" not in run.output
+    assert "--disable-log-stats" not in run.output
     assert "20/20 on time" in run.output and "0/20 on time" in run.output
     assert "Defaults passed up to 2" in run.output and "4 concurrent agents" in run.output and "holdout" in run.output
     cmd = next(line for line in run.output.splitlines() if line.startswith("rigtune serve "))

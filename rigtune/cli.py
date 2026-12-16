@@ -1152,7 +1152,7 @@ def tune_agents(
     """Measure how many concurrent agents finish tasks on time and print the matching serve command."""
     import asyncio
 
-    from rigtune.agent_engine import agent_engine
+    from rigtune.agent_engine import agent_engine, extra_flags
     from rigtune.agent_replay import replay
     from rigtune.agent_tuner import levels, search
     from rigtune.calibrate.datasets import read_sessions
@@ -1164,7 +1164,11 @@ def tune_agents(
         sessions = read_sessions(workload_file, force=True)
         next(levels(len(sessions), max_agents))  # reject a small sample before starting a server
         deadline = time.monotonic() + budget
-        with agent_engine(model, profile, deadline) as (url, served):
+        with agent_engine(model, profile, deadline) as (url, pick_profile):
+            served = pick_profile.prepared.spec.hf_id
+            if kept := extra_flags(pick_profile):
+                console.print("Kept profile flags " + ", ".join(kept), markup=False)
+
             async def measure(tasks, users, limits):
                 return await replay(url, served, tasks, users, limits, deadline=deadline, max_tokens=max_tokens)
 
