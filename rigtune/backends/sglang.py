@@ -737,7 +737,7 @@ class SglangBackend(BaseBackend):
             try:
                 found = speculative.find_eagle3_head(prepared.spec, prepared.arch, engine=self.name,
                                                          hub_off=prepared.hub_off, release=self.release(hw),
-                                                         notes=notes)
+                                                         notes=notes, revisions=prepared.spec_revisions)
             except Exception as exc:
                 found = None
                 notes.append(f"sglang: no EAGLE3 head tried, the Hub could not be asked ({exc})")

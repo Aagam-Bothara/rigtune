@@ -297,10 +297,14 @@ def record_block_drafters(prepared: PreparedModel, engine: str, kinds: Iterable[
 
 def find_eagle3_head(spec: ModelSpec, target: ArchInfo, *, engine: str, hub: Any = None,
                      hub_off: Optional[bool] = None, release: Optional[str] = None,
-                     notes: Optional[List[str]] = None) -> Optional[Tuple[str, Optional[int]]]:
-    """(repo, size in bytes or None) of the best EAGLE3 head (find_drafter), or None."""
+                     notes: Optional[List[str]] = None,
+                     revisions: Optional[Dict[str, str]] = None) -> Optional[Tuple[str, Optional[int]]]:
+    """(repo, size in bytes or None) of the best EAGLE3 head (find_drafter), or None. `revisions` (a PreparedModel's
+    spec_revisions) is given the commit whose config was checked, so that is the one launched."""
     best = find_drafter(spec, target, engine=engine, kind="eagle3", hub=hub, hub_off=hub_off, release=release,
                         notes=notes)
+    if best is not None and best.sha and revisions is not None:
+        revisions[best.repo] = best.sha
     return (best.repo, best.size_bytes) if best is not None else None
 
 
