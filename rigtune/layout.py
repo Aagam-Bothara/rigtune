@@ -1090,6 +1090,8 @@ def _split_trials(hw: HardwareDescriptor, model: PreparedModel, backend: BaseBac
         elif problem := _split_fit(hw, model, backend, proposed):
             notes.append(f"DCP skipped: {problem}")
         else:
+            if proposed.backend == "sglang":
+                why += ", FlashInfer MLA, prefill graphs off, KV pool sized before graph capture"
             attempt("DCP", proposed, why)
 
     if spent >= slots:

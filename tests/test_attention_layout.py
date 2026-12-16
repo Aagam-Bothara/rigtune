@@ -426,3 +426,17 @@ def test_only_explain_splits_on_a_tp_search(eight, mode):
             assert any(name in n and "no successful" in n for n in out.notes)
         else:
             assert not any(name in n for n in out.notes)
+
+
+def test_sglang_dcp_note_describes_the_entire_trial(eight):
+    from tests.test_parallel import mla
+
+    hw, base = eight
+    base.prepared.arch = mla(routed_experts=64)
+    hw.backends["sglang"] = hw.backends["vllm"].model_copy(update={"version": "0.5.23"})
+    base.config.backend = base.backend = base.prepared.backend = "sglang"
+    base.backend_version = "0.5.23"
+    out = measure(eight, Busy())
+    note = next(n for n in out.notes if "DCP tried" in n)
+    assert "FlashInfer MLA" in note and "prefill graphs off" in note and "before graph capture" in note
+    assert "triton" not in note.lower()
