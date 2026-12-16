@@ -476,20 +476,40 @@ class FakeHub:
             if parent_commit is not None:
                 raise HubConflictError(f"someone else modified {repo_id}; try again")
             state = FakeRepoState(repo_id=repo_id, author=author, private=not public)
+            # Like Hugging Face Hub create_repo, a new repo starts with an initial empty commit on main.
+            init_sha = hashlib.sha1(f"{repo_id}\0init\0{self._seq}".encode("utf-8")).hexdigest()
+            state.commits[init_sha] = {".gitattributes": b""}
+            state.main_history.append(init_sha)
+            state.refs["main"] = init_sha
             self.repos[repo_id] = state
-        # Like HfApi.create_repo(exist_ok=True), committing never mutates an existing repo's visibility.
+        # Like HfApi.create_repo(exist_ok=True), committing never mutates an existing repo's visibility;
+        # re-verify real visibility right before committing to catch races during confirmation.
+        if state.private != (not public):
+            actual = "PRIVATE" if state.private else "PUBLIC"
+            wanted = "PUBLIC" if public else "PRIVATE"
+            raise HubError(
+                f"repository {repo_id} is {actual} on the Hub, which does not match expected "
+                f"visibility ({wanted}); aborting upload"
+            )
         parent_sha = state.refs.get("main")
         if parent_commit is not None:
             want = _require_commit_sha(parent_commit)
             if parent_sha != want:
                 raise HubConflictError(f"someone else pushed to {repo_id}; try again")
-        snapshot = dict(state.commits[parent_sha]) if parent_sha else {}
+            effective_parent = want
+        else:
+            existing_tree = state.commits.get(parent_sha or "", {})
+            meaningful = [f for f in existing_tree if f != ".gitattributes"]
+            if meaningful:
+                raise HubConflictError(f"someone else pushed to {repo_id}; try again")
+            effective_parent = parent_sha
+        snapshot = dict(state.commits[effective_parent]) if effective_parent else {}
         for path, data in files.items():
             snapshot[_validate_rel_path(path)] = bytes(data)
 
         self._seq += 1
         h = hashlib.sha1()
-        h.update(f"{repo_id}\0{parent_sha or ''}\0{message}\0{self._seq}\0".encode("utf-8"))
+        h.update(f"{repo_id}\0{effective_parent or ''}\0{message}\0{self._seq}\0".encode("utf-8"))
         for path in sorted(snapshot):
             h.update(path.encode("utf-8"))
             h.update(b"\0")
@@ -716,6 +736,38 @@ class HFHub:
         except Exception as exc:
             raise _translate_hf_error(f"preparing repository {repo_id}", exc) from None
 
+        # Re-read real visibility and current main SHA after create_repo so a race or visibility flip
+        # during user confirmation cannot silently publish privately-labelled data or clobber another first push.
+        try:
+            info = api.repo_info(repo_id=repo_id, repo_type="dataset", revision="main")
+        except Exception as exc:
+            raise _translate_hf_error(f"verifying repository {repo_id}", exc) from None
+        priv = getattr(info, "private", None)
+        if priv is None:
+            raise HubError(f"Hugging Face Hub did not report visibility for {repo_id}")
+        if bool(priv) != (not public):
+            actual = "PRIVATE" if bool(priv) else "PUBLIC"
+            wanted = "PUBLIC" if public else "PRIVATE"
+            raise HubError(
+                f"repository {repo_id} is {actual} on the Hub, which does not match expected "
+                f"visibility ({wanted}); aborting upload"
+            )
+        current_sha = getattr(info, "sha", None)
+        if not isinstance(current_sha, str) or not _HEX40_RE.fullmatch(current_sha):
+            raise HubError(f"Hub did not return a 40-character commit SHA for {repo_id}@main")
+
+        if parent_commit is None:
+            try:
+                existing_files = api.list_repo_files(repo_id=repo_id, repo_type="dataset", revision=current_sha)
+            except Exception as exc:
+                raise _translate_hf_error(f"checking files in {repo_id}@{current_sha[:12]}", exc) from None
+            meaningful = [str(f) for f in existing_files if str(f) != ".gitattributes"]
+            if meaningful:
+                raise HubConflictError(f"someone else pushed to {repo_id}; try again")
+            effective_parent = current_sha
+        else:
+            effective_parent = parent_commit
+
         operations = [
             CommitOperationAdd(path_in_repo=_validate_rel_path(path), path_or_fileobj=bytes(data))
             for path, data in sorted(files.items())
@@ -725,9 +777,8 @@ class HFHub:
             "repo_type": "dataset",
             "operations": operations,
             "commit_message": message,
+            "parent_commit": effective_parent,
         }
-        if parent_commit is not None:
-            commit_kwargs["parent_commit"] = parent_commit
         try:
             info = api.create_commit(**commit_kwargs)
         except Exception as exc:

@@ -270,7 +270,11 @@ def test_cli_push_shows_all_uploaded_files_forbids_yes_flag_and_uploads_exact_pr
     )
     assert res.exit_code == 0, res.output
     sha = hub.resolve_commit("alice/rigtune-qwen", "main")
-    uploaded = hub.repos["alice/rigtune-qwen"].commits[sha]
+    uploaded = {
+        path: raw
+        for path, raw in hub.repos["alice/rigtune-qwen"].commits[sha].items()
+        if path != ".gitattributes"
+    }
     assert set(uploaded) == {"picks/a100.json", "index.json", "README.md"}
 
     # Every uploaded file's exact text must appear in the preview printed to the user!

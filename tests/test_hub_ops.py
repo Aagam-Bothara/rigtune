@@ -303,6 +303,7 @@ def test_pull_resists_toctou_mutation_on_main():
                 {"picks/a100.json": poisoned.to_json()},
                 message="hijack main",
                 public=True,
+                parent_commit=resolved_sha,
             )
 
     hub.on_after_resolve = hijack_main
@@ -582,6 +583,49 @@ def test_pull_refuses_dataset_pr_commit_not_on_main_branch():
 
     with pytest.raises(HubError, match="main branch"):
         pull(f"official/rigtune-qwen@{pr_sha}", _hw(), hub)
+
+
+def test_first_push_rejects_concurrent_race_and_visibility_flip_during_prompt():
+    # Group E:
+    # 1. Two concurrent first pushes to a brand-new repo: second must fail with HubConflictError,
+    #    never silently overwriting the first push's index!
+    from rigtune.hub.ops import commit_push, prepare_push
+
+    hub = FakeHub()
+    prep1 = prepare_push(_entry(title="first-a"), "alice/brand-new:pa", hub, public=False)
+    prep2 = prepare_push(_entry(title="first-b"), "alice/brand-new:pb", hub, public=False)
+    assert prep1.parent_commit is None and prep2.parent_commit is None
+
+    commit_push(prep1, hub)
+    with pytest.raises(HubError, match="someone else pushed|try again"):
+        commit_push(prep2, hub)
+    sha = hub.resolve_commit("alice/brand-new", "main")
+    idx = json.loads(hub.download_bytes("alice/brand-new", "index.json", revision=sha, max_bytes=262144))
+    assert set(idx["picks"]) == {"pa"}
+
+    # 2. Repository created as PUBLIC while the user is looking at a PRIVATE preview -> must refuse!
+    hub2 = FakeHub()
+    prep_priv = prepare_push(_entry(title="secret"), "alice/flipped-repo:p1", hub2, public=False)
+    assert prep_priv.existing_private is None
+    # Someone creates alice/flipped-repo as PUBLIC during the prompt!
+    hub2.commit_files("alice/flipped-repo", {".gitattributes": b""}, message="init public", public=True)
+    with pytest.raises(HubError, match="PUBLIC|visibility"):
+        commit_push(prep_priv, hub2)
+    # Nothing from prep_priv was uploaded!
+    sha_pub = hub2.resolve_commit("alice/flipped-repo", "main")
+    assert "picks/p1.json" not in hub2.list_repo_files("alice/flipped-repo", revision=sha_pub)
+
+    # 3. Existing PRIVATE repo flipped to PUBLIC during the confirmation prompt -> must also refuse!
+    hub3 = FakeHub()
+    push(_entry(title="v1"), "alice/existing-priv:v1", hub3, public=False)
+    prep_next = prepare_push(_entry(title="v2"), "alice/existing-priv:v2", hub3, public=False)
+    # Repo is toggled public on the Hub while user is confirming
+    hub3.repos["alice/existing-priv"].private = False
+    with pytest.raises(HubError, match="PUBLIC|visibility"):
+        commit_push(prep_next, hub3)
+    sha3 = hub3.resolve_commit("alice/existing-priv", "main")
+    assert "picks/v2.json" not in hub3.list_repo_files("alice/existing-priv", revision=sha3)
+
 
 
 

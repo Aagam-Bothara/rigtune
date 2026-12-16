@@ -132,13 +132,17 @@ def test_fake_hub_commits_immutably_resolves_and_searches_by_tags():
     assert hub.repos["alice/rigtune-qwen"].private is False
 
     # Mutate main in a second commit; sha1 MUST keep serving v1's original bytes,
-    # and FakeHub MUST NOT silently flip an existing repo's visibility (parity with HfApi).
+    # and FakeHub MUST refuse a mismatched visibility flag on an existing repo!
     files2 = {
         "picks/v1.json": entry2.to_json(),
         "index.json": build_index(entry2.model.id, {"v1": entry2}),
         "README.md": render_card_readme("alice/rigtune-qwen", entry2.model.id, {"v1": entry2}),
     }
-    sha2 = hub.commit_files("alice/rigtune-qwen", files2, message="update v1", public=False)
+    with pytest.raises(HubError, match="PUBLIC|visibility"):
+        hub.commit_files("alice/rigtune-qwen", files2, message="mismatch", public=False, parent_commit=sha1)
+    assert hub.repos["alice/rigtune-qwen"].private is False
+
+    sha2 = hub.commit_files("alice/rigtune-qwen", files2, message="update v1", public=True, parent_commit=sha1)
     assert sha2 != sha1
     assert hub.repos["alice/rigtune-qwen"].private is False
     assert hub.repo_private("alice/rigtune-qwen") is False
@@ -396,6 +400,57 @@ def test_hf_hub_enforces_post_download_size_limit_when_metadata_lies(tmp_path: P
         hf = HFHub(api=_LyingApi(), download_fn=fake_dl)
         with pytest.raises(HubError, match="size|limit"):
             hf.download_bytes("alice/rigtune-qwen", "picks/v1.json", revision=SHA_COMMIT_1, max_bytes=1024)
+
+
+def test_hf_hub_first_push_rechecks_visibility_files_and_sends_parent_commit():
+    # Group E: HFHub.commit_files with parent_commit=None must call create_repo, then re-read
+    # repo_info (visibility + initial SHA) and list_repo_files, then pass parent_commit=initial_sha.
+    entry = _sample_entry()
+
+    class _FirstPushApi(_MockHfApi):
+        def __init__(self, *, private: bool = True, files: List[str] | None = None):
+            super().__init__()
+            self._private = private
+            self._files = [".gitattributes"] if files is None else files
+
+        def repo_info(self, *args: Any, **kwargs: Any):
+            bound = _bind_hf("repo_info", *args, **kwargs)
+            self.calls.append(("repo_info", bound))
+            return SimpleNamespace(id=bound["repo_id"], sha=SHA_COMMIT_1, private=self._private)
+
+        def list_repo_files(self, *args: Any, **kwargs: Any):
+            bound = _bind_hf("list_repo_files", *args, **kwargs)
+            self.calls.append(("list_repo_files", bound))
+            return list(self._files)
+
+    # Fresh private repo -> succeeds and sends parent_commit=SHA_COMMIT_1!
+    api_ok = _FirstPushApi(private=True, files=[".gitattributes"])
+    hf_ok = HFHub(api=api_ok)
+    sha = hf_ok.commit_files(
+        "alice/new-repo",
+        {"picks/v1.json": entry.to_json(), "index.json": b"{}", "README.md": b"hi"},
+        message="first",
+        public=False,
+        parent_commit=None,
+    )
+    assert sha == SHA_COMMIT_2
+    commit_call = [kw for name, kw in api_ok.calls if name == "create_commit"][-1]
+    assert commit_call["parent_commit"] == SHA_COMMIT_1
+
+    # Repo turned PUBLIC during prompt -> refused BEFORE create_commit!
+    api_pub = _FirstPushApi(private=False, files=[".gitattributes"])
+    hf_pub = HFHub(api=api_pub)
+    with pytest.raises(HubError, match="PUBLIC|visibility"):
+        hf_pub.commit_files("alice/new-repo", {"picks/v1.json": b"{}"}, message="first", public=False)
+    assert not any(name == "create_commit" for name, _ in api_pub.calls)
+
+    # Concurrent first push already landed files -> refused with HubConflictError BEFORE create_commit!
+    api_raced = _FirstPushApi(private=True, files=[".gitattributes", "index.json", "picks/other.json"])
+    hf_raced = HFHub(api=api_raced)
+    with pytest.raises(HubError, match="someone else pushed|try again"):
+        hf_raced.commit_files("alice/new-repo", {"picks/v1.json": b"{}"}, message="first", public=False)
+    assert not any(name == "create_commit" for name, _ in api_raced.calls)
+
 
 
 
