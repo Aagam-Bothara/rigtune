@@ -432,6 +432,36 @@ def test_cli_push_drop_unreadable_shows_dropped_tags_before_confirmation(tmp_pat
     assert "a, b" in res_ok.output
 
 
+def test_small2_cli_push_mentions_overwriting_existing_tag_before_confirmation(tmp_path: Path, monkeypatch):
+    hub = FakeHub()
+    monkeypatch.setattr("rigtune.hub.cli._default_hub", lambda: hub)
+
+    prof_file = tmp_path / "profile.json"
+    prof_file.write_text(_profile().model_dump_json(indent=2), encoding="utf-8")
+
+    # Initial push: new tag -> must NOT say overwriting
+    res_new = runner.invoke(
+        hub_app,
+        ["push", "alice/rigtune-qwen:a100", "--profile", str(prof_file)],
+        input="y\n",
+        env={"COLUMNS": "160"},
+    )
+    assert res_new.exit_code == 0, res_new.output
+    assert "overwrit" not in res_new.output.lower()
+
+    # Second push to the SAME tag (decline at confirmation): preview MUST clearly mention overwriting!
+    res_overwrite = runner.invoke(
+        hub_app,
+        ["push", "alice/rigtune-qwen:a100", "--profile", str(prof_file)],
+        input="n\n",
+        env={"COLUMNS": "160"},
+    )
+    assert res_overwrite.exit_code == 0, res_overwrite.output
+    assert "overwrit" in res_overwrite.output.lower()
+    assert "a100" in res_overwrite.output
+
+
+
 
 
 

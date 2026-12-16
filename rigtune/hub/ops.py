@@ -864,6 +864,7 @@ class PreparedPush:
     files: Dict[str, bytes]
     message: str
     dropped_tags: Tuple[str, ...] = ()
+    overwrites_existing_tag: bool = False
 
 
 def prepare_push(
@@ -902,6 +903,7 @@ def prepare_push(
 
     existing_picks: Dict[str, HubEntry] = {}
     dropped_tags: List[str] = []
+    overwrites_existing_tag = False
     try:
         prev_sha = hub.resolve_commit(repo_id, "main")
     except HubNotFoundError:
@@ -930,6 +932,7 @@ def prepare_push(
                     f"repository {repo_id} holds picks for model {idx['model']!r}, not {entry.model.id!r}: "
                     "use one dataset repository per model"
                 )
+            overwrites_existing_tag = tag in idx["picks"]
             unknown_drops = sorted(t for t in drop_set if t not in idx["picks"])
             if unknown_drops:
                 raise HubError(
@@ -1001,6 +1004,7 @@ def prepare_push(
         files=files,
         message=f"Add rigtune pick {tag} for {entry.model.id}",
         dropped_tags=tuple(dropped_tags),
+        overwrites_existing_tag=overwrites_existing_tag,
     )
 
 

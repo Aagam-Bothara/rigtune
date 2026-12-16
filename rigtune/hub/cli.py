@@ -280,6 +280,10 @@ def push_cmd(
         )
     out.print(f"[bold]target[/]:     {escape(prepared.repo_id)}:{escape(prepared.tag)}")
     out.print(f"[bold]visibility[/]: {visibility}")
+    if prepared.overwrites_existing_tag:
+        out.print(
+            f"[yellow]action[/]:     OVERWRITING existing tag {escape(prepared.tag)} in {escape(prepared.repo_id)}"
+        )
     if prepared.dropped_tags:
         out.print(
             f"[yellow]dropping[/]:   {escape(', '.join(prepared.dropped_tags))} "
@@ -291,7 +295,12 @@ def push_cmd(
         out.print(f"\n[bold]--- {escape(path)} ({len(raw)} bytes) ---[/]")
         out.print(Text(raw.decode("utf-8").rstrip("\n")), soft_wrap=True)
 
-    confirmed = typer.confirm("Upload these exact files to the Hugging Face Hub?", default=False)
+    confirm_msg = (
+        f"Overwrite existing tag {prepared.tag!r} and upload these exact files to the Hugging Face Hub?"
+        if prepared.overwrites_existing_tag
+        else "Upload these exact files to the Hugging Face Hub?"
+    )
+    confirmed = typer.confirm(confirm_msg, default=False)
     if not confirmed:
         out.print("Aborted; nothing was uploaded.")
         return
