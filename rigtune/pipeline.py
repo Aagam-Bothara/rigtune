@@ -478,21 +478,25 @@ TIER_OVER_POOL = 1.2  # and offered only above 1.2x the GPU pool: offloading is 
 # 0.8x the pool, 1.25x the working set is under 1.0x the pool, never the 1.2x a tier needs.
 
 
-def _host_room(hw: HardwareDescriptor, be: BaseBackend) -> Tuple[int, str]:
-    """Host bytes a tier may take on `be`, and what binds: the planner's budget with the engine's reserve
-    ("host RAM"), or the engine's own cap where that is lower (vLLM: "/dev/shm")."""
+def _host_room(hw: HardwareDescriptor, be: BaseBackend, engines: int = 1) -> Tuple[int, str]:
+    """Host bytes the tiers of `engines` engines may take together on `be`, and what binds: the planner's budget with
+    the reserve ("host RAM"), or the engine's own cap where that is lower (vLLM: "/dev/shm", one for the machine).
+    The reserve is left once per engine: it covers the engine's own host memory, and SGLang checks its 10 GiB against
+    what its siblings' pools and processes left free (0.5.23 srt/mem_cache/pool_host/base.py lines 104-107)."""
     from rigtune.memory import host_tier_budget
 
-    room = host_tier_budget(hw, be.tier_host_reserve())
+    room = host_tier_budget(hw, be.tier_host_reserve() * engines)
     cap = be.tier_host_cap()
     if cap is not None and cap < room:
         return cap, "/dev/shm, where vLLM keeps its CPU tier,"
     return room, "host RAM"
 
 
-def tier_refusal(hw: HardwareDescriptor, be: BaseBackend, pm: PreparedModel, c: Config) -> Optional[str]:
+def tier_refusal(hw: HardwareDescriptor, be: BaseBackend, pm: PreparedModel, c: Config,
+                 engines: int = 1) -> Optional[str]:
     """Why `c`, which carries a KV-cache tier, cannot run here, or None when it can: the engine's own rules,
-    the host RAM it would take, and for a disk tier the engine's file tier, the directory rule and disk."""
+    the host RAM it would take, and for a disk tier the engine's file tier, the directory rule and disk. With
+    `engines` above 1 (the replicas layout) each of them gets a tier of that size, and all are budgeted together."""
     from rigtune import kvtier
     from rigtune.memory import disk_tier_budget
 
@@ -504,9 +508,14 @@ def tier_refusal(hw: HardwareDescriptor, be: BaseBackend, pm: PreparedModel, c: 
         # The GPU's KV cache is already in system memory: a host tier would take from the same pool it relieves.
         return (f"{hw.gpu.name} has no memory of its own (it shares the system's), so a CPU tier would take from "
                 "the memory the GPU's KV cache is already in")
-    need = be.tier_host_need(c, host_gib * GiB)
-    room, binding = _host_room(hw, be)
+    if engines > 1 and disk_gib:
+        return "replicas get a tier in host RAM only"
+    need = be.tier_host_need(c, host_gib * GiB) * engines
+    room, binding = _host_room(hw, be, engines)
     if need > room:
+        if engines > 1:
+            return (f"the tiers of {engines} engines take {need / GiB:.0f} GiB of host RAM together and "
+                    f"{room / GiB:.0f} GiB of {binding} is free")
         return (f"the tier takes {need / GiB:.0f} GiB of host RAM and {room / GiB:.0f} GiB of {binding} is "
                 "free")
     if disk_gib:
