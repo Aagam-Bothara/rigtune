@@ -222,15 +222,28 @@ def _engine_installed(engine: str, hw: Optional[HardwareDescriptor], ver_map: Di
     return hw.backend_available(engine)
 
 
+def _local_engine_version(
+    engine: str, hw: Optional[HardwareDescriptor], ver_map: Dict[str, str]
+) -> Optional[str]:
+    if engine in ver_map:
+        return ver_map[engine] or None
+    if hw is not None:
+        return hw.backend_version(engine)
+    return None
+
+
 def _index_pick_score(
     meta: Dict[str, object],
     hw: Optional[HardwareDescriptor],
     ver_map: Dict[str, str],
     tag: str,
-) -> Tuple[int, int, int, int, str]:
+) -> Tuple[int, int, int, int, int, str]:
     """Score one `index.json` pick entry before downloading its full JSON (lower is better)."""
     engine = str(meta.get("engine") or "")
     engine_bad = 0 if _engine_installed(engine, hw, ver_map) else 1
+    local_ver = _local_engine_version(engine, hw, ver_map)
+    meta_ver = meta.get("engine_version")
+    ver_miss = 0 if (local_ver and isinstance(meta_ver, str) and meta_ver == local_ver) else 1
 
     gpu_tier = 0
     vram_diff = 0
@@ -260,7 +273,7 @@ def _index_pick_score(
 
     acc = meta.get("accuracy_admitted")
     acc_tier = 0 if acc is True else (2 if acc is False else 1)
-    return (engine_bad, gpu_tier, vram_diff, acc_tier, tag)
+    return (engine_bad, gpu_tier, vram_diff, ver_miss, acc_tier, tag)
 
 
 def _repo_tag_priority(repo: HubRepo, hw: Optional[HardwareDescriptor], ver_map: Dict[str, str]) -> Tuple[int, int, int, str]:
@@ -341,7 +354,9 @@ def search(
         by_author.setdefault(author_key, []).append(repo)
     for author_key in by_author:
         by_author[author_key].sort(key=lambda r: _repo_tag_priority(r, hw, ver_map))
-        by_author[author_key] = by_author[author_key][:MAX_REPOS_PER_AUTHOR]
+        if len(by_author[author_key]) > MAX_REPOS_PER_AUTHOR:
+            _note_cut(f"per-publisher repository cap ({MAX_REPOS_PER_AUTHOR}) reached")
+            by_author[author_key] = by_author[author_key][:MAX_REPOS_PER_AUTHOR]
 
     ordered_authors = sorted(
         by_author.keys(),
@@ -378,6 +393,7 @@ def search(
             _note_cut(f"download cap ({MAX_SEARCH_DOWNLOADS} files) reached")
             return None
         if author_downloads.get(author_key, 0) >= MAX_DOWNLOADS_PER_AUTHOR:
+            _note_cut(f"per-publisher download cap ({MAX_DOWNLOADS_PER_AUTHOR}) reached")
             return None
         if phase == "index":
             phase_budget = index_byte_budget
@@ -391,6 +407,7 @@ def search(
             _note_cut(f"{phase} byte cap ({phase_budget} bytes) reached")
             return None
         if remaining_author <= 0:
+            _note_cut(f"per-publisher {phase} byte cap reached")
             return None
         total_downloads += 1
         author_downloads[author_key] = author_downloads.get(author_key, 0) + 1
@@ -401,6 +418,8 @@ def search(
             if cap < max_bytes:
                 if remaining_phase <= remaining_author:
                     _note_cut(f"{phase} byte cap ({phase_budget} bytes) reached")
+                else:
+                    _note_cut(f"per-publisher {phase} byte cap reached")
                 return None
             raise
         if phase == "index":
@@ -413,7 +432,7 @@ def search(
 
     # Phase 1: scan index.json across publishers in round-robin order with dedicated download & byte budgets.
     index_budget = min(MAX_SEARCH_REPOS, max(1, MAX_SEARCH_DOWNLOADS // 2))
-    Candidate = Tuple[Tuple[int, int, int, int, str], HubRepo, str, str]
+    Candidate = Tuple[Tuple[int, int, int, int, int, str], HubRepo, str, str]
     pick_queues: Dict[str, List[Candidate]] = {}
 
     for idx_pos, repo in enumerate(repo_queue):
@@ -428,8 +447,10 @@ def search(
             break
         author_key = repo.author.lower()
         if author_downloads.get(author_key, 0) >= MAX_DOWNLOADS_PER_AUTHOR:
+            _note_cut(f"per-publisher download cap ({MAX_DOWNLOADS_PER_AUTHOR}) reached")
             continue
         if author_index_bytes.get(author_key, 0) >= MAX_INDEX_BYTES_PER_AUTHOR:
+            _note_cut("per-publisher index byte cap reached")
             continue
         repos_scanned += 1
         try:
@@ -524,8 +545,11 @@ def search(
                     last_modified=repo.last_modified,
                 )
             )
-            if queue and author_downloads.get(author_key, 0) < MAX_DOWNLOADS_PER_AUTHOR:
-                next_authors.append(author_key)
+            if queue:
+                if author_downloads.get(author_key, 0) < MAX_DOWNLOADS_PER_AUTHOR:
+                    next_authors.append(author_key)
+                else:
+                    _note_cut(f"per-publisher download cap ({MAX_DOWNLOADS_PER_AUTHOR}) reached")
         active_authors = next_authors
 
     results.sort(key=lambda item: _rank_key(item, hw))

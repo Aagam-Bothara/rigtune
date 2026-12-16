@@ -919,6 +919,30 @@ def test_m2_large_padded_indexes_and_padded_picks_cannot_starve_honest_publisher
     assert pulled3.repo == "honest/rigtune-qwen"
 
 
+def test_s2_search_scores_index_engine_version_and_reports_per_publisher_truncation():
+    # S2: in a 16-tag repo for the same GPU where 15 tags are vllm 0.32.0 and the 16th tag
+    # matches local vllm 0.33.0, index scoring must download the matching version first AND
+    # report truncated=True because the per-publisher download cap skipped remaining tags!
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    e_old = _entry(model_id="Qwen/Qwen3-8B", engine_version="0.32.0", title="old-ver")
+    e_match = _entry(model_id="Qwen/Qwen3-8B", engine_version="0.33.0", title="match-ver")
+
+    picks16 = {f"a-v032-{i:02d}": e_old for i in range(15)}
+    picks16["z-v033-match"] = e_match
+    files16 = {f"picks/{t}.json": e.to_json() for t, e in picks16.items()}
+    files16["index.json"] = build_index("Qwen/Qwen3-8B", picks16)
+    files16["README.md"] = render_card_readme("alice/many-versions", "Qwen/Qwen3-8B", picks16)
+    hub.commit_files("alice/many-versions", files16, message="16 tags", public=True)
+
+    res = search("Qwen/Qwen3-8B", _hw(version="0.33.0"), hub, limit=20)
+    assert any(f.tag == "z-v033-match" for f in res)
+    assert res[0].tag == "z-v033-match"
+    assert res.truncated is True
+    assert any("per-publisher" in r.lower() or "publisher" in r.lower() for r in res.truncation_reasons)
+
+
+
 
 
 
