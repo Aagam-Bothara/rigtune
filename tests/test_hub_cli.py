@@ -379,5 +379,59 @@ def test_cli_pull_escapes_fit_reasons_and_does_not_wrap_pinned_ref_at_80_columns
     assert any(expected_ref in line for line in res.output.splitlines()), res.output
 
 
+def test_cli_push_drop_unreadable_shows_dropped_tags_before_confirmation(tmp_path: Path, monkeypatch):
+    from rigtune.hub.client import build_index, render_card_readme
+
+    hub = FakeHub()
+    monkeypatch.setattr("rigtune.hub.cli._default_hub", lambda: hub)
+
+    e_ok = _entry()
+    picks = {"a": e_ok, "b": e_ok, "c": e_ok}
+    hub.commit_files(
+        "alice/rigtune-qwen",
+        {
+            "picks/a.json": b"{corrupt",
+            "picks/b.json": b"{corrupt2",
+            "picks/c.json": e_ok.to_json(),
+            "index.json": build_index("Qwen/Qwen3-8B", picks),
+            "README.md": render_card_readme("alice/rigtune-qwen", "Qwen/Qwen3-8B", picks),
+        },
+        message="two broken",
+        public=False,
+    )
+    prof_file = tmp_path / "profile.json"
+    prof_file.write_text(_profile().model_dump_json(indent=2), encoding="utf-8")
+
+    # Without --drop-unreadable: fails and names both 'a' and 'b'
+    res_fail = runner.invoke(
+        hub_app,
+        ["push", "alice/rigtune-qwen:d", "--profile", str(prof_file)],
+        input="y\n",
+    )
+    assert res_fail.exit_code != 0
+    assert "picks/a.json" in res_fail.output and "picks/b.json" in res_fail.output
+
+    # With --drop-unreadable a --drop-unreadable b: shows dropped tags in preview and succeeds on confirmation
+    res_ok = runner.invoke(
+        hub_app,
+        [
+            "push",
+            "alice/rigtune-qwen:d",
+            "--profile",
+            str(prof_file),
+            "--drop-unreadable",
+            "a",
+            "--drop-unreadable",
+            "b",
+        ],
+        input="y\n",
+        env={"COLUMNS": "160"},
+    )
+    assert res_ok.exit_code == 0, res_ok.output
+    assert "dropping" in res_ok.output.lower()
+    assert "a, b" in res_ok.output
+
+
+
 
 

@@ -976,6 +976,59 @@ def test_s3_network_timeouts_do_not_drop_honest_publisher_and_all_timeouts_repor
         pull("Qwen/Qwen3-8B", _hw(), hub)
 
 
+def test_s4_two_unreadable_picks_do_not_lock_repo_and_never_drop_silently():
+    # S4: when a repo has TWO unreadable picks ('a' and 'b') plus a healthy pick ('c'),
+    # default push must refuse, name BOTH broken tags, and never drop anything silently;
+    # passing drop_unreadable=('a', 'b') unlocks the repo while preserving 'c', and
+    # refusing to drop a healthy tag ('c') prevents accidental loss.
+    hub = FakeHub()
+    e_ok = _entry(model_id="Qwen/Qwen3-8B", title="healthy")
+    picks = {"a": e_ok, "b": e_ok, "c": e_ok}
+    hub.commit_files(
+        "alice/rigtune-qwen",
+        {
+            "picks/a.json": b"{not valid json",
+            "picks/b.json": b'{"schema": 99}',
+            "picks/c.json": e_ok.to_json(),
+            "index.json": build_index("Qwen/Qwen3-8B", picks),
+            "README.md": render_card_readme("alice/rigtune-qwen", "Qwen/Qwen3-8B", picks),
+        },
+        message="two broken picks",
+        public=False,
+    )
+
+    # Default push refuses and names BOTH unreadable tags (and suggests --drop-unreadable)
+    with pytest.raises(HubError) as exc_info:
+        push(_entry(title="new"), "alice/rigtune-qwen:d", hub, public=False)
+    msg = str(exc_info.value)
+    assert "picks/a.json" in msg and "picks/b.json" in msg
+    assert "drop-unreadable" in msg
+
+    # Trying to drop a healthy pick is refused
+    with pytest.raises(HubError, match="readable"):
+        push(_entry(title="new"), "alice/rigtune-qwen:d", hub, public=False, drop_unreadable=("a", "b", "c"))
+
+    # Dropping only one broken pick still fails on the remaining one
+    with pytest.raises(HubError) as exc_partial:
+        push(_entry(title="new"), "alice/rigtune-qwen:d", hub, public=False, drop_unreadable=("a",))
+    assert "b" in str(exc_partial.value)
+
+    # Explicitly dropping both broken picks unlocks the repo and keeps healthy 'c' intact!
+    from rigtune.hub.ops import prepare_push
+
+    prepared = prepare_push(
+        _entry(title="new"), "alice/rigtune-qwen:d", hub, public=False, drop_unreadable=("a", "b")
+    )
+    assert prepared.dropped_tags == ("a", "b")
+    url = push(_entry(title="new"), "alice/rigtune-qwen:d", hub, public=False, drop_unreadable=("a", "b"))
+    assert "alice/rigtune-qwen" in url
+
+    sha = hub.resolve_commit("alice/rigtune-qwen", "main")
+    idx = json.loads(hub.download_bytes("alice/rigtune-qwen", "index.json", revision=sha, max_bytes=65536))
+    assert sorted(idx["picks"].keys()) == ["c", "d"]
+
+
+
 
 
 

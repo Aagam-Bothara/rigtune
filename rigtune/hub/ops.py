@@ -20,7 +20,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from dataclasses import dataclass, replace
-from typing import Dict, List, Literal, Optional, Tuple
+from typing import Dict, List, Literal, Optional, Sequence, Tuple
 
 from rigtune.hub.client import (
     MAX_INDEX_BYTES,
@@ -861,19 +861,37 @@ class PreparedPush:
     parent_commit: Optional[str]
     files: Dict[str, bytes]
     message: str
+    dropped_tags: Tuple[str, ...] = ()
 
 
-def prepare_push(entry: HubEntry, ref: str, hub: Hub, public: bool = False) -> PreparedPush:
+def prepare_push(
+    entry: HubEntry,
+    ref: str,
+    hub: Hub,
+    public: bool = False,
+    *,
+    drop_unreadable: Sequence[str] = (),
+) -> PreparedPush:
     """Build and verify the exact bytes for `picks/<tag>.json`, `index.json`, and `README.md`.
 
     Checks visibility, refuses unrelated repositories without `index.json`, aborts if any existing
-    pick cannot be read, and enforces `MAX_PICKS_PER_REPO` before anything is uploaded.
+    pick cannot be read (unless explicitly listed in `drop_unreadable`), and enforces
+    `MAX_PICKS_PER_REPO` before anything is uploaded.
     """
     parsed = parse_ref(ref)
     if parsed.revision is not None:
         raise HubError(f"cannot push to a pinned commit ({ref!r}); omit '@<sha>'")
     repo_id = parsed.repo
     tag = validate_tag(parsed.tag or default_pick_tag(entry))
+    drop_set: set[str] = set()
+    for raw_drop in drop_unreadable:
+        clean_drop = validate_tag(raw_drop)
+        if clean_drop == tag:
+            raise HubError(
+                f"tag {clean_drop!r} is being overwritten by this push; omit it from --drop-unreadable"
+            )
+        drop_set.add(clean_drop)
+
     existing_private = check_push_visibility(repo_id, public, hub)
 
     # Defense in depth: verify canonical JSON round-trips cleanly through the strict parser.
@@ -881,6 +899,7 @@ def prepare_push(entry: HubEntry, ref: str, hub: Hub, public: bool = False) -> P
     parse(entry_bytes)
 
     existing_picks: Dict[str, HubEntry] = {}
+    dropped_tags: List[str] = []
     try:
         prev_sha = hub.resolve_commit(repo_id, "main")
     except HubNotFoundError:
@@ -892,6 +911,9 @@ def prepare_push(entry: HubEntry, ref: str, hub: Hub, public: bool = False) -> P
         except HubNotFoundError:
             idx_bytes = None
         if idx_bytes is None:
+            if drop_set:
+                unknown = ", ".join(repr(t) for t in sorted(drop_set))
+                raise HubError(f"cannot drop unknown tag(s) {unknown}: {repo_id} has no index.json")
             existing_files = [f for f in hub.list_repo_files(repo_id, revision=prev_sha) if f != ".gitattributes"]
             if existing_files:
                 sample = ", ".join(existing_files[:3])
@@ -906,6 +928,13 @@ def prepare_push(entry: HubEntry, ref: str, hub: Hub, public: bool = False) -> P
                     f"repository {repo_id} holds picks for model {idx['model']!r}, not {entry.model.id!r}: "
                     "use one dataset repository per model"
                 )
+            unknown_drops = sorted(t for t in drop_set if t not in idx["picks"])
+            if unknown_drops:
+                raise HubError(
+                    f"cannot drop unknown tag(s) {', '.join(repr(t) for t in unknown_drops)}: "
+                    f"not listed in {repo_id} index.json"
+                )
+            unreadable: List[Tuple[str, str]] = []
             for old_tag in sorted(idx["picks"]):
                 if old_tag == tag:
                     continue
@@ -913,13 +942,41 @@ def prepare_push(entry: HubEntry, ref: str, hub: Hub, public: bool = False) -> P
                     old_raw = hub.download_bytes(
                         repo_id, f"picks/{old_tag}.json", revision=prev_sha, max_bytes=MAX_ENTRY_BYTES
                     )
-                    existing_picks[old_tag] = parse(old_raw)
+                    parsed_old = parse(old_raw)
                 except HubError as exc:
+                    if old_tag in drop_set:
+                        dropped_tags.append(old_tag)
+                    else:
+                        unreadable.append((old_tag, str(exc)))
+                    continue
+                if old_tag in drop_set:
                     raise HubError(
-                        f"cannot update {repo_id}: existing pick {old_tag!r} (picks/{old_tag}.json) could not "
-                        f"be read ({exc}); retry if transient, overwrite {repo_id}:{old_tag} to repair it, "
+                        f"refusing to drop readable pick {old_tag!r} in {repo_id}: "
+                        "only unreadable picks can be removed with --drop-unreadable"
+                    )
+                existing_picks[old_tag] = parsed_old
+
+            if unreadable:
+                details = "; ".join(f"{t!r} (picks/{t}.json: {why})" for t, why in unreadable)
+                drop_flags = " ".join(f"--drop-unreadable {t}" for t, _ in unreadable)
+                if len(unreadable) == 1:
+                    only_tag = unreadable[0][0]
+                    hint = (
+                        f"retry if transient, overwrite {repo_id}:{only_tag} to repair it, "
+                        f"pass `{drop_flags}` to drop it from index.json, or push to a new repository"
+                    )
+                else:
+                    hint = (
+                        f"retry if transient, pass `{drop_flags}` to drop them from index.json, "
                         "or push to a new repository"
-                    ) from None
+                    )
+                raise HubError(
+                    f"cannot update {repo_id}: {len(unreadable)} existing pick(s) could not be read "
+                    f"({details}); {hint}"
+                )
+    elif drop_set:
+        unknown = ", ".join(repr(t) for t in sorted(drop_set))
+        raise HubError(f"cannot drop unknown tag(s) {unknown}: repository {repo_id} does not exist yet")
 
     picks = {**existing_picks, tag: entry}
     if len(picks) > MAX_PICKS_PER_REPO:
@@ -941,6 +998,7 @@ def prepare_push(entry: HubEntry, ref: str, hub: Hub, public: bool = False) -> P
         parent_commit=prev_sha,
         files=files,
         message=f"Add rigtune pick {tag} for {entry.model.id}",
+        dropped_tags=tuple(dropped_tags),
     )
 
 
@@ -956,9 +1014,16 @@ def commit_push(prepared: PreparedPush, hub: Hub) -> str:
     return hub.commit_url(prepared.repo_id, commit_sha)
 
 
-def push(entry: HubEntry, ref: str, hub: Hub, public: bool = False) -> str:
+def push(
+    entry: HubEntry,
+    ref: str,
+    hub: Hub,
+    public: bool = False,
+    *,
+    drop_unreadable: Sequence[str] = (),
+) -> str:
     """Publish `entry` to `ref` (`owner/repo` or `owner/repo:tag`) in one atomic commit.
 
     Repositories are created private by default (`public=False`). Returns the Hub commit URL.
     """
-    return commit_push(prepare_push(entry, ref, hub, public=public), hub)
+    return commit_push(prepare_push(entry, ref, hub, public=public, drop_unreadable=drop_unreadable), hub)

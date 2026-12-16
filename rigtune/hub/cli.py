@@ -7,7 +7,7 @@ All strings originating from Hub entries or repositories are escaped with `rich.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 import typer
 from rich.console import Console
@@ -246,6 +246,11 @@ def push_cmd(
     public: bool = typer.Option(
         False, "--public", help="Create or update the Hub dataset repository as PUBLIC (default: private)."
     ),
+    drop_unreadable: Optional[List[str]] = typer.Option(
+        None,
+        "--drop-unreadable",
+        help="Explicitly drop an unreadable existing pick tag from index.json and README.md (repeatable).",
+    ),
 ) -> None:
     """Pack a local measured profile, preview every file to upload, and push after confirmation."""
     out = _console()
@@ -254,7 +259,9 @@ def push_cmd(
     try:
         profile = _load_profile(profile_path, model, objective, workload)
         entry = pack(profile, title=title)
-        prepared = prepare_push(entry, ref, hub, public=public)
+        prepared = prepare_push(
+            entry, ref, hub, public=public, drop_unreadable=drop_unreadable or ()
+        )
     except HubError as exc:
         err.print(f"[red]error:[/] {escape(str(exc))}")
         raise typer.Exit(code=1)
@@ -273,6 +280,11 @@ def push_cmd(
         )
     out.print(f"[bold]target[/]:     {escape(prepared.repo_id)}:{escape(prepared.tag)}")
     out.print(f"[bold]visibility[/]: {visibility}")
+    if prepared.dropped_tags:
+        out.print(
+            f"[yellow]dropping[/]:   {escape(', '.join(prepared.dropped_tags))} "
+            "(unreadable picks removed from index.json and README.md)"
+        )
     out.print(f"[bold]files[/]:      {len(prepared.files)} file(s) to upload (exact bytes):")
     for path in sorted(prepared.files):
         raw = prepared.files[path]
