@@ -874,6 +874,64 @@ def test_group_h_spec_acceptance_mixed_gpus_short_errors_replica_match_and_json_
         parse(json.dumps(d_deep).encode("utf-8"))
 
 
+def test_s5_per_concurrency_clean_level_does_not_inherit_suspect_or_client_bound_from_other_load():
+    # S5: when served_concurrency=8 is clean in by_concurrency["8"], doubts from the 64-user level
+    # rolled onto winner.metrics must NOT leak into the packed 8-user entry; when by_concurrency is
+    # absent (no per-level breakdown), the trial's own suspect and client_bound ARE preserved.
+    p = _profile()
+    lvl8 = TrialMetrics(
+        tok_s=1200.0, ttft_ms=25.0, ttft_p95_ms=40.0, tpot_ms=6.5,
+        duration_s=10.0, requests=50, failed=0, output_tokens=12000, concurrency=8,
+        suspect=[], client_bound=False,
+    )
+    lvl64 = TrialMetrics(
+        tok_s=2400.0, ttft_ms=110.0, ttft_p95_ms=220.0, tpot_ms=22.0,
+        duration_s=10.0, requests=100, failed=0, output_tokens=24000, concurrency=64,
+        suspect=["thermal throttling"], client_bound=True,
+    )
+    trial_multi = TrialResult(
+        config=p.config,
+        stage="grid",
+        metrics=TrialMetrics(
+            tok_s=2400.0, ttft_ms=110.0, ttft_p95_ms=220.0, tpot_ms=22.0,
+            duration_s=10.0, requests=100, failed=0, output_tokens=24000, concurrency=64,
+            suspect=["thermal throttling"],
+            client_bound=True,
+            by_concurrency={"8": lvl8, "64": lvl64},
+        ),
+        replicas=1,
+    )
+    p_clean8 = p.model_copy(update={"served_concurrency": 8, "calibration_table": [trial_multi]})
+    e_clean8 = pack(p_clean8)
+    assert e_clean8.metrics.served_concurrency == 8
+    assert e_clean8.metrics.suspect is False
+    assert e_clean8.metrics.client_bound is False
+
+    # Conversely, packing the 64-user level DOES report suspect and client_bound:
+    p_doubt64 = p.model_copy(update={"served_concurrency": 64, "calibration_table": [trial_multi]})
+    e_doubt64 = pack(p_doubt64)
+    assert e_doubt64.metrics.served_concurrency == 64
+    assert e_doubt64.metrics.suspect is True
+    assert e_doubt64.metrics.client_bound is True
+
+    # Without by_concurrency, the trial's own suspect and client_bound are used:
+    trial_flat = TrialResult(
+        config=p.config,
+        stage="grid",
+        metrics=TrialMetrics(
+            tok_s=1200.0, ttft_ms=25.0, ttft_p95_ms=40.0, tpot_ms=6.5,
+            duration_s=10.0, requests=50, failed=0, output_tokens=12000, concurrency=8,
+            suspect=["host pressure"], client_bound=True,
+        ),
+        replicas=1,
+    )
+    p_flat = p.model_copy(update={"served_concurrency": 8, "calibration_table": [trial_flat]})
+    e_flat = pack(p_flat)
+    assert e_flat.metrics.suspect is True
+    assert e_flat.metrics.client_bound is True
+
+
+
 
 
 
