@@ -1195,6 +1195,9 @@ def tune_agents(
     if pick is None:
         console.print("No recommendation. No tested setting cleared both runs and the comparison with defaults.")
         raise typer.Exit(1)
+    if result.next_load is not None:
+        high = result.next_load
+        console.print(f"Tested loads in agents: {pick.users} passed, {high} {result.rejected[high]}.")
     check = "confirmed on holdout tasks" if pick.stage == "holdout" else "repeat only, unconfirmed on fresh tasks"
     console.print(f"Recommended for {pick.users} concurrent agents ({check}).")
     command = ["rigtune", "serve", model, "--profile", str(profile.resolve())]

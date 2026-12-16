@@ -53,6 +53,13 @@ class Result:
     default: Optional[int] = None
     chosen: Optional[Run] = None
     timed_out: bool = False
+    rejected: dict[int, str] = field(default_factory=dict)
+
+    @property
+    def next_load(self) -> Optional[int]:
+        if self.chosen is None:
+            return None
+        return min((n for n in self.rejected if n > self.chosen.users), default=None)
 
 
 async def search(sessions: Sequence[Session], ceiling: int, within: float, deadline: float, trial: Trial) -> Result:
@@ -66,10 +73,12 @@ async def search(sessions: Sequence[Session], ceiling: int, within: float, deadl
     warm = [Session(f"warm{i}", "", (Step(user=f"Write the number {i} in words.", max_tokens=8, primer=True),))
             for i in range(top)]
     await trial(warm, top, ServingLimits())
-    used = 0
-    for users, count in levels(len(sessions), ceiling):
-        used = max(used, count)
-        fresh = len(sessions) >= used + count
+    tested = set()
+
+    async def compare(users: int) -> None:
+        """Only a completed comparison can establish a passing load or an upper bound."""
+        count = max(MIN_TASKS, users)
+        fresh = len(sessions) >= max(MIN_TASKS, top) + count
         check = ("holdout", sessions[-count:]) if fresh else ("repeat", sessions[:count])
         policies = [None, users // 2] if users > 1 else [None]
         pair: List[Run] = []
@@ -77,29 +86,53 @@ async def search(sessions: Sequence[Session], ceiling: int, within: float, deadl
             for slots in policies:
                 if monotonic() >= deadline:
                     result.timed_out = True
-                    return result
+                    return
                 limits = ServingLimits(max_in_flight=slots, queue=users if slots else None)
                 durations = await trial(tasks, users, limits)
                 row = score(users, slots, stage, count, durations, within, expired=monotonic() >= deadline)
                 result.runs.append(row)
                 if not row.complete:
                     result.timed_out = True
-                    return result
+                    return
                 pair.append(row)
             if not any(r.passed for r in pair):
                 break
             policies.reverse()
+
+        tested.add(users)
         if len(pair) != 2 * len(policies):
-            continue
+            result.rejected[users] = "missed"
+            return
         base = [r for r in pair if r.slots is None]
-        if all(r.passed for r in base):
-            result.default = users
-            result.chosen = result.chosen or base[-1]
-            break
         tuned = [r for r in pair if r.slots is not None]
-        if tuned and result.chosen is None and all(r.passed for r in tuned):
-            # Even the weaker tuned run must beat the better default by more than one task and 2% of starts.
+        if all(r.passed for r in base):
+            result.default = max(users, result.default or 0)
+            winner = base[-1]
+        elif tuned and all(r.passed for r in tuned):
+            # The weaker tuned run must beat the better default by more than one task and 2% of starts.
             gain = min(r.on_time for r in tuned) - max(r.on_time for r in base)
-            if gain > max(1, count * 0.02):
-                result.chosen = tuned[-1]
+            if gain <= max(1, count * 0.02):
+                result.rejected[users] = "passed without a clear win over defaults"
+                return
+            winner = tuned[-1]
+        else:
+            result.rejected[users] = "missed"
+            return
+        if result.chosen is None or users > result.chosen.users:
+            result.chosen = winner
+
+    # Refine the recommendation first. Then use the same comparisons to find the default's own boundary.
+    for defaults in (False, True):
+        while not result.timed_out:
+            low = result.default if defaults else result.chosen and result.chosen.users
+            if low is None:
+                level = next((n for n, _ in levels(len(sessions), ceiling) if n not in tested), None)
+                if level is None:
+                    break
+            else:
+                high = min((n for n in tested if n > low), default=top + 1)
+                if high - low <= 1:
+                    break
+                level = (high + low) // 2
+            await compare(level)
     return result

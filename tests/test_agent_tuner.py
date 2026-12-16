@@ -28,7 +28,7 @@ async def test_paired_comparison_checks_fresh_tasks_and_measures_defaults_lower(
         return [None] * missed + [1.0] * (len(tasks) - missed)
 
     answer = await tuner.search(list(range(48)), 8, 1.0, float("inf"), trial)
-    assert (answer.default, answer.chosen.users, answer.chosen.slots) == (4, 8, 4)
+    assert (answer.default, answer.chosen.users, answer.chosen.slots) == (7, 8, 4)
     calls = calls[1:]  # discard warm-up
     assert [c[0] for c in calls[:4]] == [tuple(range(20))] * 2 + [tuple(range(28, 48))] * 2
     assert [c[2].max_in_flight for c in calls[:4]] == [None, 4, 4, None]
@@ -45,7 +45,7 @@ async def test_failed_holdout_or_overlapping_margin_falls_back_to_passing_defaul
         return [0.1] * (len(tasks) - lost) + [None] * lost
 
     answer = await tuner.search(list(range(40)), 4, 1.0, float("inf"), trial)
-    assert answer.default == answer.chosen.users == 2
+    assert answer.default == answer.chosen.users == 3
     assert answer.chosen.slots is None
 
 
@@ -102,3 +102,17 @@ async def test_cold_engine_is_warmed_once_at_the_top_without_using_a_recorded_ta
     assert len({s.steps[0].user for s in warm}) == 32
     assert len(calls) == 1 + len(answer.runs)
     assert all(r.started == r.on_time == 32 for r in answer.runs)
+
+
+@pytest.mark.parametrize("base,tuned", [(17, 17), (24, 24), (31, 31), (17, 24)])
+async def test_refine_the_gap_for_both_policies_without_replaying_a_load(base, tuned):
+    async def trial(tasks, users, limits):
+        cap = tuned if limits.active else base
+        return [0.1 if users <= cap else 2.0] * len(tasks)
+
+    result = await tuner.search(list(range(256)), 32, 1, float("inf"), trial)
+    assert result.default == base and result.chosen.users == tuned
+    assert result.next_load == tuned + 1
+    assert not result.chosen.slots if base == tuned else result.chosen.slots == tuned // 2
+    loads = [r.users for r in result.runs if r.stage == "search" and r.slots is None]
+    assert len(loads) == len(set(loads)) and tuned + 1 in loads

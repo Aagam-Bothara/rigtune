@@ -56,7 +56,7 @@ def test_one_engine_command_matches_verified_winner(job, monkeypatch):
     assert "--tool-call-parser" in run.output and "PRIVATE_VALUE" not in run.output
     assert "--disable-log-stats" not in run.output
     assert "20/20 on time" in run.output and "0/20 on time" in run.output
-    assert "Defaults passed up to 2" in run.output and "4 concurrent agents" in run.output and "holdout" in run.output
+    assert "Defaults passed up to 3" in run.output and "4 concurrent agents" in run.output and "holdout" in run.output
     cmd = next(line for line in run.output.splitlines() if line.startswith("rigtune serve "))
     assert shlex.split(cmd) == ["rigtune", "serve", "org/m", "--profile", args[3],
                                 "--max-in-flight", "2", "--queue", "4", "--queue-order", "priority"]
@@ -140,3 +140,14 @@ def test_deadlines_have_to_be_positive_and_finite(job, option, value):
     args, started = job
     run = CliRunner().invoke(app, args + [option, value])
     assert run.exit_code == 2 and not started and option.lstrip("-") in run.output
+
+
+def test_visible_gap_between_measured_loads(job, monkeypatch):
+    args, _ = job
+
+    async def trial(url, model, sessions, users, limits, **kw):
+        return [61.0 if users > 3 else 1.0] * len(sessions)
+
+    monkeypatch.setattr(agent_replay, "replay", trial)
+    run = CliRunner().invoke(app, args)
+    assert run.exit_code == 0 and "3 passed, 4 missed" in run.output
