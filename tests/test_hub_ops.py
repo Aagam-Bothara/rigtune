@@ -148,11 +148,20 @@ def test_push_defaults_private_preserves_prior_tags_and_forbids_model_mixing():
     assert url1.startswith("https://huggingface.co/datasets/alice/rigtune-qwen3-8b/commit/")
     assert hub.repos["alice/rigtune-qwen3-8b"].private is True
 
-    # Pushing a second tag preserves the first tag in index.json & README.md
+    # Pushing a second tag to the same private repo preserves the first tag in index.json & README.md
     e2 = _entry(quant="fp16", title="a100-fp16")
-    url2 = push(e2, "alice/rigtune-qwen3-8b:a100-fp16", hub, public=True)
+    url2 = push(e2, "alice/rigtune-qwen3-8b:a100-fp16", hub, public=False)
     assert url2 != url1
-    assert hub.repos["alice/rigtune-qwen3-8b"].private is False
+    assert hub.repos["alice/rigtune-qwen3-8b"].private is True
+
+    # Item 3: pushing with mismatched visibility to an existing repo must be refused!
+    with pytest.raises(HubError, match="PRIVATE|visibility"):
+        push(e2, "alice/rigtune-qwen3-8b:a100-fp16", hub, public=True)
+
+    push(e1, "alice/rigtune-qwen3-8b-pub:a100-bf16", hub, public=True)
+    assert hub.repos["alice/rigtune-qwen3-8b-pub"].private is False
+    with pytest.raises(HubError, match="PUBLIC|--public"):
+        push(e2, "alice/rigtune-qwen3-8b-pub:a100-fp16", hub, public=False)
 
     sha = hub.resolve_commit("alice/rigtune-qwen3-8b", "main")
     idx = json.loads(hub.download_bytes("alice/rigtune-qwen3-8b", "index.json", revision=sha, max_bytes=262144))

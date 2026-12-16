@@ -356,6 +356,26 @@ def pull(
     )
 
 
+def check_push_visibility(repo_id: str, public: bool, hub: Hub) -> Optional[bool]:
+    """Verify target repository visibility before preview/upload; return existing `private` or None.
+
+    `HfApi.create_repo(exist_ok=True)` never changes an existing repository's visibility, so pushing
+    with a mismatched `public` flag would lie about what becomes public or private.
+    """
+    existing_private = hub.repo_private(repo_id)
+    if existing_private is False and not public:
+        raise HubError(
+            f"repository {repo_id} already exists and is PUBLIC, but push defaults to private; "
+            "pass --public to confirm publishing to this public repository"
+        )
+    if existing_private is True and public:
+        raise HubError(
+            f"repository {repo_id} already exists and is PRIVATE; "
+            "change its visibility on the Hugging Face Hub first, or omit --public to push privately"
+        )
+    return existing_private
+
+
 def push(entry: HubEntry, ref: str, hub: Hub, public: bool = False) -> str:
     """Publish `entry` to `ref` (`owner/repo` or `owner/repo:tag`) in one atomic commit.
 
@@ -366,6 +386,7 @@ def push(entry: HubEntry, ref: str, hub: Hub, public: bool = False) -> str:
         raise HubError(f"cannot push to a pinned commit ({ref!r}); omit '@<sha>'")
     repo_id = parsed.repo
     tag = validate_tag(parsed.tag or default_pick_tag(entry))
+    check_push_visibility(repo_id, public, hub)
 
     # Defense in depth: verify canonical JSON round-trips cleanly through the strict parser.
     entry_bytes = entry.to_json()

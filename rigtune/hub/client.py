@@ -294,6 +294,8 @@ class Hub(Protocol):
 
     def search_repos(self, tags: Sequence[str], limit: int = 50) -> List[HubRepo]: ...
 
+    def repo_private(self, repo_id: str) -> Optional[bool]: ...
+
     def resolve_commit(self, repo_id: str, revision: str = "main") -> str: ...
 
     def download_bytes(
@@ -373,6 +375,10 @@ class FakeHub:
         out.sort(key=lambda r: (-r.downloads, r.repo_id))
         return out[:limit]
 
+    def repo_private(self, repo_id: str) -> Optional[bool]:
+        state = self.repos.get(repo_id)
+        return state.private if state is not None else None
+
     def resolve_commit(self, repo_id: str, revision: str = "main") -> str:
         state = self.repos.get(repo_id)
         if state is None:
@@ -421,8 +427,7 @@ class FakeHub:
         if state is None:
             state = FakeRepoState(repo_id=repo_id, author=author, private=not public)
             self.repos[repo_id] = state
-        else:
-            state.private = not public
+        # Like HfApi.create_repo(exist_ok=True), committing never mutates an existing repo's visibility.
         parent_sha = state.refs.get("main")
         snapshot = dict(state.commits[parent_sha]) if parent_sha else {}
         for path, data in files.items():
@@ -532,6 +537,20 @@ class HFHub:
                 )
             )
         return out
+
+    def repo_private(self, repo_id: str) -> Optional[bool]:
+        api = self._get_api()
+        try:
+            info = api.repo_info(repo_id=repo_id, repo_type="dataset")
+        except Exception as exc:
+            err = _translate_hf_error(f"checking visibility of {repo_id}", exc)
+            if isinstance(err, HubNotFoundError):
+                return None
+            raise err from None
+        priv = getattr(info, "private", None)
+        if priv is None:
+            raise HubError(f"Hugging Face Hub did not report visibility for {repo_id}")
+        return bool(priv)
 
     def resolve_commit(self, repo_id: str, revision: str = "main") -> str:
         api = self._get_api()

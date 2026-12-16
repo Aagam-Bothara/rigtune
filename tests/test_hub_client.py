@@ -127,19 +127,22 @@ def test_fake_hub_commits_immutably_resolves_and_searches_by_tags():
         "index.json": build_index(entry1.model.id, {"v1": entry1}),
         "README.md": render_card_readme("alice/rigtune-qwen", entry1.model.id, {"v1": entry1}),
     }
-    sha1 = hub.commit_files("alice/rigtune-qwen", files1, message="add v1", public=False)
+    sha1 = hub.commit_files("alice/rigtune-qwen", files1, message="add v1", public=True)
     assert len(sha1) == 40
-    assert hub.repos["alice/rigtune-qwen"].private is True
+    assert hub.repos["alice/rigtune-qwen"].private is False
 
-    # Mutate main in a second commit; sha1 MUST keep serving v1's original bytes!
+    # Mutate main in a second commit; sha1 MUST keep serving v1's original bytes,
+    # and FakeHub MUST NOT silently flip an existing repo's visibility (parity with HfApi).
     files2 = {
         "picks/v1.json": entry2.to_json(),
         "index.json": build_index(entry2.model.id, {"v1": entry2}),
         "README.md": render_card_readme("alice/rigtune-qwen", entry2.model.id, {"v1": entry2}),
     }
-    sha2 = hub.commit_files("alice/rigtune-qwen", files2, message="update v1", public=True)
+    sha2 = hub.commit_files("alice/rigtune-qwen", files2, message="update v1", public=False)
     assert sha2 != sha1
     assert hub.repos["alice/rigtune-qwen"].private is False
+    assert hub.repo_private("alice/rigtune-qwen") is False
+    assert hub.repo_private("alice/does-not-exist") is None
     assert hub.resolve_commit("alice/rigtune-qwen", "main") == sha2
 
     b1 = hub.download_bytes("alice/rigtune-qwen", "picks/v1.json", revision=sha1, max_bytes=65536)

@@ -153,15 +153,33 @@ def test_cli_push_previews_exact_json_defaults_private_and_respects_confirmation
     assert "https://huggingface.co/datasets/alice/rigtune-qwen/commit/" in res_yes.output
     assert hub.repos["alice/rigtune-qwen"].private is True
 
-    # --public --yes still prints exact preview and publishes publicly
-    res_pub = runner.invoke(
+    # Pushing with --public to an existing PRIVATE repo is refused before preview
+    res_mismatch = runner.invoke(
         hub_app,
         ["push", "alice/rigtune-qwen:a100", "--profile", str(prof_file), "--public", "--yes"],
+    )
+    assert res_mismatch.exit_code != 0
+    assert "PRIVATE" in res_mismatch.output
+
+    # --public --yes on a new repo prints exact preview and publishes publicly
+    res_pub = runner.invoke(
+        hub_app,
+        ["push", "alice/rigtune-qwen-pub:a100", "--profile", str(prof_file), "--public", "--yes"],
     )
     assert res_pub.exit_code == 0, res_pub.output
     assert "PUBLIC" in res_pub.output
     assert '"Qwen/Qwen3-8B"' in res_pub.output
-    assert hub.repos["alice/rigtune-qwen"].private is False
+    assert hub.repos["alice/rigtune-qwen-pub"].private is False
+
+    # Pushing without --public to an existing PUBLIC repo is refused before saying PRIVATE!
+    res_pub_mismatch = runner.invoke(
+        hub_app,
+        ["push", "alice/rigtune-qwen-pub:a100", "--profile", str(prof_file)],
+        input="y\n",
+    )
+    assert res_pub_mismatch.exit_code != 0
+    assert "PUBLIC" in res_pub_mismatch.output
+    assert "PRIVATE (new" not in res_pub_mismatch.output
 
 
 def test_cli_pull_prints_pinned_commit_reported_by_and_enforces_third_party_draft(tmp_path: Path, monkeypatch):

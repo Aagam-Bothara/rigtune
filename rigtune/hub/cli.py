@@ -18,7 +18,7 @@ from rich.text import Text
 from rigtune import cache, hardware
 from rigtune.hub.client import HFHub, Hub, default_pick_tag
 from rigtune.hub.entry import HubError, config_of, pack, pins_of
-from rigtune.hub.ops import parse_ref, pull, push, search
+from rigtune.hub.ops import check_push_visibility, parse_ref, pull, push, search
 from rigtune.models import HardwareDescriptor, ModelSpec, Profile
 
 hub_app = typer.Typer(
@@ -240,12 +240,16 @@ def push_cmd(
         profile = _load_profile(profile_path, model, objective, workload)
         entry = pack(profile, title=title)
         tag = parsed.tag or default_pick_tag(entry)
+        existing_private = check_push_visibility(parsed.repo, public, hub)
         canonical = entry.to_json().decode("utf-8")
     except HubError as exc:
         err.print(f"[red]error:[/] {escape(str(exc))}")
         raise typer.Exit(code=1)
 
-    visibility = "PUBLIC" if public else "PRIVATE (default; pass --public to share publicly)"
+    if existing_private is None:
+        visibility = "PUBLIC (new repository)" if public else "PRIVATE (new repository; pass --public to share)"
+    else:
+        visibility = "PUBLIC (existing repository)" if not existing_private else "PRIVATE (existing repository)"
     out.print(f"[bold]target[/]:     {escape(parsed.repo)}:{escape(tag)}")
     out.print(f"[bold]visibility[/]: {visibility}")
     out.print("[bold]payload[/]:    exact canonical JSON to upload:")
