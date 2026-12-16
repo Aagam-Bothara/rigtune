@@ -738,6 +738,57 @@ def test_parse_refuses_null_model_revision_and_conflicting_same_repo_draft_pin()
             parse(json.dumps(d).encode("utf-8"))
 
 
+def test_pack_refuses_external_gguf_paths_and_parse_refuses_prequantized_methods():
+    # Group D:
+    # 1. pack() must refuse llama.cpp picks whose gguf_paths come from another repo (hf://... or materialized cache).
+    for bad_gguf in (
+        "hf://stranger/Qwen3-8B-GGUF/qwen3-8b-Q4_K_M.gguf",
+        "/root/.rigtune/gguf/models--stranger--Qwen3-8B-GGUF/snapshots/abc/model.gguf",
+        "/tmp/stranger-weights.gguf",
+    ):
+        p = _profile(cfg_updates={"backend": "llamacpp-cuda", "quant": "Q4_K_M", "spec_decode": None})
+        pm = p.prepared.model_copy(update={"backend": "llamacpp-cuda", "gguf_paths": {"Q4_K_M": bad_gguf}})
+        p = p.model_copy(update={"backend": "llamacpp-cuda", "prepared": pm, "prepared_all": {"llamacpp-cuda": pm}})
+        with pytest.raises(HubError, match="gguf|external|another repository|pin"):
+            pack(p)
+
+    # Also refuse external draft_paths on llama.cpp.
+    p_draft = _profile(
+        cfg_updates={
+            "backend": "llamacpp-cuda",
+            "quant": "Q4_K_M",
+            "spec_decode": "draft:Qwen/Qwen3-0.6B:4",
+        },
+        spec_revisions={"Qwen/Qwen3-0.6B": SHA_DRAFT},
+    )
+    pm_d = p_draft.prepared.model_copy(
+        update={
+            "backend": "llamacpp-cuda",
+            "draft_paths": {"Qwen/Qwen3-0.6B": "hf://stranger/Qwen3-0.6B-GGUF/draft.gguf"},
+        }
+    )
+    p_draft = p_draft.model_copy(
+        update={"backend": "llamacpp-cuda", "prepared": pm_d, "prepared_all": {"llamacpp-cuda": pm_d}}
+    )
+    with pytest.raises(HubError, match="draft_paths|gguf|another repository|pin"):
+        pack(p_draft)
+
+    # 2. parse() must refuse pre-quantized external-repo quant methods (awq, gptq, w8a8) in schema 1,
+    # while allowing a checkpoint's own stored quantization (ckpt-awq, ckpt-fp8).
+    for prequant in ("awq", "gptq", "w8a8", "AWQ", "GPTQ", "W8A8"):
+        d = _sample_dict()
+        d["settings"]["quant"] = prequant
+        with pytest.raises(HubError, match="pre-quantized|schema 1|pin|external"):
+            parse(json.dumps(d).encode("utf-8"))
+
+    # Checkpoint's own stored quant (ckpt-awq, ckpt-fp8) is still accepted cleanly.
+    for own_q in ("ckpt-awq", "ckpt-fp8"):
+        d = _sample_dict()
+        d["settings"]["quant"] = own_q
+        assert parse(json.dumps(d).encode("utf-8")).settings.quant == own_q
+
+
+
 
 
 

@@ -18,6 +18,7 @@ from rigtune.backends import vllm as vllm_backend
 from rigtune.hub.entry import HubEntry, HubError, config_of
 from rigtune.memory import disk_tier_budget
 from rigtune.models import GiB, GPUInfo, HardwareDescriptor, parse_kv_tier
+from rigtune.quantized import PREQUANTIZED
 
 FitLevel = Literal["same", "close", "no"]
 
@@ -263,6 +264,11 @@ def _check_backend_capabilities(
 
     for hw_view in hw_views:
         # 1. Quantization support via backend.supported_quants(hw_view).
+        if cfg.quant.lower() in PREQUANTIZED:
+            _append_unique(
+                no_reasons,
+                f"pre-quantized precision {cfg.quant!r} loads weights from an unpinned external repository",
+            )
         supported_quants = backend.supported_quants(hw_view)
         if supported_quants and not cfg.quant.startswith("ckpt-"):
             allowed_quants = set(supported_quants)

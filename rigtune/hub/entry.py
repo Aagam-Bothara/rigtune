@@ -24,6 +24,7 @@ from rigtune.calibrate.workload import WORKLOAD_NAMES
 from rigtune.evalset import BUNDLED as BUNDLED_EVAL_SETS
 from rigtune.models import Config, Profile, TrialMetrics, TrialResult, parse_kv_tier
 from rigtune.pairing import is_local
+from rigtune.quantized import PREQUANTIZED
 
 SCHEMA = 1
 MAX_ENTRY_BYTES = 64 * 1024  # 64 KiB hard ceiling before JSON parsing
@@ -226,12 +227,25 @@ class EntrySettings(_StrictModel):
     n_gpu_layers: Optional[int] = Field(default=None, ge=0, le=1024)
     n_batch: Optional[int] = Field(default=None, ge=1, le=65536)
 
-    @field_validator("quant", "kv_dtype")
+    @field_validator("quant")
     @classmethod
     def _v_quant(cls, v: str) -> str:
-        _check_clean_text(v, "quant/kv_dtype", max_len=32)
+        _check_clean_text(v, "quant", max_len=32)
         if not _QUANT_RE.fullmatch(v):
-            raise ValueError(f"invalid precision or kv_dtype {v!r}")
+            raise ValueError(f"invalid precision {v!r}")
+        if v.lower() in PREQUANTIZED:
+            raise ValueError(
+                f"pre-quantized precision {v!r} loads weights from another repository and is not "
+                f"supported in schema {SCHEMA} (external weight repositories cannot be pinned yet)"
+            )
+        return v
+
+    @field_validator("kv_dtype")
+    @classmethod
+    def _v_kv_dtype(cls, v: str) -> str:
+        _check_clean_text(v, "kv_dtype", max_len=32)
+        if not _QUANT_RE.fullmatch(v):
+            raise ValueError(f"invalid kv_dtype {v!r}")
         return v
 
     @field_validator("spec_head_quant")
@@ -719,6 +733,11 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
         raise HubError("cannot share a profile with no valid measured trial")
 
     cfg = profile.config
+    if cfg.quant.lower() in PREQUANTIZED:
+        raise HubError(
+            f"cannot share a pre-quantized {cfg.quant!r} pick in schema {SCHEMA}: "
+            "external pre-quantized weight repositories cannot be pinned yet"
+        )
     pm_active = profile.prepared_all.get(profile.backend) or profile.prepared
     if pm_active is not None:
         ext_weights = pm_active.hf_paths.get(cfg.quant)
@@ -728,6 +747,25 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
                 f"({ext_weights!r} via hf_paths): schema {SCHEMA} cannot pin external pre-quantized "
                 "weight repositories yet"
             )
+        if (
+            pm_active.hf_path
+            and _HUB_REPO_RE.fullmatch(pm_active.hf_path.strip())
+            and pm_active.hf_path.strip().lower() != profile.model_id.strip().lower()
+        ):
+            raise HubError(
+                f"cannot share a pick whose prepared hf_path ({pm_active.hf_path!r}) differs from "
+                f"model_id ({profile.model_id!r}): external weight repositories cannot be pinned yet"
+            )
+        gguf_ref = pm_active.gguf_paths.get(cfg.quant)
+        if gguf_ref:
+            norm_gguf = gguf_ref.replace("\\", "/")
+            converted_suffix = f"/converted/{pm_active.spec.safe_id}/{pm_active.spec.safe_id}-{cfg.quant}.gguf"
+            if not (gguf_ref.startswith("convert://") or norm_gguf.endswith(converted_suffix)):
+                raise HubError(
+                    f"cannot share a {cfg.quant!r} llama.cpp pick whose GGUF weights come from an "
+                    f"external or unpinned source ({gguf_ref!r} via gguf_paths): schema {SCHEMA} "
+                    "cannot pin external GGUF repositories yet"
+                )
 
     spec_revision: Optional[str] = None
     if cfg.spec_decode:
@@ -735,7 +773,13 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
             kind, second, _ = speculative.parse(cfg.spec_decode)
         except ValueError as exc:
             raise HubError(f"cannot share profile with invalid spec_decode: {exc}") from None
-        if kind in speculative.SECOND_MODEL and second:
+        if second is not None:
+            if pm_active is not None and pm_active.draft_paths.get(second):
+                raise HubError(
+                    f"cannot share a pick whose draft model {second!r} loads an external or unpinned "
+                    f"GGUF via draft_paths ({pm_active.draft_paths[second]!r}): schema {SCHEMA} "
+                    "cannot pin external GGUF repositories yet"
+                )
             pm = profile.prepared_all.get(profile.backend) or profile.prepared
             spec_revision = pm.spec_revisions.get(second) if pm is not None else None
             if not spec_revision or not _HEX40_RE.fullmatch(spec_revision):
