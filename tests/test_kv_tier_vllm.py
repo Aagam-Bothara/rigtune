@@ -62,13 +62,12 @@ def test_without_a_tier_the_launch_is_unchanged(prepared_vllm):
     assert tiered[:len(args)] == args  # the tier only appends
 
 
-def test_disaggregated_and_replica_engines_never_carry_a_tier(prepared_vllm):
+def test_disaggregated_engines_never_carry_a_tier(prepared_vllm):
     be = get_backend("vllm")
     cfg = Config(backend="vllm", quant="bf16", batch=64, kv_tier="host:40")
     nixl = {"kv_connector": "NixlConnector"}
     pd = be.disagg_launch_spec(cfg, prepared_vllm, 8100, "prefill", nixl, 0, 5600).args
     assert pd.count("--kv-transfer-config") == 1 and _flag(pd, "--kv-transfer-config") == nixl
-    assert "--kv-transfer-config" not in be.replica_launch_spec(cfg, prepared_vllm, 8100, 1).args
 
 
 def _sources(**drop: bool) -> Dict[str, str]:

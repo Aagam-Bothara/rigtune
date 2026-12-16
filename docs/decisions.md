@@ -325,6 +325,14 @@ Only SGLang's disk tier is offered. vLLM 0.29 cascades every block it stores to 
 no size limit and never deletes, so one session trial at a pool of 64 could write the whole replay to disk; SGLang's
 file backend takes a cap, and rigtune always sets it.
 
+With `--layout replicas` each engine gets a tier of its own rather than one they share: both engines have that today,
+nothing one engine writes can be read wrongly by another, and the balancer sends a conversation back to the engine that
+holds it. The tier is sized from the replicas' own trial, never carried over from the single-GPU pick, whose size was
+for one engine with the whole machine's RAM. And it must hold every live conversation or it is not tried, where one
+engine is still offered what fits: in a simulation of four engines with four times the conversations their GPUs hold,
+RAM twice the size of the GPU caches changed nothing (3,568 s a task against 3,582) and RAM four times their size took
+it to 704 s, since the least recently used conversation is the next one back. Simulated, not measured.
+
 It is off by default because it has never run on hardware, and because the tier holds host RAM, and perhaps disk
 holding the served prompts' KV cache, that the machine may want for something else.
 

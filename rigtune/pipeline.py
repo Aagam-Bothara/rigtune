@@ -470,6 +470,7 @@ def combination_fits(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: 
 
 # The gate and the sizing, from the design reviewed for this stage (docs/decisions.md). Starting points, not
 # measurements: the GPU validation in docs/benchmarks.md is what would confirm or move them.
+TIER_NOTES = ("KV-cache tier tried", "no KV-cache tier tried")  # how tier_variants_fn's notes start
 TIER_WORKING_SET_GATE = 0.8  # try a tier once the working set is over 0.8x the GPU pool
 TIER_HEADROOM = 1.25  # a tier sized at 1.25x the working set
 TIER_OVER_POOL = 1.2  # and offered only above 1.2x the GPU pool: offloading is immediate, so a smaller tier
@@ -478,21 +479,25 @@ TIER_OVER_POOL = 1.2  # and offered only above 1.2x the GPU pool: offloading is 
 # 0.8x the pool, 1.25x the working set is under 1.0x the pool, never the 1.2x a tier needs.
 
 
-def _host_room(hw: HardwareDescriptor, be: BaseBackend) -> Tuple[int, str]:
-    """Host bytes a tier may take on `be`, and what binds: the planner's budget with the engine's reserve
-    ("host RAM"), or the engine's own cap where that is lower (vLLM: "/dev/shm")."""
+def _host_room(hw: HardwareDescriptor, be: BaseBackend, engines: int = 1) -> Tuple[int, str]:
+    """Host bytes the tiers of `engines` engines may take together on `be`, and what binds: the planner's budget with
+    the reserve ("host RAM"), or the engine's own cap where that is lower (vLLM: "/dev/shm", one for the machine).
+    The reserve is left once per engine: it covers the engine's own host memory, and SGLang checks its 10 GiB against
+    what its siblings' pools and processes left free (0.5.23 srt/mem_cache/pool_host/base.py lines 104-107)."""
     from rigtune.memory import host_tier_budget
 
-    room = host_tier_budget(hw, be.tier_host_reserve())
+    room = host_tier_budget(hw, be.tier_host_reserve() * engines)
     cap = be.tier_host_cap()
     if cap is not None and cap < room:
         return cap, "/dev/shm, where vLLM keeps its CPU tier,"
     return room, "host RAM"
 
 
-def tier_refusal(hw: HardwareDescriptor, be: BaseBackend, pm: PreparedModel, c: Config) -> Optional[str]:
+def tier_refusal(hw: HardwareDescriptor, be: BaseBackend, pm: PreparedModel, c: Config,
+                 engines: int = 1) -> Optional[str]:
     """Why `c`, which carries a KV-cache tier, cannot run here, or None when it can: the engine's own rules,
-    the host RAM it would take, and for a disk tier the engine's file tier, the directory rule and disk."""
+    the host RAM it would take, and for a disk tier the engine's file tier, the directory rule and disk. With
+    `engines` above 1 (the replicas layout) each of them gets a tier of that size, and all are budgeted together."""
     from rigtune import kvtier
     from rigtune.memory import disk_tier_budget
 
@@ -504,9 +509,14 @@ def tier_refusal(hw: HardwareDescriptor, be: BaseBackend, pm: PreparedModel, c: 
         # The GPU's KV cache is already in system memory: a host tier would take from the same pool it relieves.
         return (f"{hw.gpu.name} has no memory of its own (it shares the system's), so a CPU tier would take from "
                 "the memory the GPU's KV cache is already in")
-    need = be.tier_host_need(c, host_gib * GiB)
-    room, binding = _host_room(hw, be)
+    if engines > 1 and disk_gib:
+        return "replicas get a tier in host RAM only"
+    need = be.tier_host_need(c, host_gib * GiB) * engines
+    room, binding = _host_room(hw, be, engines)
     if need > room:
+        if engines > 1:
+            return (f"the tiers of {engines} engines take {need / GiB:.0f} GiB of host RAM together and "
+                    f"{room / GiB:.0f} GiB of {binding} is free")
         return (f"the tier takes {need / GiB:.0f} GiB of host RAM and {room / GiB:.0f} GiB of {binding} is "
                 "free")
     if disk_gib:
@@ -622,7 +632,12 @@ def tier_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: 
     as session replay finds it) is one prefix in the cache, not one per session, so the working set counts it
     once. Sizing: one host point S = min(1.25 W, the host budget), offered only when S >= 1.2 G, and one
     host + disk point (disk 1.25 W) only when the host budget cannot hold W and the engine bounds its disk
-    tier."""
+    tier.
+
+    A leader of the replicas layout (TrialResult.replicas above 1) gets a tier on every engine, sized alike: W and G
+    are then one engine's, W holding the shared system prompt and an even share of the conversations, and the host
+    budget is for all the engines together. One host point that holds all of W, or none: in simulation a tier short
+    of the live conversations gained nothing, as the least recently used one is the next one back. No disk point."""
     import math
 
     from rigtune import kvtier
@@ -645,7 +660,9 @@ def tier_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: 
         be, pm = reg[c.backend], plan.prepared.get(c.backend)
         if c.kv_tier is not None or pm is None:
             return [], None
-        lead = f"no KV-cache tier tried on {c.backend}"
+        engines = max(1, leader.replicas)
+        where = c.backend if engines == 1 else f"{engines} {c.backend} replicas"
+        lead = f"no KV-cache tier tried on {where}"
         reason = be.tier_refusal(c, pm)
         if reason:
             return [], f"{lead}: {reason}"
@@ -653,22 +670,38 @@ def tier_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: 
         if not m.working_set_tokens:
             return [], f"{lead}: its trial recorded no working set"
         mm = be.memory_model(hw)
-        sessions = math.ceil(m.effective_pool or m.concurrency or 1)
+        held, live = float(m.working_set_tokens), m.effective_pool or m.concurrency or 1
+        if engines > 1:  # recorded by one load generator, of its own sessions
+            from rigtune.layout import all_generators
+
+            share = all_generators(workload, m.concurrency, engines)
+            held, live = held * share, live * share
+        sessions = math.ceil(live)
         once = shared_tokens(pm)
-        tokens = max(once, m.working_set_tokens - (sessions - 1) * once)
+        tokens = max(once, int(held) - (sessions - 1) * once)
+        if engines > 1:  # the fullest engine's, as evenly as whole conversations can be shared out
+            most = math.ceil(sessions / engines)
+            tokens, sessions = once + math.ceil((tokens - once) * most / sessions), most
         w = working_set_bytes(pm, c, tokens, sessions, mm)
         g, source = gpu_pool_bytes(leader, hw, pm, mm)
         if g <= 0:
             return [], f"{lead}: the GPU pool's size is not known"
-        seen = (f"working set {tokens:,} tokens ({w / GiB:.1f} GiB, {sessions} sessions"
-                + (f", a {once:,}-token shared prefix counted once" if once else "")
-                + f") is {w / g:.2f}x the GPU pool ({g / GiB:.1f} GiB, {source})"
+        each, counted, the = (("", "counted once", "the") if engines == 1 else
+                              (" on each engine", "held by each", "its"))
+        seen = (f"working set {tokens:,} tokens{each} ({w / GiB:.1f} GiB, {sessions} sessions"
+                + (f", a {once:,}-token shared prefix {counted}" if once else "")
+                + f") is {w / g:.2f}x {the} GPU pool ({g / GiB:.1f} GiB, {source})"
                 + (f", reuse {m.prefix_reuse:.2f} of {m.reuse_expected:.2f} expected"
                    if m.reuse_expected is not None and m.prefix_reuse is not None else ""))
         if w <= TIER_WORKING_SET_GATE * g:
             return [], f"{lead}: {seen}"
-        room, binding = _host_room(hw, be)
-        per_byte = be.tier_host_need(c, GiB) / GiB  # SGLang adds a second model's host pool
+        room, binding = _host_room(hw, be, engines)
+        per_byte = be.tier_host_need(c, GiB) * engines / GiB  # SGLang adds a second model's host pool
+        least = math.ceil(max(w, TIER_OVER_POOL * g) / GiB)  # replicas: all of the working set, in whole GiB
+        if engines > 1 and TIER_HEADROOM * w >= TIER_OVER_POOL * g and least * GiB * per_byte > room:
+            return [], (f"{lead}: {seen}; holding all of it on {engines} engines takes {least * per_byte:.0f} GiB of "
+                        f"host RAM and {room / GiB:.0f} GiB of {binding} is free for it, and a tier that holds only "
+                        "part of it gained nothing in simulation")
         host = min(TIER_HEADROOM * w, room / per_byte)
         if host < TIER_OVER_POOL * g:
             short = (f"{TIER_HEADROOM}x the working set ({TIER_HEADROOM * w / GiB:.1f} GiB)"
@@ -677,6 +710,10 @@ def tier_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: 
             return [], (f"{lead}: {seen}; {short} is under {TIER_OVER_POOL}x the GPU pool, and a tier that "
                         "small only mirrors the pool")
         host_gib = int(host // GiB)
+        if engines > 1:
+            host_gib = max(host_gib, least)
+            return [c.model_copy(update={"kv_tier": format_kv_tier(host_gib)})], (
+                f"KV-cache tier tried on {where} (host:{host_gib} on each, {host_gib * per_byte:.0f} GiB in all): {seen}")
         if host_gib < 1:  # tiers are sized in whole GiB
             return [], f"{lead}: {seen}; a tier of {host / GiB:.2f} GiB is under the 1 GiB step tiers come in"
         out = [c.model_copy(update={"kv_tier": format_kv_tier(host_gib)})]
@@ -1786,6 +1823,15 @@ def _drop_pressure_note(profile: Profile, base: Profile) -> None:
         profile.notes = [n for n in profile.notes if not n.startswith(PRESSURE_NOTE)]
 
 
+def record_layout_tier(profile: Profile, kv_tier: str, layout: str) -> None:
+    """Leave --kv-tier on a --layout profile: the option, so it is cached where it is looked up, and why no tier was
+    tried where the layout stage did not get to say (--layout tp, or no layout measured)."""
+    profile.options = {**profile.options, "tier": kv_tier}
+    if not any(n.startswith(TIER_NOTES) for n in profile.notes):
+        profile.notes.append(f"--kv-tier {kv_tier} was not tried under --layout {layout}: a KV-cache "
+                             "tier's host RAM is budgeted for one engine on one GPU")
+
+
 def _resolve_layout(spec: ModelSpec, objective: str, force_backend: Optional[str], recalibrate: bool,
                     workload: Workload, constraints: Optional[Constraints], progress: Optional[ProgressFn],
                     hw: HardwareDescriptor, on_stage: Optional[Callable[[str], None]], power_mode: str,
@@ -1804,7 +1850,7 @@ def _resolve_layout(spec: ModelSpec, objective: str, force_backend: Optional[str
         raise RuntimeError(f"--layout {layout} is not possible here: multi-GPU layouts need two NVIDIA GPUs; "
                            f"{len(gpus)} visible")
     single = options
-    if options.kv_tier != "off":  # a tier is budgeted for one engine on one GPU: no tier stage under a layout
+    if options.kv_tier != "off":  # one sized for one engine on one GPU is no use here: calibrate_layout tries its own
         import dataclasses
 
         single = dataclasses.replace(options, kv_tier="off")
@@ -1815,11 +1861,10 @@ def _resolve_layout(spec: ModelSpec, objective: str, force_backend: Optional[str
     _, reg = select(hw, spec, force=base.backend, workload=workload, report_reuse=options.report_reuse)
     say("layout")
     profile = calibrate_layout(hw, objective, base, reg, layout, workload=workload, constraints=constraints,
-                               progress=progress, log_dir=profile_cache.logs_dir() / spec.safe_id)
+                               progress=progress, log_dir=profile_cache.logs_dir() / spec.safe_id,
+                               kv_tier=options.kv_tier)
     _drop_pressure_note(profile, base)
     if single is not options:
-        profile.options = {**profile.options, "tier": options.kv_tier}  # cached where it is looked up
-        profile.notes.append(f"--kv-tier {options.kv_tier} was not tried under --layout {layout}: a KV-cache "
-                             "tier's host RAM is budgeted for one engine on one GPU")
+        record_layout_tier(profile, options.kv_tier, layout)
     profile_cache.save(profile, spec)
     return profile

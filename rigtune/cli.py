@@ -679,7 +679,9 @@ KV_TIER_OPT = typer.Option(
     "off", "--kv-tier", callback=_kv_tier,
     help="Session files: auto tries a host-RAM KV-cache tier (vLLM's offloading connector, SGLang's "
          "hierarchical cache), and a disk tier under rigtune's cache dir when host RAM cannot hold the "
-         "working set, only when the leader's working set outgrows the GPU pool. Exercised by tests only; "
+         "working set, only when the leader's working set outgrows the GPU pool. With --layout replicas or "
+         "auto: one trial with a host-RAM tier on each replica, where RAM holds every live conversation. "
+         "Exercised by tests only; "
          "has not run on hardware. off (default): no tier is ever tried.")
 SEED_OPT = typer.Option(
     None, "--seed",
@@ -1335,9 +1337,13 @@ def bench(
         check_goal_measurable(objective, cons, opts, hw, layout, phases)
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from None
+    layout_tier = "off"
     if layout != "single" and opts.kv_tier != "off":  # as pipeline._resolve_layout does
-        err.print(f"[yellow]--kv-tier {opts.kv_tier} is not tried under --layout {layout}: a KV-cache tier's "
-                  "host RAM is budgeted for one engine on one GPU[/]")
+        if layout == "tp":
+            err.print(f"[yellow]--kv-tier {opts.kv_tier} is not tried under --layout {layout}: a KV-cache tier's "
+                      "host RAM is budgeted for one engine on one GPU[/]")
+        else:
+            layout_tier = opts.kv_tier  # calibrate_layout tries one on replicas
         opts.kv_tier = "off"
     result = prepare_and_plan(hw, spec, candidates, reg, materialize=True, workload=wl, quants=opts.search_quants(),
                               speculative_all=opts.speculative_all, drafts=opts.drafts, draft=opts.draft, hub=opts.hub)
@@ -1356,7 +1362,12 @@ def bench(
         from rigtune.layout import calibrate_layout
 
         profile = calibrate_layout(hw, objective, profile, reg, layout, workload=wl, constraints=cons,
-                                   progress=view.progress)
+                                   progress=view.progress, kv_tier=layout_tier,
+                                   log_dir=profile_cache.logs_dir() / spec.safe_id if layout_tier != "off" else None)
+        if layout_tier != "off":
+            from rigtune.pipeline import record_layout_tier
+
+            record_layout_tier(profile, layout_tier, layout)
     view.stop()
     console.print(_trial_table(profile.calibration_table, winner=_winner_key(profile)))
     _print_profile(profile)

@@ -322,7 +322,8 @@ class Config(BaseModel):
     tp: int = 1  # tensor-parallel degree across GPUs
     # A KV-cache tier below the GPU pool (vLLM's offloading connector, SGLang's hierarchical cache):
     # "host:<GiB>" of host RAM, or "host:<GiB>+disk:<GiB>" with a directory under rigtune's own cache dir
-    # behind it. None = GPU only, as in every profile before tiers. Only --kv-tier auto tries one.
+    # behind it. None = GPU only, as in every profile before tiers. Only --kv-tier auto tries one. On a pick of
+    # several replicas it is each engine's own, host RAM only: the machine gives it as many times over.
     kv_tier: Optional[str] = None
     # Engine kernel and compiler settings (rigtune.kernels), e.g. "attn=TRITON_ATTN,cg=FULL": kept in one spelling,
     # sorted by key, so one setting has one config key. None launches the engine with its own choices, as before.

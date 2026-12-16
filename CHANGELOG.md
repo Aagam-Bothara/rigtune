@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **`--kv-tier auto` works with several engines:** with `--layout replicas` or `auto`, rigtune can give each engine a RAM
+  cache for conversations its GPU has no room for. It tries one, once, only when the live conversations outgrow the GPU
+  caches and the RAM can hold all of them for every engine together; otherwise a note says why, and how much RAM it would
+  take. It is served only if it measures better, and the total is checked again before serving. Until now every
+  multi-GPU layout went without. Not yet run on a GPU.
 - **`rigtune recipes run FILE MODEL`: which of your setups wins which of your jobs.** One JSON file holds the jobs
   (prompts, users, a goal) and the server commands you already use. Each command is started once, as written, and runs
   every job at every load; the table shows the winner of each job, ties within the noise between runs, where more users
