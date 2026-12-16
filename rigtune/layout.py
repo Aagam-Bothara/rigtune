@@ -529,6 +529,13 @@ class MixChoice:
     notes: List[str]
 
 
+def _mix_ties(fine: Sequence[MixScore], band: float) -> List[MixScore]:
+    """An automatic split must beat every feasible ordinary layout outside the noise band."""
+    tied = [s for s in fine if s.feasible and s.total >= fine[0].total * band]
+    ordinary = [s for s in tied if s.result.config.dcp == s.result.config.attn_dp == 1]
+    return ordinary or tied
+
+
 def _layout_pick(results: Sequence[TrialResult], objective: str, cons: Optional[Constraints],
                  prefer: Optional[str] = None,
                  pool: Optional[Sequence[TrialResult]] = None) -> Tuple[Optional[TrialResult], List[str]]:
@@ -567,9 +574,10 @@ def _layout_pick(results: Sequence[TrialResult], objective: str, cons: Optional[
         return first, [f"layout pick: no layout met the {objective} limits at every level of users measured "
                        f"({users}); the pick without weighing is served"]
     band = 1 - max((cons or Constraints()).noise_tolerance, 0.0)
-    if was.feasible and was.total >= fine[0].total * band:
+    tied = _mix_ties(fine, band)
+    if any(s is was for s in tied):
         return first, []
-    chosen, _ = pick([s.result for s in fine if s.total >= fine[0].total * band], objective, held, prefer=prefer)
+    chosen, _ = pick([s.result for s in tied], objective, held, prefer=prefer)
     top = next(s for s in fine if s.result is chosen)
     # A trial of `pool` measured at too few levels to be weighed (one GPU, whose search stops at its busiest level
     # within the limits) that measurably beats that best at a level it measured, within the limits there: the best
@@ -642,11 +650,8 @@ def choose_for_mix(profile: Profile, mix: Dict[int, float]) -> MixChoice:
                          f"({levels} users): " + "; ".join(f"{layout_label(s.result, rows)} missed them at "
                                                           f"{', '.join(map(str, s.missed))}" for s in scores[:3])
                          + (f"; some layout met them at {', '.join(map(str, within))} users" if within else ""))
-    served = top
-    # Calibration's pick stays unless the mix's best beats it by more than the noise band ties are judged within:
-    # a twin of it a shade ahead (another batch of the same shape, say) is no reason to serve something else.
-    if was.feasible and was.total >= top.total * (1 - max(cons.noise_tolerance, 0.0)):
-        served = was
+    tied = _mix_ties(scores, 1 - max(cons.noise_tolerance, 0.0))
+    served = was if any(s is was for s in tied) else tied[0]
     mix_text = ",".join(f"{n}={w:.2g}" for n, w in mix.items())
     note = (f"traffic mix {mix_text}: serving {layout_label(served.result, rows)}, {served.total:.0%} of the best "
             "at each level of the mix, weighted")

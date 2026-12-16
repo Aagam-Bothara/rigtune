@@ -524,7 +524,8 @@ def _joules(x: Ranked) -> float:
 
 
 def _break_ties(ranked: List[Ranked], cons: Constraints, prefer: Optional[str] = None) -> List[Ranked]:
-    """Within the leading cluster of feasible, near-equal scores: the `prefer`red configuration first (a variant
+    """Within the leading cluster of feasible, near-equal scores, prefer ordinary layouts
+    to automatic splits, then the `prefer`red configuration (a variant
     key, power aside: the seed command, which a change replaces only when it measurably helps), then fewer
     optional strategies, then the larger config, then less energy.
 
@@ -549,7 +550,8 @@ def _break_ties(ranked: List[Ranked], cons: Constraints, prefer: Optional[str] =
     cluster = [x for x in ranked if joins(x)]
     if len(cluster) < 2:
         return ranked
-    cluster.sort(key=lambda x: (prefer is not None and _variant_key(x.result) != prefer, _strategies(x.result),
+    cluster.sort(key=lambda x: (x.result.config.dcp > 1 or x.result.config.attn_dp > 1,
+                                prefer is not None and _variant_key(x.result) != prefer, _strategies(x.result),
                                 tuple(-v for v in _capability(x.result)), _joules(x)))
     rest = [x for x in ranked if x not in cluster]
     return cluster + rest

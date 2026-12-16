@@ -376,3 +376,27 @@ def test_full_lead_tuning_survives_losing_splits(eight):
     assert out.config.kv_dtype == "auto"
     assert any(r.config == out.config and r.metrics.tok_s == 3048 for r in out.calibration_table)
     assert len(runner.calls) <= 6 and runner.calls[-1].dcp == 2
+
+
+@pytest.mark.parametrize("field", ["dcp", "attn_dp"])
+def test_tuned_ordinary_row_wins_noise_even_against_preferred_cheaper_split(eight, field):
+    from rigtune.calibrate.objectives import pick
+    from rigtune.layout import _layout_pick, choose_for_mix
+
+    _, base = eight
+    cfg = base.config.model_copy(update={"tp": 8})
+    ordinary = TrialResult(config=cfg.model_copy(update={"prefill_budget": 8192}), stage="layout",
+                           metrics=_metrics({32: 1030}))
+    split = TrialResult(config=cfg.model_copy(update={field: 2}), stage="layout", metrics=_metrics({32: 1011}))
+    for row, energy in ((ordinary, 1.01), (split, 1.00)):
+        row.metrics.joules_per_token = row.metrics.by_concurrency["32"].joules_per_token = energy
+    rows = [split, ordinary]
+    assert pick(rows, "throughput", None)[0] is ordinary
+    assert _layout_pick(rows, "throughput", None, prefer=split.config.key())[0] is ordinary
+    base.config, base.layout, base.calibration_table = split.config, "tp", rows
+    assert choose_for_mix(base, {32: 1}).served.result is ordinary
+
+    ordinary.metrics = _metrics({4: 1100, 32: 1000})
+    split.metrics = _metrics({4: 1000, 32: 1100})
+    assert _layout_pick(rows, "throughput", None)[0] is ordinary
+    assert choose_for_mix(base, {32: 1}).served.result is split
