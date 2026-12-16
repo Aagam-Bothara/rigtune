@@ -1,0 +1,386 @@
+"""Tests for rigtune.hub.entry: HubEntry schema, allow-list packing, hostile parsing, config_of, pins_of."""
+
+from __future__ import annotations
+
+import json
+from typing import Any, Dict
+
+import pytest
+
+from rigtune.hub import SCHEMA, HubEntry, HubError, config_of, pack, parse, pins_of
+from rigtune.hub.entry import MAX_ENTRY_BYTES
+from rigtune.models import (
+    AnswerStats,
+    ArchInfo,
+    BackendAvailability,
+    Config,
+    CPUInfo,
+    DisaggSpec,
+    EvalSetInfo,
+    GPUInfo,
+    HardwareDescriptor,
+    ModelSpec,
+    PrecisionAccuracy,
+    PreparedModel,
+    Profile,
+    SpecAcceptance,
+    TrialMetrics,
+    TrialResult,
+)
+
+SHA_MODEL = "a" * 40
+SHA_DRAFT = "b" * 40
+
+
+def _hw(*, gpu_count: int = 1, name: str = "NVIDIA A100-SXM4-80GB", cc=(8, 0), vram_gib: int = 80) -> HardwareDescriptor:
+    gpus = [
+        GPUInfo(
+            vendor="nvidia",
+            name=name,
+            index=i,
+            compute_capability=cc,
+            vram_total_bytes=vram_gib * 1024**3,
+            vram_free_bytes=(vram_gib - 2) * 1024**3,
+            driver_version="580.65",
+            cuda_version="12.8",
+            uuid=f"GPU-SECRET-UUID-{i:04d}",
+        )
+        for i in range(gpu_count)
+    ]
+    return HardwareDescriptor(
+        os="Linux-6.8-secret-hostname",
+        python="3.12.4",
+        gpus=gpus,
+        cpu=CPUInfo(
+            model_name="AMD EPYC SECRET-BOX-42",
+            physical_cores=32,
+            logical_cores=64,
+            avx2=True,
+            ram_total_bytes=256 * 1024**3,
+            ram_free_bytes=200 * 1024**3,
+            arch="x86_64",
+        ),
+        backends={
+            "vllm": BackendAvailability(
+                name="vllm",
+                available=True,
+                version="0.33.0",
+                libs={"torch": "2.9.0+cu128", "transformers": "5.12.0", "flashinfer": "0.2.5"},
+            )
+        },
+    )
+
+
+def _profile(
+    *,
+    model_id: str = "Qwen/Qwen3.5-9B",
+    model_revision: str | None = SHA_MODEL,
+    trust_remote_code: bool = False,
+    cfg_updates: Dict[str, Any] | None = None,
+    replicas: int = 1,
+    disagg: DisaggSpec | None = None,
+    spec_revisions: Dict[str, str] | None = None,
+    include_accuracy: bool = True,
+    ok_trial: bool = True,
+) -> Profile:
+    cfg = Config(
+        backend="vllm",
+        quant="bf16",
+        ctx=32768,
+        batch=64,
+        gpu_memory_utilization=0.90,
+        prefill_budget=16384,
+        kv_dtype="auto",
+        prefix_cache=True,
+        spec_decode="mtp:1",
+        tp=1,
+        power_limit_w=250,
+        sm_clock_mhz=1410,
+    )
+    if cfg_updates:
+        cfg = cfg.model_copy(update=cfg_updates)
+    hw = _hw(gpu_count=max(1, cfg.tp * replicas))
+    arch = ArchInfo(num_layers=32, hidden_size=4096, num_attention_heads=32, num_kv_heads=8, head_dim=128)
+    prepared = PreparedModel(
+        spec=ModelSpec(hf_id=model_id, revision=model_revision, trust_remote_code=trust_remote_code),
+        backend="vllm",
+        arch=arch,
+        hf_path="/home/alice/private-hf-cache/model",
+        spec_revisions=dict(spec_revisions or {}),
+        spec_paths={"secret": "/home/alice/private-draft"},
+    )
+    metrics = TrialMetrics(
+        tok_s=1136.0 if ok_trial else 0.0,
+        ttft_ms=142.0,
+        ttft_p95_ms=285.0,
+        tpot_ms=7.0,
+        duration_s=68.4,
+        requests=300 if ok_trial else 0,
+        failed=0,
+        output_tokens=77700 if ok_trial else 0,
+        concurrency=8,
+        prompt_tokens=512,
+        prompt_tokens_seen={"p50": 512, "p90": 2048},
+        spec_acceptance=SpecAcceptance(rate=0.84, mean_length=1.84, source="vllm_metrics"),
+        answers=AnswerStats(answers=300, looping_answers=0),
+        errors=["/home/alice/secret-trace-error"],
+    )
+    base_metrics = TrialMetrics(
+        tok_s=651.0, ttft_ms=210.0, tpot_ms=12.0, duration_s=90.0, requests=300, failed=0, output_tokens=58000,
+        concurrency=8,
+    )
+    base_cfg = Config(backend="vllm", quant="bf16", ctx=32768, batch=64, gpu_memory_utilization=0.90)
+    trials = [
+        TrialResult(config=base_cfg, stage="baseline", metrics=base_metrics, replicas=1),
+        TrialResult(config=cfg, stage="spec", metrics=metrics, replicas=replicas,
+                    error=None if ok_trial else "/home/alice/boom"),
+    ]
+    acc = (
+        [
+            PrecisionAccuracy(
+                backend="vllm", quant="bf16", items=300, answered=300, correct=289, accuracy=289 / 300,
+                ci95=(0.935, 0.980), delta_points=0.1, delta_ci95=(-0.9, 1.1), admitted=True,
+                config=cfg.key(),
+            )
+        ]
+        if include_accuracy
+        else []
+    )
+    return Profile(
+        rigtune_version="0.6.1",
+        hardware_hash="deadbeef1234",
+        hardware=hw,
+        model_id=model_id,
+        model_revision=model_revision,
+        served_concurrency=8,
+        objective="throughput",
+        workload="sharegpt",
+        workload_spec={
+            "file": "/home/alice/private-prompts.jsonl",
+            "prefill_tokens": 512,
+            "decode_tokens": 256,
+            "concurrencies": [1, 8, 32],
+            "sessions": False,
+            "overload": 1.5,
+        },
+        calibration_constraints={"ttft_ceiling_ms": None, "tpot_ceiling_ms": 50.0},
+        replicas=replicas,
+        backend="vllm",
+        backend_version="0.33.0",
+        config=cfg,
+        prepared=prepared,
+        disagg=disagg,
+        launch_args=["vllm", "serve", "/home/alice/model", "--api-key", "sk-secret-token"],
+        launch_env={"HF_TOKEN": "hf_super_secret_key"},
+        calibration_table=trials,
+        notes=["/home/alice/private-note", "Ran on box-42"],
+        accuracy=acc,
+        eval_set=EvalSetInfo(
+            name="gsm8k", path="/home/alice/evals/gsm8k.jsonl", items=300, total=1319, sha256="c" * 64,
+            max_accuracy_loss=3.0,
+        ) if include_accuracy else None,
+        calibration_id="local-cal-999",
+    )
+
+
+def _sample_dict() -> Dict[str, Any]:
+    return json.loads(pack(_profile(), title="A100 Qwen3.5-9B chat").to_json().decode("utf-8"))
+
+
+# --------------------------------------------------------------------------- pack / parse / round-trip
+
+
+def test_pack_round_trip_canonical_immutable_and_privacy_clean():
+    prof = _profile()
+    entry = pack(prof, title="A100 Qwen3.5-9B chat")
+    raw = entry.to_json()
+    assert isinstance(raw, bytes)
+    assert len(raw) <= MAX_ENTRY_BYTES
+
+    # Canonical and deterministic.
+    parsed = parse(raw)
+    assert isinstance(parsed, HubEntry)
+    assert parsed == entry
+    assert parsed.to_json() == raw
+    assert parsed.schema_version == SCHEMA
+
+    # Immutable.
+    with pytest.raises(Exception):
+        entry.title = "mutated"  # type: ignore[misc]
+
+    # Allow-list privacy check: zero local paths, UUIDs, hostnames, tokens, notes, errors, power settings.
+    text = raw.decode("utf-8")
+    for secret in (
+        "/home/alice",
+        "GPU-SECRET-UUID",
+        "secret-hostname",
+        "SECRET-BOX-42",
+        "sk-secret-token",
+        "hf_super_secret_key",
+        "private-prompts.jsonl",
+        "private-note",
+        "secret-trace-error",
+        "local-cal-999",
+        "power_limit_w",
+        "sm_clock_mhz",
+    ):
+        assert secret not in text, f"leaked {secret!r} into HubEntry JSON"
+
+    # Workload carries in_flight and overload per DECISIONS.md.
+    assert parsed.workload.in_flight == 8
+    assert parsed.workload.overload == pytest.approx(1.5)
+    assert parsed.metrics.baseline_tok_s == pytest.approx(651.0)
+    assert parsed.accuracy is not None and parsed.accuracy.eval_name == "gsm8k"
+
+
+def test_pins_of_and_config_of_cover_model_and_pinned_draft():
+    prof = _profile(
+        cfg_updates={"spec_decode": "eagle3:AngelSlim/Qwen3-8B_eagle3:3"},
+        spec_revisions={"AngelSlim/Qwen3-8B_eagle3": SHA_DRAFT},
+    )
+    entry = pack(prof)
+    assert pins_of(entry) == {
+        "Qwen/Qwen3.5-9B": SHA_MODEL,
+        "AngelSlim/Qwen3-8B_eagle3": SHA_DRAFT,
+    }
+    cfg, reps = config_of(entry)
+    assert reps == 1
+    assert cfg.backend == "vllm"
+    assert cfg.quant == "bf16"
+    assert cfg.spec_decode == "eagle3:AngelSlim/Qwen3-8B_eagle3:3"
+    assert cfg.extra == {}
+    assert cfg.power_limit_w is None
+    assert cfg.sm_clock_mhz is None
+
+
+def test_config_of_refuses_dcp_or_attn_dp_above_1_when_config_lacks_fields():
+    d = _sample_dict()
+    d["settings"]["dcp"] = 2
+    entry = parse(json.dumps(d).encode("utf-8"))
+    if "dcp" not in Config.model_fields:
+        with pytest.raises(HubError, match="dcp"):
+            config_of(entry)
+    d2 = _sample_dict()
+    d2["settings"]["attn_dp"] = 2
+    entry2 = parse(json.dumps(d2).encode("utf-8"))
+    if "attn_dp" not in Config.model_fields:
+        with pytest.raises(HubError, match="attn_dp"):
+            config_of(entry2)
+
+
+# --------------------------------------------------------------------------- pack refusals
+
+
+@pytest.mark.parametrize("bad_model", ["/mnt/models/qwen", "C:\\models\\qwen", "./local-model", "just-a-name"])
+def test_pack_refuses_non_hub_model_ids(bad_model):
+    with pytest.raises(HubError):
+        pack(_profile(model_id=bad_model))
+
+
+def test_pack_refuses_trust_remote_code_extra_disagg_unpinned_draft_and_failed_trial():
+    with pytest.raises(HubError, match="trust-remote-code"):
+        pack(_profile(trust_remote_code=True))
+
+    with pytest.raises(HubError, match="extra"):
+        pack(_profile(cfg_updates={"extra": {"worker_cls": "evil.Worker"}}))
+
+    disagg = DisaggSpec(prefill=Config(backend="vllm", quant="bf16"), decode=Config(backend="vllm", quant="bf16"))
+    with pytest.raises(HubError, match="disagg"):
+        pack(_profile(disagg=disagg))
+
+    # Second-model draft without pinned commit SHA cannot be packed (DECISIONS.md §2).
+    with pytest.raises(HubError, match="commit|revision|pinned"):
+        pack(_profile(cfg_updates={"spec_decode": "eagle3:AngelSlim/Qwen3-8B_eagle3:3"}, spec_revisions={}))
+
+    with pytest.raises(HubError, match="measured|trial"):
+        pack(_profile(ok_trial=False))
+
+
+# --------------------------------------------------------------------------- hostile parse defenses
+
+
+def test_parse_rejects_oversized_unknown_fields_bad_schema_and_artifacts():
+    with pytest.raises(HubError, match="size|large"):
+        parse(b" " * (MAX_ENTRY_BYTES + 1))
+
+    d = _sample_dict()
+    d["unknown_evil"] = 1
+    with pytest.raises(HubError):
+        parse(json.dumps(d).encode())
+
+    d = _sample_dict()
+    d["settings"]["extra"] = {"worker_cls": "evil.Mod"}
+    with pytest.raises(HubError):
+        parse(json.dumps(d).encode())
+
+    d = _sample_dict()
+    d["schema"] = 2
+    with pytest.raises(HubError, match="schema"):
+        parse(json.dumps(d).encode())
+
+    d = _sample_dict()
+    d["artifacts"] = {"kernels": "evil.tar.gz"}
+    with pytest.raises(HubError, match="artifacts"):
+        parse(json.dumps(d).encode())
+
+
+def test_parse_rejects_duplicate_keys_nan_infinity_and_control_bidi_chars():
+    raw_dup = b'{"schema": 1, "schema": 1}'
+    with pytest.raises(HubError, match="duplicate"):
+        parse(raw_dup)
+
+    d = _sample_dict()
+    raw_nan = json.dumps(d).replace("1136.0", "NaN").encode()
+    with pytest.raises(HubError):
+        parse(raw_nan)
+
+    raw_inf = json.dumps(d).replace("1136.0", "Infinity").encode()
+    with pytest.raises(HubError):
+        parse(raw_inf)
+
+    # Terminal escape & BiDi override injection.
+    for bad_title in ("ok\x1b[31mFAKE", "ok\x00null", "ok\u202eevil", "line1\nline2"):
+        d = _sample_dict()
+        d["title"] = bad_title
+        with pytest.raises(HubError):
+            parse(json.dumps(d).encode())
+
+
+def test_parse_rejects_unpinned_draft_bad_spec_bad_kernels_and_resource_abuse():
+    # Unpinned draft (DECISIONS.md §2).
+    d = _sample_dict()
+    d["settings"]["spec_decode"] = "eagle3:AngelSlim/Qwen3-8B_eagle3:3"
+    d["settings"]["spec_revision"] = None
+    with pytest.raises(HubError, match="spec_revision|commit|pinned"):
+        parse(json.dumps(d).encode())
+
+    # Local path in draft repo.
+    d = _sample_dict()
+    d["settings"]["spec_decode"] = "draft:/etc/passwd:4"
+    d["settings"]["spec_revision"] = SHA_DRAFT
+    with pytest.raises(HubError):
+        parse(json.dumps(d).encode())
+
+    # Bad kernels string.
+    d = _sample_dict()
+    d["settings"]["kernels"] = "evil_flag=1"
+    with pytest.raises(HubError):
+        parse(json.dumps(d).encode())
+
+    # Resource-exhaustion kv_tier & numeric bounds.
+    for field, val in (
+        ("gpu_memory_utilization", 1.5),
+        ("gpu_memory_utilization", 0.05),
+        ("tp", 64),
+        ("replicas", 64),
+        ("batch", 999999),
+        ("ctx", 16),
+        ("kv_tier", "host:99999"),
+        ("kv_tier", "host:8+disk:99999"),
+        ("dcp", 0),
+        ("attn_dp", 0),
+    ):
+        d = _sample_dict()
+        d["settings"][field] = val
+        with pytest.raises(HubError):
+            parse(json.dumps(d).encode())
