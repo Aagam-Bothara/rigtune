@@ -697,6 +697,74 @@ def test_the_name_the_server_gives_its_model_is_used():
     assert ASK_ITS_NAME("http://127.0.0.1:9", s) == "org/m"
 
 
+# ---- answers
+
+def _answers(tolerance=0.03, **grades):
+    """Answers with each setup's outcomes given: "1" right, "0" wrong, "-" unanswered, None never graded."""
+    from types import SimpleNamespace
+
+    return R.Answers(SimpleNamespace(grades={k: v for k, v in grades.items() if v}, set_name="set", sha256="x",
+                                     items=range(300)), tolerance, order=list(grades))
+
+
+def _outcomes(lost=0, gained=0, right=250):
+    """Against "1" * 250 + "0" * 50."""
+    return "0" * lost + "1" * (right - lost) + "1" * gained + "0" * (300 - right - gained)
+
+
+def test_a_setup_whose_answers_may_be_worse_cannot_win():
+    a = _answers(a=_outcomes(), same=_outcomes(), noisy=_outcomes(10, 10), worse=_outcomes(30, 2), better=_outcomes(0, 20))
+    assert a.reference == "a" and a.score("worse") == (222, 300)
+    assert [a.check(n)[0] for n in a.order] == [True, True, False, False, True]
+    assert set(a.barred()) == {"noisy", "worse"}
+    assert "more questions" in a.check("noisy")[1] and "more questions" not in a.check("worse")[1]
+    assert a.check("worse")[1].startswith("-9.3 points against a, could be -")
+    assert _answers(0.2, a=_outcomes(), worse=_outcomes(30, 2)).barred() == {}
+    at = ("x", 8)
+    cells = _cells(a={at: [_level(100)]}, worse={at: [_level(900)]})
+    [v] = R.judge(cells, [_job()], a.barred())
+    assert v.best == "a" and v.why_not["worse"].startswith("answers: -9.3 points")
+    assert R.judge(cells, [_job()])[0].best == "worse"  # speed alone
+
+
+def test_the_reference_is_the_first_setup_that_answered():
+    a = _answers(a=None, b=_outcomes(), c=_outcomes())
+    assert a.reference == "b" and a.barred() == {"a": "answers: its answers could not be checked"}
+    assert _answers(a=None).barred().keys() == {"a"}
+    few = _answers(a=_outcomes(), b="1" * 100 + "-" * 200)
+    assert few.check("b") == (None, "only 100 of 300 questions were answered by both it and a") and "b" in few.barred()
+    assert json.loads(json.dumps(a.record()))["setups"]["a"] == {
+        "right": None, "holds": None, "finding": "its answers could not be checked", "outcomes": None}
+
+
+def test_answers_are_graded_once_a_setup_after_its_runs_and_not_when_it_failed(tmp_path, monkeypatch, hw_a100):
+    from rigtune import accuracy_gate
+    from rigtune.bench.answers import RowGrader
+    from rigtune.evalset import EvalItem
+
+    jobs, setups = _two(tmp_path, x={**JOB, "users": 16}, y={**JOB, "users": 4})
+    setups += [R.read_command(n, "vllm serve org/other") for n in ("dead", "failing")]
+    order = []
+    monkeypatch.setattr(accuracy_gate, "grading_template_kwargs", lambda spec: ({"think": spec.hf_id}, "why"))
+
+    def answer(url, model, items, concurrency, max_tokens, wall, extra_body):
+        order.append((model, concurrency, extra_body))
+        return ["4"] * len(items)
+
+    grader = RowGrader(items=[EvalItem(messages=[{"role": "user", "content": "2+2"}], answer="4", grader="exact")] * 200, set_name="sums", sha256="x", answer=answer)
+    answers = R.Answers(grader)
+    runs = R.plan_runs(jobs, 2)
+    cells = R.measure(setups, runs, [], counter=TokenCounter(), answers=answers,
+                      process=lambda s, p, log: Engine(ready=s.name != "dead"),
+                      trial=lambda u, hooks, *a, **kw: order.append("run") or _level(ok=hooks.model_name == "org/m"))
+    asked = ("org/m", 16, {"think": "org/m"})  # as many at once as the busiest job
+    assert order == ["run"] * 4 + [asked] + ["run"] * 4 + [asked] + ["run"] * 2  # nothing to ask one that failed
+    assert answers.order == ["a", "b"] and answers.barred() == {}
+    saved = R.record(cells, setups, runs, 2, hw_a100, answers)["answers"]
+    assert saved["reference"] == "a" and saved["setups"]["b"]["right"] == 200 and "2+2" not in json.dumps(saved)
+    assert "answers" not in R.record(cells, setups, runs, 2, hw_a100)
+
+
 # ---- the whole command, with real processes
 
 STUB = '''"""Stands in for SGLang: the server tests measure against, started by a real command line."""
@@ -710,6 +778,8 @@ with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as fh:
 if "--broken" in argv:
     sys.exit("ValueError: this setup cannot start")
 app = fake_upstream(token_delay_s=float(argv[argv.index("--delay") + 1]))
+app.post("/v1/chat/completions")(lambda: {"choices": [{"message": {"content": argv[argv.index("--says") + 1]},
+                                                       "finish_reason": "stop"}]})
 app.get("/v1/loads")(lambda: {"loads": [{"token_usage": 0.5, "num_waiting_reqs": 2}]})
 uvicorn.run(app, host="127.0.0.1", port=int(argv[argv.index("--port", argv.index("--host")) + 1]), log_level="error")
 '''
@@ -760,6 +830,36 @@ def test_the_command_end_to_end(stub, monkeypatch, hw_cpu):
     assert cells["broken", 2]["error"].startswith("it did not start: ") and cells["broken", 2]["runs"] == []
     everything = r.output + out.read_text(encoding="utf-8")
     assert "s3cret" not in everything and "prompt 1 " not in everything
+
+
+def test_the_fastest_setup_does_not_win_on_wrong_answers(stub, monkeypatch, hw_cpu):
+    import rigtune.hardware as hwmod
+    from rigtune.cli import app
+
+    monkeypatch.setattr(hwmod, "probe", lambda: hw_cpu)
+    _prompts(stub)
+    labelled = stub / "sums.jsonl"
+    labelled.write_text("".join(json.dumps({"prompt": f"2+2? ({i})", "answer": "4", "grader": "number"}) + "\n" for i in range(200)),
+                        encoding="utf-8")
+    base = "sglang serve MODEL".replace("sglang serve", "python -m sglang.launch_server --model-path")
+    file = _file(stub, recipes={"trusted": base + " --delay 0.01 --says 4", "fast": base + " --delay 0 --says 5"})
+    out = stub / "o.json"
+    r = CliRunner().invoke(app, ["recipes", "run", str(file), "org/nothing", "--repeats", "1", "--out", str(out),
+                                 "--check-answers", str(labelled), "--check-items", "150"])
+    assert r.exit_code == 0, r.output
+    assert "bulk at 8 users: trusted gives the most tokens" in r.output and "(cannot win)" in r.output
+    assert "answers of trusted: 150 of 150 right, the reference" in r.output and "answers of fast: 0 of 150" in r.output
+    saved = json.loads(out.read_text(encoding="utf-8"))["answers"]
+    assert saved["items"] == 150 and saved["setups"]["fast"]["holds"] is False and saved["tolerance_points"] == 3.0
+    loose = CliRunner().invoke(app, ["recipes", "run", str(file), "org/nothing", "--repeats", "1", "--max-accuracy-loss",
+                                     "99.9", "--check-answers", str(labelled), "--check-items", "150", "--out",
+                                     str(stub / "o2.json")])
+    assert json.loads((stub / "o2.json").read_text(encoding="utf-8"))["answers"]["tolerance_points"] == 99.9, loose.output
+    bad = CliRunner().invoke(app, ["recipes", "run", str(file), "org/m", "--check-answers", "nothing.jsonl"])
+    assert bad.exit_code == 2 and "--check-answers" in bad.output
+    few = CliRunner().invoke(app, ["recipes", "run", str(file), "org/m", "--check-answers", str(labelled),
+                                   "--check-items", "50", "--dry-run"])
+    assert few.exit_code == 2 and "50 questions cannot show" in few.output
 
 
 def test_results_are_never_written_over_a_file(stub):

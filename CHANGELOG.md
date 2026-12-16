@@ -6,7 +6,9 @@
   (prompts, users, a goal) and the server commands you already use. Each command is started once, as written, and runs
   every job at every load; the table shows the winner of each job, ties within the noise between runs, where more users
   stopped adding throughput, and the one setup closest to the best everywhere. What every setup is sent is fixed
-  before the first one starts, and secrets in a command are hidden wherever rigtune shows or saves it. `--dry-run` checks the file and starts nothing. Not yet run on a GPU.
+  before the first one starts, and secrets in a command are hidden wherever rigtune shows or saves it. `--check-answers gsm8k`
+  also grades every setup's answers, and one that may be worse than the first setup cannot win. `--dry-run` checks the
+  file and starts nothing. Not yet run on a GPU.
 - **A level of long conversations reaches the users it says:** a session file replayed at more than about 12 turns a
   conversation (`--session-turns`; the default is 8) drew too few conversations for its users, so a level of 16 users
   on 40-turn conversations had 5 busy. It now draws at least one per user. Calibrations at the default are unchanged.

@@ -2350,6 +2350,12 @@ def recipes_run(
     file: Path = typer.Argument(..., help="The recipes file: a JSON object of \"jobs\" and \"recipes\""),
     model: Optional[str] = typer.Argument(None, help="Hugging Face model id, for commands that say MODEL"),
     repeats: int = typer.Option(3, "--repeats", min=1, help="Runs of every job on each setup, interleaved"),
+    check_answers: Optional[str] = typer.Option(
+        None, "--check-answers", help="Also grade every setup's answers on gsm8k or a labelled JSONL file; one whose "
+                                      "answers may be worse than the first setup's cannot win a job"),
+    check_items: int = typer.Option(300, "--check-items", min=0, help="With --check-answers: the first N questions "
+                                                                      "(0 = all)"),
+    max_accuracy_loss: float = MAX_LOSS_OPT,
     out: Optional[Path] = typer.Option(None, "--out", help="Results file (default recipe-results/FILE-TIME.json)"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Check the file and say what would run, and start nothing"),
     verbose: bool = typer.Option(False, "--verbose", "-v"),
@@ -2366,6 +2372,25 @@ def recipes_run(
     except rc.RecipeError as exc:
         err.print(f"[red]{escape(str(exc))}[/]", soft_wrap=True)
         raise typer.Exit(2) from None
+    answers = None
+    if check_answers:
+        from rigtune.bench.answers import RowGrader
+        from rigtune.evalset import EvalSetError, load_eval_set
+
+        try:
+            asked = load_eval_set(check_answers, check_items)
+        except EvalSetError as exc:
+            raise typer.BadParameter(str(exc), param_hint="--check-answers") from None
+        from rigtune.calibrate.paired import certifies
+
+        if not certifies(0, 0, len(asked.items), max_accuracy_loss / 100):  # every setup but the first would be barred
+            raise typer.BadParameter(f"{len(asked.items)} questions cannot show a loss under {max_accuracy_loss:g} "
+                                     "points even for identical answers: ask more, or allow a larger loss",
+                                     param_hint="--check-items")
+        answers = rc.Answers(RowGrader(items=asked.items, set_name=asked.name, sha256=asked.sha256),
+                             max_accuracy_loss / 100)
+        console.print(f"  answers: {len(asked.items)} questions of {escape(asked.name)} on each setup, against "
+                      f"{escape(setups[0].name)}; more than {max_accuracy_loss:g} points worse cannot be ruled out: no win")
     console.print(f"{len(setups)} setups, each started once for {len(runs) * repeats} runs ({repeats} of every job "
                   "and load)")
     for s in setups:
@@ -2393,17 +2418,18 @@ def recipes_run(
 
     def save(so_far) -> None:
         cells[:] = so_far
-        path.write_text(json.dumps(rc.record(cells, setups, runs, repeats, hw), indent=1), encoding="utf-8")
+        path.write_text(json.dumps(rc.record(cells, setups, runs, repeats, hw, answers), indent=1), encoding="utf-8")
 
     stopped = False
     try:
         rc.measure(setups, runs, [g.index for g in hw.gpus if g.vendor == "nvidia"],
-                   log_dir=profile_cache.logs_dir() / "recipes", say=lambda line: console.print(escape(line)), save=save)
+                   log_dir=profile_cache.logs_dir() / "recipes", say=lambda line: console.print(escape(line)), save=save,
+                   answers=answers)
     except KeyboardInterrupt:
         stopped = True
         console.print("interrupted; what was measured before that:")
     if cells:
-        _print_recipes(cells, jobs, repeats)
+        _print_recipes(cells, jobs, repeats, answers)
         console.print(f"results: {path}", soft_wrap=True)
     if stopped:
         raise typer.Exit(130)
@@ -2416,13 +2442,13 @@ _RECIPE_GOAL = {"tok_s": "the most tokens per second", "tpot_ms": "the fastest s
                 "request_latency_ms": "the quickest whole answer"}
 
 
-def _print_recipes(cells, jobs, repeats: int) -> None:
+def _print_recipes(cells, jobs, repeats: int, answers=None) -> None:
     """The table of setups against jobs, then the answer in words."""
     from rich.markup import escape
 
     from rigtune import recipes as rc
 
-    verdicts = rc.judge(cells, jobs)
+    verdicts = rc.judge(cells, jobs, answers.barred() if answers is not None else None)
     at = {(c.setup, c.job, c.users): c for c in cells}
     t = Table(title=f"Median of {repeats} runs; cache and waiting are the highest of them" if repeats > 1
               else "One run each")
@@ -2456,6 +2482,12 @@ def _print_recipes(cells, jobs, repeats: int) -> None:
         else:
             tied = escape(f", tied with {', '.join(v.ties)}") if v.ties else ""
             console.print(f"{where}: [bold]{escape(v.best)}[/] gives {_RECIPE_GOAL[v.metric]}{tied}")
+    if answers is not None:
+        for name in answers.order:
+            score, (holds, said) = answers.score(name), answers.check(name)
+            right = f"{score[0]} of {score[1]} right, " if score else ""
+            console.print(f"answers of {escape(name)}: {right}{escape(said)}"
+                          + ("" if holds else " [red](cannot win)[/]"), soft_wrap=True)
     for line in rc.saturation(cells, jobs):
         console.print(escape(line))
     single = rc.one_for_all(cells, verdicts)

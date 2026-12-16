@@ -558,7 +558,8 @@ class _Failure(RuntimeError):
 def measure(setups: Sequence[Setup], runs: Sequence[Run], gpu_ids: Sequence[int], log_dir: Optional[Path] = None,
             say: Callable[[str], None] = lambda s: None, save: Callable[[List[Cell]], None] = lambda c: None,
             process: Optional[Callable[[Setup, int, Optional[Path]], Any]] = None,
-            trial: Optional[Callable[..., TrialMetrics]] = None, counter: Any = None) -> List[Cell]:
+            trial: Optional[Callable[..., TrialMetrics]] = None, counter: Any = None,
+            answers: Optional["Answers"] = None) -> List[Cell]:
     """Launch each setup once and run every job on it, repeats interleaved so a drift over the hour falls on every job
     alike. A setup that does not start, or stops, fails its own cells and the next one is measured. `save` gets every
     cell so far after each setup, and when interrupted, so a lost run keeps what was measured."""
@@ -602,6 +603,9 @@ def measure(setups: Sequence[Setup], runs: Sequence[Run], gpu_ids: Sequence[int]
                         _one(cell, run, k, url, hooks, proc, trial, lambda line: say(_scrub(line, setup)))
                     if not proc.alive():
                         raise _why(f"the engine stopped during {cell.job} at {cell.users} users", proc, log)
+            if answers is not None and any(c.error is None for c in mine):  # last: it changes nothing measured
+                say("  checking its answers")
+                answers.grade(setup, url, hooks.model_name, max(r.users for r in runs))
         except Exception as exc:
             logger.debug("setup %s", setup.name, exc_info=True)
             failure = (_scrub(str(exc) or type(exc).__name__, setup), getattr(exc, "reason", type(exc).__name__))
@@ -706,6 +710,77 @@ def _plain(error: str) -> str:
     return error.partition(":")[0][:40]
 
 
+# --------------------------------------------------------------------------- whether the answers hold
+
+
+@dataclass
+class Answers:
+    """--check-answers: every setup answers the same labelled questions once, on its own warm engine, and one whose
+    answers may have got worse than the reference's cannot win a job. The reference is the first setup of the file that
+    answered, so a file starts with the setup its owner trusts. The rule is the one `compare --check-answers` uses
+    (bench/answers.py): the lower end of the 95% interval of the difference must lie above minus `tolerance`."""
+
+    grader: Any  # bench.answers.RowGrader
+    tolerance: float = 0.03
+    order: List[str] = field(default_factory=list)  # setups asked, in the file's order
+
+    def grade(self, setup: Setup, url: str, served: Optional[str], users: int) -> None:
+        from rigtune.accuracy_gate import grading_template_kwargs
+        from rigtune.models import Config, ModelSpec
+
+        self.order.append(setup.name)
+        # A model that thinks is asked not to, or its answers run out of tokens; per setup, which may serve another.
+        self.grader.extra_body, self.grader.graded_with = grading_template_kwargs(
+            ModelSpec(hf_id=setup.tokenizer, trust_remote_code=setup.trust_remote_code))
+        shape = Config(backend=setup.engine, quant="engine-default", ctx=0, batch=users)  # how many at a time
+        self.grader.record(url, served, shape, key=setup.name)
+
+    @property
+    def reference(self) -> Optional[str]:
+        return next((n for n in self.order if n in self.grader.grades), None)
+
+    def score(self, name: str) -> Optional[Tuple[int, int]]:
+        """(right, asked); a question with no answer is not right."""
+        got = self.grader.grades.get(name)
+        return None if got is None else (got.count("1"), len(got))
+
+    def check(self, name: str) -> Tuple[Optional[bool], str]:
+        """Whether a setup's answers hold against the reference's, and the finding in words. None: not known."""
+        from rigtune.accuracy_gate import _counts
+        from rigtune.calibrate.paired import certifies, score_bounds
+
+        got, ref = self.grader.grades.get(name), self.reference
+        if got is None:
+            return None, "its answers could not be checked"
+        if name == ref:
+            return True, "the reference"
+        lost, gained, n = _counts(self.grader.grades[ref], got)  # type: ignore[index]
+        if n < len(got) / 2:
+            return None, f"only {n} of {len(got)} questions were answered by both it and {ref}"
+        points = (gained - lost) / n * 100
+        low = score_bounds(lost, gained, n)[0] * 100
+        said = f"{points:+.1f} points against {ref}, could be {low:+.1f}"
+        holds = certifies(lost, gained, n, self.tolerance)
+        if not holds and points > -100 * self.tolerance:  # not shown to be worse either
+            said += "; more questions (--check-items) may settle it"
+        return holds, said
+
+    def barred(self) -> Dict[str, str]:
+        """Setups that cannot win, with the reason."""
+        out = {}
+        for name in self.order:
+            holds, said = self.check(name)
+            if not holds:
+                out[name] = f"answers: {said}"
+        return out
+
+    def record(self) -> Dict[str, Any]:
+        return {"eval_set": self.grader.set_name, "sha256": self.grader.sha256, "items": len(self.grader.items),
+                "tolerance_points": round(self.tolerance * 100, 3), "reference": self.reference,
+                "setups": {n: {"right": s[0] if (s := self.score(n)) else None, "holds": self.check(n)[0],
+                               "finding": self.check(n)[1], "outcomes": self.grader.grades.get(n)} for n in self.order}}
+
+
 # --------------------------------------------------------------------------- the answer
 
 
@@ -744,16 +819,16 @@ def _tied(c: Cell, top: Cell, metric: str) -> bool:
     return max(mine) >= min(best) if METRICS[metric].sense == "max" else min(mine) <= max(best)
 
 
-def judge(cells: Sequence[Cell], jobs: Sequence[Job]) -> List[Verdict]:
+def judge(cells: Sequence[Cell], jobs: Sequence[Job], barred: Optional[Dict[str, str]] = None) -> List[Verdict]:
     """The best setup for each job at each load: the best median of the job's metric among the setups that met its
-    limits. A setup within 2% of it, or whose repeats reach into its range, is a tie: these runs do not separate them."""
+    limits and are not `barred` (Answers.barred). A setup within 2% of it, or whose repeats reach into its range, is a tie: these runs do not separate them."""
     out = []
     for job in jobs:
         for users in job.users:
             why: Dict[str, str] = {}
             fit: List[Cell] = []
             for c in (c for c in cells if (c.job, c.users) == (job.name, users)):
-                reason = f"failed: {c.error}" if c.error else _missed(c, job.limits)
+                reason = f"failed: {c.error}" if c.error else _missed(c, job.limits) or (barred or {}).get(c.setup)
                 if reason is None and c.read(job.goal) is None:
                     reason = f"{job.goal} was not measured"
                 if reason:
@@ -799,7 +874,8 @@ def saturation(cells: Sequence[Cell], jobs: Sequence[Job]) -> List[str]:
     return out
 
 
-def record(cells: Sequence[Cell], setups: Sequence[Setup], runs: Sequence[Run], repeats: int, hw: Any) -> Dict[str, Any]:
+def record(cells: Sequence[Cell], setups: Sequence[Setup], runs: Sequence[Run], repeats: int, hw: Any,
+           answers: Optional[Answers] = None) -> Dict[str, Any]:
     """The results file: every repeat's measurements, the commands without their secrets, and no prompt text."""
     from rigtune import __version__
 
@@ -814,6 +890,7 @@ def record(cells: Sequence[Cell], setups: Sequence[Setup], runs: Sequence[Run], 
                   **({"left_out": r.workloads[0].left_out} if r.workloads[0].left_out else {})} for r in runs],
         "cells": [{"recipe": c.setup, "job": c.job, "users": c.users, "error": c.reason,
                    "latency_p50_ms": c.latency_ms, "runs": [_saved(m) for m in c.runs]} for c in cells],
+        **({"answers": answers.record()} if answers is not None else {}),
     }
 
 

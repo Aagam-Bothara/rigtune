@@ -281,7 +281,9 @@ Each command is started once and runs every job, because starting an engine is m
 - **`cache peak` and `waiting peak`** are the fullest the KV cache got and the most requests waiting at once in any repeat, sampled every half second ([`--overload`](#search-options) says what they leave out).
 - Results are saved after every setup to `recipe-results/` (or `--out`, which must not exist yet), with the commands less their secrets and no prompt text. Keys, tokens and passwords are hidden by their names, so check a command that carries one under an unusual name. The engines' own logs, under rigtune's home, hold whatever the engines print. Ctrl+C stops the engine and keeps what was measured.
 
-Speed only: answers are not compared, so a setup with a different precision or model may win on speed and lose on quality. Not yet run on a GPU.
+- **`--check-answers gsm8k`** (or a [labelled JSONL file](#labelled-eval-sets)) also grades every setup's answers, once, after its speed runs and on the same engine. The first setup in the file is the reference, so start with the one you trust. A setup cannot win a job unless its answers are shown to be within `--max-accuracy-loss` points (3 by default) of the reference's, at 95% confidence: with few questions (`--check-items`, 300 by default) even a setup as good may not be shown to be. Without the option only speed is compared, so a setup with another precision or model may win on speed and lose on quality.
+
+Not yet run on a GPU.
 
 ### Search options
 
@@ -461,7 +463,7 @@ rigtune serve <model> [--objective X | --optimise METRIC] [--limit "METRIC<=N"].
                 [--eval-set gsm8k|FILE] [--max-accuracy-loss POINTS] [--eval-items N] [--eval-attempts N] [--report-reuse] [--kv-tier off|auto]
                 [--sessions] [--session-pool N] [--session-turns N] [--history generated|recorded] [--session-system FILE]
                 [--max-prompt-tokens N] [--overload N]
-rigtune recipes run FILE [MODEL] [--repeats N] [--out FILE] [--dry-run]   # your commands on your jobs, one start each
+rigtune recipes run FILE [MODEL] [--repeats N] [--out FILE] [--dry-run] [--check-answers gsm8k|FILE] [--check-items N] [--max-accuracy-loss POINTS]   # your commands on your jobs, one start each
 rigtune version               # print the rigtune version
 rigtune explain <model|file>  # what a drop-in or --seed calibration changed; each --layout at each load
 rigtune probe                 # print HardwareDescriptor
