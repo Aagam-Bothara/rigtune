@@ -25,7 +25,7 @@ def job(tmp_path, monkeypatch):
     def engine(model, path, deadline):
         started.append((model, path))
         yield "http://engine", SimpleNamespace(
-            prepared=SimpleNamespace(spec=SimpleNamespace(hf_id="served")), backend="vllm",
+            prepared=SimpleNamespace(spec=SimpleNamespace(hf_id="served")), backend="vllm", served_concurrency=3,
             config=SimpleNamespace(extra={"tool_call_parser": "PRIVATE_VALUE", "disable_log_stats": False}, batch=8),
         )
 
@@ -122,7 +122,7 @@ def test_budget_cut_during_last_full_wave_cannot_manufacture_a_win(job, monkeypa
         if sessions[0].steps[0].primer:
             return [0.1] * users
         calls.append(limits.active)
-        if len(calls) == 4:
+        if len(calls) == 6:
             now[0] = deadline
             # Every task started. The budget cancelled the four still running in the final default wave.
             return [0.1] * 16 + [None] * 4
@@ -130,7 +130,7 @@ def test_budget_cut_during_last_full_wave_cannot_manufacture_a_win(job, monkeypa
 
     monkeypatch.setattr(agent_replay, "replay", trial)
     run = CliRunner().invoke(app, args)
-    assert calls == [False, True, True, False]
+    assert calls == [False, True, True, True, True, False]
     assert run.exit_code == 1 and "rigtune serve " not in run.output
     assert "16/20 on time (incomplete)" in run.output and "budget" in run.output
 
@@ -213,3 +213,20 @@ def test_passing_highest_available_load_is_no_maximum(job, monkeypatch, ceiling)
     assert run.exit_code == 0 and "More agents may work" in run.output
     assert ("raise --max-agents" in run.output) == (ceiling == 4)
     assert ("more sessions" in run.output) == (ceiling == 45)
+
+
+def test_profile_measured_level_can_beat_both_fractional_limits(job, monkeypatch):
+    args, _ = job
+    attempts = []
+
+    async def trial(url, model, sessions, users, limits, **kw):
+        if not sessions[0].steps[0].primer and users == 8:
+            attempts.append(limits.max_in_flight)
+        ok = users < 8 or limits.max_in_flight == 3
+        return [1.0 if ok else 70.0] * len(sessions)
+
+    monkeypatch.setattr(agent_replay, "replay", trial)
+    run = CliRunner().invoke(app, args + ["--max-agents", "8"])
+    assert run.exit_code == 0
+    assert attempts == [None, 4, 6, 3, 3, 6, 4, None]
+    assert "--max-in-flight 3 --queue 8" in run.output

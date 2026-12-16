@@ -1156,6 +1156,7 @@ def tune_agents(
     from rigtune.agent_replay import replay
     from rigtune.agent_tuner import levels, search
     from rigtune.calibrate.datasets import read_sessions
+    from rigtune.serve.limits import measured_in_flight
 
     for name, value in (("within", within), ("budget", budget)):
         if not math.isfinite(value) or value <= 0:
@@ -1179,7 +1180,8 @@ def tune_agents(
             async def measure(tasks, users, limits):
                 return await replay(url, served, tasks, users, limits, deadline=deadline, max_tokens=max_tokens)
 
-            result = asyncio.run(search(sessions, max_agents, within, deadline, measure))
+            measured = measured_in_flight(pick_profile)
+            result = asyncio.run(search(sessions, max_agents, within, deadline, measure, measured=measured))
     except TimeoutError:
         err.print("Engine startup timed out. Check the engine log and model files.")
         raise typer.Exit(1) from None

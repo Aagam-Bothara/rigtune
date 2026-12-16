@@ -30,10 +30,10 @@ async def test_paired_comparison_checks_fresh_tasks_and_measures_defaults_lower(
     answer = await tuner.search(list(range(48)), 8, 1.0, float("inf"), trial)
     assert (answer.default, answer.chosen.users, answer.chosen.slots) == (7, 8, 4)
     calls = calls[1:]  # discard warm-up
-    assert [c[0] for c in calls[:4]] == [tuple(range(20))] * 2 + [tuple(range(28, 48))] * 2
-    assert [c[2].max_in_flight for c in calls[:4]] == [None, 4, 4, None]
+    assert [c[0] for c in calls[:6]] == [tuple(range(20))] * 3 + [tuple(range(28, 48))] * 3
+    assert [c[2].max_in_flight for c in calls[:6]] == [None, 4, 6, 6, 4, None]
     assert calls[1][2].queue == 8 and calls[1][2].order == "priority"
-    assert [r.stage for r in answer.runs[:4]] == ["search", "search", "holdout", "holdout"]
+    assert [r.stage for r in answer.runs[:6]] == ["search"] * 3 + ["holdout"] * 3
     assert min(calls[-1][0]) >= 24
 
 
@@ -85,7 +85,7 @@ async def test_no_setting_passed():
 
     answer = await tuner.search(list(range(40)), 4, 1, float("inf"), trial)
     assert not answer.timed_out and answer.chosen is None and answer.default is None
-    assert [r.users for r in answer.runs] == [4, 4, 2, 2, 1]
+    assert [r.users for r in answer.runs] == [4, 4, 4, 2, 2, 1]
 
 
 async def test_cold_engine_is_warmed_once_at_the_top_without_using_a_recorded_task():
@@ -121,3 +121,39 @@ async def test_refine_the_gap_for_both_policies_without_replaying_a_load(base, t
 def test_deadline_misses_separate_late_and_cancelled_starts():
     row = tuner.score(2, None, "search", 20, [1.0] * 18 + [1.01, None], 1.0)
     assert row.misses == {"too slow": 1, "unfinished": 1}
+
+
+@pytest.mark.parametrize("measured,winning", [(3, 3), (4, 6), (16, 6)])
+async def test_add_distinct_rivals_only_when_useful_and_confirm_the_same_slots(measured, winning):
+    slots = []
+
+    async def trial(tasks, users, limits):
+        if users == 8 and isinstance(tasks[0], int):
+            slots.append(limits.max_in_flight)
+        ok = users < 8 or limits.max_in_flight == winning
+        return [0.5 if ok else 5.0] * len(tasks)
+
+    result = await tuner.search(list(range(100)), 8, 1, float("inf"), trial, measured=measured)
+    assert result.chosen.users == 8 and result.chosen.slots == winning
+    options = [None, 4, 6] + ([3] if measured == 3 else [])
+    assert slots == options + options[::-1]
+
+
+async def test_do_not_join_different_winning_settings_across_panels():
+    async def trial(tasks, users, limits):
+        slots = 4 if tasks[0] == 0 else 6
+        return [0.1 if users < 8 or limits.max_in_flight == slots else 10.0] * len(tasks)
+
+    result = await tuner.search(list(range(80)), 8, 1, float("inf"), trial)
+    assert [r.slots for r in result.runs if r.users == 8] == [None, 4, 6, 6, 4, None]
+    assert result.default == result.chosen.users == 7
+
+
+async def test_narrow_challenger_miss_also_tries_three_quarters():
+    async def trial(tasks, users, limits):
+        lost = 2 if limits.max_in_flight == 4 else 0
+        return [2.0] * lost + [0.1] * (len(tasks) - lost)
+
+    result = await tuner.search(list(range(80)), 8, 1, float("inf"), trial)
+    assert [r.slots for r in result.runs] == [None, 4, 6, 6, 4, None]
+    assert result.chosen.slots is None

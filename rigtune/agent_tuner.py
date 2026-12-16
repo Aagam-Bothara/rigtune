@@ -76,7 +76,8 @@ class Result:
         return min((n for n in self.rejected if n > self.chosen.users), default=None)
 
 
-async def search(sessions: Sequence[Session], ceiling: int, within: float, deadline: float, trial: Trial) -> Result:
+async def search(sessions: Sequence[Session], ceiling: int, within: float, deadline: float, trial: Trial,
+                 *, measured: Optional[int] = None) -> Result:
     """Confirm each possible win in reverse order. Keep searching for a passing default after a tuned win."""
     result = Result()
     top, _ = next(levels(len(sessions), ceiling))
@@ -109,6 +110,13 @@ async def search(sessions: Sequence[Session], ceiling: int, within: float, deadl
                     result.timed_out = True
                     return
                 pair.append(row)
+                if stage == "search" and len(pair) == 2:
+                    near = not row.passed and 20 * (row.on_time + 1) >= 19 * count
+                    if not pair[0].passed or near:
+                        # Expand this search in place. Confirm exactly these settings in reverse.
+                        for extra in (3 * users // 4, measured):
+                            if extra and extra < users and extra not in policies:
+                                policies.append(extra)
             if not any(r.passed for r in pair):
                 break
             policies.reverse()
@@ -121,20 +129,26 @@ async def search(sessions: Sequence[Session], ceiling: int, within: float, deadl
             result.rejected[users] = "missed"
             return
         base = [r for r in pair if r.slots is None]
-        tuned = [r for r in pair if r.slots is not None]
         if all(r.passed for r in base):
             result.default = max(users, result.default or 0)
             winner = base[-1]
-        elif tuned and all(r.passed for r in tuned):
-            # The weaker tuned run must beat the better default by more than one task and 2% of starts.
-            gain = min(r.on_time for r in tuned) - max(r.on_time for r in base)
-            if gain <= max(1, count * 0.02):
+        else:
+            # Keep search and confirmation paired by slot count. Compare the weakest tuned score
+            # against the strongest default, preferring the first policy on an exact tie.
+            candidates = []
+            for slots in policies:
+                if slots is None:
+                    continue
+                rows = [r for r in pair if r.slots == slots]
+                if all(r.passed for r in rows):
+                    candidates.append((min(r.on_time for r in rows), rows[-1]))
+            if not candidates:
+                result.rejected[users] = "missed"
+                return
+            worst, winner = max(candidates, key=lambda item: item[0])
+            if worst - max(r.on_time for r in base) <= max(1, count * 0.02):
                 result.rejected[users] = "passed without a clear win over defaults"
                 return
-            winner = tuned[-1]
-        else:
-            result.rejected[users] = "missed"
-            return
         if result.chosen is None or users > result.chosen.users:
             result.chosen = winner
 
