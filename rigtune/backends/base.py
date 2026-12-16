@@ -605,17 +605,19 @@ class BaseBackend:
 
     def replica_launch_spec(self, cfg: Config, model: PreparedModel, port: int,
                             gpu_index: Union[int, Sequence[int]]) -> LaunchSpec:
-        """One full engine pinned to one GPU, or to a group of cfg.tp GPUs, for the replicas layout. Without a
-        KV-cache tier: its host RAM was budgeted for one engine, and every replica would take it again. A group's
-        tensor-parallel engine judges peer-to-peer by NVLink between the group's own GPUs (launch_spec's `gpus`)."""
+        """One full engine pinned to one GPU, or to a group of cfg.tp GPUs, for the replicas layout. A KV-cache tier
+        is this engine's own, as large as cfg.kv_tier says (the caller budgets them all together: layout.py), and a
+        tensor-parallel engine gets none, as everywhere (tier_refusal). A group's tensor-parallel engine judges
+        peer-to-peer by NVLink between the group's own GPUs (launch_spec's `gpus`)."""
         if cfg.dcp > 1 or cfg.attn_dp > 1:
             raise ValueError("DCP and attention DP are not supported in a replica group")
         group = [gpu_index] if isinstance(gpu_index, int) else list(gpu_index)
-        tier_free = cfg.model_copy(update={"kv_tier": None})
+        if len(group) > 1:
+            cfg = cfg.model_copy(update={"kv_tier": None})
         if len(group) > 1 and self.supports_tp:
-            spec = self.launch_spec(tier_free, model, port, gpus=group)  # type: ignore[call-arg]
+            spec = self.launch_spec(cfg, model, port, gpus=group)  # type: ignore[call-arg]
         else:
-            spec = self.launch_spec(tier_free, model, port)
+            spec = self.launch_spec(cfg, model, port)
         spec.env = {**spec.env, "CUDA_VISIBLE_DEVICES": ",".join(str(g) for g in group)}
         return spec
 

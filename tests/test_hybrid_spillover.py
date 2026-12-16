@@ -718,6 +718,26 @@ def test_serve_spills_past_the_limit_over_all_replicas(monkeypatch, hw_a100, spe
         assert (client.get("/rigtune/cluster").status_code == 200) == (replicas > 1)
 
 
+@pytest.mark.parametrize("replicas,args,routing,said", [
+    (2, [], "balanced", False), (2, ["--routing", "Sticky"], "sticky", False), (1, ["--routing", "sticky"], None, True),
+    (1, [], None, False)])
+def test_serve_routes_between_replicas_as_asked(monkeypatch, hw_a100, spec, prepared_vllm, replicas, args, routing,
+                                                said):
+    from fastapi.testclient import TestClient
+
+    from tests.test_cache_and_pipeline import _profile
+
+    profile = _profile(hw_a100, spec, prepared_vllm)
+    profile.replicas = replicas
+    r, app = _serve_with(monkeypatch, profile, args)
+    assert r.exit_code == 0 and ("changes nothing here" in r.output) == said, r.output
+    if routing:
+        with TestClient(app) as client:
+            assert client.get("/rigtune/cluster").json()["routing"] == routing
+    r, app = _serve_with(monkeypatch, profile, ["--routing", "loose"])
+    assert r.exit_code == 2 and app is None and "balanced, sticky" in r.output
+
+
 def test_serve_takes_a_gpu_price_for_the_hybrid_report_alone(monkeypatch, hw_a100, spec, prepared_vllm):
     """With --spillover-endpoint, --gpu-hourly-usd prices the report without a cost goal; without it, a price that
     prices nothing is still refused."""

@@ -324,7 +324,8 @@ class Config(BaseModel):
     attn_dp: int = Field(default=1, ge=1)  # attention data parallel groups within this width
     # A KV-cache tier below the GPU pool (vLLM's offloading connector, SGLang's hierarchical cache):
     # "host:<GiB>" of host RAM, or "host:<GiB>+disk:<GiB>" with a directory under rigtune's own cache dir
-    # behind it. None = GPU only, as in every profile before tiers. Only --kv-tier auto tries one.
+    # behind it. None = GPU only, as in every profile before tiers. Only --kv-tier auto tries one. On a pick of
+    # several replicas it is each engine's own, host RAM only: the machine gives it as many times over.
     kv_tier: Optional[str] = None
     # Engine kernel and compiler settings (rigtune.kernels), e.g. "attn=TRITON_ATTN,cg=FULL": kept in one spelling,
     # sorted by key, so one setting has one config key. None launches the engine with its own choices, as before.
@@ -591,8 +592,10 @@ class TrialMetrics(BaseModel):
     # what a session profile records for the drift watch, from the level its winning trial was scored at.
     prompt_tokens_seen: Dict[str, int] = Field(default_factory=dict)
     turns_seen: Dict[str, float] = Field(default_factory=dict)
-    # --overload only (calibrate/pressure.py): `cache_peak` (0-1), `waiting_peak` (requests waiting at once) and
-    # `preempted`, each when the engine reported it. Kept per concurrency level.
+    # Multi-GPU layout trials, and any trial under --overload (calibrate/pressure.py): `cache_peak` (0-1),
+    # `waiting_peak` (requests waiting at once) and `preempted`, each when the engine reported it. For replicas, the
+    # fullest engine's cache and the other two summed over the engines; a key is absent, never 0, when any engine's
+    # part of it is unknown. Kept per concurrency level (by_concurrency).
     cache_pressure: Dict[str, float] = Field(default_factory=dict)
     # Trials with a KV-cache tier only (calibrate/measure.py _tier_stats); empty or None on every other trial.
     # Cached prompt tokens by where they came from: SGLang's own split per reply ("device", "host",

@@ -288,6 +288,101 @@ def test_a_conversation_stays_on_its_replica_until_the_load_gap_outweighs_its_hi
         assert 0 < bal.inflight[1] - bal.inflight[0] <= ahead and sum(bal.inflight) == 12
 
 
+# --------------------------------------------------------------------------- sticky routing
+
+
+def _answered(bal, i, *turns, system=SYSTEM):
+    bal.directory.record(i, read_prompt(_chat(*turns, system=system)))
+
+
+def test_sticky_keeps_a_returning_conversation_where_balanced_moves_it():
+    """Three more requests on its replica than on the other: balanced sends a 10k-token history away, sticky does not."""
+    history = "z" * 40_000
+    for routing, home in (("balanced", 1), ("sticky", 0)):
+        bal = Balancer(2, routing=routing)
+        _answered(bal, 0, history)
+        bal.inflight = [3, 0]
+        assert bal.choose(read_prompt(_chat(history, "a", "q"))) == home, routing
+
+
+def test_sticky_still_moves_a_conversation_past_its_bound_or_its_worth():
+    long, short = "z" * 80_000, "z" * 6_000  # worth about 20 and 1.5 requests in flight
+    for history, busy, home in ((long, 7, 0), (long, 8, 1), (short, 1, 0), (short, 3, 1)):
+        bal = Balancer(2, routing="sticky")
+        _answered(bal, 0, history)
+        bal.inflight = [busy, 0]
+        assert bal.choose(read_prompt(_chat(history, "a", "q"))) == home, (len(history), busy)
+    bal = Balancer(2, routing="sticky")
+    _answered(bal, 0, long)
+    bal.inflight = [30, 18]  # the bound grows with the load: 24 a replica, so 12 ahead is within it
+    assert bal.max_ahead([0, 1], returning=True) == 24 and bal.max_ahead([0, 1]) == 6
+    assert bal.choose(read_prompt(_chat(long, "a", "q"))) == 0
+
+
+def test_sticky_gives_new_conversations_no_more_room_than_balanced():
+    """A long system prompt one replica holds is not a conversation returning to it."""
+    system = "s" * 40_000
+    for routing in ("balanced", "sticky"):
+        bal = Balancer(4, routing=routing)
+        _answered(bal, 0, "first question " + "x" * 600, system=system)
+        for k in range(8):
+            bal.choose(read_prompt(_chat(f"question {k} " + "y" * 600, system=system)))
+        assert max(bal.inflight) - min(bal.inflight) <= 2, (routing, bal.inflight)
+
+
+def test_sticky_gives_the_extra_room_to_one_request_per_answer():
+    """A question shorter than a block ends inside the system prompt, so every user's prompt goes on from it: only
+    one of them may use that."""
+    system = "s" * 40_000
+    bal = Balancer(2, routing="sticky")
+    _answered(bal, 0, "hi", system=system)
+    for k in range(8):
+        bal.choose(read_prompt(_chat(f"q{k}", system=system)))
+    assert max(bal.inflight) - min(bal.inflight) <= 2, bal.inflight
+
+
+def test_sticky_forgets_with_the_replica_and_with_time():
+    now = [0.0]
+    d = PrefixDirectory(2, ttl_s=60, max_entries=10, clock=lambda: now[0])
+    old, prompt = read_prompt(_chat("z" * 4_000)), read_prompt(_chat("z" * 4_000, "a", "q" * 600))
+    d.record(0, old)
+    assert d.continued(prompt) == [old.blocks[-1], None] and d.continued(Prompt()) == [None, None]
+    now[0] = 61.0
+    assert d.continued(prompt) == [None, None]
+    d.record(0, old)
+    d.forget(0)
+    assert d.continued(prompt) == [None, None]
+    for k in range(30):
+        d.record(1, read_prompt(_chat(f"{k} " + "y" * 600)))
+    assert len(d._ends[1]) == 10
+
+
+@pytest.mark.parametrize("replicas,users", [(2, 4), (4, 8), (4, 128)])
+def test_sticky_leaves_no_replica_idle_when_users_share_a_long_system_prompt(replicas, users):
+    system = "s" * 40_000
+    bal, rng = Balancer(replicas, routing="sticky"), random.Random(users)
+    _answered(bal, 0, "hello", system=system)
+    chats = [[f"user {u} " + "x" * 400] for u in range(users)]
+    live = []
+    for _ in range(200 * replicas):
+        idle = [u for u in range(users) if u not in [v for v, _ in live]]
+        if len(live) == users or (live and rng.random() < 0.5) or not idle:
+            u, i = live.pop(rng.randrange(len(live)))
+            bal.release(i)
+            bal.directory.record(i, read_prompt(_chat(*chats[u], system=system)))
+            chats[u] = chats[u][-20:] if len(chats[u]) > 40 else chats[u] + ["a" * 300, "next " + "q" * 300]
+        else:
+            u = rng.choice(idle)
+            live.append((u, bal.choose(read_prompt(_chat(*chats[u], system=system)))))
+    assert min(bal.chosen) >= 0.5 * sum(bal.chosen) / users, bal.chosen  # half of one user's requests, or more
+
+
+def test_routing_is_checked_and_reported():
+    assert Balancer(2).routing == Balancer(2).snapshot()["routing"] == "balanced"
+    with pytest.raises(ValueError, match="balanced, sticky"):
+        Balancer(2, routing="loose")
+
+
 def test_requests_without_a_prompt_alternate_like_before():
     bal = Balancer(3)
     picks = []
