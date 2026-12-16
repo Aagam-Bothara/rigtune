@@ -260,10 +260,13 @@ def _layout_trial(monkeypatch, pm, cfg, gpus=(0, 1, 2, 3), logs=(), **kw):
 
     monkeypatch.setattr(layout, "launch_replicas", launch)
     monkeypatch.setattr(layout, "ProcessServer", _Balancer)
-    monkeypatch.setattr(layout, "run_trial", lambda url, hooks, *a, **k: seen.append(hooks) or _metrics({8: 100}))
+    monkeypatch.setattr(layout, "run_trial", lambda url, hooks, *a, **k: seen.append((hooks, k)) or _metrics({8: 100}))
     runner = layout.LayoutTrialRunner(get_backend(cfg.backend), pm, _machine(400), get_workload("chat"), **kw)
     monkeypatch.setattr(runner.memory_floor, "wait", lambda *a: 0)
-    return runner.run_replicas(cfg, list(gpus), "layout"), seen[0]
+    res = runner.run_replicas(cfg, list(gpus), "layout")
+    hooks, asked = seen[0]
+    assert asked["clients"] == layout.GENERATORS_PER_REPLICA * len(gpus)  # what all_generators scales by
+    return res, hooks
 
 
 def test_a_tier_trial_of_replicas_reports_where_cached_tokens_came_from(engines, prepared_vllm, monkeypatch):
@@ -371,8 +374,9 @@ def test_sglangs_second_pool_is_counted_in_the_size_and_in_what_it_would_take(en
     assert tier is None and "takes 176 GiB of host RAM" in note
 
 
-def test_a_tier_that_only_mirrors_the_pools_is_not_tried_however_much_ram_there_is(engines, prepared_vllm):
-    tier, note = _tier(_machine(1000), prepared_vllm, _leader(340_000))  # 0.91x: 1.25x of it is 1.13x the pool
+@pytest.mark.parametrize("free_gib", [1000, 50])
+def test_a_tier_that_only_mirrors_the_pools_is_not_tried_however_much_ram_there_is(engines, prepared_vllm, free_gib):
+    tier, note = _tier(_machine(free_gib), prepared_vllm, _leader(340_000))  # 0.91x: 1.25x of it is 1.13x the pool
     assert tier is None and note.endswith("1.25x the working set (11.3 GiB) is under 1.2x the GPU pool, and a tier that "
                                           "small only mirrors the pool")
 
@@ -412,8 +416,9 @@ def test_the_share_of_one_load_generator_follows_the_split():
     assert all_generators(_sessions(pool=64), 64, replicas=4) == 8  # eight processes alike
     assert all_generators(_sessions(pool=0), 4, replicas=4) == 4  # never more processes than users
     assert all_generators(_sessions(pool=0), 12, replicas=4) == 6  # 2, 2, 2, 2, 1, 1, 1, 1
-    explicit = _sessions(pool=500, history="explicit")  # at most 8 live sessions a user, in each process
-    assert all_generators(explicit, 3, replicas=1) == pytest.approx(24 / 16)
+    explicit = _sessions(pool=26, history="explicit")  # at most 8 live sessions a user: 17 and 9 come to 16 and 8
+    assert all_generators(explicit, 3, replicas=1) == 24 / 16
+    assert all_generators(_sessions(n=10, pool=64), 8, replicas=3) == 10 / 3  # ten sessions, dealt 3, 3, 1, 1, 1, 1
 
 
 @pytest.mark.parametrize("logged, pool", [([18.0, 17.5, 18.0, 18.1], 17.5), ([18.0, None, 18.0, 18.0], 18.0),
@@ -563,6 +568,21 @@ def test_without_the_option_or_under_tp_nothing_changes(engines, four_gpus, layo
     assert runner.tiers == [] and _about_tiers(p) == [] and "tier" not in p.options
 
 
+@pytest.mark.parametrize("kv_tier", ["auto", "off"])
+def test_the_engines_pools_are_read_for_the_option_only(engines, four_gpus, monkeypatch, kv_tier):
+    import rigtune.layout as layout
+
+    made = []
+
+    def runner(backend, model, hw, workload, **kw):
+        made.append(kw)
+        return _SessionRunner()
+
+    monkeypatch.setattr(layout, "LayoutTrialRunner", runner)
+    _layouts(four_gpus, None, kv_tier=kv_tier, layout="replicas")
+    assert made == [{"log_dir": None, **({"read_pools": True} if kv_tier == "auto" else {})}]
+
+
 def test_labels_tell_a_tier_trial_from_its_twin(engines, four_gpus):
     from rigtune.layout import layout_label
 
@@ -616,14 +636,14 @@ def test_bench_asks_the_layout_stage_for_the_tier_too(engines, monkeypatch, four
     from rigtune import cli
     from tests.test_session_replay import _file
 
-    asked, saved = {}, []
+    asked, saved, logs = {}, [], {}
 
     def calibrate(*a, options=None, **k):
         asked["single"] = options.kv_tier
         return four_gpus[2]
 
     def layouts(hw, objective, base, reg, layout, **k):
-        asked["layout"] = k.get("kv_tier")
+        asked["layout"], logs[layout] = k.get("kv_tier"), k.get("log_dir")
         return base.model_copy(update={"options": {"layout": layout}})
 
     plan = SimpleNamespace(all_feasible=[], total_considered=0)
@@ -636,6 +656,7 @@ def test_bench_asks_the_layout_stage_for_the_tier_too(engines, monkeypatch, four
     r = CliRunner().invoke(cli.app, ["bench", "x/y", "--workload-file", str(_file(tmp_path)), "--sessions", "--kv-tier",
                                      "auto", "--layout", layout, "--save"])
     assert r.exit_code == 0, r.output
+    assert (logs[layout] is not None) == (layout == "replicas")  # the engines' logs, where their pools are read
     warned = "--kv-tier auto is not tried under --layout" in " ".join(r.output.split())
     if layout == "tp":  # as before: nothing is tried, and the profile keeps its name
         assert asked == {"single": "off", "layout": "off"} and warned and "tier" not in saved[0].options
