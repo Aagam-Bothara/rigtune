@@ -65,6 +65,7 @@ def test_overload_controls_resident_tokens_once(hw_a100):
 
 @pytest.mark.parametrize("raw", [
     dict(V3, index_topk=2048), dict(V3, index_topk=None), dict(V3, is_causal=False),
+    dict(V3, use_mla=False), dict(V3, compress_ratios=[0, 4, 128]), dict(V3, sliding_window=4096),
     dict(V3, kv_lora_rank=None), dict(V3, qk_rope_head_dim=-1), dict(V3, kv_lora_rank=True),
     {k: v for k, v in V3.items() if k != "num_hidden_layers"},
     dict(V3, layer_types=["full_attention", "linear_attention"]),
@@ -228,3 +229,30 @@ def test_missing_mla_dimensions_do_not_prove_ordinary_attention(raw):
 def test_ordinary_or_omitted_kv_flags_do_not_imply_mixed_layers(hw_a100, extra):
     cfg = Config(backend="vllm", quant="bf16", ctx=512, batch=16, tp=8, kv_dtype="fp8", extra=extra)
     assert plan(hw_a100, prepared("vllm"), [cfg], VllmBackend().memory_model(hw_a100))
+
+
+def test_dense_prepared_model_omits_mla_fields_in_profile_json():
+    import json
+
+    pm = prepared("vllm", {"architectures": ["LlamaForCausalLM"]})
+    saved = json.loads(pm.model_dump_json())["arch"]
+    assert saved["architecture"] == "LlamaForCausalLM"
+    assert "mla_head_dim" not in saved and "mla_unknown" not in saved
+
+
+@pytest.mark.parametrize("engine", ["llamacpp-cuda", "vllm-cpu"])
+def test_unverified_backend_cannot_assume_a_native_mla_cache(hw_a100, engine):
+    from rigtune.backends import get_backend
+
+    pm = prepared(engine)
+    pm.weights_bytes = {"bf16": 2 * GiB}
+    mm = get_backend(engine).memory_model(hw_a100)
+    note = layout_note(pm, mm)
+    assert note and "unknown size" in note and engine in note
+    assert not plan(hw_a100, pm, [Config(backend=engine, quant="bf16", ctx=512, batch=1)], mm)
+
+
+def test_unverified_mla_direct_size_query_cannot_fall_back_to_dense_heads():
+    arch = arch_from_config(dict(V3, index_topk=2048))
+    with pytest.raises(ValueError, match="unknown size"):
+        arch.kv_bytes_per_token(2)

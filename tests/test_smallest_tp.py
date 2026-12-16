@@ -306,3 +306,25 @@ def test_v3_default_experts_and_no_dense_prefix_allow_tp3(hw_a100, tmp_path):
     [(cfg, _)] = layout.smallest_tp_plan(machine(hw_a100, 79, 79, 79, 79),
                                          checkpoint(tmp_path, be, 150, raw), [row(be)], be)
     assert cfg.tp == 3
+
+
+def test_tp_specific_backend_refusal_excludes_an_otherwise_fitting_split(hw_a100):
+    from tests.test_hybrid_layout import load
+
+    be = VllmBackend()
+    hw = machine(hw_a100, 79, 79)
+    pm = model(be, 100, load("inkling_2_mini_config.json"))
+    # Inkling's convolution states are replicated. vLLM planning only supports its TP1 layout.
+    split = row(be, tp=2, gpu_memory_utilization=0.9)
+    assert not be.known_failure(split) and be.config_refusal(split, pm)
+    assert plan(hw, pm, [split], be.memory_model(hw))
+    assert not layout.smallest_tp_plan(hw, pm, [row(be)], be)
+
+
+@pytest.mark.parametrize("wrong", ["model", "grid", "sharded"])
+def test_tp_search_only_accepts_its_own_single_device_grid(hw_a100, wrong):
+    be, other = VllmBackend(), SglangBackend()
+    hw = machine(hw_a100, 79, 79)
+    pm = model(other if wrong == "model" else be, 10)
+    cfg = row(other if wrong == "grid" else be, tp=2 if wrong == "sharded" else 1)
+    assert not layout.smallest_tp_plan(hw, pm, [cfg], be)
