@@ -789,6 +789,44 @@ def test_the_hybrid_limit_shrinks_to_the_replicas_that_can_be_reached():
             assert client.post(url, content=_chat("fourth")).headers["x-rigtune-route"] == "spillover"
 
 
+@pytest.mark.parametrize("pools", [False, True])
+def test_the_server_stops_though_a_poll_swallowed_its_first_cancellation(monkeypatch, pools):
+    """The poll is cancelled inside a network call, where a cancellation that meets a timeout or a finished connection
+    can be lost. Cancelled once and waited for, the server then never stopped (seen in CI's container, 16 Dec 2026)."""
+    import asyncio
+    import threading
+
+    import httpx
+
+    from rigtune.serve.proxy import create_app
+
+    reading, swallowed = threading.Event(), []
+
+    async def get(self, url, **kw):
+        reading.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            if swallowed:
+                raise
+            swallowed.append(1)
+            raise httpx.ReadTimeout("cancelled at the same moment") from None
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    urls = ["http://127.0.0.1:9", "http://127.0.0.1:10"]
+    app = (create_app(urls[0], None, prefills=urls[0], decodes=urls[1], poll_s=0.05) if pools
+           else create_app(urls[0], None, replicas=urls, poll_s=0.05))
+
+    def serve():
+        with TestClient(app):
+            assert reading.wait(10)
+
+    run = threading.Thread(target=serve, daemon=True)
+    run.start()
+    run.join(20)
+    assert swallowed and not run.is_alive()
+
+
 def test_a_request_httpx_cannot_build_does_not_leak_a_slot():
     from rigtune.layout import create_lb_app
 

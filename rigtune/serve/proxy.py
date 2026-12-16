@@ -187,6 +187,20 @@ def _with_route(headers: Dict[str, str], route: Optional[str]) -> Dict[str, str]
     return out
 
 
+async def _end(*tasks: "asyncio.Task[Any]") -> None:
+    """Cancel tasks until they have ended. Once is not enough for one inside a network call: a cancellation that
+    arrives as the call times out or connects can be lost there, and the task goes on as if never asked. Waited for
+    after one, the server never stopped."""
+    left = {t for t in tasks if not t.done()}
+    while left:
+        for task in left:
+            task.cancel()
+        _, left = await asyncio.wait(left, timeout=0.5)
+    for task in tasks:
+        if not task.cancelled():
+            task.exception()  # read, or it is reported as never retrieved
+
+
 def create_app(
     upstream_base_url: str,
     profile: Optional[Profile] = None,
@@ -331,9 +345,7 @@ def create_app(
                         failing_round = True
                     await anyio.sleep(poll_s)
             finally:
-                for task in reading.values():
-                    task.cancel()
-                await asyncio.gather(*reading.values(), return_exceptions=True)
+                await _end(*reading.values())
 
     async def poll_replicas() -> None:
         """Read each replica's /metrics every poll_s, each on its own (a slow one delays no other), until cancelled."""
@@ -367,11 +379,7 @@ def create_app(
             yield
         finally:
             if poller is not None:
-                poller.cancel()
-                try:
-                    await poller
-                except (asyncio.CancelledError, Exception):  # it is stopping; the clients below must still close
-                    pass
+                await _end(poller)  # the clients below must still close, whatever it raised
             try:
                 await state["client"].aclose()
             finally:
