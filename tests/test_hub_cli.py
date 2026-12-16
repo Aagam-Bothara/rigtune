@@ -1,0 +1,221 @@
+"""Tests for rigtune.hub.cli: push preview/confirm, pull output, search table, and rich markup escaping."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Dict
+
+from typer.testing import CliRunner
+
+from rigtune.hub import parse, push
+from rigtune.hub.cli import hub_app
+from rigtune.hub.client import FakeHub
+from rigtune.models import (
+    ArchInfo,
+    BackendAvailability,
+    Config,
+    CPUInfo,
+    GPUInfo,
+    HardwareDescriptor,
+    ModelSpec,
+    PreparedModel,
+    Profile,
+    TrialMetrics,
+    TrialResult,
+)
+
+SHA_MODEL = "a" * 40
+SHA_DRAFT = "b" * 40
+runner = CliRunner()
+
+
+def _hw() -> HardwareDescriptor:
+    return HardwareDescriptor(
+        os="Linux",
+        python="3.12.4",
+        gpus=[
+            GPUInfo(
+                vendor="nvidia",
+                name="NVIDIA A100-SXM4-80GB",
+                index=0,
+                compute_capability=(8, 0),
+                vram_total_bytes=80 * 1024**3,
+                vram_free_bytes=78 * 1024**3,
+                uuid="GPU-SECRET-UUID-9999",
+            )
+        ],
+        cpu=CPUInfo(model_name="AMD EPYC", physical_cores=32, logical_cores=64, ram_total_bytes=256 * 1024**3),
+        backends={
+            "vllm": BackendAvailability(
+                name="vllm",
+                available=True,
+                version="0.33.0",
+                libs={"torch": "2.9.0+cu128", "transformers": "5.12.0", "flashinfer": "0.2.5"},
+            )
+        },
+    )
+
+
+def _profile() -> Profile:
+    cfg = Config(backend="vllm", quant="bf16", ctx=32768, batch=64, gpu_memory_utilization=0.90, tp=1)
+    hw = _hw()
+    arch = ArchInfo(num_layers=32, hidden_size=4096, num_attention_heads=32, num_kv_heads=8, head_dim=128)
+    prepared = PreparedModel(
+        spec=ModelSpec(hf_id="Qwen/Qwen3-8B", revision=SHA_MODEL),
+        backend="vllm",
+        arch=arch,
+        hf_path="/home/alice/secret-cache",
+    )
+    m = TrialMetrics(tok_s=1136.0, ttft_ms=142.0, tpot_ms=7.0, duration_s=68.4, requests=300, failed=0,
+                     output_tokens=77700, concurrency=8)
+    return Profile(
+        model_id="Qwen/Qwen3-8B",
+        model_revision=SHA_MODEL,
+        objective="balanced",
+        workload="default",
+        hardware_hash="deadbeef",
+        hardware=hw,
+        backend="vllm",
+        backend_version="0.33.0",
+        config=cfg,
+        replicas=1,
+        launch_args=["vllm", "serve", "Qwen/Qwen3-8B"],
+        prepared=prepared,
+        calibration_table=[TrialResult(config=cfg, stage="grid", metrics=m, replicas=1)],
+        rigtune_version="0.7.0",
+        served_concurrency=8,
+    )
+
+
+def _entry(**overrides: Any):
+    d: Dict[str, Any] = {
+        "schema": 1,
+        "rigtune_version": "0.7.0",
+        "created_at": "2026-12-15T00:00:00Z",
+        "title": "a100-vllm",
+        "model": {"id": "Qwen/Qwen3-8B", "revision": SHA_MODEL},
+        "hardware": {
+            "gpu_vendor": "nvidia",
+            "gpu_name": "NVIDIA A100-SXM4-80GB",
+            "compute_capability": [8, 0],
+            "vram_gib": 80,
+            "gpu_count": 1,
+            "unified_memory": False,
+            "interconnect": "single",
+        },
+        "engine": {
+            "name": "vllm",
+            "version": "0.33.0",
+            "libs": {"torch": "2.9.0+cu128", "transformers": "5.12.0", "flashinfer": "0.2.5"},
+        },
+        "settings": {"quant": "bf16", "ctx": 32768, "batch": 64, "tp": 1, "replicas": 1},
+        "workload": {"name": "default", "objective": "balanced", "concurrencies": [1, 8], "in_flight": 8},
+        "metrics": {"served_concurrency": 8, "tok_s": 1136.0, "baseline_tok_s": 651.0, "requests": 300,
+                    "failed": 0, "duration_s": 68.4},
+        "accuracy": {"eval_name": "gsm8k", "items": 100, "correct": 96, "answered": 100, "admitted": True},
+    }
+    for k, v in overrides.items():
+        if isinstance(v, dict) and isinstance(d.get(k), dict):
+            d[k].update(v)
+        else:
+            d[k] = v
+    return parse(json.dumps(d).encode("utf-8"))
+
+
+def test_cli_push_previews_exact_json_defaults_private_and_respects_confirmation(tmp_path: Path, monkeypatch):
+    hub = FakeHub()
+    monkeypatch.setattr("rigtune.hub.cli._default_hub", lambda: hub)
+
+    prof_file = tmp_path / "profile.json"
+    prof_file.write_text(_profile().model_dump_json(indent=2), encoding="utf-8")
+
+    # Answering "n" prints preview and aborts without uploading anything!
+    res_no = runner.invoke(
+        hub_app,
+        ["push", "alice/rigtune-qwen:a100", "--profile", str(prof_file)],
+        input="n\n",
+    )
+    assert res_no.exit_code == 0, res_no.output
+    assert "PRIVATE" in res_no.output
+    assert '"Qwen/Qwen3-8B"' in res_no.output
+    assert "/home/alice" not in res_no.output
+    assert "GPU-SECRET-UUID" not in res_no.output
+    assert "alice/rigtune-qwen" not in hub.repos
+
+    # Answering "y" uploads privately
+    res_yes = runner.invoke(
+        hub_app,
+        ["push", "alice/rigtune-qwen:a100", "--profile", str(prof_file)],
+        input="y\n",
+    )
+    assert res_yes.exit_code == 0, res_yes.output
+    assert "https://huggingface.co/datasets/alice/rigtune-qwen/commit/" in res_yes.output
+    assert hub.repos["alice/rigtune-qwen"].private is True
+
+    # --public --yes still prints exact preview and publishes publicly
+    res_pub = runner.invoke(
+        hub_app,
+        ["push", "alice/rigtune-qwen:a100", "--profile", str(prof_file), "--public", "--yes"],
+    )
+    assert res_pub.exit_code == 0, res_pub.output
+    assert "PUBLIC" in res_pub.output
+    assert '"Qwen/Qwen3-8B"' in res_pub.output
+    assert hub.repos["alice/rigtune-qwen"].private is False
+
+
+def test_cli_pull_prints_pinned_commit_reported_by_and_enforces_third_party_draft(tmp_path: Path, monkeypatch):
+    hub = FakeHub()
+    monkeypatch.setattr("rigtune.hub.cli._default_hub", lambda: hub)
+    monkeypatch.setattr("rigtune.hub.cli._probe_hardware", _hw)
+
+    push(_entry(), "alice/rigtune-qwen:a100", hub, public=True)
+    sha = hub.resolve_commit("alice/rigtune-qwen", "main")
+    out_file = tmp_path / "pulled.json"
+
+    res = runner.invoke(hub_app, ["pull", "alice/rigtune-qwen:a100", "--output", str(out_file)])
+    assert res.exit_code == 0, res.output
+    assert f"alice/rigtune-qwen:a100@{sha[:12]}" in res.output
+    assert "reported by alice" in res.output
+    assert "same" in res.output
+    assert SHA_MODEL[:12] in res.output
+    assert out_file.exists()
+    assert parse(out_file.read_bytes()).model.id == "Qwen/Qwen3-8B"
+
+    # Unknown third-party draft refused without flag, allowed with --allow-third-party-draft
+    evil_draft = _entry(
+        settings={"spec_decode": "eagle3:stranger/evil-head:3", "spec_revision": SHA_DRAFT},
+    )
+    push(evil_draft, "stranger/rigtune-qwen:draft", hub, public=True)
+
+    res_refused = runner.invoke(hub_app, ["pull", "stranger/rigtune-qwen:draft"])
+    assert res_refused.exit_code != 0
+    assert "allow-third-party-draft" in res_refused.output
+
+    res_allowed = runner.invoke(hub_app, ["pull", "stranger/rigtune-qwen:draft", "--allow-third-party-draft"])
+    assert res_allowed.exit_code == 0, res_allowed.output
+    assert SHA_DRAFT[:12] in res_allowed.output
+
+
+def test_cli_search_escapes_rich_markup_injection(monkeypatch):
+    hub = FakeHub()
+    monkeypatch.setattr("rigtune.hub.cli._default_hub", lambda: hub)
+    monkeypatch.setattr("rigtune.hub.cli._probe_hardware", _hw)
+
+    # Hostile title & GPU name containing rich markup tags that must NOT be interpreted as formatting
+    injected = _entry(
+        title="[bold red]FAKE-OFFICIAL[/bold red]",
+        hardware={"gpu_name": "[green]FAKE-H100[/green]"},
+    )
+    push(injected, "mallory/rigtune-qwen:spoof", hub, public=True)
+
+    res_search = runner.invoke(hub_app, ["search", "Qwen/Qwen3-8B"], env={"COLUMNS": "160"})
+    assert res_search.exit_code == 0, res_search.output
+    assert "mallory/rigtune-qwen:spoof" in res_search.output
+    assert "[green]FAKE-H100[/green]" in res_search.output
+    assert "Reported tok/s" in res_search.output
+
+    res_pull = runner.invoke(hub_app, ["pull", "mallory/rigtune-qwen:spoof"], env={"COLUMNS": "160"})
+    assert res_pull.exit_code == 0, res_pull.output
+    # Literal bracket text must survive intact (not stripped/rendered as rich markup)
+    assert "[bold red]FAKE-OFFICIAL[/bold red]" in res_pull.output
