@@ -21,14 +21,14 @@ import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import httpx
 
 from rigtune.backends.base import LlmtraceHooks
 from rigtune.calibrate import doctor
 from rigtune.calibrate.datasets import CHARS_PER_TOKEN, Session, Step
-from rigtune.calibrate.pressure import CacheWatch
+from rigtune.calibrate.pressure import CacheWatch, LayoutWatch
 from rigtune.calibrate.tokens import TokenCounter, worst_source
 from rigtune.calibrate.workload import TURN_OVERHEAD, Workload
 from rigtune.models import AnswerStats, HostPressure, Remeasured, TrialMetrics
@@ -1683,7 +1683,7 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
                    clients: int, request_timeout: float, answers: bool,
                    close_call: Optional[Callable[[TrialMetrics], bool]], tail: Callable[[TrialMetrics], bool],
                    idle_tail_s: float, sleep: Callable[[float], None], pid: Optional[int],
-                   prompt_tokens: int) -> _Level:
+                   prompt_tokens: int, engines: Sequence[str] = ()) -> _Level:
     """Measure concurrency level `c` on prompt set k (its close call on k + the workload's number of levels)."""
     level = _level_workload(workload, k, counter)
     n = level.level_requests(c)
@@ -1717,7 +1717,11 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
     counters = _prefix_counters(base_url, hooks) if workload.sessions else None  # outside the measured window
     windows: List[Any] = []  # one telemetry window per run of requests, each opened as its requests go out
     closed: List[Any] = []
-    watch = CacheWatch(base_url, hooks.metrics_path, hooks.headers) if workload.overload else None
+    watch: Union[CacheWatch, LayoutWatch, None] = None
+    if engines:
+        watch = LayoutWatch(engines, hooks.metrics_path, hooks.headers)
+    elif workload.overload:
+        watch = CacheWatch(base_url, hooks.metrics_path, hooks.headers)
     if watch is not None:
         watch.start()
     try:
@@ -1869,6 +1873,7 @@ def run_trial(
     answers: bool = False,
     on_level: Optional[Callable[[int, List[RequestOutcome]], None]] = None,
     redo: Optional[doctor.Redos] = None,
+    watch: Sequence[str] = (),
 ) -> TrialMetrics:
     """Run the workload at each concurrency level and fold into one TrialMetrics.
 
@@ -1893,6 +1898,9 @@ def run_trial(
     be measured once more on the same engine, on prompts of its own, once the GPU's slowdown has passed
     (doctor.settle); the healthier run is kept and the level records both (TrialMetrics.remeasured). Before `enough`
     or the summary reads the level, so both judge the run kept. None: never measured again.
+
+    `watch` names the engines whose KV cache use each closed-loop level records (TrialMetrics.cache_pressure): for a
+    multi-GPU layout, every engine itself, not the balancer at `base_url`. None named: `base_url`, under --overload.
 
     `idle_tail_s` > 0 keeps the last measured level's telemetry window open that long after its last request,
     and records the card's idle power and the wind-down to it (IdleSummary) on the trial. The level's own
@@ -1953,7 +1961,7 @@ def run_trial(
         levels.sort(key=lambda kc: -kc[1])
     def measure(k: int, c: int, tail: Callable[[TrialMetrics], bool]) -> _Level:
         return _measure_level(base_url, hooks, workload, k, c, counter, clients, request_timeout, answers, close_call,
-                              tail, idle_tail_s, sleep, pid, prompt_tokens)
+                              tail, idle_tail_s, sleep, pid, prompt_tokens, watch)
 
     rounds = len(workload.concurrencies)  # a level's prompts: k, its close call's k + rounds; again: + 2 rounds
     for i, (k, c) in enumerate(levels):

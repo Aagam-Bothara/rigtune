@@ -812,6 +812,7 @@ class SubprocessTrialRunner:
                 request_timeout=self.request_timeout, enough=self.enough, close_call=self.close_call,
                 idle_tail_s=self.idle_tail_s, arrival_rate=arrival_rate, answers=self.answers, redo=self.redos,
                 **({"on_level": self.on_level} if self.on_level is not None else {}),
+                **({"watch": [f"http://127.0.0.1:{port}"]} if stage == "layout" else {}),  # one engine over GPUs
             )
             if spec_window is not None and metrics.ok:
                 metrics.spec_acceptance = _acceptance(cfg.backend, spec_window, port, hooks, proc)

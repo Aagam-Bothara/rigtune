@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import logging
 import threading
-from typing import Any, Dict, Optional
+import time
+from typing import Any, Dict, List, Optional, Sequence
 
 import httpx
 
@@ -28,6 +29,7 @@ logger = logging.getLogger(__name__)
 # a CPU is launched with a pool of the planned size (backends/vllm_cpu.py), so neither has room to plan away.
 PAGED = ("vllm", "sglang")
 POLL_S = 0.5  # between two readings while a level runs
+GRACE_S = 2.0  # what a layout's level waits at most for its engines' first readings, and then for their last
 
 
 def allow_overload(reg: Dict[str, Any], overload: Optional[float]) -> None:
@@ -66,7 +68,7 @@ class CacheWatch:
     vLLM is read at /metrics, SGLang at /v1/loads, which needs no launch flag. SGLang's figure is its KV pool alone: the
     recurrent state of a model like Qwen3.5 has a pool of its own, which can be full while this one is not. Both are samples every POLL_S, so a
     shorter peak can be missed. Any other engine, one too old to have the endpoint, and rigtune's balancer (which would
-    pass on one replica's answer as the whole) give nothing."""
+    pass on one replica's answer as the whole; LayoutWatch reads the engines behind it) give nothing."""
 
     def __init__(self, base_url: str, metrics_path: Optional[str], headers: Optional[Dict[str, str]] = None):
         self.base = base_url.rstrip("/")
@@ -75,12 +77,14 @@ class CacheWatch:
         self.cache: Optional[float] = None
         self.waiting: Optional[int] = None
         self._preempted: list = []
+        self._answered: List[bool] = []  # each reading while the level ran, and the one after it
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._client: Optional[httpx.Client] = None
 
     def start(self) -> None:
-        self._client = httpx.Client(timeout=5.0, headers=self.headers)
+        # Loading the certificates takes longer (over a second on a busy machine) than all of a level's readings.
+        self._client = httpx.Client(timeout=5.0, headers=self.headers, verify=self.base.startswith("https:"))
         if not self._balancer() and self._read():
             self._thread = threading.Thread(target=self._poll, name="rigtune-cache-watch", daemon=True)
             self._thread.start()
@@ -92,7 +96,7 @@ class CacheWatch:
         self._stop.set()
         if self._thread is not None:
             self._thread.join()  # at most one request's timeout
-            self._read()  # the count of requests pushed out, up to the level's last
+            self._answered.append(self._read())  # the count of requests pushed out, up to the level's last
         if self._client is not None:
             self._client.close()
 
@@ -107,6 +111,10 @@ class CacheWatch:
             out["preempted"] = int(self._preempted[-1] - self._preempted[0])
         return out
 
+    def whole(self) -> bool:
+        """Whether the engine was read while the level ran and no reading failed: else a peak may have been missed."""
+        return len(self._answered) > 1 and all(self._answered)
+
     def _balancer(self) -> bool:
         try:
             return self._client.get(self.base + "/rigtune/cluster").status_code == 200
@@ -115,7 +123,7 @@ class CacheWatch:
 
     def _poll(self) -> None:
         while not self._stop.wait(POLL_S):
-            self._read()
+            self._answered.append(self._read())
 
     def _read(self) -> bool:
         """One reading; False when the engine gave none."""
@@ -152,6 +160,66 @@ class CacheWatch:
             return False
         self._seen(max(float(x["token_usage"]) for x in loads), sum(int(x["num_waiting_reqs"]) for x in loads))
         return True
+
+
+class LayoutWatch:
+    """CacheWatch over every engine of a multi-GPU layout trial, each read itself and not through the balancer: the
+    fullest cache of any of them, and their waiting and preempted requests summed (the sum of each engine's own longest
+    queue, which need not have been at one moment).
+
+    What was not read on every engine is left out, and so is everything when one engine missed a reading: half the
+    engines, or an idle moment of a busy one, would look like room to spare. Read for every layout trial, so it may
+    not cost one anything: each engine has a thread of its own, and one that fails or hangs holds a level up for
+    GRACE_S at most, outside its measured time."""
+
+    def __init__(self, urls: Sequence[str], metrics_path: Optional[str], headers: Optional[Dict[str, str]] = None):
+        self._watches = [CacheWatch(url, metrics_path, headers) for url in urls]
+        self._read: List[Optional[Dict[str, float]]] = [None] * len(self._watches)
+        self._ready = [threading.Event() for _ in self._watches]
+        self._done = [threading.Event() for _ in self._watches]
+        self._over = threading.Event()
+        self._in_time = False
+
+    def start(self) -> None:
+        for i in range(len(self._watches)):
+            threading.Thread(target=self._follow, args=(i,), name="rigtune-layout-watch", daemon=True).start()
+        self._in_time = _all_set(self._ready)
+        if not self._in_time:
+            self._over.set()  # too late to count from before the level: it stays unknown, so stop asking
+
+    def stop(self) -> None:
+        self._over.set()
+        if self._in_time:
+            _all_set(self._done)
+
+    def summary(self) -> Dict[str, float]:
+        """As CacheWatch.summary, for the engines together."""
+        read = [r for r in self._read if r is not None]
+        if len(read) < len(self._watches):
+            return {}
+        return {key: (max if key == "cache_peak" else sum)(r[key] for r in read)
+                for key in ("cache_peak", "waiting_peak", "preempted") if all(key in r for r in read)}
+
+    def _follow(self, i: int) -> None:
+        watch = self._watches[i]
+        try:
+            watch.start()
+            self._ready[i].set()
+            self._over.wait()
+            watch.stop()
+            if watch.whole():
+                self._read[i] = watch.summary()
+        except Exception as exc:
+            logger.debug("no cache readings from %s: %s", watch.base, exc)
+        finally:
+            self._ready[i].set()
+            self._done[i].set()
+
+
+def _all_set(events: Sequence[threading.Event]) -> bool:
+    """Whether every event is set within GRACE_S, counted once for all of them."""
+    until = time.monotonic() + GRACE_S
+    return all([e.wait(max(0.0, until - time.monotonic())) for e in events])
 
 
 NOTE = "overload: "  # how a profile's note on its cache starts
