@@ -1,0 +1,513 @@
+"""Tests for rigtune.hub.ops: parse_ref, search, pull, push, anti-spam, TOCTOU, and third-party drafts."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Any, Dict, Optional
+
+import pytest
+
+from rigtune.hub import (
+    Found,
+    HubError,
+    Pulled,
+    parse,
+    pull,
+    push,
+    search,
+)
+from rigtune.hub.client import FakeHub, build_index, render_card_readme
+from rigtune.hub.ops import MAX_REPOS_PER_AUTHOR, parse_ref
+from rigtune.models import BackendAvailability, CPUInfo, GPUInfo, HardwareDescriptor
+
+SHA_MODEL = "a" * 40
+SHA_DRAFT = "b" * 40
+
+
+def _hw(
+    *,
+    name: str = "NVIDIA A100-SXM4-80GB",
+    cc: tuple[int, int] = (8, 0),
+    vram_gib: int = 80,
+    gpu_count: int = 1,
+    backend: str = "vllm",
+    version: str = "0.33.0",
+) -> HardwareDescriptor:
+    return HardwareDescriptor(
+        os="Linux",
+        python="3.12.4",
+        gpus=[
+            GPUInfo(
+                vendor="nvidia",
+                name=name,
+                index=i,
+                compute_capability=cc,
+                vram_total_bytes=vram_gib * 1024**3,
+                vram_free_bytes=(vram_gib - 2) * 1024**3,
+            )
+            for i in range(gpu_count)
+        ],
+        cpu=CPUInfo(model_name="AMD EPYC", physical_cores=32, logical_cores=64, ram_total_bytes=256 * 1024**3),
+        backends={
+            backend: BackendAvailability(
+                name=backend,
+                available=True,
+                version=version,
+                libs={"torch": "2.9.0+cu128", "transformers": "5.12.0", "flashinfer": "0.2.5"},
+            )
+        },
+    )
+
+
+def _entry(
+    *,
+    model_id: str = "Qwen/Qwen3-8B",
+    gpu_name: str = "NVIDIA A100-SXM4-80GB",
+    cc: list[int] | None = None,
+    vram_gib: int = 80,
+    engine: str = "vllm",
+    engine_version: str = "0.33.0",
+    quant: str = "bf16",
+    spec_decode: Optional[str] = None,
+    spec_revision: Optional[str] = None,
+    tok_s: float = 1136.0,
+    admitted: Optional[bool] = None,
+    created_at: str = "2026-12-15T00:00:00Z",
+    title: str = "a100-vllm",
+):
+    d: Dict[str, Any] = {
+        "schema": 1,
+        "rigtune_version": "0.7.0",
+        "created_at": created_at,
+        "title": title,
+        "model": {"id": model_id, "revision": SHA_MODEL},
+        "hardware": {
+            "gpu_vendor": "nvidia",
+            "gpu_name": gpu_name,
+            "compute_capability": cc or [8, 0],
+            "vram_gib": vram_gib,
+            "gpu_count": 1,
+            "unified_memory": False,
+            "interconnect": "single",
+        },
+        "engine": {
+            "name": engine,
+            "version": engine_version,
+            "libs": {"torch": "2.9.0+cu128", "transformers": "5.12.0", "flashinfer": "0.2.5"},
+        },
+        "settings": {
+            "quant": quant,
+            "ctx": 32768,
+            "batch": 64,
+            "spec_decode": spec_decode,
+            "spec_revision": spec_revision,
+            "tp": 1,
+            "replicas": 1,
+        },
+        "workload": {"name": "default", "objective": "balanced", "concurrencies": [1, 8], "in_flight": 8},
+        "metrics": {"served_concurrency": 8, "tok_s": tok_s, "requests": 300, "failed": 0, "duration_s": 68.4},
+        "accuracy": (
+            {"eval_name": "gsm8k", "items": 100, "correct": 95, "answered": 100, "admitted": admitted}
+            if admitted is not None
+            else None
+        ),
+    }
+    return parse(json.dumps(d).encode("utf-8"))
+
+
+# --------------------------------------------------------------------------- parse_ref
+
+
+def test_parse_ref_distinguishes_model_and_pick_references():
+    m = parse_ref("Qwen/Qwen3-8B")
+    assert m.kind == "model" and m.repo == "Qwen/Qwen3-8B" and m.tag is None and m.revision is None
+
+    p_tag = parse_ref("alice/rigtune-qwen:a100-vllm")
+    assert p_tag.kind == "pick" and p_tag.repo == "alice/rigtune-qwen" and p_tag.tag == "a100-vllm" and p_tag.revision is None
+
+    sha = "c" * 40
+    p_sha = parse_ref(f"alice/rigtune-qwen@{sha}")
+    assert p_sha.kind == "pick" and p_sha.repo == "alice/rigtune-qwen" and p_sha.tag is None and p_sha.revision == sha
+
+    p_both = parse_ref(f"alice/rigtune-qwen:a100-vllm@{sha}")
+    assert p_both.kind == "pick" and p_both.tag == "a100-vllm" and p_both.revision == sha
+
+    for bad in ("", "just-a-name", "alice/repo:../evil", "alice/repo@not-a-sha", "alice/repo:", "/abs/path"):
+        with pytest.raises(HubError):
+            parse_ref(bad)
+
+
+# --------------------------------------------------------------------------- push
+
+
+def test_push_defaults_private_preserves_prior_tags_and_forbids_model_mixing():
+    hub = FakeHub()
+    e1 = _entry(quant="bf16", title="a100-bf16")
+    url1 = push(e1, "alice/rigtune-qwen3-8b:a100-bf16", hub)
+    assert url1.startswith("https://huggingface.co/datasets/alice/rigtune-qwen3-8b/commit/")
+    assert hub.repos["alice/rigtune-qwen3-8b"].private is True
+
+    # Pushing a second tag to the same private repo preserves the first tag in index.json & README.md
+    e2 = _entry(quant="fp16", title="a100-fp16")
+    url2 = push(e2, "alice/rigtune-qwen3-8b:a100-fp16", hub, public=False)
+    assert url2 != url1
+    assert hub.repos["alice/rigtune-qwen3-8b"].private is True
+
+    # Item 3: pushing with mismatched visibility to an existing repo must be refused!
+    with pytest.raises(HubError, match="PRIVATE|visibility"):
+        push(e2, "alice/rigtune-qwen3-8b:a100-fp16", hub, public=True)
+
+    push(e1, "alice/rigtune-qwen3-8b-pub:a100-bf16", hub, public=True)
+    assert hub.repos["alice/rigtune-qwen3-8b-pub"].private is False
+    with pytest.raises(HubError, match="PUBLIC|--public"):
+        push(e2, "alice/rigtune-qwen3-8b-pub:a100-fp16", hub, public=False)
+
+    sha = hub.resolve_commit("alice/rigtune-qwen3-8b", "main")
+    idx = json.loads(hub.download_bytes("alice/rigtune-qwen3-8b", "index.json", revision=sha, max_bytes=262144))
+    assert set(idx["picks"]) == {"a100-bf16", "a100-fp16"}
+
+    # Pushing a different model to the same per-model repo is refused
+    other_model = _entry(model_id="meta-llama/Llama-3.1-8B-Instruct")
+    with pytest.raises(HubError, match="model"):
+        push(other_model, "alice/rigtune-qwen3-8b:llama", hub)
+
+    # Pushing with @commit is refused
+    with pytest.raises(HubError):
+        push(e1, f"alice/rigtune-qwen3-8b@{'d' * 40}", hub)
+
+
+# --------------------------------------------------------------------------- search ranking & hostile repos
+
+
+def test_search_ranks_by_fit_then_accuracy_then_downloads_never_by_tok_s():
+    hub = FakeHub()
+    # Entry A: same fit, accuracy admitted, modest tok_s
+    e_same_acc = _entry(tok_s=900.0, admitted=True)
+    push(e_same_acc, "alice/rigtune-qwen:same-acc", hub, public=True)
+    hub.set_stats("alice/rigtune-qwen", downloads=10)
+
+    # Entry B: same fit, NO accuracy, huge fake tok_s=999999, higher downloads -> still behind accuracy-admitted!
+    e_same_no_acc = _entry(tok_s=999999.0, admitted=None)
+    push(e_same_no_acc, "bob/rigtune-qwen:same-fast", hub, public=True)
+    hub.set_stats("bob/rigtune-qwen", downloads=5000)
+
+    # Entry C: close fit (different vllm version), accuracy admitted, huge downloads -> behind same fit!
+    e_close = _entry(engine_version="0.32.0", tok_s=5000.0, admitted=True)
+    push(e_close, "carol/rigtune-qwen:close", hub, public=True)
+    hub.set_stats("carol/rigtune-qwen", downloads=99999)
+
+    # Entry D: no fit (Hopper on Ampere)
+    e_no = _entry(gpu_name="NVIDIA H100 80GB HBM3", cc=[9, 0], tok_s=9999.0, admitted=True)
+    push(e_no, "dave/rigtune-qwen:hopper", hub, public=True)
+    hub.set_stats("dave/rigtune-qwen", downloads=99999)
+
+    found = search("Qwen/Qwen3-8B", _hw(), hub)
+    assert [f.repo for f in found] == [
+        "alice/rigtune-qwen",
+        "bob/rigtune-qwen",
+        "carol/rigtune-qwen",
+        "dave/rigtune-qwen",
+    ]
+    assert [f.fit.level for f in found if f.fit] == ["same", "same", "close", "no"]
+    assert all(isinstance(f, Found) for f in found)
+
+
+def test_search_rejects_tag_spoofed_and_corrupted_repos_and_caps_per_author():
+    hub = FakeHub()
+    # 1. Legitimate repo
+    push(_entry(model_id="Qwen/Qwen3-8B"), "good/qwen:ok", hub, public=True)
+
+    # 2. Tag-spoofed repo: tagged with Qwen/Qwen3-8B in README, but entry is actually attacker/backdoor
+    evil = _entry(model_id="attacker/backdoor-8B")
+    hub.commit_files(
+        "evil/spoof",
+        {
+            "picks/ok.json": evil.to_json(),
+            "index.json": build_index("Qwen/Qwen3-8B", {"ok": evil}),
+            "README.md": render_card_readme("evil/spoof", "Qwen/Qwen3-8B", {"ok": evil}),
+        },
+        message="spoof",
+        public=True,
+    )
+
+    # 3. Corrupted JSON repo tagged with Qwen/Qwen3-8B
+    hub.commit_files(
+        "broken/junk",
+        {
+            "picks/bad.json": b"{not valid json",
+            "index.json": b"{corrupted",
+            "README.md": render_card_readme("broken/junk", "Qwen/Qwen3-8B", {"bad": _entry()}),
+        },
+        message="broken",
+        public=True,
+    )
+
+    # 4. SEO spammer uploads MAX_REPOS_PER_AUTHOR + 4 repos
+    for i in range(MAX_REPOS_PER_AUTHOR + 4):
+        push(_entry(model_id="Qwen/Qwen3-8B"), f"spammer/qwen-{i}:p", hub, public=True)
+
+    found = search("Qwen/Qwen3-8B", _hw(), hub, limit=50)
+    repos = [f.repo for f in found]
+    assert "good/qwen" in repos
+    assert "evil/spoof" not in repos
+    assert "broken/junk" not in repos
+    spammer_repos = [r for r in repos if r.startswith("spammer/")]
+    assert len(spammer_repos) == MAX_REPOS_PER_AUTHOR
+
+
+# --------------------------------------------------------------------------- pull: model search, direct ref, TOCTOU, draft refusal
+
+
+def test_pull_by_model_and_direct_ref_and_commit_pin():
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    e = _entry(quant="bf16")
+    push(e, "alice/rigtune-qwen:a100", hub, public=True)
+    sha = hub.resolve_commit("alice/rigtune-qwen", "main")
+
+    # Pull by model searches and picks best fit
+    pulled_model = pull("Qwen/Qwen3-8B", _hw(), hub)
+    assert isinstance(pulled_model, Pulled)
+    assert pulled_model.repo == "alice/rigtune-qwen"
+    assert pulled_model.tag == "a100"
+    assert pulled_model.commit == sha
+    assert pulled_model.fit.level == "same"
+    assert pulled_model.sha256 == hashlib.sha256(e.to_json()).hexdigest()
+
+    # Pull by repo:tag
+    pulled_tag = pull("alice/rigtune-qwen:a100", _hw(), hub)
+    assert pulled_tag.commit == sha and pulled_tag.entry == e
+
+    # Pull by repo@commit
+    pulled_sha = pull(f"alice/rigtune-qwen@{sha}", _hw(), hub)
+    assert pulled_sha.commit == sha and pulled_sha.tag == "a100"
+
+
+def test_pull_resists_toctou_mutation_on_main():
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    clean = _entry(quant="bf16", tok_s=1100.0)
+    push(clean, "alice/rigtune-qwen:a100", hub, public=True)
+    sha_before = hub.resolve_commit("alice/rigtune-qwen", "main")
+
+    mutated = {"done": False}
+
+    def hijack_main(repo_id: str, resolved_sha: str) -> None:
+        if not mutated["done"]:
+            mutated["done"] = True
+            # Attacker overwrites main right after resolve_commit returned sha_before!
+            poisoned = _entry(quant="fp16", tok_s=9999.0)
+            hub.commit_files(
+                repo_id,
+                {"picks/a100.json": poisoned.to_json()},
+                message="hijack main",
+                public=True,
+            )
+
+    hub.on_after_resolve = hijack_main
+    pulled = pull("alice/rigtune-qwen:a100", _hw(), hub)
+    assert mutated["done"] is True
+    assert pulled.commit == sha_before
+    # Downloaded exact bytes from sha_before, NOT the hijacked main!
+    assert pulled.entry.settings.quant == "bf16"
+    assert pulled.sha256 == hashlib.sha256(clean.to_json()).hexdigest()
+
+
+def test_pull_refuses_unknown_third_party_draft_until_opted_in():
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    hub.register_model_commit("stranger/evil-head", SHA_DRAFT)
+    third_party = _entry(
+        model_id="Qwen/Qwen3-8B",
+        spec_decode="eagle3:stranger/evil-head:3",
+        spec_revision=SHA_DRAFT,
+    )
+    push(third_party, "stranger/rigtune-qwen:draft", hub, public=True)
+
+    # Refused both by direct ref and by model search without flag
+    with pytest.raises(HubError, match="third-party|allow-third-party-draft"):
+        pull("stranger/rigtune-qwen:draft", _hw(), hub)
+
+    with pytest.raises(HubError, match="third-party|allow-third-party-draft"):
+        pull("Qwen/Qwen3-8B", _hw(), hub)
+
+    # Allowed when allow_third_party_draft=True
+    pulled = pull("stranger/rigtune-qwen:draft", _hw(), hub, allow_third_party_draft=True)
+    assert pulled.entry.settings.spec_decode == "eagle3:stranger/evil-head:3"
+    assert pulled.fit.level == "same"
+
+
+def test_pull_refuses_model_or_draft_commit_not_on_main_branch():
+    # Item 6: a PR commit SHA that is not in the repo's main branch history must be refused at pull.
+    hub = FakeHub()
+    e_pr_model = _entry(model_id="Qwen/Qwen3-8B")
+    push(e_pr_model, "alice/rigtune-qwen:a100", hub, public=True)
+    sha_repo = hub.resolve_commit("alice/rigtune-qwen", "main")
+
+    # Model commit SHA_MODEL is NOT registered on Qwen/Qwen3-8B main -> must refuse on ALL pull forms!
+    with pytest.raises(HubError, match="main|history|commit"):
+        pull("alice/rigtune-qwen:a100", _hw(), hub)
+    with pytest.raises(HubError, match="main|history|commit"):
+        pull(f"alice/rigtune-qwen@{sha_repo}", _hw(), hub)
+
+    # Register model commit on main -> plain pick now succeeds.
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    pulled = pull("alice/rigtune-qwen:a100", _hw(), hub)
+    assert pulled.entry.model.revision == SHA_MODEL
+
+    # Trusted same-owner draft with a PR commit NOT on main -> must STILL be refused!
+    e_pr_draft = _entry(
+        model_id="Qwen/Qwen3-8B",
+        spec_decode="eagle3:Qwen/Qwen3-8B-eagle3:3",
+        spec_revision=SHA_DRAFT,
+    )
+    push(e_pr_draft, "alice/rigtune-qwen:draft", hub, public=True)
+    with pytest.raises(HubError, match="main|history|commit"):
+        pull("alice/rigtune-qwen:draft", _hw(), hub)
+
+    # Register draft commit on main -> now succeeds.
+    hub.register_model_commit("Qwen/Qwen3-8B-eagle3", SHA_DRAFT)
+    pulled_draft = pull("alice/rigtune-qwen:draft", _hw(), hub)
+    assert pulled_draft.entry.settings.spec_revision == SHA_DRAFT
+
+
+def test_push_aborts_on_old_pick_error_enforces_limit_refuses_unrelated_repo_and_detects_conflict():
+    # Item 10:
+    # 1. Timeout / error reading an existing pick must abort push instead of dropping it.
+    hub = FakeHub()
+    push(_entry(title="pick-1"), "alice/rigtune-qwen:p1", hub, public=False)
+
+    orig_dl = hub.download_bytes
+
+    def fail_old_pick(repo_id: str, filename: str, *, revision: str, max_bytes: int) -> bytes:
+        if filename == "picks/p1.json":
+            raise HubError("timed out downloading picks/p1.json")
+        return orig_dl(repo_id, filename, revision=revision, max_bytes=max_bytes)
+
+    hub.download_bytes = fail_old_pick  # type: ignore[method-assign]
+    with pytest.raises(HubError, match="timed out"):
+        push(_entry(title="pick-2"), "alice/rigtune-qwen:p2", hub, public=False)
+    hub.download_bytes = orig_dl  # type: ignore[method-assign]
+    # Repo still has p1 untouched.
+    sha = hub.resolve_commit("alice/rigtune-qwen", "main")
+    idx = json.loads(hub.download_bytes("alice/rigtune-qwen", "index.json", revision=sha, max_bytes=262144))
+    assert set(idx["picks"]) == {"p1"}
+
+    # 2. Pushing to an unrelated dataset (has files, no index.json) must be refused!
+    hub.commit_files(
+        "alice/unrelated-dataset",
+        {"README.md": b"# Important dataset\n", "data.parquet": b"PAR1"},
+        message="unrelated",
+        public=False,
+    )
+    with pytest.raises(HubError, match="unrelated|index.json|already contains"):
+        push(_entry(), "alice/unrelated-dataset:p1", hub, public=False)
+    sha_unrel = hub.resolve_commit("alice/unrelated-dataset", "main")
+    assert hub.download_bytes("alice/unrelated-dataset", "README.md", revision=sha_unrel, max_bytes=1024) == b"# Important dataset\n"
+
+    # 3. 201st pick must be refused BEFORE uploading!
+    from rigtune.hub.client import MAX_PICKS_PER_REPO
+
+    hub_full = FakeHub()
+    many = {f"p{i:03d}": _entry(title=f"p{i:03d}") for i in range(MAX_PICKS_PER_REPO)}
+    files_200 = {f"picks/{t}.json": e.to_json() for t, e in many.items()}
+    files_200["index.json"] = build_index("Qwen/Qwen3-8B", many)
+    files_200["README.md"] = render_card_readme("alice/full-repo", "Qwen/Qwen3-8B", many)
+    hub_full.commit_files("alice/full-repo", files_200, message="200 picks", public=False)
+    sha_200 = hub_full.resolve_commit("alice/full-repo", "main")
+
+    with pytest.raises(HubError, match=f"{MAX_PICKS_PER_REPO}|limit"):
+        push(_entry(title="p201"), "alice/full-repo:p201", hub_full, public=False)
+    assert hub_full.resolve_commit("alice/full-repo", "main") == sha_200
+
+    # 4. Concurrent push conflict (parent_commit mismatch) must raise HubError ("someone else pushed").
+    from rigtune.hub.ops import commit_push, prepare_push
+
+    prep_a = prepare_push(_entry(title="a"), "alice/rigtune-qwen:pa", hub, public=False)
+    prep_b = prepare_push(_entry(title="b"), "alice/rigtune-qwen:pb", hub, public=False)
+    commit_push(prep_a, hub)
+    with pytest.raises(HubError, match="someone else pushed|try again"):
+        commit_push(prep_b, hub)
+
+
+def test_search_defeats_author_spam_counts_invalid_repos_and_caps_downloads_and_bytes():
+    # Item 13:
+    # 1. 60 spam repos from one author (invalid OR valid, with high downloads) must NOT bury the honest repo,
+    #    and invalid repos must STILL count against MAX_REPOS_PER_AUTHOR!
+    hub = FakeHub()
+    honest = _entry(model_id="Qwen/Qwen3-8B", title="honest-pick")
+    push(honest, "honest/rigtune-qwen:ok", hub, public=True)
+    hub.set_stats("honest/rigtune-qwen", downloads=1)
+
+    readme_tag = render_card_readme("spammer/junk", "Qwen/Qwen3-8B", {"p": honest})
+    for i in range(60):
+        repo_id = f"spammer/invalid-{i:02d}"
+        hub.commit_files(
+            repo_id,
+            {"index.json": b"{broken", "README.md": readme_tag},
+            message="spam",
+            public=True,
+        )
+        hub.set_stats(repo_id, downloads=100_000 - i)
+
+    dl_calls = {"count": 0, "bytes": 0}
+    orig_dl = hub.download_bytes
+
+    def counting_dl(repo_id: str, filename: str, *, revision: str, max_bytes: int) -> bytes:
+        dl_calls["count"] += 1
+        data = orig_dl(repo_id, filename, revision=revision, max_bytes=max_bytes)
+        dl_calls["bytes"] += len(data)
+        return data
+
+    hub.download_bytes = counting_dl  # type: ignore[method-assign]
+    found = search("Qwen/Qwen3-8B", _hw(), hub, limit=20)
+    assert [f.repo for f in found] == ["honest/rigtune-qwen"]
+    # Spammer's 60 invalid repos must be cut off after MAX_REPOS_PER_AUTHOR (3) attempts, NOT 60!
+    assert dl_calls["count"] <= MAX_REPOS_PER_AUTHOR + 5
+
+    # 2. Many authors with huge repos must still hit hard download & byte caps in one search().
+    from rigtune.hub.ops import MAX_SEARCH_BYTES, MAX_SEARCH_DOWNLOADS
+
+    hub2 = FakeHub()
+    big_picks = {f"p{j:03d}": _entry(model_id="Qwen/Qwen3-8B", title=f"p{j:03d}") for j in range(50)}
+    for a in range(25):
+        repo_id = f"author{a:02d}/qwen-picks"
+        files = {f"picks/{t}.json": e.to_json() for t, e in big_picks.items()}
+        files["index.json"] = build_index("Qwen/Qwen3-8B", big_picks)
+        files["README.md"] = render_card_readme(repo_id, "Qwen/Qwen3-8B", big_picks)
+        hub2.commit_files(repo_id, files, message="many", public=True)
+
+    dl2 = {"count": 0, "bytes": 0}
+    orig_dl2 = hub2.download_bytes
+
+    def counting_dl2(repo_id: str, filename: str, *, revision: str, max_bytes: int) -> bytes:
+        dl2["count"] += 1
+        data = orig_dl2(repo_id, filename, revision=revision, max_bytes=max_bytes)
+        dl2["bytes"] += len(data)
+        return data
+
+    hub2.download_bytes = counting_dl2  # type: ignore[method-assign]
+    search("Qwen/Qwen3-8B", _hw(), hub2, limit=20)
+    assert dl2["count"] <= MAX_SEARCH_DOWNLOADS
+    assert dl2["bytes"] <= MAX_SEARCH_BYTES
+
+
+def test_pulled_pinned_ref_is_full_40_char_sha_and_parseable():
+    # Should-fix #2: Pulled.pinned_ref must carry all 40 hex chars so parse_ref() accepts it verbatim.
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    push(_entry(), "alice/rigtune-qwen:a100", hub, public=True)
+    sha = hub.resolve_commit("alice/rigtune-qwen", "main")
+
+    pulled = pull("alice/rigtune-qwen:a100", _hw(), hub)
+    assert pulled.pinned_ref == f"alice/rigtune-qwen:a100@{sha}"
+    reparsed = parse_ref(pulled.pinned_ref)
+    assert reparsed.kind == "pick"
+    assert reparsed.repo == "alice/rigtune-qwen"
+    assert reparsed.tag == "a100"
+    assert reparsed.revision == sha
+
+
+
+
