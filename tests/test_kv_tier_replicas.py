@@ -395,7 +395,7 @@ def test_the_whole_levels_sessions_are_counted_from_one_load_generators(tmp_path
     the level's. Should measure.py come to record the whole level, this fails, and the scaling must go."""
     from rigtune.layout import GENERATORS_PER_REPLICA, all_generators
 
-    wl = _sessions(n=60, pool=13, users=5)
+    wl = _sessions(n=60, pool=13, users=5, level_turns=16)
     with _Server(gated_engine(1, 1)) as s:
         out, wall = measure._drive_clients(s.url, LlmtraceHooks(model_name="m"), wl, 5, 30.0,
                                            clients=2 * GENERATORS_PER_REPLICA)

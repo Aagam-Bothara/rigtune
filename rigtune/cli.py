@@ -670,7 +670,9 @@ KV_TIER_OPT = typer.Option(
     "off", "--kv-tier", callback=_kv_tier,
     help="Session files: auto tries a host-RAM KV-cache tier (vLLM's offloading connector, SGLang's "
          "hierarchical cache), and a disk tier under rigtune's cache dir when host RAM cannot hold the "
-         "working set, only when the leader's working set outgrows the GPU pool. Exercised by tests only; "
+         "working set, only when the leader's working set outgrows the GPU pool. With --layout replicas or "
+         "auto: one trial with a host-RAM tier on each replica, where RAM holds every live conversation. "
+         "Exercised by tests only; "
          "has not run on hardware. off (default): no tier is ever tried.")
 SEED_OPT = typer.Option(
     None, "--seed",
