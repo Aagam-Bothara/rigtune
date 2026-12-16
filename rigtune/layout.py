@@ -417,7 +417,16 @@ def tp_replica_candidates(cfg: Config, n: int) -> List[Config]:
     return out
 
 
-def _shape(r: TrialResult) -> str:
+def _wider(model: PreparedModel, start: int, n: int) -> Tuple[List[int], Optional[int]]:
+    """For a model that needs `start` GPUs: (the widths to run replicas of, the width to spread one engine over), on n
+    GPUs. Only widths the engines can split the model into, as the search for `start` judged them."""
+    legal = [tp for tp in range(start, n + 1) if tp == start or _tp_width_reason(model, tp) is None]
+    doubled = [tp for tp in legal if n // tp >= 2]
+    widest = legal[-1]
+    return doubled, widest if widest > start else None
+
+
+def _shape(r: Any) -> str:
     """How a trial is laid out, in words."""
     if r.replicas <= 1 and (r.config.tp or 1) <= 1:
         return "one GPU"
@@ -432,7 +441,7 @@ def _fallback(base: Profile, layout: str, reason: str) -> Profile:
     out = base.model_copy(deep=True)
     out.layout = "auto"
     out.options = {**base.options, "layout": "auto"}
-    out.notes = list(base.notes) + [f"--layout auto: {reason}; serving on one GPU"]
+    out.notes = list(base.notes) + [f"--layout auto: {reason}; serving on {_shape(base)}"]
     return out
 
 
@@ -852,7 +861,7 @@ def _tune_layouts(results: List[TrialResult], ref: Optional[TrialResult], object
         levels = home[shape]
         why = (f"best at {', '.join(str(c) for c in levels)} users, judged there" if levels is not None
                else "the layout the pick would serve, judged as the pick is" if served is not ref
-               else "the best layout, one GPU measuring best, judged as the pick is")
+               else f"the best layout, {_shape(ref)} measuring best, judged as the pick is")
         said = list(tried[shape])
         left_out = [w for w, change in steps[shape] if (c := change(current[shape].config)) is not None
                     and (shape, c.key()) not in measured and fits(c)]
@@ -917,6 +926,15 @@ def calibrate_layout(
     if int(base.options.get("rounds", "1")) != 1:
         raise RuntimeError("repeated confirmation rounds are supported for --layout single only")
 
+    # A model one GPU cannot hold was searched on the fewest that can (pipeline._plan_grid): nothing here is measured
+    # on fewer. A pick split for another reason (a seed command's own tp) is treated as it always was.
+    start = base.config.tp
+    if start > 1 and estimate(hw, model, base.config.model_copy(update={"tp": 1}), backend.memory_model(hw)).feasible:
+        start = 1
+    if start > 1 and layout == "replicas":
+        return _fallback(base, layout, f"the model needs {start} GPUs, and replicas run one engine on each")
+    doubled, widest = _wider(model, start, len(gpus)) if start > 1 else ([], len(gpus))
+
     results: List[TrialResult] = []
     t0 = time.monotonic()
     tier_note = ([f"multi-GPU layouts are measured without the single-GPU pick's KV-cache tier "
@@ -934,21 +952,23 @@ def calibrate_layout(
     tp_runner = tp_runner or SubprocessTrialRunner(backends={backend.name: backend}, models={backend.name: model},
                                                    hw=hw, workload=workload, log_dir=log_dir)
     if layout in ("replicas", "auto"):
-        if progress:
-            progress("layout", base.config, None)
-        # One engine per GPU, whatever tp the single-GPU pick carries (a seed command can set one).
-        _record(replica_runner.run_replicas(base.config.model_copy(update={"tp": 1}), gpus, "layout"))
+        if start == 1:
+            if progress:
+                progress("layout", base.config, None)
+            # One engine per GPU, whatever tp the single-GPU pick carries (a seed command can set one).
+            _record(replica_runner.run_replicas(base.config.model_copy(update={"tp": 1}), gpus, "layout"))
         if layout == "auto" and backend.supports_tp:  # replicas of tensor-parallel engines (TP x DP), 4+ GPUs
             mm = backend.memory_model(hw)
-            for cfg in tp_replica_candidates(base.config, len(gpus)):
+            for cfg in (tp_replica_candidates(base.config, len(gpus)) if start == 1
+                        else [c for tp in doubled for c in tp_candidates(base.config, tp)]):
                 if not estimate(hw, model, cfg, mm).feasible:
                     continue
                 if progress:
                     progress("layout", cfg, None)
                 _record(replica_runner.run_replicas(cfg, gpus[:len(gpus) // cfg.tp * cfg.tp], "layout"))
-    if layout in ("tp", "auto") and backend.supports_tp:
+    if layout in ("tp", "auto") and backend.supports_tp and widest is not None:
         mm = backend.memory_model(hw)
-        for cfg in tp_candidates(base.config, len(gpus)):
+        for cfg in tp_candidates(base.config, widest):
             if not estimate(hw, model, cfg, mm).feasible:
                 continue
             if progress:
@@ -965,20 +985,27 @@ def calibrate_layout(
         return results[-1]
 
     ref = _single_reference(base)
+    if start > 1 and not results:  # it takes every GPU here, and no other split of them holds it
+        out = base.model_copy(deep=True)
+        out.layout, out.options = layout, {**base.options, "layout": layout}
+        out.notes = list(base.notes) + tier_note + [f"no other arrangement of these {len(gpus)} GPUs holds the model: "
+                                                    f"serving on {_shape(base)}"]
+        return out
+    against = layout == "auto" or start > 1  # whether the search's own pick competes: under tp it is one too
     tuning, tuned = _tune_layouts(results, ref, objective, constraints, backend, hw, model, _run_tuned,
-                                  tune_trials, auto=layout == "auto")
+                                  tune_trials, auto=against)
     elapsed = time.monotonic() - t0
 
     ok = [r for r in results if r.ok]
     if not ok:
         errors = "; ".join(sorted({(r.error or "failed").splitlines()[0] for r in results})) or "nothing to try"
-        return _fallback(base, layout, f"every multi-GPU trial failed ({errors})")
+        return _fallback(base, "auto" if start > 1 else layout, f"every multi-GPU trial failed ({errors})")
     best, said = _pick_tuned(ok, objective, constraints, tuned)
     chosen = best
     pool = ok
     if ref is not None:
         winner, said_auto = _pick_tuned([ref] + ok, objective, constraints, tuned)
-        if layout == "auto":
+        if against:
             chosen, pool, said = winner, [ref] + ok, said_auto
     notes: List[str] = list(tuning) + said
     refusal = strict_refusal(chosen, pool, objective, constraints, "layout")
@@ -987,8 +1014,9 @@ def calibrate_layout(
     if ref is not None:
         gain = (best.metrics.tok_s - ref.metrics.tok_s) / ref.metrics.tok_s * 100 if ref.metrics.tok_s else 0.0
         shape = _shape(best)
-        verdict = "one GPU wins" if winner is ref else f"{shape} wins"
-        notes.append(f"best multi-GPU layout {shape}: {best.metrics.tok_s:.0f} tok/s ({gain:+.1f}% vs one GPU "
+        verdict = f"{_shape(ref)} wins" if winner is ref else f"{shape} wins"
+        notes.append(f"best {'other' if start > 1 else 'multi-GPU'} layout {shape}: {best.metrics.tok_s:.0f} tok/s "
+                     f"({gain:+.1f}% vs {_shape(ref)} "
                      f"{ref.metrics.tok_s:.0f}); {verdict} under {objective}")
 
     out = base.model_copy(deep=True)
@@ -1008,7 +1036,7 @@ def calibrate_layout(
         out.served_concurrency = capacity_level(chosen, objective, constraints) or ranked_level(chosen, pool,
                                                                                                objective, constraints)
     else:
-        notes.append("auto: serving on one GPU, which measured better")
+        notes.append(f"auto: serving on {_shape(base)}, which measured better")
     end = tuned.get(_shape_of(chosen)) if chosen is not None and chosen is not ref else None
     if end is not None and end is not chosen:  # a layout tuned at its own levels, which then won as the pick judges
         notes.append(f"layout served: {layout_label(chosen, ok)}, the best of its layout's trials as the pick judges "

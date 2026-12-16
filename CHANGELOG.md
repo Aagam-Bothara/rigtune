@@ -9,6 +9,13 @@
   before the first one starts, and secrets in a command are hidden wherever rigtune shows or saves it. `--check-answers gsm8k`
   also grades every setup's answers, and one that may be worse than the first setup cannot win. `--dry-run` checks the
   file and starts nothing. Not yet run on a GPU.
+- **Models too big for one GPU can be calibrated:** with `--layout auto` (or `tp`), a model no single GPU holds is
+  searched on the fewest GPUs that do, then compared with the other ways to split it; it was refused before any of them
+  was tried. Without `--layout`, the refusal and `rigtune plan` say how many GPUs it needs. Not yet run on a GPU.
+- **DeepSeek's compressed attention is sized as the engines store it:** for DeepSeek V2, V3 and R1 and Kimi K2 the plan
+  counted full keys and values, about 25 times too much for V3, and refused setups that fit. Each GPU holds the whole
+  compressed cache under tensor parallelism, and that is counted too. Other models of the kind are planned as before,
+  with a warning that the size may be far off.
 - **A level of long conversations reaches the users it says:** a session file replayed at more than about 12 turns a
   conversation (`--session-turns`; the default is 8) drew too few conversations for its users, so a level of 16 users
   on 40-turn conversations had 5 busy. It now draws at least one per user. Calibrations at the default are unchanged, unless a file chains long runs of

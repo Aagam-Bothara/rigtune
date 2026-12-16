@@ -181,7 +181,7 @@ def explain_layout(profile: Profile, mix: Optional[Dict[int, float]] = None) -> 
     if not any(r.stage != "layout" for r in rows):
         lines.append("  (the single-GPU pick they were compared with is not recorded in this profile)")
     lines += [n for n in profile.notes if n.startswith(("best multi-GPU layout", "layout at ", "layout by load",
-                                                         "auto: serving on one GPU", "traffic mix ", "layout pick"))]
+                                                         "auto: serving on ", "traffic mix ", "layout pick"))]
     if mix:
         from rigtune.layout import choose_for_mix
 

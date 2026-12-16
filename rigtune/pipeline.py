@@ -75,6 +75,11 @@ class PlanResult:
     considered: Dict[str, int] = field(default_factory=dict)
     errors: Dict[str, str] = field(default_factory=dict)
     notes: List[str] = field(default_factory=list)  # for the profile, such as a Hub lookup that failed
+    # An engine of which nothing fits on one GPU: the fewest GPUs, as tensor-parallel width, that hold the model. Its
+    # configurations in `feasible` are planned at that width under a layout that may use them (`sharded`); otherwise
+    # it has none, and this is what to say (`needs_gpus`).
+    sharded: Dict[str, int] = field(default_factory=dict)
+    needs_gpus: Dict[str, int] = field(default_factory=dict)
 
     @property
     def all_feasible(self) -> List[Config]:
@@ -983,6 +988,26 @@ def _candidates(backend: BaseBackend, hw: HardwareDescriptor, model: PreparedMod
     return [c.model_copy(update={"ctx": min(c.ctx, need)}) for c in grid]
 
 
+def _plan_grid(result: "PlanResult", name: str, backend: BaseBackend, model: PreparedModel, grid: List[Config],
+               layout: str) -> List[Tuple[Config, MemoryEstimate]]:
+    """What of the grid fits on one GPU; where nothing does and the layout may use several, what fits split over the
+    fewest of them (layout.smallest_tp_plan)."""
+    kept = memory_plan(result.hw, model, grid, backend.memory_model(result.hw))
+    if kept or sum(g.vendor == "nvidia" for g in result.hw.gpus) < 2:
+        return kept
+    from rigtune.layout import smallest_tp_plan
+
+    # One GPU, by its count, is the first of CUDA_VISIBLE_DEVICES' order; every later estimate reads the first NVML has.
+    rows = [(c, e) for c, e in smallest_tp_plan(result.hw, model, grid, backend) if c.tp > 1]
+    if not rows:
+        return []
+    if layout not in ("auto", "tp"):
+        result.needs_gpus[name] = rows[0][0].tp
+        return []
+    result.sharded[name] = rows[0][0].tp
+    return rows
+
+
 SMALLEST_BATCH = 16  # the fewest requests at once vLLM's and SGLang's grids plan for
 
 
@@ -1010,8 +1035,10 @@ def prepare_and_plan(
     drafts: str = "table",
     draft: Optional[str] = None,
     hub: str = "on",
+    layout: str = "single",
 ) -> PlanResult:
-    """Prepare each candidate backend's model, enumerate its grid, keep what fits the workload.
+    """Prepare each candidate backend's model, enumerate its grid, keep what fits the workload. Under `layout` "auto"
+    or "tp", a model that fits on no single GPU is planned split over the fewest that hold it.
 
     `quants` restricts weight precisions (the --quant option); None allows everything supported. With
     `speculative_all` (--speculative all), each backend also looks up its second models on the Hub; nothing is
@@ -1049,7 +1076,10 @@ def prepare_and_plan(
                     f"model max context {prepared.arch.max_position_embeddings} < workload minimum {min_ctx}"
                 )
             grid = _small_batches(hw, prepared, grid, backend.memory_model(hw), workload)
-            kept = memory_plan(hw, prepared, grid, backend.memory_model(hw))
+            kept = _plan_grid(result, name, backend, prepared, grid, layout)
+            if name in result.sharded:
+                result.notes.append(f"{name}: {spec.hf_id} does not fit on one GPU, so the search runs on tp="
+                                    f"{result.sharded[name]}, the fewest GPUs that hold it")
             if prepared.drafts_mode == "verified" and kept:
                 from rigtune.pairing import immutable_revision, is_local
                 if is_local(spec.hf_id) or immutable_revision(spec.revision):
@@ -1067,7 +1097,7 @@ def prepare_and_plan(
                 survivors = sorted({c.quant for c, _ in kept})  # not `quants`: that filter applies to every backend
                 backend.materialize(prepared, survivors)
                 # Re-plan with true file sizes (GGUF sizes are estimates until downloaded).
-                result.feasible[name] = memory_plan(hw, prepared, grid, backend.memory_model(hw))
+                result.feasible[name] = _plan_grid(result, name, backend, prepared, grid, layout)
         except Exception as exc:
             logger.exception("%s: prepare/plan failed", name)
             result.errors[name] = str(exc)
@@ -1371,7 +1401,9 @@ def calibrate(
                            f"--keep {','.join(opts.keep)} holds of it; leave out --keep (or that part of it) or "
                            "--eval-set")
     if not feasible and not opts.seed:  # a seed is the user's own command: measured whatever the plan says
-        raise RuntimeError("memory planner left no feasible configuration; try a smaller model or quant")
+        raise RuntimeError("memory planner left no feasible configuration; " + (
+            "the model does not fit on one GPU here. Add --layout auto to split it over "
+            f"{min(plan.needs_gpus.values())} or more" if plan.needs_gpus else "try a smaller model or quant"))
     if not opts.prefix_cache:
         feasible = [c.model_copy(update={"prefix_cache": False}) for c in feasible]
     stages = []
@@ -1648,11 +1680,13 @@ def resolve_profile(
     kv_connector: str = "nixl",
     options: Optional[SearchOptions] = None,
     layout: str = "single",
+    plan_layout: str = "single",
 ) -> Profile:
     """Cached profile if valid, else run the full pipeline and cache the result.
 
     `phases` other than "unified" resolves the unified profile first, then measures disaggregated
-    prefill/decode pairs built around it (see rigtune.disagg).
+    prefill/decode pairs built around it (see rigtune.disagg). `plan_layout` is the layout this single engine is
+    measured for (_resolve_layout): it may then be split over several GPUs, when one cannot hold the model.
     """
     say = on_stage or (lambda s: None)
     workload = workload or get_workload("default")
@@ -1692,7 +1726,7 @@ def resolve_profile(
     say("prepare + plan")
     plan = prepare_and_plan(hw, spec, candidates, reg, materialize=not skip_calibration, workload=workload,
                             quants=opts.search_quants(), speculative_all=opts.speculative_all,
-                            drafts=opts.drafts, draft=opts.draft, hub=opts.hub)
+                            drafts=opts.drafts, draft=opts.draft, hub=opts.hub, layout=plan_layout)
     if skip_calibration and opts.seed:
         say("seed as given")
         return seed_profile(hw, spec, plan, reg, objective, opts, workload=workload)
@@ -1702,7 +1736,8 @@ def resolve_profile(
     say("calibrate")
     profile = calibrate(hw, spec, objective, plan, reg, workload=workload, constraints=constraints, progress=progress,
                         power_mode=power_mode, options=opts)
-    profile_cache.save(profile, requested)
+    if plan.sharded.get(profile.backend, 1) == 1:  # a split engine answers for the layout that asked, not for one GPU
+        profile_cache.save(profile, requested)
     return profile
 
 
@@ -1775,7 +1810,8 @@ def _resolve_layout(spec: ModelSpec, objective: str, force_backend: Optional[str
         single = dataclasses.replace(options, kv_tier="off")
     base = resolve_profile(spec, objective, force_backend=force_backend, recalibrate=recalibrate, workload=workload,
                            constraints=constraints, progress=progress, hw=hw, on_stage=on_stage,
-                           power_mode=power_mode, options=single)
+                           power_mode=power_mode, options=single,
+                           plan_layout="single" if options.seed else layout)  # a command is measured as it is given
     _, reg = select(hw, spec, force=base.backend, workload=workload, report_reuse=options.report_reuse)
     say("layout")
     profile = calibrate_layout(hw, objective, base, reg, layout, workload=workload, constraints=constraints,

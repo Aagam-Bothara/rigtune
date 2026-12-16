@@ -1123,6 +1123,9 @@ def plan(
             console.print(f"[red]{name}: {result.errors[name]}[/]")
             continue
         cfgs = result.feasible.get(name, [])
+        if name in result.needs_gpus:
+            console.print(f"{name}: the model does not fit on one GPU here; split over {result.needs_gpus[name]} it "
+                          "does (--layout auto when calibrating or serving)")
         t = Table(title=f"{name}: {len(cfgs)}/{result.considered.get(name, 0)} feasible")
         for col in ("config", "weights GiB", "kv GiB", "workspace GiB", "margin GiB", "total GiB", "budget GiB"):
             t.add_column(col, justify="right" if col != "config" else "left", overflow="fold",
