@@ -970,9 +970,15 @@ def _split_fraction(hw: HardwareDescriptor, model: PreparedModel, cfg: Config) -
 def _split_fit(hw: HardwareDescriptor, model: PreparedModel, backend: BaseBackend, cfg: Config) -> Optional[str]:
     """A smaller KV pool alone does not prove every shard fits its actual GPU."""
     from rigtune.memory import estimate
-    from rigtune.parallel import config_error
+    from rigtune.parallel import validate_parallel
 
-    if reason := config_error(cfg) or _tp_width_reason(model, cfg.tp):
+    try:
+        validate_parallel(cfg, model.arch)
+    except ValueError as exc:
+        return str(exc)
+    if reason := _tp_width_reason(model, cfg.tp):
+        return reason
+    if cfg.attn_dp > 1 and (reason := _tp_width_reason(model, cfg.tp // cfg.attn_dp)):
         return reason
     if why := backend.known_failure(cfg) or backend.config_refusal(cfg, model):
         return str(why)
@@ -982,8 +988,17 @@ def _split_fit(hw: HardwareDescriptor, model: PreparedModel, backend: BaseBacken
     for g in devices:
         rank = hw.model_copy(update={"gpus": [g]})
         mm = backend.memory_model(rank)
-        if cfg.quant not in backend.supported_quants(rank) or not estimate(rank, model, cfg, mm).feasible:
-            return f"cannot verify fit and precision on GPU {g.index}"
+        precision = "fp8" if cfg.quant == "ckpt-fp8" else cfg.quant
+        if (precision == "fp8" and g.cc < (8, 9)) or precision not in backend.supported_quants(rank):
+            return f"cannot verify precision on GPU {g.index}"
+        sizing = estimate(rank, model, cfg, mm)
+        # SGLang 0.5.23 model_loader/loader.py:1010-1030 constructs 16-bit weights
+        # on device before converting them. Stored FP8 avoids this startup cost.
+        if (cfg.backend == "sglang" and cfg.quant == "fp8"
+                and 2 * sizing.weights + sizing.safety_margin > min(g.vram_total_bytes, g.vram_free_bytes)):
+            return f"cannot fit weights before FP8 conversion on GPU {g.index}"
+        if not sizing.feasible:
+            return f"cannot verify fit on GPU {g.index}"
     return None
 
 

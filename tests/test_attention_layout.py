@@ -279,3 +279,70 @@ def test_replica_cannot_be_a_split_control(eight):
     _, spent = _split_trials(hw, base.prepared, get_backend(base.backend), base, [row], 4,
                               lambda *_: pytest.fail("split on replicas"), "throughput", Constraints())
     assert spent == 0
+
+
+def test_sglang_online_fp8_must_also_fit_during_conversion(eight):
+    from rigtune.hfconfig import arch_from_config
+    from rigtune.layout import _split_fit
+
+    hw, base = eight
+    hw.backends["sglang"] = hw.backends["vllm"].model_copy(update={"version": "0.5.23"})
+    for gpu in hw.gpus:
+        gpu.compute_capability = (9, 0)
+        gpu.vram_total_bytes = gpu.vram_free_bytes = 48 * 2**30
+    model = base.prepared
+    model.arch = arch_from_config(dict(architectures=["Qwen3MoeForCausalLM"], num_hidden_layers=48,
+                                       hidden_size=8192, num_attention_heads=64, num_key_value_heads=1,
+                                       num_experts=64, moe_intermediate_size=2048), for_tp=True)
+    model.backend = "sglang"
+    model.weights_bytes = {"fp8": 151 * 2**30}
+    cfg = base.config.model_copy(update=dict(backend="sglang", quant="fp8", tp=8, batch=16, ctx=2048,
+                                             attn_dp=8, gpu_memory_utilization=.9))
+    reason = _split_fit(hw, model, get_backend("sglang"), cfg)
+    assert reason and "conversion" in reason
+
+
+@pytest.mark.parametrize("engine", ["vllm", "sglang"])
+@pytest.mark.parametrize("quant", ["fp8", "ckpt-fp8"])
+def test_fp8_weights_with_auto_kv_split_and_replay(eight, engine, quant):
+    from rigtune.hfconfig import arch_from_config
+    from rigtune.layout import _split_fit
+
+    hw, base = eight
+    model = base.prepared
+    raw = dict(architectures=["DeepseekV3ForCausalLM"], model_type="deepseek_v3", num_attention_heads=32,
+               num_hidden_layers=16, hidden_size=4096, kv_lora_rank=512, qk_rope_head_dim=64, qk_nope_head_dim=128,
+               v_head_dim=128, n_routed_experts=8, moe_intermediate_size=1024, intermediate_size=4096)
+    if quant == "ckpt-fp8":
+        raw["quantization_config"] = dict(quant_method="fp8", activation_scheme="dynamic", weight_block_size=[128, 128])
+    model.arch = arch_from_config(raw, for_tp=True)
+    model.weights_bytes = {quant: 4 * 2**30}
+    base.config.quant = quant
+    base.config.backend = base.backend = model.backend = engine
+    base.backend_version = "0.5.23" if engine == "sglang" else "0.33.0"
+    hw.backends[engine] = hw.backends["vllm"].model_copy(update={"version": base.backend_version})
+    for g in hw.gpus:
+        g.compute_capability = (9, 0)
+    runner = Busy()
+    out = measure(eight, runner)
+    assert any(c.dcp == 2 for c in runner.calls)
+    assert out.config.attn_dp == 8
+    assert ("--quantization" in out.launch_args) == (quant == "fp8")
+    restored = Profile.model_validate_json(out.model_dump_json())
+    get_backend(engine).launch_spec(restored.config, restored.prepared, 8000)
+
+    def reason():
+        return _split_fit(hw, model, get_backend(engine), out.config)
+
+    assert not reason()
+    hw.gpus[-1].compute_capability = (8, 0)
+    assert "precision" in reason()
+    hw.gpus[-1].compute_capability = (9, 0)
+    model.arch.tp_intermediate_sizes = (1025,)
+    assert "intermediate" in reason()
+    if quant == "ckpt-fp8":
+        for bad in ({"quant_method": "modelopt"}, {"store_dtype": "mxfp4"}, {"kv_cache_quant_algo": "FP8"},
+                    {"activation_scheme": "static"}):
+            model.arch = arch_from_config({**raw, "quantization_config": {**raw["quantization_config"], **bad}},
+                                          for_tp=True)
+            assert reason()

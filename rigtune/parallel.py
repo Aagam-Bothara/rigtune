@@ -146,8 +146,8 @@ def config_error(cfg: Config) -> Optional[str]:
 def control_error(cfg: Config) -> Optional[str]:
     if cfg.spec_decode or cfg.kv_tier or cfg.kernels or cfg.extra:
         return "splits need standard kernels without speculation, KV tiers or extra engine flags"
-    if cfg.kv_dtype != "auto" or cfg.quant not in ("bf16", "fp16"):
-        return "splits require ordinary half-precision weights and automatic KV dtype"
+    if cfg.kv_dtype != "auto" or cfg.quant not in ("bf16", "fp16", "fp8", "ckpt-fp8"):
+        return "splits require half-precision or FP8 weights and automatic KV dtype"
     return None
 
 
@@ -155,6 +155,12 @@ def validate_parallel(cfg: Config, arch: ArchInfo) -> None:
     """Repeat structural checks at launch. Older profiles can lack planner-only geometry."""
     if reason := config_error(cfg):
         raise ValueError(reason)
+    if cfg.quant == "ckpt-fp8" and not arch.native_fp8:
+        raise ValueError("cannot verify native dynamic FP8 weights without a KV override")
+    if cfg.quant == "fp8" and (arch.checkpoint_quant or arch.native_fp8):
+        raise ValueError("online FP8 requires unquantized weights")
+    if cfg.quant in ("fp8", "ckpt-fp8") and arch.torch_dtype not in ("bfloat16", "float16", "bf16", "fp16"):
+        raise ValueError("FP8 split needs half-precision activations")
     options = choices(cfg.backend, VERSIONS.get(cfg.backend, ""), arch, cfg.tp)
     if cfg.dcp > 1 and cfg.dcp not in options.dcp:
         raise ValueError("DCP unavailable: " + (options.reason_for("DCP") or "degree crosses KV head groups"))

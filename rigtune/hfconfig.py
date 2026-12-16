@@ -204,7 +204,12 @@ def _tp_constraints(cfg: Dict[str, Any]) -> Dict[str, Any]:
         out["tp_linear_heads"] = tuple(positive(k) for k in linear)
 
     quant = cfg.get("quantization_config")
-    blocks = quant.get("weight_block_size") if isinstance(quant, dict) and quant.get("quant_method") == "fp8" else None
+    native = isinstance(quant, dict) and quant.get("quant_method") == "fp8"
+    if (native and quant.get("activation_scheme") == "dynamic" and not quant.get("quantization")
+            and not quant.get("store_dtype")
+            and not quant.get("kv_cache_scheme") and not quant.get("kv_cache_quant_algo")):
+        out["native_fp8"] = True
+    blocks = quant.get("weight_block_size") if native else None
     if blocks is not None:
         valid = (isinstance(blocks, (list, tuple)) and len(blocks) == 2
                  and all(type(n) is int and n > 0 for n in blocks))

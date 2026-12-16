@@ -197,6 +197,7 @@ class ArchInfo(BaseModel):
     # distinct from ordinary attention so they never inherit the dense K + V formula.
     mla_head_dim: Optional[int] = None
     mla_unknown: Optional[str] = None
+    native_fp8: Optional[bool] = None  # verified native FP8 weights without a KV override, kept for replay
 
     # Needed only while finding an initial TP width from a freshly prepared checkpoint.
     tp_intermediate_sizes: Tuple[int, ...] = Field(default=(), exclude=True)
@@ -210,7 +211,7 @@ class ArchInfo(BaseModel):
     def _omit_unset_mla(self, handler) -> Dict[str, Any]:
         """Keep old profiles byte-identical and preserve the geometry when a prepared model is reloaded."""
         data = handler(self)
-        for field in ("mla_head_dim", "mla_unknown"):
+        for field in ("mla_head_dim", "mla_unknown", "native_fp8"):
             if data.get(field) is None:
                 data.pop(field, None)
         return data
