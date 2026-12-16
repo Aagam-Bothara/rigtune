@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, List, Literal, Optional, Tuple
 
 from rigtune.hub.client import (
@@ -99,6 +99,7 @@ class Pulled:
     fit: Fit
     sha256: str
     raw_bytes: bytes = b""
+    skipped: Tuple[Tuple[str, str], ...] = ()
 
     @property
     def pinned_ref(self) -> str:
@@ -341,15 +342,27 @@ def pull(
                 f"found {len(matches)} pick(s) for {parsed.repo}, but none fits this machine "
                 f"(closest {best.ref}: {reasons})"
             )
-        chosen = usable[0]
-        return _pull_exact_tag(
-            chosen.repo,
-            chosen.tag,
-            chosen.commit,
-            hw,
-            hub,
-            versions=ver_map,
-            allow_third_party_draft=allow_third_party_draft,
+        skipped: List[Tuple[str, str]] = []
+        for chosen in usable:
+            ref_label = f"{chosen.repo}:{chosen.tag}@{chosen.commit}"
+            try:
+                pulled = _pull_exact_tag(
+                    chosen.repo,
+                    chosen.tag,
+                    chosen.commit,
+                    hw,
+                    hub,
+                    versions=ver_map,
+                    allow_third_party_draft=allow_third_party_draft,
+                )
+            except HubError as exc:
+                logger.info("passing over hub pick %s: %s", ref_label, exc)
+                skipped.append((ref_label, str(exc)))
+                continue
+            return replace(pulled, skipped=tuple(skipped))
+        summary = "; ".join(f"{r}: {why}" for r, why in skipped)
+        raise HubError(
+            f"found {len(usable)} compatible pick(s) for {parsed.repo}, but all were passed over ({summary})"
         )
 
     # Specific pick reference: resolve commit SHA FIRST so every download is immutable (anti-TOCTOU).
@@ -391,18 +404,30 @@ def pull(
         best = candidates[0]
         reasons = "; ".join(best.fit.reasons) if best.fit else "incompatible"
         raise HubError(f"no pick in {parsed.repo}@{commit[:12]} fits this machine ({best.tag}: {reasons})")
-    chosen = usable[0]
-    assert chosen.fit is not None
-    _verify_entry_pins(chosen.entry, hub, f"{parsed.repo}:{chosen.tag}@{commit[:12]}")
-    return Pulled(
-        entry=chosen.entry,
-        repo=parsed.repo,
-        author=author,
-        commit=commit,
-        tag=chosen.tag,
-        fit=chosen.fit,
-        sha256=hashlib.sha256(raw_by_tag[chosen.tag]).hexdigest(),
-        raw_bytes=raw_by_tag[chosen.tag],
+    skipped_at: List[Tuple[str, str]] = []
+    for chosen in usable:
+        assert chosen.fit is not None
+        ref_label = f"{parsed.repo}:{chosen.tag}@{commit}"
+        try:
+            _verify_entry_pins(chosen.entry, hub, ref_label)
+        except HubError as exc:
+            logger.info("passing over hub pick %s: %s", ref_label, exc)
+            skipped_at.append((ref_label, str(exc)))
+            continue
+        return Pulled(
+            entry=chosen.entry,
+            repo=parsed.repo,
+            author=author,
+            commit=commit,
+            tag=chosen.tag,
+            fit=chosen.fit,
+            sha256=hashlib.sha256(raw_by_tag[chosen.tag]).hexdigest(),
+            raw_bytes=raw_by_tag[chosen.tag],
+            skipped=tuple(skipped_at),
+        )
+    summary = "; ".join(f"{r}: {why}" for r, why in skipped_at)
+    raise HubError(
+        f"all {len(usable)} compatible pick(s) in {parsed.repo}@{commit} were passed over ({summary})"
     )
 
 

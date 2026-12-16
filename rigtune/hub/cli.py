@@ -178,6 +178,10 @@ def pull_cmd(
     out.print(f"[bold]fit[/]:      {escape(pulled.fit.level)}")
     for reason in pulled.fit.reasons:
         out.print(f"           - {escape(reason)}")
+    if pulled.skipped:
+        out.print(f"[bold]skipped[/]:  {len(pulled.skipped)} higher-ranked pick(s) passed over:")
+        for skipped_ref, why in pulled.skipped:
+            out.print(f"           - {escape(skipped_ref)}: {escape(why)}", soft_wrap=True)
 
     cfg_desc = f"{cfg.key()} x{replicas}" if replicas > 1 else cfg.key()
     out.print(f"[bold]config[/]:   {escape(cfg_desc)}")

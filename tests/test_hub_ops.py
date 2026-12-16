@@ -509,5 +509,57 @@ def test_pulled_pinned_ref_is_full_40_char_sha_and_parseable():
     assert reparsed.revision == sha
 
 
+def test_pull_skips_bad_top_ranked_pick_and_records_passed_over_reasons():
+    # Group A: a hostile top-ranked pick (admitted=True, high downloads, PR commit not on main,
+    # OR failing commit_on_main error) must NOT block pull OWNER/MODEL or pull repo@commit when a good pick exists.
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+
+    # 1. pull OWNER/MODEL: hostile pick ranks #1 (admitted=True, high downloads) with bogus model revision.
+    bad_rev = "f" * 40
+    e_bad_dict = json.loads(_entry(admitted=True, title="poison-top").to_json().decode("utf-8"))
+    e_bad_dict["model"]["revision"] = bad_rev
+    e_bad = parse(json.dumps(e_bad_dict).encode("utf-8"))
+    push(e_bad, "stranger/rigtune-qwen:poison", hub, public=True)
+    hub.set_stats("stranger/rigtune-qwen", downloads=99_999)
+
+    # Second hostile pick whose draft commit isn't on main (same-owner draft so fit() is "same").
+    e_bad_draft = _entry(
+        admitted=True,
+        title="poison-draft",
+        spec_decode="eagle3:Qwen/Qwen3-8B-eagle3:3",
+        spec_revision="e" * 40,
+    )
+    push(e_bad_draft, "stranger2/rigtune-qwen:poison-draft", hub, public=True)
+    hub.set_stats("stranger2/rigtune-qwen", downloads=50_000)
+
+    # Honest pick ranks lower (no accuracy, fewer downloads), with valid main-branch commit!
+    e_good = _entry(admitted=None, title="honest-good")
+    push(e_good, "alice/rigtune-qwen:honest", hub, public=True)
+    hub.set_stats("alice/rigtune-qwen", downloads=5)
+
+    pulled = pull("Qwen/Qwen3-8B", _hw(), hub)
+    assert pulled.repo == "alice/rigtune-qwen"
+    assert pulled.tag == "honest"
+    assert len(pulled.skipped) == 2
+    skipped_refs = [ref for ref, _ in pulled.skipped]
+    assert any("stranger/rigtune-qwen:poison" in r for r in skipped_refs)
+    assert any("stranger2/rigtune-qwen:poison-draft" in r for r in skipped_refs)
+    assert all("main branch" in why or "commit" in why for _, why in pulled.skipped)
+
+    # 2. pull owner/repo@commit with two tags in one repo: higher-ranked tag has PR commit, lower-ranked tag is valid!
+    hub2 = FakeHub()
+    hub2.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    push(e_bad, "mixed/rigtune-qwen:bad-top", hub2, public=True)
+    push(e_good, "mixed/rigtune-qwen:good-second", hub2, public=True)
+    sha_mixed = hub2.resolve_commit("mixed/rigtune-qwen", "main")
+
+    pulled_at = pull(f"mixed/rigtune-qwen@{sha_mixed}", _hw(), hub2)
+    assert pulled_at.tag == "good-second"
+    assert len(pulled_at.skipped) == 1
+    assert "mixed/rigtune-qwen:bad-top" in pulled_at.skipped[0][0]
+
+
+
 
 

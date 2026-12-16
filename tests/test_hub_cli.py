@@ -331,3 +331,25 @@ def test_cli_pull_output_sha256_matches_non_canonical_file_and_errors_are_escape
     assert "[bold red]FAKE-ERROR-TAG[/bold red]" in res_p.output
 
 
+def test_cli_pull_prints_passed_over_picks_when_higher_ranked_pick_fails_pin_check(monkeypatch):
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    monkeypatch.setattr("rigtune.hub.cli._default_hub", lambda: hub)
+    monkeypatch.setattr("rigtune.hub.cli._probe_hardware", _hw)
+
+    bad = _entry(model={"id": "Qwen/Qwen3-8B", "revision": "f" * 40})
+    push(bad, "stranger/rigtune-qwen:bad", hub, public=True)
+    hub.set_stats("stranger/rigtune-qwen", downloads=9999)
+
+    good = _entry(accuracy=None)
+    push(good, "alice/rigtune-qwen:good", hub, public=True)
+    hub.set_stats("alice/rigtune-qwen", downloads=1)
+
+    res = runner.invoke(hub_app, ["pull", "Qwen/Qwen3-8B"], env={"COLUMNS": "200"})
+    assert res.exit_code == 0, res.output
+    assert "alice/rigtune-qwen:good" in res.output
+    assert "stranger/rigtune-qwen:bad" in res.output
+    assert "skipped" in res.output.lower() or "passed over" in res.output.lower()
+
+
+
