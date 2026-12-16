@@ -202,6 +202,8 @@ class ArchInfo(BaseModel):
     # Needed only while finding an initial TP width from a freshly prepared checkpoint.
     tp_intermediate_sizes: Tuple[int, ...] = Field(default=(), exclude=True)
     routed_experts: Optional[int] = Field(default=None, exclude=True)
+    routed_params: int = Field(default=0, exclude=True)
+    routed_width: int = Field(default=0, exclude=True)
     tp_linear_heads: Tuple[int, ...] = Field(default=(), exclude=True)
     # None means no block quantization. An empty tuple means the declared shape is invalid.
     tp_fp8_block: Optional[Tuple[int, ...]] = Field(default=None, exclude=True)

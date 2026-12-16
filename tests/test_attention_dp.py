@@ -78,3 +78,33 @@ def test_sglang_unknown_default_chunk_cannot_be_proved_aligned_for_three_groups(
     with pytest.raises(ValueError, match="prefill"):
         parallel.validate_parallel(cfg, a)
     parallel.validate_parallel(cfg.model_copy(update={"prefill_budget": 6144}), a)
+
+
+@pytest.mark.parametrize("engine,extra", [
+    ("vllm", {"data_parallel_size": "2"}), ("sglang", {"attn_dp_size": "2"}),
+    ("sglang", {"enable_dp_attention": True, "dp_size": "2"}),
+])
+@pytest.mark.parametrize("quant,size", [("bf16", 2), ("fp8", 1), ("ckpt-fp8", 1)])
+@pytest.mark.parametrize("family,sparse", [("DeepseekV3", 3), ("Qwen3Moe", 4)])
+def test_only_routed_experts_share_the_full_width(hw_a100, prepared_vllm, engine, extra, quant, size, family, sparse):
+    from rigtune.hfconfig import arch_from_config
+    from rigtune.memory import MemoryModel, estimate
+
+    raw = dict(architectures=[family + "ForCausalLM"], num_hidden_layers=8, num_attention_heads=32,
+               hidden_size=4096, moe_intermediate_size=1024)
+    if family == "DeepseekV3":
+        raw.update(n_routed_experts=16, first_k_dense_replace=1, moe_layer_freq=2,
+                   kv_lora_rank=512, qk_rope_head_dim=64)
+    else:
+        raw.update(num_experts=16, decoder_sparse_step=2)
+    if quant == "ckpt-fp8":
+        raw.update(quantization_config=dict(quant_method="fp8", activation_scheme="dynamic"))
+    a = arch_from_config(raw, for_tp=True)
+    routed = sparse * 16 * 4096 * 1024 * 3 * size
+    remainder = 4 * 2**30
+    model = prepared_vllm.model_copy(update=dict(backend=engine, arch=a, weights_bytes={quant: routed + remainder}))
+    mm = MemoryModel(0, lambda cfg: 4096)
+    cfg = Config(backend=engine, quant=quant, tp=8, attn_dp=2)
+    for variant in [cfg, cfg.model_copy(update={"attn_dp": 1, "extra": extra})]:
+        assert estimate(hw_a100, model, variant, mm).weights == routed // 8 + remainder // 4
+    assert estimate(hw_a100, model, cfg.model_copy(update={"attn_dp": 1}), mm).weights == (routed + remainder) // 8

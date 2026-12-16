@@ -114,6 +114,8 @@ def test_attention_dp_skips_explain_why(eight, case):
         out = measure(eight, runner)
     assert not any(c.attn_dp > 1 for c in runner.calls)
     assert any("attention DP" in n and "skipped" in n for n in out.notes)
+    if case == "no_fit":
+        assert any("expert" in n and "estimate" in n for n in out.notes)
     if case == "already_set":
         assert runner.calls == [] and out.config == base.config
 

@@ -1102,6 +1102,11 @@ def _split_trials(hw: HardwareDescriptor, model: PreparedModel, backend: BaseBac
             candidate = _split_fraction(hw, model, row.config.model_copy(update={"attn_dp": a}))
             if problem := _split_fit(hw, model, backend, candidate):
                 reason = problem
+                if "fit" in problem:
+                    from rigtune.memory import routed_bytes
+
+                    if not routed_bytes(model, candidate):
+                        reason += " (unknown expert sizes, conservative estimate at attention width)"
                 continue
             attempt("attention DP", candidate, f"MoE at the {level.concurrency}-user setting "
                     f"({level.requests} requests)")

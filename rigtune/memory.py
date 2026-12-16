@@ -212,6 +212,18 @@ class MemoryModel:
         return self.hybrid_fn(cfg, arch)
 
 
+def routed_bytes(model: PreparedModel, cfg: Config) -> int:
+    """Known routed weights only. Scales, shared experts and all other bytes stay at attention width."""
+    a = model.arch
+    size = {"bf16": 2, "fp16": 2, "fp8": 1, "ckpt-fp8": 1}.get(cfg.quant, 0)
+    if not a.routed_width or a.routed_width % cfg.tp or (cfg.quant == "ckpt-fp8" and not a.native_fp8):
+        return 0
+    if cfg.backend == "sglang" and (a.routed_width // cfg.tp) % 128:
+        return 0  # some kernels pad expert shards to 128
+    routed = a.routed_params * size
+    return routed if 0 < routed <= model.weights_for(cfg.quant) else 0
+
+
 def estimate(
     hw: HardwareDescriptor,
     model: PreparedModel,
@@ -231,10 +243,11 @@ def estimate(
     if cfg.attn_dp > 1 or (cfg.tp > 1 and cfg.extra):
         from rigtune.parallel import attention_groups
 
-        # Budget even the experts at the smaller attention width. They can be sharded
-        # more widely, but the checkpoint's aggregate bytes do not identify their share.
-        # Do not assume balanced routing or stripe a single request's history across groups.
+        # Experts use the full width. Leave a request's entire history with its attention group.
         width //= attention_groups(cfg)
+        if width < cfg.tp:
+            routed = routed_bytes(model, cfg)
+            weights = (weights - routed) // width + routed // cfg.tp
     if width > 1 and not mla:  # the KV heads as held across the attention group, copies included
         # before a drafter's layers are counted in the target's, which hold heads of their own
         arch = model.arch
@@ -273,7 +286,8 @@ def estimate(
     # Tensor parallel: weights and KV are sharded across GPUs (the KV as its heads are held, above, so a head copied
     # to several GPUs counts on each), and recurrent state evenly; workspace and margin stay per GPU.
     if width > 1:
-        weights //= width
+        if width == cfg.tp:
+            weights //= width
         if not mla:  # Each TP rank already holds the entire compressed row.
             kv //= width
 
