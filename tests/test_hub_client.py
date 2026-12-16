@@ -1,0 +1,280 @@
+"""Tests for rigtune.hub.client: Hub protocol, FakeHub, HFHub (mocked HfApi), index, and card rendering."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Dict, List
+
+import pytest
+
+from rigtune.hub import HubError, parse
+from rigtune.hub.client import (
+    MAX_INDEX_BYTES,
+    FakeHub,
+    HFHub,
+    Hub,
+    build_index,
+    default_pick_tag,
+    model_tag,
+    parse_index,
+    render_card_readme,
+    slugify,
+    validate_tag,
+)
+
+SHA_MODEL = "a" * 40
+SHA_COMMIT_1 = "1" * 40
+SHA_COMMIT_2 = "2" * 40
+
+
+def _sample_entry(model_id: str = "Qwen/Qwen3.5-9B", quant: str = "bf16"):
+    d = {
+        "schema": 1,
+        "rigtune_version": "0.7.0",
+        "created_at": "2026-12-15T00:00:00Z",
+        "title": "a100-bf16",
+        "model": {"id": model_id, "revision": SHA_MODEL},
+        "hardware": {
+            "gpu_vendor": "nvidia",
+            "gpu_name": "NVIDIA A100-SXM4-80GB",
+            "compute_capability": [8, 0],
+            "vram_gib": 80,
+            "gpu_count": 1,
+            "unified_memory": False,
+            "interconnect": "single",
+        },
+        "engine": {"name": "vllm", "version": "0.33.0", "libs": {"torch": "2.9.0+cu128"}},
+        "settings": {"quant": quant, "ctx": 32768, "batch": 64, "tp": 1, "replicas": 1},
+        "workload": {"name": "default", "objective": "balanced", "concurrencies": [1, 8], "in_flight": 8},
+        "metrics": {"served_concurrency": 8, "tok_s": 1136.0, "requests": 300, "failed": 0, "duration_s": 68.4},
+        "accuracy": None,
+    }
+    return parse(json.dumps(d).encode("utf-8"))
+
+
+# --------------------------------------------------------------------------- tags, index, and README
+
+
+def test_slugify_model_tag_and_validate_tag():
+    assert slugify("NVIDIA A100-SXM4-80GB") == "nvidia-a100-sxm4-80gb"
+    assert model_tag("Qwen/Qwen3.5-9B") == "rigtune-model-qwen--qwen3.5-9b"
+    assert validate_tag("a100-vllm-0.33") == "a100-vllm-0.33"
+
+    for bad in ("", "../evil", "a/b", "a\\b", "UPPER", "has space", "-leading", "x" * 65, "a..b"):
+        with pytest.raises(HubError):
+            validate_tag(bad)
+
+    tag = default_pick_tag(_sample_entry())
+    assert validate_tag(tag) == tag
+
+
+def test_build_and_parse_index_rejects_hostile_inputs():
+    entry = _sample_entry()
+    raw = build_index(entry.model.id, {"a100-bf16": entry})
+    parsed = parse_index(raw)
+    assert parsed["model"] == "Qwen/Qwen3.5-9B"
+    assert "a100-bf16" in parsed["picks"]
+    assert parsed["picks"]["a100-bf16"]["path"] == "picks/a100-bf16.json"
+
+    # Size limit
+    with pytest.raises(HubError, match="size|large"):
+        parse_index(b" " * (MAX_INDEX_BYTES + 1))
+
+    # Duplicate keys
+    with pytest.raises(HubError, match="duplicate"):
+        parse_index(b'{"schema": 1, "model": "Qwen/Qwen3.5-9B", "picks": {"a": {}, "a": {}}}')
+
+    # Bad tag key (path traversal)
+    bad = json.dumps({"schema": 1, "model": "Qwen/Qwen3.5-9B", "picks": {"../evil": {}}}).encode()
+    with pytest.raises(HubError):
+        parse_index(bad)
+
+    # Wrong schema
+    bad_schema = json.dumps({"schema": 99, "model": "Qwen/Qwen3.5-9B", "picks": {}}).encode()
+    with pytest.raises(HubError, match="schema"):
+        parse_index(bad_schema)
+
+
+def test_render_card_readme_contains_yaml_frontmatter_and_bounded_tags():
+    entry = _sample_entry()
+    md = render_card_readme("alice/rigtune-qwen3.5-9b", entry.model.id, {"a100-bf16": entry}).decode("utf-8")
+    assert md.startswith("---\n")
+    frontmatter = md.split("---\n", 2)[1]
+    assert "- rigtune" in frontmatter
+    assert "- rigtune-v1" in frontmatter
+    assert f"- {model_tag(entry.model.id)}" in frontmatter
+    tag_lines = [ln for ln in frontmatter.splitlines() if ln.strip().startswith("- ")]
+    assert len(tag_lines) <= 15
+    assert "a100-bf16" in md
+    assert "1136" in md
+
+
+# --------------------------------------------------------------------------- FakeHub
+
+
+def test_fake_hub_commits_immutably_resolves_and_searches_by_tags():
+    hub = FakeHub()
+    assert isinstance(hub, Hub)
+    entry1 = _sample_entry(quant="bf16")
+    entry2 = _sample_entry(quant="fp8")
+
+    files1 = {
+        "picks/v1.json": entry1.to_json(),
+        "index.json": build_index(entry1.model.id, {"v1": entry1}),
+        "README.md": render_card_readme("alice/rigtune-qwen", entry1.model.id, {"v1": entry1}),
+    }
+    sha1 = hub.commit_files("alice/rigtune-qwen", files1, message="add v1", public=False)
+    assert len(sha1) == 40
+    assert hub.repos["alice/rigtune-qwen"].private is True
+
+    # Mutate main in a second commit; sha1 MUST keep serving v1's original bytes!
+    files2 = {
+        "picks/v1.json": entry2.to_json(),
+        "index.json": build_index(entry2.model.id, {"v1": entry2}),
+        "README.md": render_card_readme("alice/rigtune-qwen", entry2.model.id, {"v1": entry2}),
+    }
+    sha2 = hub.commit_files("alice/rigtune-qwen", files2, message="update v1", public=True)
+    assert sha2 != sha1
+    assert hub.repos["alice/rigtune-qwen"].private is False
+    assert hub.resolve_commit("alice/rigtune-qwen", "main") == sha2
+
+    b1 = hub.download_bytes("alice/rigtune-qwen", "picks/v1.json", revision=sha1, max_bytes=65536)
+    b2 = hub.download_bytes("alice/rigtune-qwen", "picks/v1.json", revision=sha2, max_bytes=65536)
+    assert parse(b1).settings.quant == "bf16"
+    assert parse(b2).settings.quant == "fp8"
+
+    # Floating revision refused by download_bytes
+    with pytest.raises(HubError, match="40-character|commit"):
+        hub.download_bytes("alice/rigtune-qwen", "picks/v1.json", revision="main", max_bytes=65536)
+
+    # Size limit enforced
+    with pytest.raises(HubError, match="size|limit"):
+        hub.download_bytes("alice/rigtune-qwen", "picks/v1.json", revision=sha2, max_bytes=10)
+
+    # Search by tags finds the public repo (private repos excluded from search!)
+    found = hub.search_repos(["rigtune", "rigtune-v1", model_tag("Qwen/Qwen3.5-9B")])
+    assert [r.repo_id for r in found] == ["alice/rigtune-qwen"]
+
+    # A private repo is NOT returned by search_repos
+    hub.commit_files("bob/private-qwen", files1, message="private", public=False)
+    found2 = hub.search_repos(["rigtune", "rigtune-v1", model_tag("Qwen/Qwen3.5-9B")])
+    assert [r.repo_id for r in found2] == ["alice/rigtune-qwen"]
+
+
+# --------------------------------------------------------------------------- HFHub (mocked HfApi, zero network)
+
+
+class _MockHfApi:
+    """Minimal fake for huggingface_hub.HfApi verifying exact kwargs and zero network."""
+
+    def __init__(self, *, support_expand: bool = True, file_size: int = 120):
+        self.support_expand = support_expand
+        self.file_size = file_size
+        self.calls: List[tuple[str, Dict[str, Any]]] = []
+
+    def list_datasets(self, *, tags=None, limit=None, expand=None, full=None):
+        self.calls.append(("list_datasets", {"tags": tags, "limit": limit, "expand": expand, "full": full}))
+        return [
+            SimpleNamespace(
+                id="alice/rigtune-qwen",
+                author="alice",
+                sha=SHA_COMMIT_1,
+                tags=["rigtune", "rigtune-v1", model_tag("Qwen/Qwen3.5-9B")],
+                downloads=42,
+                likes=5,
+                last_modified="2026-12-15T00:00:00Z",
+                private=False,
+            )
+        ]
+
+    def repo_info(self, *, repo_id, repo_type, revision=None):
+        self.calls.append(("repo_info", {"repo_id": repo_id, "repo_type": repo_type, "revision": revision}))
+        return SimpleNamespace(id=repo_id, sha=SHA_COMMIT_1)
+
+    def get_paths_info(self, *, repo_id, paths, repo_type, revision=None):
+        self.calls.append(("get_paths_info", {"repo_id": repo_id, "paths": paths, "repo_type": repo_type, "revision": revision}))
+        return [SimpleNamespace(path=p, size=self.file_size) for p in paths]
+
+    def create_repo(self, *, repo_id, repo_type, private, exist_ok):
+        self.calls.append(("create_repo", {"repo_id": repo_id, "repo_type": repo_type, "private": private, "exist_ok": exist_ok}))
+        return f"https://huggingface.co/datasets/{repo_id}"
+
+    def create_commit(self, *, repo_id, repo_type, operations, commit_message):
+        self.calls.append((
+            "create_commit",
+            {
+                "repo_id": repo_id,
+                "repo_type": repo_type,
+                "paths": [op.path_in_repo for op in operations],
+                "commit_message": commit_message,
+            },
+        ))
+        return SimpleNamespace(oid=SHA_COMMIT_2, commit_url=f"https://huggingface.co/datasets/{repo_id}/commit/{SHA_COMMIT_2}")
+
+
+def test_hf_hub_adapter_uses_dataset_repos_commit_pins_private_default_and_size_checks(tmp_path: Path):
+    entry = _sample_entry()
+    local_file = tmp_path / "pick.json"
+    local_file.write_bytes(entry.to_json())
+
+    api = _MockHfApi(file_size=len(entry.to_json()))
+    downloads: List[Dict[str, Any]] = []
+
+    def fake_download(**kwargs):
+        downloads.append(kwargs)
+        return str(local_file)
+
+    hf = HFHub(api=api, download_fn=fake_download)
+    assert isinstance(hf, Hub)
+
+    # Search uses expand (not cardData!) and returns HubRepo objects
+    repos = hf.search_repos(["rigtune", "rigtune-v1"], limit=10)
+    assert len(repos) == 1 and repos[0].repo_id == "alice/rigtune-qwen" and repos[0].downloads == 42
+    call_name, call_kw = api.calls[-1]
+    assert call_name == "list_datasets"
+    assert call_kw["expand"] is not None
+    assert "cardData" not in call_kw
+
+    # Resolve commit
+    sha = hf.resolve_commit("alice/rigtune-qwen", "main")
+    assert sha == SHA_COMMIT_1
+    assert api.calls[-1][1]["repo_type"] == "dataset"
+
+    # Download requires 40-char commit SHA and enforces pre-download size check
+    with pytest.raises(HubError, match="40-character|commit"):
+        hf.download_bytes("alice/rigtune-qwen", "picks/v1.json", revision="main", max_bytes=65536)
+
+    with pytest.raises(HubError, match="path|invalid"):
+        hf.download_bytes("alice/rigtune-qwen", "../secret", revision=SHA_COMMIT_1, max_bytes=65536)
+
+    got = hf.download_bytes("alice/rigtune-qwen", "picks/v1.json", revision=SHA_COMMIT_1, max_bytes=65536)
+    assert got == entry.to_json()
+    assert downloads[-1]["repo_type"] == "dataset"
+    assert downloads[-1]["revision"] == SHA_COMMIT_1
+
+    # Oversized file rejected BEFORE calling hf_hub_download!
+    big_api = _MockHfApi(file_size=100_000)
+    big_downloads: List[Any] = []
+    hf_big = HFHub(api=big_api, download_fn=lambda **kw: big_downloads.append(kw))
+    with pytest.raises(HubError, match="size|limit"):
+        hf_big.download_bytes("alice/rigtune-qwen", "picks/v1.json", revision=SHA_COMMIT_1, max_bytes=65536)
+    assert big_downloads == []
+
+    # Atomic commit defaults to private=True
+    sha_new = hf.commit_files(
+        "alice/rigtune-qwen",
+        {"picks/v1.json": entry.to_json(), "index.json": b"{}", "README.md": b"hi"},
+        message="add pick",
+        public=False,
+    )
+    assert sha_new == SHA_COMMIT_2
+    create_repo_call = [kw for name, kw in api.calls if name == "create_repo"][-1]
+    assert create_repo_call["repo_type"] == "dataset"
+    assert create_repo_call["private"] is True
+    commit_call = [kw for name, kw in api.calls if name == "create_commit"][-1]
+    assert commit_call["paths"] == ["README.md", "index.json", "picks/v1.json"]
+    assert hf.commit_url("alice/rigtune-qwen", sha_new) == (
+        f"https://huggingface.co/datasets/alice/rigtune-qwen/commit/{SHA_COMMIT_2}"
+    )
