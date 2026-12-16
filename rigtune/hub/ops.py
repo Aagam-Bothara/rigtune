@@ -142,10 +142,8 @@ def _rank_key(item: Found) -> Tuple[int, int, int, int, int, str, str, str]:
     acc = item.entry.accuracy
     acc_order = 0 if (acc is not None and acc.admitted is True) else (2 if (acc is not None and acc.admitted is False) else 1)
     bad_signal = 1 if (item.entry.metrics.suspect or bool(item.entry.metrics.looping_answers)) else 0
-    # Invert ISO-8601 UTC timestamp for descending sort using lexicographic complement? Simpler:
-    # keep created_at as negative-ordinal key via tuple? No, sort keys on strings are cleaner by
-    # sorting in two passes or encoding digits; created_at is fixed YYYY-MM-DDTHH:MM:SSZ.
-    inv_time = "".join(chr(0x7F - ord(ch)) for ch in item.entry.created_at)
+    # created_at is validated as ASCII YYYY-MM-DDTHH:MM:SSZ; clamp defensively if constructed otherwise.
+    inv_time = "".join(chr(max(0, 0x7F - ord(ch))) for ch in item.entry.created_at if ord(ch) < 0x80)
     return (
         fit_order,
         acc_order,
@@ -190,7 +188,7 @@ def search(
             commit = repo.sha if repo.sha else hub.resolve_commit(repo.repo_id, "main")
             idx_bytes = hub.download_bytes(repo.repo_id, "index.json", revision=commit, max_bytes=MAX_INDEX_BYTES)
             idx = parse_index(idx_bytes)
-        except HubError as exc:
+        except Exception as exc:
             logger.debug("skipping hub repo %s: %s", repo.repo_id, exc)
             continue
         if idx["model"].lower() != clean_model.lower():
@@ -204,7 +202,7 @@ def search(
                     repo.repo_id, f"picks/{tag}.json", revision=commit, max_bytes=MAX_ENTRY_BYTES
                 )
                 entry = parse(raw)
-            except HubError as exc:
+            except Exception as exc:
                 logger.debug("skipping invalid pick %s:%s: %s", repo.repo_id, tag, exc)
                 continue
             if entry.model.id.lower() != clean_model.lower():

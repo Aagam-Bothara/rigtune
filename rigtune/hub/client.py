@@ -58,7 +58,7 @@ def validate_tag(tag: str) -> str:
     """Validate a pick tag name (`picks/<tag>.json`), rejecting traversal and unsafe chars."""
     if not isinstance(tag, str) or ".." in tag or not TAG_RE.fullmatch(tag):
         raise HubError(
-            f"invalid pick tag {tag!r}: use 1-64 lowercase letters, digits, '.', '_', or '-' "
+            f"invalid pick tag {ascii(tag)}: use 1-64 lowercase letters, digits, '.', '_', or '-' "
             "(starting with a letter or digit, no '..')"
         )
     return tag

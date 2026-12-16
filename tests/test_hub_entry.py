@@ -384,3 +384,65 @@ def test_parse_rejects_unpinned_draft_bad_spec_bad_kernels_and_resource_abuse():
         d["settings"][field] = val
         with pytest.raises(HubError):
             parse(json.dumps(d).encode())
+
+
+def test_pack_sanitises_file_workload_eval_names_and_refuses_relative_local_dir(tmp_path, monkeypatch):
+    # Item 2: file-<stem>-<digest> workload & non-bundled eval_set names must never leak.
+    p = _profile()
+    p = p.model_copy(update={
+        "workload": "file-acme-merger-legal-tickets-a1b2c3d4",
+        "workload_spec": {"sessions": False},
+        "eval_set": EvalSetInfo(
+            name="acme-merger-legal-eval", path="/home/alice/acme.jsonl", sha256="0" * 64,
+            items=50, max_accuracy_loss=2.0,
+        ),
+    })
+    entry = pack(p)
+    raw = entry.to_json().decode("utf-8")
+    assert "acme-merger" not in raw
+    assert entry.workload.name == "custom"
+    assert entry.accuracy is not None and entry.accuracy.eval_name == "custom"
+
+    # Bundled workload & eval names are preserved.
+    p2 = _profile().model_copy(update={"workload": "rag"})
+    e2 = pack(p2)
+    assert e2.workload.name == "rag"
+    assert e2.accuracy is not None and e2.accuracy.eval_name == "gsm8k"
+
+    # Relative local folder matching owner/name syntax must be refused via pairing.is_local.
+    (tmp_path / "models" / "acme-finetune").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(HubError, match="local|directory|path"):
+        pack(_profile(model_id="models/acme-finetune"))
+
+
+def test_parse_rejects_arabic_digits_impossible_dates_surrogates_c1_and_escapes_error_keys():
+    # Item 4: non-ASCII digits and impossible dates in created_at.
+    for bad_ts in ("٢٠٢٦-١٢-١٥T٠٠:٠٠:٠٠Z", "2026-02-30T00:00:00Z", "2026-99-99T99:99:99Z"):
+        d = _sample_dict()
+        d["created_at"] = bad_ts
+        with pytest.raises(HubError):
+            parse(json.dumps(d).encode("utf-8"))
+
+    # Item 4: lone surrogate in JSON string.
+    d = _sample_dict()
+    raw_surr = json.dumps(d).replace("NVIDIA A100-SXM4-80GB", "\\ud800bad").encode("utf-8")
+    with pytest.raises(HubError):
+        parse(raw_surr)
+
+    # Item 5: C1 control (U+009B), format char (Cf), line/paragraph separators (Zl/Zp).
+    for bad_ch in ("\u009b31mFAKE", "\u200bhidden", "a\u2028b", "a\u2029b"):
+        d = _sample_dict()
+        d["title"] = bad_ch
+        with pytest.raises(HubError):
+            parse(json.dumps(d).encode("utf-8"))
+
+    # Item 5: hostile unknown key must not emit raw ANSI escape or newline in HubError text.
+    d = _sample_dict()
+    d["\x1b[2J\nfit: same"] = 1
+    with pytest.raises(HubError) as exc_info:
+        parse(json.dumps(d).encode("utf-8"))
+    err_text = str(exc_info.value)
+    assert "\x1b" not in err_text
+    assert "\n" not in err_text
+

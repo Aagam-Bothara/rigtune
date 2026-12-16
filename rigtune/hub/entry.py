@@ -8,17 +8,22 @@ characters, no `Config.extra`, and pinned commits for every second-model specula
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import math
 import re
 import time
+import unicodedata
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from rigtune import kernels, speculative
 from rigtune.cache import _looks_local_path
+from rigtune.calibrate.workload import WORKLOAD_NAMES
+from rigtune.evalset import BUNDLED as BUNDLED_EVAL_SETS
 from rigtune.models import Config, Profile, TrialResult, parse_kv_tier
+from rigtune.pairing import is_local
 
 SCHEMA = 1
 MAX_ENTRY_BYTES = 64 * 1024  # 64 KiB hard ceiling before JSON parsing
@@ -36,26 +41,35 @@ _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HUB_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+/-]{0,63}$")
 _QUANT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
-_ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
-_BIDI_CODEPOINTS = frozenset({
-    0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069,
-})
+_ISO_UTC_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$", re.ASCII)
+_FORBIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 
 class HubError(RuntimeError):
     """A Hub operation failed for a reason the user can act on."""
 
 
+def _safe_error_text(text: str) -> str:
+    """Make an untrusted error fragment safe to print in any terminal (no control/BiDi/surrogates)."""
+    out: List[str] = []
+    for ch in text:
+        if unicodedata.category(ch) in _FORBIDDEN_CATEGORIES:
+            out.append(ascii(ch)[1:-1])
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _check_clean_text(value: str, label: str, *, max_len: int = 160) -> str:
-    """Reject control characters, ANSI escapes, BiDi overrides, and overlong strings."""
+    """Reject control chars (C0/C1), format/BiDi chars, surrogates, and line/paragraph separators."""
     if not isinstance(value, str):
         raise ValueError(f"{label} must be a string")
     if len(value) > max_len:
         raise ValueError(f"{label} exceeds {max_len} characters")
     for ch in value:
-        code = ord(ch)
-        if code < 0x20 or code == 0x7F or code in _BIDI_CODEPOINTS:
-            raise ValueError(f"{label} contains forbidden control or bidirectional character U+{code:04X}")
+        cat = unicodedata.category(ch)
+        if cat in _FORBIDDEN_CATEGORIES:
+            raise ValueError(f"{label} contains forbidden character U+{ord(ch):04X} ({cat})")
     return value
 
 
@@ -433,7 +447,11 @@ class HubEntry(_StrictModel):
     def _v_created(cls, v: str) -> str:
         _check_clean_text(v, "created_at", max_len=32)
         if not _ISO_UTC_RE.fullmatch(v):
-            raise ValueError(f"created_at must be ISO-8601 UTC (YYYY-MM-DDTHH:MM:SSZ), not {v!r}")
+            raise ValueError(f"created_at must be ASCII ISO-8601 UTC (YYYY-MM-DDTHH:MM:SSZ), not {v!r}")
+        try:
+            datetime.strptime(v, "%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            raise ValueError(f"created_at is not a valid calendar timestamp: {v!r}") from None
         return v
 
     @field_validator("title")
@@ -458,14 +476,14 @@ class HubEntry(_StrictModel):
 
 
 def _reject_constant(token: str) -> Any:
-    raise HubError(f"refused Hub entry: non-standard JSON constant {token!r}")
+    raise HubError(f"refused Hub entry: non-standard JSON constant {ascii(token)}")
 
 
 def _no_duplicate_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     for k, v in pairs:
         if k in out:
-            raise HubError(f"refused Hub entry: duplicate JSON key {k!r}")
+            raise HubError(f"refused Hub entry: duplicate JSON key {ascii(k)}")
         out[k] = v
     return out
 
@@ -514,8 +532,9 @@ def parse(data: bytes) -> HubEntry:
         return HubEntry.model_validate(raw)
     except ValidationError as exc:
         first = exc.errors()[0]
-        loc = ".".join(str(p) for p in first.get("loc", ()))
-        msg = first.get("msg", "validation failed")
+        loc_parts = [ascii(p) if isinstance(p, str) else repr(p) for p in first.get("loc", ())]
+        loc = ".".join(loc_parts)
+        msg = _safe_error_text(str(first.get("msg", "validation failed")))
         raise HubError(f"refused Hub entry at {loc or 'root'}: {msg}") from None
 
 
@@ -542,9 +561,9 @@ def _baseline_tok_s(profile: Profile) -> Optional[float]:
 
 def _sanitised_workload_name(profile: Profile) -> str:
     raw = (profile.workload or "default").strip()
-    if raw.startswith("file:") or _looks_local_path(raw) or "/" in raw or "\\" in raw:
-        return "custom-sessions" if profile.workload_spec.get("sessions") else "custom"
-    return raw[:64]
+    if raw in WORKLOAD_NAMES:
+        return raw
+    return "custom-sessions" if profile.workload_spec.get("sessions") else "custom"
 
 
 def _pick_accuracy(profile: Profile) -> Optional[EntryAccuracy]:
@@ -559,11 +578,10 @@ def _pick_accuracy(profile: Profile) -> Optional[EntryAccuracy]:
         )
     if chosen is None:
         return None
-    eval_name = profile.eval_set.name.strip() or "custom"
-    if _looks_local_path(eval_name) or "/" in eval_name or "\\" in eval_name:
-        eval_name = "custom"
+    raw_eval = (profile.eval_set.name or "").strip()
+    eval_name = raw_eval if raw_eval in BUNDLED_EVAL_SETS else "custom"
     return EntryAccuracy(
-        eval_name=eval_name[:64],
+        eval_name=eval_name,
         items=chosen.items,
         correct=chosen.correct,
         answered=chosen.answered,
@@ -589,6 +607,8 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
     models = [profile.prepared, *profile.prepared_all.values()]
     if any(pm is not None and pm.spec.trust_remote_code for pm in models):
         raise HubError("cannot share a profile calibrated with --trust-remote-code")
+    if is_local(profile.model_id) or any(pm is not None and is_local(pm.spec.hf_id) for pm in models):
+        raise HubError(f"cannot share a local model path ({profile.model_id!r}) on the Hub")
     try:
         _check_hub_repo(profile.model_id, "model_id")
     except ValueError as exc:
