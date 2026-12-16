@@ -505,5 +505,24 @@ def test_m3_paged_engines_return_close_for_large_ctx_batch_while_llamacpp_refuse
     assert res_llama.level == "no"
 
 
+def test_s1_llamacpp_gguf_pick_never_returns_same_and_warns_weights_may_differ():
+    # S1: a llama.cpp Q4_K_M pick pins only the base model, so fit() must never return "same"
+    # and must warn that resolved GGUF weights may not match the measured ones.
+    llama_entry = _entry(
+        engine={"name": "llamacpp-cuda", "version": "b5000", "libs": {}},
+        settings={
+            "quant": "Q4_K_M",
+            "ctx": 8192,
+            "batch": 8,
+            "prefill_budget": None,
+            "gpu_memory_utilization": None,
+        },
+    )
+    res = fit(llama_entry, _hw(backend="llamacpp-cuda", version="b5000", libs={}), {})
+    assert res.level == "close"
+    assert any("gguf" in r.lower() and "measured" in r.lower() for r in res.reasons)
+
+
+
 
 

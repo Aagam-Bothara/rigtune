@@ -361,6 +361,12 @@ def _check_backend_capabilities(
             f"vllm requires prefill_budget ({cfg.prefill_budget}) >= batch ({cfg.batch})",
         )
     is_llamacpp = entry.engine.name.startswith("llamacpp")
+    if is_llamacpp:
+        _append_unique(
+            close_reasons,
+            "llama.cpp resolves GGUF weights locally (schema 1 pins only the base model); "
+            "weights may not be the measured GGUF file",
+        )
     kv_frac = 1.0 if is_llamacpp else 0.25
     # Conservative 1 KiB/token lower bound. llama.cpp allocates ctx * batch slots up front, while paged
     # engines (vLLM, SGLang) only need room for active tokens — so defer paged engines to "close" and
