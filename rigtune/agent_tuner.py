@@ -1,4 +1,4 @@
-"""Measure a burst of simultaneously arriving tasks. Each policy sees the same full waves."""
+"""Measure sustained task concurrency on a fixed list of recorded sessions."""
 
 from __future__ import annotations
 
@@ -14,16 +14,12 @@ Trial = Callable[[Sequence[Session], int, ServingLimits], Awaitable[List[Optiona
 
 
 def levels(available: int, ceiling: int) -> Iterator[Tuple[int, int]]:
-    """Descend by halves. Never let an under-filled final wave help a load pass."""
+    """Each load needs enough starts for 95% and at least one task per agent."""
     if available < MIN_TASKS:
         raise ValueError("too few tasks to judge 95%: supply at least 20 recorded sessions")
     users = min(ceiling, available)
     while users:
-        count = -(-MIN_TASKS // users) * users
-        if count > available:
-            users -= 1
-            continue
-        yield users, count
+        yield users, max(MIN_TASKS, users)
         users //= 2
 
 
@@ -46,7 +42,7 @@ def score(users: int, slots: Optional[int], stage: str, planned: int, durations:
           within: float, *, expired: bool = False) -> Run:
     """Every started task counts. A refusal, error or unfinished task has no completion time."""
     on_time = sum(t is not None and t <= within for t in durations)
-    # Even a full final wave can be cancelled. Do not credit a rival for beating a shortened trial.
+    # Even the last task can be cancelled. Do not credit a rival for beating a shortened trial.
     complete = len(durations) == planned and not expired
     return Run(users, slots, stage, planned, len(durations), on_time, complete)
 

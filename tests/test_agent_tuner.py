@@ -5,9 +5,9 @@ import pytest
 from rigtune import agent_tuner as tuner
 
 
-def test_levels_use_full_waves_and_never_estimate_a_tail_from_a_small_file():
-    assert list(tuner.levels(80, 32)) == [(32, 32), (16, 32), (8, 24), (4, 20), (2, 20), (1, 20)]
-    assert list(tuner.levels(20, 16)) == [(10, 20), (5, 20), (2, 20), (1, 20)]
+def test_levels_allow_tail_fillers_but_never_estimate_from_a_small_file():
+    assert list(tuner.levels(80, 32)) == [(32, 32), (16, 20), (8, 20), (4, 20), (2, 20), (1, 20)]
+    assert list(tuner.levels(20, 16)) == [(16, 20), (8, 20), (4, 20), (2, 20), (1, 20)]
     with pytest.raises(ValueError, match="20"):
         list(tuner.levels(19, 8))
 
@@ -30,7 +30,7 @@ async def test_paired_comparison_checks_fresh_tasks_and_measures_defaults_lower(
     answer = await tuner.search(list(range(48)), 8, 1.0, float("inf"), trial)
     assert (answer.default, answer.chosen.users, answer.chosen.slots) == (4, 8, 4)
     calls = calls[1:]  # discard warm-up
-    assert [c[0] for c in calls[:4]] == [tuple(range(24))] * 2 + [tuple(range(24, 48))] * 2
+    assert [c[0] for c in calls[:4]] == [tuple(range(20))] * 2 + [tuple(range(28, 48))] * 2
     assert [c[2].max_in_flight for c in calls[:4]] == [None, 4, 4, None]
     assert calls[1][2].queue == 8 and calls[1][2].order == "priority"
     assert [r.stage for r in answer.runs[:4]] == ["search", "search", "holdout", "holdout"]

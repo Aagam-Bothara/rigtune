@@ -50,7 +50,7 @@ def test_one_engine_command_matches_verified_winner(job, monkeypatch):
     assert run.exit_code == 0, run.output
     assert len(started) == 1
     assert "20/20 on time" in run.output and "0/20 on time" in run.output
-    assert "Defaults passed up to 2" in run.output and "4 agents" in run.output and "holdout" in run.output
+    assert "Defaults passed up to 2" in run.output and "4 concurrent agents" in run.output and "holdout" in run.output
     cmd = next(line for line in run.output.splitlines() if line.startswith("rigtune serve "))
     assert shlex.split(cmd) == ["rigtune", "serve", "org/m", "--profile", args[3],
                                 "--max-in-flight", "2", "--queue", "4", "--queue-order", "priority"]
@@ -73,7 +73,8 @@ def test_real_proxy_default_win_and_no_holdout(job, monkeypatch):
     tasks.write_text("\n".join(tasks.read_text().splitlines()[:20]))
     run = CliRunner().invoke(app, args)
     assert run.exit_code == 0, run.output
-    assert len(started) == 1 and len(calls) == 84 and len({c["cache_salt"] for c in calls}) == 5
+    judged = [c for c in calls if "-filler-" not in c["cache_salt"]]
+    assert len(started) == 1 and len(judged) == 84 and len({c["cache_salt"] for c in judged}) == 5
     assert "unconfirmed" in run.output and "Defaults passed up to 4" in run.output
     cmd = next(line for line in run.output.splitlines() if line.startswith("rigtune serve "))
     assert shlex.split(cmd) == ["rigtune", "serve", "org/m", "--profile", args[3]]

@@ -30,13 +30,13 @@ def _answered(response: httpx.Response) -> bool:
 
 async def replay(base_url: str, model: str, sessions: Sequence[Session], users: int, limits: ServingLimits, *,
                  deadline: float, max_tokens: int) -> List[Optional[float]]:
-    """Seconds per started task in arrival order. A refusal, failure or unfinished task contributes None.
+    """Keep one task per agent until the fixed list finishes. Only the list contributes scores.
 
-    Each wave starts together and drains before the next. The engine's speed cannot select the next task,
-    and only requests in this trial can reuse each other's prefixes.
+    Refill from the list in order, then cycle through copies under fresh salts. Drain any outstanding
+    filler requests before the next setting so a slow filler cannot steal capacity from its rival.
     """
-    if users < 1 or len(sessions) % users:
-        raise ValueError("each wave needs one task per user")
+    if users < 1 or len(sessions) < users:
+        raise ValueError("need at least one task per agent")
     if time.monotonic() >= deadline:
         return []
 
@@ -45,12 +45,13 @@ async def replay(base_url: str, model: str, sessions: Sequence[Session], users: 
         app.add_middleware(ServingMiddleware, limits=limits)
     salt = uuid.uuid4().hex
     times: List[Optional[float]] = []
+    draining = False
 
-    async def run(index: int, session: Session, started: float) -> None:
+    async def run(session: Session, key: str, started: float) -> Optional[float]:
         messages = [{"role": "system", "content": session.system}] if session.system else []
         for step in session.steps:
-            if time.monotonic() >= deadline:
-                return
+            if draining or time.monotonic() >= deadline:
+                return None
             if step.messages is not None:
                 messages = [{"role": role, "content": text} for role, text in step.messages]
             else:
@@ -58,30 +59,52 @@ async def replay(base_url: str, model: str, sessions: Sequence[Session], users: 
             try:
                 reply = await client.post("/v1/chat/completions", json={
                     "model": model, "messages": messages, "temperature": 0, "stream": False,
-                    "max_tokens": step.max_tokens or max_tokens, "cache_salt": salt,
+                    "max_tokens": step.max_tokens or max_tokens, "cache_salt": key,
                 })
             except httpx.HTTPError:
-                return
+                return None
             if not _answered(reply):
-                return
+                return None
             if step.answer is not None:
                 messages.append({"role": "assistant", "content": step.answer})
         ended = time.monotonic()
-        if ended <= deadline:
-            times[index] = ended - started
+        return ended - started if ended <= deadline else None
 
     async with app.router.lifespan_context(app), httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://proxy"
     ) as client:
-        for offset in range(0, len(sessions), users):
-            started = time.monotonic()
-            if started >= deadline:
-                break
-            # Reserve every place before dispatch, so a timeout keeps both completions and misses.
-            times.extend([None] * users)
-            wave = asyncio.gather(*(run(i, sessions[i], started) for i in range(offset, offset + users)))
-            try:
-                await asyncio.wait_for(wave, deadline - started)
-            except asyncio.TimeoutError:
-                break
+        pending = {}
+        finished = 0
+        fillers = 0
+        warmup = sessions[0].steps[0].primer
+        try:
+            while (remaining := deadline - time.monotonic()) > 0:
+                draining = finished == len(sessions)
+                while not draining and len(pending) < users:
+                    index = len(times)
+                    if index < len(sessions):
+                        times.append(None)  # cancellation still counts as a start
+                        session, key = sessions[index], salt
+                    elif warmup:
+                        break
+                    else:
+                        cycle, offset = divmod(fillers, len(sessions))
+                        session, key = sessions[offset], f"{salt}-filler-{cycle}"
+                        fillers += 1
+                    task = asyncio.create_task(run(session, key, time.monotonic()))
+                    pending[task] = index
+                if not pending:
+                    break
+                done, _ = await asyncio.wait(pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    index = pending.pop(task)
+                    elapsed = task.result()
+                    if index < len(sessions):
+                        times[index] = elapsed
+                        finished += 1
+        finally:
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
     return times

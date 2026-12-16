@@ -37,7 +37,7 @@ async def _run(tasks, users, limits=ServingLimits(), budget=10):
                         max_tokens=17)
 
 
-async def test_speed_cannot_change_a_wave_or_its_recorded_history(monkeypatch):
+async def test_speed_cannot_change_judged_tasks_or_recorded_history(monkeypatch):
     sent = []
     release = asyncio.Event()
 
@@ -82,7 +82,7 @@ async def test_queue_time_counts_and_a_refusal_cannot_disappear(monkeypatch):
     _engine(monkeypatch, reply)
     tasks = [_single(i) for i in ("one", "two", "three")]
     first, second, refused = await _run(tasks, 3, ServingLimits(max_in_flight=1, queue=1))
-    assert seen == ["one", "two"]
+    assert seen[:2] == ["one", "two"] and "three" not in seen[:2]
     assert first > 0 and second > first and refused is None
 
 
@@ -90,7 +90,8 @@ async def test_the_real_admission_order_controls_followups(monkeypatch):
     seen = []
 
     async def reply(body):
-        seen.append(body["messages"][-1]["content"])
+        if "-filler-" not in body["cache_salt"]:
+            seen.append(body["messages"][-1]["content"])
         await asyncio.sleep(0)
         return _ok()
 
@@ -131,13 +132,15 @@ async def test_a_failed_step_counts_once_and_stops_its_task(monkeypatch):
     assert times[:5] == [None] * 5 and times[5] is not None
 
 
-async def test_timeout_keeps_finished_work_cancels_the_rest_and_skips_later_waves(monkeypatch):
+async def test_timeout_keeps_finished_work_and_cancels_judged_and_filler_requests(monkeypatch):
     seen = []
 
     async def reply(body):
         name = body["messages"][-1]["content"]
+        if "-filler-" in body["cache_salt"]:
+            name = "filler"
         seen.append(name)
-        if name == "blocked":
+        if name in ("blocked", "filler"):
             try:
                 await asyncio.Event().wait()
             finally:
@@ -148,10 +151,65 @@ async def test_timeout_keeps_finished_work_cancels_the_rest_and_skips_later_wave
     tasks = [_single(i) for i in ("blocked", "done", "later", "last")]
     assert await _run(tasks, 2, budget=0) == []
     times = await asyncio.wait_for(_run(tasks, 2, budget=1.5), timeout=5)
-    assert seen == ["blocked", "done", "cancelled"]
-    assert len(times) == 2 and times[0] is None and times[1] is not None
+    assert seen == ["blocked", "done", "later", "last", "filler", "cancelled", "cancelled"]
+    assert len(times) == 4 and times[0] is None and all(t is not None for t in times[1:])
 
 
-async def test_underfilled_waves_cannot_pass_for_the_requested_load():
-    with pytest.raises(ValueError, match="wave"):
+async def test_underfilled_file_cannot_pass_for_the_requested_load():
+    with pytest.raises(ValueError, match="agent"):
         await _run([_single("one")], 2, budget=0)
+
+
+async def test_keep_three_active_through_the_last_judged_task_and_replace_finished_fillers(monkeypatch):
+    release = asyncio.Event()
+    judged = []
+    fillers = []
+    active = 0
+    salt = None
+
+    async def reply(body):
+        nonlocal active, salt
+        active += 1
+        salt = salt or body["cache_salt"]
+        name = body["messages"][-1]["content"]
+        try:
+            if body["cache_salt"] == salt:
+                judged.append(name)
+                if name == "0":
+                    await release.wait()
+                    assert len(fillers) >= 3
+            else:
+                assert judged == list("01234")
+                fillers.append(name)
+                if len(fillers) == 2:
+                    await release.wait()
+                elif len(fillers) == 3:
+                    assert active == 3
+                    release.set()
+            return _ok()
+        finally:
+            active -= 1
+
+    _engine(monkeypatch, reply)
+    times = await _run([_single(str(i)) for i in range(5)], 3, budget=3)
+    assert release.is_set() and active == 0
+    assert judged == list("01234") and fillers[:3] == list("012")
+    assert len(times) == 5 and all(t is not None for t in times)
+
+
+async def test_an_early_finisher_must_not_leave_a_two_agent_load_at_one(monkeypatch):
+    ready = asyncio.Event()
+    salts = []
+
+    async def reply(body):
+        salts.append(body["cache_salt"])
+        if len(salts) == 1:
+            await ready.wait()
+        elif len(salts) == 3:
+            ready.set()
+        return _ok()
+
+    _engine(monkeypatch, reply)
+    times = await _run([_single("slow"), _single("fast")], 2, budget=2)
+    assert ready.is_set() and salts[0] == salts[1] != salts[2]
+    assert len(times) == 2 and all(t is not None for t in times)

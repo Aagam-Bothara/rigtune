@@ -1145,11 +1145,11 @@ def tune_agents(
     workload_file: Path = typer.Option(..., "--workload-file", exists=True, dir_okay=False,
                                       help="Recorded tasks in session JSONL, at least 20"),
     within: float = typer.Option(..., "--within", help="Seconds for a whole task, met by at least 95% of starts"),
-    max_agents: int = typer.Option(32, "--max-agents", min=1, help="Largest simultaneous burst to try"),
+    max_agents: int = typer.Option(32, "--max-agents", min=1, help="Most concurrent agents to try"),
     budget: float = typer.Option(600, "--budget", help="Seconds for engine startup and measurements"),
     max_tokens: int = typer.Option(512, "--max-tokens", min=1, help="Output cap for steps without their own limit"),
 ) -> None:
-    """Measure which bursts of agent tasks finish on time and print the matching serve command."""
+    """Measure how many concurrent agents finish tasks on time and print the matching serve command."""
     import asyncio
 
     from rigtune.agent_engine import agent_engine
@@ -1176,7 +1176,7 @@ def tune_agents(
         err.print(str(exc), markup=False)
         raise typer.Exit(2) from None
 
-    console.print(f"Goal: at least 95% of started tasks finish within {within} seconds. Simultaneous bursts only.")
+    console.print(f"Goal: at least 95% of started tasks finish within {within} seconds. Agents keep working until all judged tasks finish.")
     for row in result.runs:
         policy = f"priority, {row.slots} slots" if row.slots else "defaults"
         verdict = "pass" if row.passed else "incomplete" if not row.complete else "miss"
@@ -1184,15 +1184,15 @@ def tune_agents(
     if result.timed_out:
         console.print("Search budget exhausted. Only completed comparisons can qualify.")
     if result.default is not None:
-        console.print(f"Defaults passed up to {result.default} agents among the tested bursts.")
+        console.print(f"Defaults passed up to {result.default} concurrent agents among the tested loads.")
     else:
-        console.print("No passing default burst verified.")
+        console.print("No passing default load verified.")
     pick = result.chosen
     if pick is None:
         console.print("No recommendation. No tested setting cleared both runs and the comparison with defaults.")
         raise typer.Exit(1)
     check = "confirmed on holdout tasks" if pick.stage == "holdout" else "repeat only, unconfirmed on fresh tasks"
-    console.print(f"Recommended for {pick.users} agents in a burst ({check}).")
+    console.print(f"Recommended for {pick.users} concurrent agents ({check}).")
     command = ["rigtune", "serve", model, "--profile", str(profile.resolve())]
     if pick.slots:
         command += ["--max-in-flight", str(pick.slots), "--queue", str(pick.users), "--queue-order", "priority"]
