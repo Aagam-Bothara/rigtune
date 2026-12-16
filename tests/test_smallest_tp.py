@@ -168,3 +168,46 @@ def test_dense_fp8_projection_shard_must_contain_whole_blocks(hw_a100, tmp_path)
     pm = checkpoint(tmp_path, be, 100, raw)
     pm.weights_bytes = {"ckpt-fp8": 100 * GiB}
     assert not layout.smallest_tp_plan(machine(hw_a100, 79, 79), pm, [row(be, quant="ckpt-fp8")], be)
+
+
+@pytest.mark.parametrize("backend,cc,quant,dtype", [
+    (VllmBackend, [(8, 9), (8, 0)], "bf16", "fp8"),
+    (SglangBackend, [(8, 0), (7, 5)], "fp16", "fp8_e5m2"),
+    (SglangBackend, [(8, 0), (7, 5)], "awq", "fp8_e5m2"),
+])
+def test_kv_precision_must_work_on_the_second_rank(hw_a100, backend, cc, quant, dtype):
+    be = backend()
+    hw = machine(hw_a100, 79, 79)
+    for gpu, capability in zip(hw.gpus, cc):
+        gpu.compute_capability = capability
+    pm = model(be, 100)
+    pm.weights_bytes = {quant: 100 * GiB}
+    cfg = row(be, quant=quant, kv_dtype=dtype, gpu_memory_utilization=0.9)
+    assert not layout.smallest_tp_plan(hw, pm, [cfg], be)
+    if quant != "fp16":  # These weight formats alone are supported on both cards.
+        [(kept, _)] = layout.smallest_tp_plan(hw, pm, [row(be, quant=quant)], be)
+        assert kept.tp == 2
+
+
+def test_reordered_rank_zero_does_not_exempt_the_original_first_card(hw_a100, monkeypatch):
+    be = SglangBackend()
+    hw = machine(hw_a100, 79, 79)
+    hw.gpus[1].compute_capability = (8, 9)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1,0")
+    pm = model(be, 100)
+    pm.weights_bytes = {"fp8": 100 * GiB}
+    assert not layout.smallest_tp_plan(hw, pm, [row(be, quant="fp8")], be)
+
+
+@pytest.mark.parametrize("backend,kv", [(VllmBackend, 6_979_321_856), (SglangBackend, 9_003_401_216)])
+def test_only_visible_card_sets_hybrid_cache_defaults(hw_a100, monkeypatch, backend, kv):
+    from tests.test_hybrid_layout import GEMMA4, load
+
+    hw = machine(hw_a100, 159, 47)
+    for gpu, name, size, cc in zip(hw.gpus, ["H200", "L40S"], [160, 48], [(9, 0), (8, 9)]):
+        gpu.name, gpu.vram_total_bytes, gpu.compute_capability = name, size * GiB, cc
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    be = backend()
+    cfg = row(be, ctx=4096, prefix_cache=False, gpu_memory_utilization=0.90)
+    [(kept, est)] = layout.smallest_tp_plan(hw, model(be, 24, load(GEMMA4)), [cfg], be)
+    assert kept.tp == 1 and est.kv_cache == kv

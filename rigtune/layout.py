@@ -300,7 +300,10 @@ def smallest_tp_plan(
     gpus = _tp_devices(hw)
     if not gpus or not backend.supports_tp or backend.name != model.backend:
         return []
-    mm = backend.memory_model(hw)  # preserve the whole machine's calibration and any overload wrapper
+    # Device defaults (e.g. prefill budget and sliding window pool) depend on the selected card.
+    # Workspace and margin overrides are calibrated against the complete machine's hardware hash.
+    machine = backend.memory_model(hw)
+    ranks = []
     for tp in range(1, len(gpus) + 1):
         if not _tp_width_allowed(model, tp):
             continue
@@ -314,14 +317,20 @@ def smallest_tp_plan(
 
         remaining = list(candidates.values())
         limiting: Dict[str, MemoryEstimate] = {}
-        for gpu in gpus[:tp]:
+        for i, gpu in enumerate(gpus[:tp]):
             if not remaining:
                 break
-            rank = hw.model_copy(update={"gpus": [gpu]})
-            if hw.gpu and gpu.compute_capability != hw.gpu.compute_capability:
-                # The grid used the first card's precisions. Check the others before assigning them a shard.
-                supported = backend.supported_quants(rank)
-                remaining = [c for c in remaining if is_stored(c.quant) or c.quant in supported]
+            if i == len(ranks):
+                rank = hw.model_copy(update={"gpus": [gpu]})
+                mm = backend.memory_model(rank)
+                if machine.calibrated:
+                    mm.runtime_workspace = machine.runtime_workspace
+                    mm.margin_fraction = machine.margin_fraction
+                    mm.calibrated = True
+                ranks.append((rank, mm, backend.supported_quants(rank), backend.kv_dtypes(rank)))
+            rank, mm, supported, kv = ranks[i]
+            remaining = [c for c in remaining if (is_stored(c.quant) or c.quant in supported)
+                         and (c.kv_dtype == "auto" or c.kv_dtype in kv)]
             rows = plan(rank, model, remaining, mm)
             remaining = [c for c, _ in rows]
             for _, est in rows:
