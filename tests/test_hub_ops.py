@@ -493,4 +493,21 @@ def test_search_defeats_author_spam_counts_invalid_repos_and_caps_downloads_and_
     assert dl2["bytes"] <= MAX_SEARCH_BYTES
 
 
+def test_pulled_pinned_ref_is_full_40_char_sha_and_parseable():
+    # Should-fix #2: Pulled.pinned_ref must carry all 40 hex chars so parse_ref() accepts it verbatim.
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    push(_entry(), "alice/rigtune-qwen:a100", hub, public=True)
+    sha = hub.resolve_commit("alice/rigtune-qwen", "main")
+
+    pulled = pull("alice/rigtune-qwen:a100", _hw(), hub)
+    assert pulled.pinned_ref == f"alice/rigtune-qwen:a100@{sha}"
+    reparsed = parse_ref(pulled.pinned_ref)
+    assert reparsed.kind == "pick"
+    assert reparsed.repo == "alice/rigtune-qwen"
+    assert reparsed.tag == "a100"
+    assert reparsed.revision == sha
+
+
+
 

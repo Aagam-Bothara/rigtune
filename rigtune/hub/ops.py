@@ -98,10 +98,11 @@ class Pulled:
     tag: str
     fit: Fit
     sha256: str
+    raw_bytes: bytes = b""
 
     @property
     def pinned_ref(self) -> str:
-        return f"{self.repo}:{self.tag}@{self.commit[:12]}"
+        return f"{self.repo}:{self.tag}@{self.commit}"
 
 
 def parse_ref(ref: str) -> ParsedRef:
@@ -305,6 +306,7 @@ def _pull_exact_tag(
         tag=tag,
         fit=entry_fit,
         sha256=digest,
+        raw_bytes=raw,
     )
 
 
@@ -400,6 +402,7 @@ def pull(
         tag=chosen.tag,
         fit=chosen.fit,
         sha256=hashlib.sha256(raw_by_tag[chosen.tag]).hexdigest(),
+        raw_bytes=raw_by_tag[chosen.tag],
     )
 
 

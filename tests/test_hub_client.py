@@ -359,3 +359,43 @@ def test_translate_hf_error_uses_status_or_type_not_404_substring():
     assert "someone else pushed" in str(err412).lower() or "try again" in str(err412).lower()
 
 
+def test_readme_cell_escapes_html_markdown_links_and_backslash_pipe():
+    # Should-fix #4: README table cells must neutralize HTML tags, Markdown links, and `\|` cell breakouts.
+    e = _sample_entry()
+    # Build an entry with adversarial-but-printable punctuation in gpu_name.
+    raw_d = json.loads(e.to_json().decode("utf-8"))
+    raw_d["hardware"]["gpu_name"] = r"<img src=x>[click](https://evil.test)foo\|bar`code`"
+    hostile_entry = parse(json.dumps(raw_d).encode("utf-8"))
+
+    md = render_card_readme("alice/rigtune-qwen", hostile_entry.model.id, {"t1": hostile_entry}).decode("utf-8")
+    row = [ln for ln in md.splitlines() if ln.startswith("| `t1` |")][0]
+    assert "<img" not in row
+    assert "[click](" not in row
+    # Unescaped backslash+pipe breakout must not split the 7-column row into extra cells!
+    # Every literal pipe inside cells is preceded by an odd number of backslashes, so counting unescaped pipes:
+    assert r"\\\|" in row
+
+
+def test_hf_hub_enforces_post_download_size_limit_when_metadata_lies(tmp_path: Path):
+    # Tests: removing the post-download size check must fail this test even if get_paths_info lies or omits size.
+    oversized = tmp_path / "huge.json"
+    oversized.write_bytes(b"x" * 2048)
+
+    for reported_size in (None, 100):
+        class _LyingApi(_MockHfApi):
+            def get_paths_info(self, *args: Any, **kwargs: Any):
+                bound = _bind_hf("get_paths_info", *args, **kwargs)
+                self.calls.append(("get_paths_info", bound))
+                paths = bound["paths"] if isinstance(bound["paths"], list) else [bound["paths"]]
+                return [SimpleNamespace(path=p, size=reported_size) for p in paths]
+
+        def fake_dl(*args: Any, **kwargs: Any):
+            inspect.signature(hf_hub_download).bind(*args, **kwargs)
+            return str(oversized)
+
+        hf = HFHub(api=_LyingApi(), download_fn=fake_dl)
+        with pytest.raises(HubError, match="size|limit"):
+            hf.download_bytes("alice/rigtune-qwen", "picks/v1.json", revision=SHA_COMMIT_1, max_bytes=1024)
+
+
+

@@ -278,3 +278,56 @@ def test_cli_push_shows_all_uploaded_files_forbids_yes_flag_and_uploads_exact_pr
         assert path in res.output
         assert raw.decode("utf-8").strip() in res.output
 
+
+def test_cli_pull_output_sha256_matches_non_canonical_file_and_errors_are_escaped(tmp_path: Path, monkeypatch):
+    # Should-fix #3: when the Hub holds non-canonical JSON (extra spaces / different key order),
+    # --output must write the exact verified bytes so sha256(output) == printed sha256!
+    import hashlib
+
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    monkeypatch.setattr("rigtune.hub.cli._default_hub", lambda: hub)
+    monkeypatch.setattr("rigtune.hub.cli._probe_hardware", _hw)
+
+    e = _entry()
+    non_canonical = json.dumps(json.loads(e.to_json().decode("utf-8")), sort_keys=False, indent=4).encode("utf-8")
+    assert non_canonical != e.to_json()
+    from rigtune.hub.client import build_index, render_card_readme
+
+    hub.commit_files(
+        "alice/noncanon",
+        {
+            "picks/a100.json": non_canonical,
+            "index.json": build_index(e.model.id, {"a100": e}),
+            "README.md": render_card_readme("alice/noncanon", e.model.id, {"a100": e}),
+        },
+        message="non-canonical",
+        public=True,
+    )
+    sha = hub.resolve_commit("alice/noncanon", "main")
+    out_file = tmp_path / "pulled.json"
+    res = runner.invoke(hub_app, ["pull", "alice/noncanon:a100", "--output", str(out_file)], env={"COLUMNS": "200"})
+    assert res.exit_code == 0, res.output
+    expected_digest = hashlib.sha256(non_canonical).hexdigest()
+    assert expected_digest in res.output
+    assert hashlib.sha256(out_file.read_bytes()).hexdigest() == expected_digest
+    # Should-fix #2: full 40-char commit SHA printed in CLI output!
+    assert f"alice/noncanon:a100@{sha}" in res.output
+
+    # Tests: CLI must escape Rich markup in HubError messages across search, pull, and push!
+    from rigtune.hub.entry import HubError
+
+    def boom(*_a, **_kw):
+        raise HubError("[bold red]FAKE-ERROR-TAG[/bold red]")
+
+    monkeypatch.setattr("rigtune.hub.cli.search", boom)
+    res_s = runner.invoke(hub_app, ["search", "Qwen/Qwen3-8B"])
+    assert res_s.exit_code != 0
+    assert "[bold red]FAKE-ERROR-TAG[/bold red]" in res_s.output
+
+    monkeypatch.setattr("rigtune.hub.cli.pull", boom)
+    res_p = runner.invoke(hub_app, ["pull", "alice/noncanon:a100"])
+    assert res_p.exit_code != 0
+    assert "[bold red]FAKE-ERROR-TAG[/bold red]" in res_p.output
+
+

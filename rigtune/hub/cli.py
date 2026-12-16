@@ -182,7 +182,7 @@ def pull_cmd(
     cfg_desc = f"{cfg.key()} x{replicas}" if replicas > 1 else cfg.key()
     out.print(f"[bold]config[/]:   {escape(cfg_desc)}")
     if pins:
-        pin_text = ", ".join(f"{repo}@{sha[:12]}" for repo, sha in sorted(pins.items()))
+        pin_text = ", ".join(f"{repo}@{sha}" for repo, sha in sorted(pins.items()))
         out.print(f"[bold]pins[/]:     {escape(pin_text)}")
 
     delta = ""
@@ -202,7 +202,7 @@ def pull_cmd(
 
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_bytes(e.to_json())
+        output.write_bytes(pulled.raw_bytes or e.to_json())
         out.print(f"[bold]saved[/]:    {escape(str(output))}")
 
     out.print(

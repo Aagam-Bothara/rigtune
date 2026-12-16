@@ -671,5 +671,35 @@ def test_parse_enforces_gpu_count_equals_tp_times_replicas_tp_limit_without_spec
         parse(json.dumps(d4).encode("utf-8"))
 
 
+def test_should_fix_kernel_dash_values_own_dspark_custom_goal_and_llamacpp_cpu_threads():
+    # Should-fix #1: kernels values starting with '-' (e.g. attn=--trust-remote-code) must be refused.
+    d = _sample_dict()
+    d["settings"]["kernels"] = "attn=--trust-remote-code"
+    with pytest.raises(HubError, match="kernel|'-'|dash|option"):
+        parse(json.dumps(d).encode("utf-8"))
+
+    # Should-fix #5a: checkpoint's own DSpark head (dspark:7, no second repo) packs, parses, and round-trips.
+    p_dspark = _profile(cfg_updates={"spec_decode": "dspark:7"})
+    e_dspark = pack(p_dspark)
+    assert e_dspark.settings.spec_decode == "dspark:7"
+    assert e_dspark.settings.spec_revision is None
+    cfg_ds, _ = config_of(parse(e_dspark.to_json()))
+    assert cfg_ds.spec_decode == "dspark:7"
+
+    # Should-fix #5b: custom objective (rigtune.calibrate.objectives.CUSTOM = "custom") packs cleanly.
+    p_custom = _profile().model_copy(update={"objective": "custom"})
+    e_custom = pack(p_custom)
+    assert e_custom.workload.objective == "custom"
+    assert parse(e_custom.to_json()).workload.objective == "custom"
+
+    # Should-fix #5c: llamacpp-cpu with Config.extra["threads"] gives a clear plain-English refusal.
+    p_cpu = _profile(cfg_updates={"backend": "llamacpp-cpu", "quant": "Q4_K_M", "spec_decode": None, "extra": {"threads": 16}})
+    p_cpu = p_cpu.model_copy(update={"backend": "llamacpp-cpu"})
+    with pytest.raises(HubError, match="threads") as exc_info:
+        pack(p_cpu)
+    assert "Config.extra" in str(exc_info.value) and "CPU" in str(exc_info.value)
+
+
+
 
 

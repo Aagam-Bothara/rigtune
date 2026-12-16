@@ -32,7 +32,7 @@ MAX_KV_TIER_HOST_GIB = 1024
 MAX_KV_TIER_DISK_GIB = 4096
 
 KNOWN_BACKENDS = frozenset({"vllm", "sglang", "llamacpp-cuda", "llamacpp-cpu", "vllm-cpu"})
-KNOWN_OBJECTIVES = frozenset({"throughput", "latency", "balanced", "efficiency"})
+KNOWN_OBJECTIVES = frozenset({"throughput", "latency", "balanced", "efficiency", "custom"})
 KNOWN_VENDORS = frozenset({"nvidia", "amd", "apple", "cpu", "unknown"})
 KNOWN_INTERCONNECTS = frozenset({"nvlink", "pcie", "single", "unknown"})
 KNOWN_SPEC_KINDS = frozenset({*speculative.LOOKUP, *speculative.SELF_HEAD, *speculative.SECOND_MODEL})
@@ -268,7 +268,11 @@ class EntrySettings(_StrictModel):
         if v is None:
             return None
         _check_clean_text(v, "kernels", max_len=160)
-        return kernels.canonical(v)
+        parsed = kernels.parse(v)
+        for key, val in parsed.items():
+            if val.startswith("-"):
+                raise ValueError(f"kernel setting {key!r} value must not start with '-' ({val!r})")
+        return kernels.format_settings(parsed)
 
     @model_validator(mode="after")
     def _v_spec_decode_and_pin(self) -> "EntrySettings":
@@ -665,6 +669,11 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
     if profile.disagg is not None:
         raise HubError("cannot share a disaggregated prefill/decode profile on the Hub yet")
     if profile.config.extra:
+        if profile.backend == "llamacpp-cpu" and set(profile.config.extra) == {"threads"}:
+            raise HubError(
+                "cannot share a llamacpp-cpu pick that sets Config.extra['threads'] in schema 1: "
+                "Hub entries forbid Config.extra flags and do not carry CPU thread counts yet"
+            )
         raise HubError(
             "cannot share a profile with Config.extra flags "
             f"({', '.join(sorted(profile.config.extra))}): Hub entries allow typed settings only"

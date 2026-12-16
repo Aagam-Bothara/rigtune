@@ -195,7 +195,11 @@ def parse_index(data: bytes) -> Dict[str, Any]:
 
 
 def _md_cell(text: object) -> str:
-    return str(text).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+    s = str(text).replace("\r", " ").replace("\n", " ")
+    s = s.replace("\\", "\\\\")
+    s = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    s = s.replace("|", "\\|").replace("[", "\\[").replace("]", "\\]").replace("`", "\\`")
+    return s
 
 
 def render_card_readme(repo_id: str, model_id: str, picks: Dict[str, HubEntry]) -> bytes:
