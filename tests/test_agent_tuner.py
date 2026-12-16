@@ -29,6 +29,7 @@ async def test_paired_comparison_checks_fresh_tasks_and_measures_defaults_lower(
 
     answer = await tuner.search(list(range(48)), 8, 1.0, float("inf"), trial)
     assert (answer.default, answer.chosen.users, answer.chosen.slots) == (4, 8, 4)
+    calls = calls[1:]  # discard warm-up
     assert [c[0] for c in calls[:4]] == [tuple(range(24))] * 2 + [tuple(range(24, 48))] * 2
     assert [c[2].max_in_flight for c in calls[:4]] == [None, 4, 4, None]
     assert calls[1][2].queue == 8 and calls[1][2].order == "priority"
@@ -85,3 +86,19 @@ async def test_no_setting_passed():
     answer = await tuner.search(list(range(40)), 4, 1, float("inf"), trial)
     assert not answer.timed_out and answer.chosen is None and answer.default is None
     assert [r.users for r in answer.runs] == [4, 4, 2, 2, 1]
+
+
+async def test_cold_engine_is_warmed_once_at_the_top_without_using_a_recorded_task():
+    calls = []
+
+    async def trial(tasks, users, limits):
+        calls.append((tasks, users, limits))
+        return [10.0 if len(calls) == 1 else 0.1] * len(tasks)
+
+    answer = await tuner.search(list(range(64)), 32, 1, float("inf"), trial)
+    assert answer.default == answer.chosen.users == 32
+    warm, level, limits = calls[0]
+    assert level == len(warm) == 32 and not limits.active
+    assert len({s.steps[0].user for s in warm}) == 32
+    assert len(calls) == 1 + len(answer.runs)
+    assert all(r.started == r.on_time == 32 for r in answer.runs)

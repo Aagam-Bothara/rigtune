@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from time import monotonic
 from typing import Awaitable, Callable, Iterator, List, Optional, Sequence, Tuple
 
-from rigtune.calibrate.datasets import Session
+from rigtune.calibrate.datasets import Session, Step
 from rigtune.serve.limits import ServingLimits
 
 MIN_TASKS = 20  # one miss is five percentage points
@@ -62,6 +62,14 @@ class Result:
 async def search(sessions: Sequence[Session], ceiling: int, within: float, deadline: float, trial: Trial) -> Result:
     """Confirm each possible win in reverse order. Keep searching for a passing default after a tuned win."""
     result = Result()
+    top, _ = next(levels(len(sessions), ceiling))
+    if monotonic() >= deadline:
+        result.timed_out = True
+        return result
+    # Compile the first batch on synthetic prompts, outside all scored trials and their cache namespaces.
+    warm = [Session(f"warm{i}", "", (Step(user=f"Write the number {i} in words.", max_tokens=8, primer=True),))
+            for i in range(top)]
+    await trial(warm, top, ServingLimits())
     used = 0
     for users, count in levels(len(sessions), ceiling):
         used = max(used, count)

@@ -73,7 +73,7 @@ def test_real_proxy_default_win_and_no_holdout(job, monkeypatch):
     tasks.write_text("\n".join(tasks.read_text().splitlines()[:20]))
     run = CliRunner().invoke(app, args)
     assert run.exit_code == 0, run.output
-    assert len(started) == 1 and len(calls) == 80 and len({c["cache_salt"] for c in calls}) == 4
+    assert len(started) == 1 and len(calls) == 84 and len({c["cache_salt"] for c in calls}) == 5
     assert "unconfirmed" in run.output and "Defaults passed up to 4" in run.output
     cmd = next(line for line in run.output.splitlines() if line.startswith("rigtune serve "))
     assert shlex.split(cmd) == ["rigtune", "serve", "org/m", "--profile", args[3]]
@@ -112,6 +112,8 @@ def test_budget_cut_during_last_full_wave_cannot_manufacture_a_win(job, monkeypa
     monkeypatch.setattr(agent_tuner, "monotonic", lambda: now[0])
 
     async def trial(url, model, sessions, users, limits, *, deadline, max_tokens):
+        if sessions[0].steps[0].primer:
+            return [0.1] * users
         calls.append(limits.active)
         if len(calls) == 4:
             now[0] = deadline
