@@ -949,10 +949,8 @@ class SglangBackend(BaseBackend):
         if cfg.tp > 1:
             args += ["--tp-size", str(cfg.tp)]
         if cfg.dcp > 1:
-            # SGLang 0.5.23 defaults vary by GPU. Select the path that shards KV and merges rank-local LSE
-            # (layers/attention/triton_backend.py:2422-2470 and flashinfer_mla_backend.py:825-851).
-            backend = "flashinfer" if model.arch.mla_head_dim is not None else "triton"
-            args += ["--dcp-size", str(cfg.dcp), "--attention-backend", backend]
+            # MLA only. 0.5.23 layers/dcp/comm.py:337-367 pads all ranks before gathering.
+            args += ["--dcp-size", str(cfg.dcp), "--attention-backend", "flashinfer"]
         if cfg.attn_dp > 1:
             # SGLang splits the totals itself (0.5.23 arg_groups/parallel_hook.py:326-335 and
             # mem_cache/kv_cache_configurator.py:3126-3132). FFN TP still spans all cfg.tp GPUs.

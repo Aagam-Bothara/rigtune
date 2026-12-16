@@ -19,11 +19,11 @@ def mla(**changes):
 @pytest.mark.parametrize("engine,version", [("vllm", "0.33.0"), ("sglang", "0.5.23")])
 def test_degrees_split_only_kv_copies_and_require_a_known_version(engine, version):
     pick = parallel.choices(engine, version, arch(), 8)
-    assert list(pick.dcp) == [2, 4]
+    assert list(pick.dcp) == ([2, 4] if engine == "vllm" else [])
     assert list(parallel.choices(engine, version, mla(), 8).dcp) == [2, 4, 8]
     # A degree of 3 would straddle two KV heads despite dividing 12 and Q/K.
     odd = arch(num_attention_heads=36, num_kv_heads=3)
-    assert list(parallel.choices(engine, version, odd, 12).dcp) == [2, 4]
+    assert list(parallel.choices(engine, version, odd, 12).dcp) == ([2, 4] if engine == "vllm" else [])
     for unsupported in ("", "0.29.0", version + ".dev1"):
         choice = parallel.choices(engine, unsupported, mla(), 8)
         assert not choice.dcp and choice.notes
@@ -74,3 +74,22 @@ def test_sglang_cuda_fused_moe_writes_are_not_verified_for_dcp():
     a = arch(architecture="Qwen3MoeForCausalLM")
     assert not parallel.choices("sglang", "0.5.23", a, 4).dcp
     assert parallel.choices("vllm", "0.33.0", a, 4).dcp
+
+
+@pytest.mark.parametrize("family", ["Llama", "Qwen2", "Qwen3", "Gemma"])
+def test_no_sglang_dcp_when_one_rank_can_skip_the_gather(family):
+    model = arch(architecture=family + "ForCausalLM")
+    s = parallel.choices("sglang", "0.5.23", model, 8)
+    assert not s.dcp and "prefix" in s.reason_for("DCP")
+    assert parallel.choices("vllm", "0.33.0", model, 8).dcp
+
+
+def test_split_implementation_guards(monkeypatch):
+    def pick(a):
+        return parallel.choices("vllm", "0.33.0", a, 8)
+
+    assert pick(mla()).dcp
+    assert not pick(mla().model_copy(update={"mla_head_dim": 512})).dcp
+    assert not pick(arch(head_dim=96)).dcp
+    monkeypatch.setenv("VLLM_MLA_DISABLE", "1")
+    assert not pick(mla()).dcp and not pick(mla()).attn_dp

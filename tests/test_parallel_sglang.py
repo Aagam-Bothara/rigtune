@@ -31,10 +31,9 @@ def launch(monkeypatch):
     return spec
 
 
-@pytest.mark.parametrize("mla,kernel", [(False, "triton"), (True, "flashinfer")])
-def test_dcp_uses_the_whole_tp_group_and_a_compatible_backend(launch, mla, kernel):
-    spec = launch(mla, dcp=4)
-    for flag, value in (("--tp-size", "8"), ("--dcp-size", "4"), ("--attention-backend", kernel)):
+def test_dcp_uses_the_whole_tp_group_and_a_compatible_backend(launch):
+    spec = launch(True, dcp=4)
+    for flag, value in (("--tp-size", "8"), ("--dcp-size", "4"), ("--attention-backend", "flashinfer")):
         assert spec.args.count(flag) == 1
         assert spec.args[spec.args.index(flag) + 1] == value
     assert spec.env["NCCL_P2P_DISABLE"] == "1"
@@ -58,7 +57,9 @@ def test_user_supplied_dcp_is_kept_as_given(launch):
     assert spec.args.count("--decode-context-parallel-size") == 1
     assert spec.args[spec.args.index("--decode-context-parallel-size") + 1] == "2"
     assert "--dcp-size" not in spec.args and "--attention-backend" not in spec.args
-    auto = launch(False, dcp=2)
+    with pytest.raises(ValueError, match="prefix"):
+        launch(False, dcp=2)
+    auto = launch(True, dcp=2)
     assert "--dcp-size" in auto.args and "--decode-context-parallel-size" not in auto.args
 
 

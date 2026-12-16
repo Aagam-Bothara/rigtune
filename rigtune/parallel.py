@@ -57,8 +57,10 @@ def choices(backend: str, version: str, arch: ArchInfo, tp: int) -> Choices:
         return Choices(notes=("KV heads cannot split or replicate evenly",))
     notes = []
     dcp = groups = ()
-    if backend == "sglang" and arch.architecture == "Qwen3MoeForCausalLM":
-        notes.append("DCP: unverified CUDA fused KV writes")
+    if backend == "sglang" and arch.mla_head_dim is None:
+        # 0.5.23 layers/attention/triton_backend.py:2085-2092 returns on an empty
+        # rank-local prefix before peers gather. Page alignment alone is not proof.
+        notes.append("DCP: SGLang can skip a collective on an empty local prefix")
     elif tp <= heads:
         notes.append("DCP: no evenly replicated KV heads")
     else:
