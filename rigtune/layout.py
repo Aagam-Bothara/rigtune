@@ -178,6 +178,8 @@ class LayoutTrialRunner:
             more: Dict[str, Any] = {"answers": True} if self.answers else {}  # unchanged unless asked
             if self.on_level is not None:
                 more["on_level"] = self.on_level
+            if stage == "layout" or self.workload.overload:  # compare: as its other rows, only under --overload
+                more["watch"] = rs.urls  # each engine's KV cache, which the balancer does not report
             m = run_trial(lb.url, hooks, self.workload, pid=None, request_timeout=self.request_timeout, redo=self.redos,
                           clients=2 * len(groups), **more)
             if self.gate is not None and m.ok:  # the replicas are up and warm: grade them here
