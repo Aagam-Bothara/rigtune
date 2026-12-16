@@ -331,10 +331,22 @@ def smallest_tp_plan(
     Use the engine's visible card order. Keep the estimate with least room to spare for each
     survivor. A model that leaves a card idle can still be the smallest fitting split.
     """
-    from rigtune.memory import plan
+    from rigtune.memory import mla_size_note, plan
 
     gpus = _tp_devices(hw)
     if not gpus or not backend.supports_tp or backend.name != model.backend:
+        return []
+    # Ordinary plans retain the legacy K/V approximation. Never use it to pick a GPU count.
+    if reason := mla_size_note(model):
+        logger.info("Skipping automatic TP for %s: %s", backend.name, reason)
+        return []
+    verified = []
+    for c in grid:
+        if reason := mla_size_note(model, c):
+            logger.info("Skipping automatic TP for %s: %s", c.key(), reason)
+        else:
+            verified.append(c)
+    if not verified:
         return []
     # Device defaults (e.g. prefill budget and sliding window pool) depend on the selected card.
     # Workspace and margin overrides are calibrated against the complete machine's hardware hash.
@@ -346,7 +358,7 @@ def smallest_tp_plan(
             logger.info("Skipping %s TP%d: %s", backend.name, tp, reason)
             continue
         candidates: Dict[str, Config] = {}
-        for c in grid:
+        for c in verified:
             if c.tp != 1 or c.backend != backend.name or c.quant not in model.weights_bytes:
                 continue
             cfg = c if tp == 1 else _replica_cfg(c.model_copy(update={"tp": tp}))

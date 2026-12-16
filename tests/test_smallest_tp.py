@@ -328,3 +328,18 @@ def test_tp_search_only_accepts_its_own_single_device_grid(hw_a100, wrong):
     pm = model(other if wrong == "model" else be, 10)
     cfg = row(other if wrong == "grid" else be, tp=2 if wrong == "sharded" else 1)
     assert not layout.smallest_tp_plan(hw, pm, [cfg], be)
+
+
+def test_unknown_mla_rows_cannot_select_a_gpu_count(hw_a100, caplog):
+    be = VllmBackend()
+    hw = machine(hw_a100, 79, 79)
+    pm = model(be, 100, V3)
+    mixed = row(be, extra={"kv_cache_dtype_skip_layers": 0})
+    plain = row(be)
+    unknown = model(be, 100, dict(V3, index_topk=2048))
+    with caplog.at_level("INFO"):
+        assert not layout.smallest_tp_plan(hw, unknown, [plain], be)
+        assert not layout.smallest_tp_plan(hw, pm, [mixed], be)
+        kept = layout.smallest_tp_plan(hw, pm, [mixed, plain], be)
+    assert "unknown size" in caplog.text and "mixed per-layer" in caplog.text
+    assert [(c.tp, c.extra) for c, _ in kept] == [(2, {})]

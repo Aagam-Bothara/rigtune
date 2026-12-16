@@ -77,7 +77,21 @@ def kv_heads_held(heads: int, tp: int) -> int:
 
 
 def mla_size_note(model: PreparedModel, cfg: Optional[Config] = None) -> Optional[str]:
-    """Explain why the planner cannot establish a fit without guessing the cache format."""
+    """Warn when a plan relies on the ordinary-attention approximation."""
+    if reason := _unknown_mla(model, cfg):
+        return (f"{reason}. The size is an estimate from ordinary attention and may be far from the actual "
+                "cache size.")
+    return None
+
+
+def cache_arch(model: PreparedModel, cfg: Config) -> ArchInfo:
+    """Use the pre-MLA geometry for this estimate only, retaining the original metadata for warnings and TP."""
+    if _unknown_mla(model, cfg):
+        return model.arch.model_copy(update={"mla_head_dim": None, "mla_unknown": None})
+    return model.arch
+
+
+def _unknown_mla(model: PreparedModel, cfg: Optional[Config]) -> Optional[str]:
     arch = model.arch
     if arch.mla_unknown:
         return f"{arch.architecture} MLA cache has unknown size ({arch.mla_unknown})"
@@ -114,9 +128,7 @@ def kv_cache_bytes(model: PreparedModel, cfg: Config, kv_tokens: int,
       recurrent state x hybrid.state_slots (fixed per sequence, so the paged-KV fraction does not apply)
     and never less than hybrid.min_bytes.
     """
-    arch = model.arch
-    if reason := mla_size_note(model, cfg):
-        raise ValueError(reason)
+    arch = cache_arch(model, cfg)
     kv_dtype = cfg.kv_dtype if cfg.kv_dtype != "auto" else arch.torch_dtype
     elem = kv_element_bytes(kv_dtype)
     if hybrid is None or not arch.is_hybrid:
@@ -207,6 +219,10 @@ def estimate(
     mm: MemoryModel,
     available: Optional[int] = None,
 ) -> MemoryEstimate:
+    # Choose before TP replication and draft accounting. Both depend on the target's cache layout.
+    arch = cache_arch(model, cfg)
+    if arch is not model.arch:
+        model = model.model_copy(update={"arch": arch})
     weights = model.weights_for(cfg.quant)
     if mm.extra_weights_fn is not None:
         weights += int(mm.extra_weights_fn(cfg, model))
@@ -279,8 +295,8 @@ def estimate(
     )
 
 
-def layout_note(model: PreparedModel, mm: MemoryModel) -> Optional[str]:
-    """Why this plan sizes a hybrid-looking model's KV as if every layer kept a full cache; None when it does not.
+def layout_note(model: PreparedModel, mm: MemoryModel, configs: Sequence[Config] = ()) -> Optional[str]:
+    """Explain a fallback to ordinary attention for MLA, or to a full cache for a hybrid model.
 
     Three cases: the config's layer layout was not recognised (ArchInfo.layout_note); this backend has no hybrid
     rules read from its engine's source (MemoryModel.hybrid_fn); or the engine itself keeps every layer full for
@@ -289,6 +305,10 @@ def layout_note(model: PreparedModel, mm: MemoryModel) -> Optional[str]:
     arch = model.arch
     if reason := mla_size_note(model):
         return reason
+    if arch.mla_head_dim is not None:
+        reasons = dict.fromkeys(n for c in configs if (n := mla_size_note(model, c)))
+        if reasons:
+            return " ".join(reasons)
     if arch.layout_note:
         return (f"{arch.architecture}: {arch.layout_note}; KV is planned as if every layer kept a full cache, "
                 "which overstates it for sliding-window layers and leaves out any recurrent state")
@@ -385,16 +405,11 @@ def plan(
     mm: MemoryModel,
 ) -> List[Tuple[Config, MemoryEstimate]]:
     """Return (config, estimate) pairs that fit. Also checks host RAM for CPU-offloaded layers."""
-    note = layout_note(model, mm)
+    note = layout_note(model, mm, configs)
     if note:
         logger.info("%s: %s", model.backend, note)
-    if mla_size_note(model):
-        return []
     kept: List[Tuple[Config, MemoryEstimate]] = []
     for cfg in configs:
-        if reason := mla_size_note(model, cfg):
-            logger.info("drop %s: %s", cfg.key(), reason)
-            continue
         est = estimate(hw, model, cfg, mm)
         if not est.feasible:
             logger.debug("drop %s: %.2f GiB > budget %.2f GiB", cfg.key(), est.total / 2**30, est.budget / 2**30)

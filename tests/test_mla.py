@@ -76,13 +76,26 @@ def test_overload_controls_resident_tokens_once(hw_a100):
     {"architectures": ["MiniCPM3ForCausalLM"]}, {"model_type": "kimi_linear"},
     {"model_type": "future", "kv_lora_rank": 256, "qk_rope_head_dim": 64},
 ])
-def test_unverified_layout_explains_why_it_cannot_claim_a_fit(hw_a100, raw):
+def test_unverified_layout_explains_its_estimate(hw_a100, raw):
     pm = prepared("vllm", raw)
     cfg = Config(backend="vllm", quant="bf16", ctx=512, batch=16, tp=8)
     mm = VllmBackend().memory_model(hw_a100)
     note = layout_note(pm, mm)
     assert note and "MLA" in note and "unknown size" in note
-    assert not plan(hw_a100, pm, [cfg], mm)
+    assert_ordinary_plan(hw_a100, pm, cfg, mm)
+
+
+def assert_ordinary_plan(hw, pm, cfg, mm):
+    from rigtune.predict import situation
+
+    dense = pm.arch.model_copy(update={"mla_unknown": None, "mla_head_dim": None})
+    control = pm.model_copy(update={"arch": dense})
+    before = pm.model_dump()
+    expected = plan(hw, control, [cfg], mm)
+    assert expected and plan(hw, pm, [cfg], mm) == expected
+    assert working_set_bytes(pm, cfg, 513, 1, mm) == working_set_bytes(control, cfg, 513, 1, mm)
+    assert situation(pm, cfg, 128, 32) == situation(control, cfg, 128, 32)
+    assert pm.model_dump() == before
 
 
 def test_nested_type_and_geometry_survive_a_profile_roundtrip(hw_a100):
@@ -107,15 +120,15 @@ def test_disabled_mla_only_invalidates_the_vllm_estimate(hw_a100, monkeypatch):
     mm = VllmBackend().memory_model(hw_a100)
     cfg = Config(backend="vllm", quant="bf16", ctx=512, batch=16, tp=8)
     assert "VLLM_MLA_DISABLE" in (layout_note(pm, mm) or "")
-    assert not plan(hw_a100, pm, [cfg], mm)
+    assert_ordinary_plan(hw_a100, pm, cfg, mm)
     assert layout_note(prepared("sglang"), SglangBackend().memory_model(hw_a100)) is None
 
 
 @pytest.mark.parametrize("dtype", ["int8_per_token_head", "fp8_ds_mla", "nvfp4"])
-def test_packed_or_scaled_formats_do_not_use_an_ordinary_row(hw_a100, dtype, caplog):
+def test_packed_or_scaled_formats_warn_and_use_ordinary_attention(hw_a100, dtype, caplog):
     cfg = Config(backend="vllm", quant="bf16", ctx=512, batch=16, tp=8, kv_dtype=dtype)
     with caplog.at_level("INFO"):
-        assert not plan(hw_a100, prepared("vllm"), [cfg], VllmBackend().memory_model(hw_a100))
+        assert_ordinary_plan(hw_a100, prepared("vllm"), cfg, VllmBackend().memory_model(hw_a100))
     assert "unknown size" in caplog.text and dtype in caplog.text
 
 
@@ -181,17 +194,22 @@ def test_unverified_multimodal_wrapper_cannot_borrow_plain_mla_layout(hw_a100, r
     assert pm.arch.has_mm_config and pm.arch.mla_head_dim is None
     assert "unknown size" in (layout_note(pm, mm) or "")
     cfg = Config(backend="vllm", quant="bf16", ctx=512, batch=16, tp=8)
-    assert not plan(hw_a100, pm, [cfg], mm)
+    assert_ordinary_plan(hw_a100, pm, cfg, mm)
 
 
 @pytest.mark.parametrize("key,value", [
     ("kv_cache_dtype_skip_layers", "0"), ("kv-cache-dtype-skip-layers", "0"),
     ("--kv-cache-dtype-skip-layers", "0"), ("kv-cache-dtype-skip-layers", 0), ("kv-cache-dtype-skip", 0),
 ])
-def test_mixed_layer_dtypes_are_not_planned_as_uniform_fp8(hw_a100, key, value):
+def test_mixed_layer_dtypes_fall_back_without_changing_other_rows(hw_a100, key, value):
     cfg = Config(backend="vllm", quant="bf16", ctx=512, batch=16, tp=8, kv_dtype="fp8",
                  extra={key: value})
-    assert not plan(hw_a100, prepared("vllm"), [cfg], VllmBackend().memory_model(hw_a100))
+    pm = prepared("vllm")
+    mm = VllmBackend().memory_model(hw_a100)
+    assert_ordinary_plan(hw_a100, pm, cfg, mm)
+    plain = cfg.model_copy(update={"extra": {}})
+    rows = plan(hw_a100, pm, [cfg, plain], mm)
+    assert [e.kv_cache for _, e in rows] == [109_312 * 2048, 35_136 * 2048]
 
 
 @pytest.mark.parametrize("raw", [
@@ -249,10 +267,87 @@ def test_unverified_backend_cannot_assume_a_native_mla_cache(hw_a100, engine):
     mm = get_backend(engine).memory_model(hw_a100)
     note = layout_note(pm, mm)
     assert note and "unknown size" in note and engine in note
-    assert not plan(hw_a100, pm, [Config(backend=engine, quant="bf16", ctx=512, batch=1)], mm)
+    assert_ordinary_plan(hw_a100, pm, Config(backend=engine, quant="bf16", ctx=512, batch=1), mm)
 
 
 def test_unverified_mla_direct_size_query_cannot_fall_back_to_dense_heads():
     arch = arch_from_config(dict(V3, index_topk=2048))
     with pytest.raises(ValueError, match="unknown size"):
         arch.kv_bytes_per_token(2)
+
+
+# Synthetic A100 fixtures. The hashes cover every ordered (config, estimate) pair
+# from 4e23452, including budgets and feasibility, before MLA recognition.
+@pytest.mark.parametrize("name,kind,layers,hidden,heads,rank,weights,vllm_hash,sglang_hash", [
+    ("MiniCPM3ForCausalLM", "minicpm3", 62, 2560, 40, 256, 8,
+     "6ed4fbfd876abffb601321dea759c392de192c845bdb2067671c6b177e56cabd",
+     "292ae29dca3a0e4b08f356e90502cba2ed98f1664c0f3dc869e557c56488f77e"),
+    ("Glm4MoeLiteForCausalLM", "glm4_moe_lite", 47, 2048, 20, 512, 30,
+     "70213989c05d9c02010e6e29f1d12710b9c3c86069a86ac847f95a3bbf86fef4",
+     "b02904577f42f2bca6487ae4da2f757a4ffcc0b73e894e9e2a2be376495edf6e"),
+], ids=["minicpm3", "glm4-moe-lite"])
+@pytest.mark.parametrize("backend", [VllmBackend, SglangBackend])
+def test_unknown_mla_keeps_4e23452_plan(hw_a100, backend, name, kind, layers, hidden, heads, rank, weights,
+                                       vllm_hash, sglang_hash):
+    import hashlib
+    import json
+
+    be = backend()
+    raw = dict(architectures=[name], model_type=kind, num_hidden_layers=layers, hidden_size=hidden,
+               num_attention_heads=heads, num_key_value_heads=heads, kv_lora_rank=rank, qk_rope_head_dim=64,
+               torch_dtype="bfloat16", max_position_embeddings=32768)
+    pm = prepared(be.name, raw, "local/test")
+    pm.weights_bytes = {"bf16": weights * GiB}
+    assert pm.arch.mla_unknown
+    grid = be.candidate_configs(hw_a100, pm)
+    mm = be.memory_model(hw_a100)
+    rows = plan(hw_a100, pm, grid, mm)
+    assert (len(rows), len(grid)) == (15, 27)
+    for c, e in rows:
+        assert e.kv_cache == 2 * layers * heads * (hidden // heads) * 2 * mm.kv_tokens_fn(c)
+    pairs = [[c.model_dump(), e.model_dump()] for c, e in rows]
+    expected = vllm_hash if be.name == "vllm" else sglang_hash
+    assert hashlib.sha256(json.dumps(pairs, sort_keys=True).encode()).hexdigest() == expected
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_unknown_mla_note_is_visible_with_plans(hw_a100, monkeypatch, as_json):
+    import json
+
+    import rigtune.backends.vllm as vl
+    import rigtune.hardware as hwmod
+    from typer.testing import CliRunner
+
+    from rigtune.cli import app
+
+    arch = arch_from_config(dict(architectures=["MiniCPM3ForCausalLM"], model_type="minicpm3",
+                                 num_hidden_layers=62, hidden_size=2560, num_attention_heads=40,
+                                 kv_lora_rank=256, qk_rope_head_dim=64))
+    monkeypatch.setattr(hwmod, "probe", lambda: hw_a100)
+    monkeypatch.setattr(vl, "load_arch", lambda spec, token=None: arch)
+    monkeypatch.setattr(vl, "vllm_registry_archs", lambda: {arch.architecture})
+    args = ["plan", "local/test", "--backend", "vllm"]
+    result = CliRunner().invoke(app, args + (["--json"] if as_json else []))
+    assert result.exit_code == 0, result.output
+    if as_json:
+        data = json.loads(result.output)
+        note = data["_notes"]["vllm"]
+        assert data["vllm"] and not data["_errors"]
+    else:
+        assert "note: " in result.output
+        note = " ".join(result.output.split())
+    assert "unknown size" in note and "ordinary attention" in note and "may be far" in note
+
+
+def test_profile_warns_about_the_selected_kv_format(hw_a100, capsys):
+    from rigtune.cli import _print_profile
+    from rigtune.models import Profile
+
+    pm = prepared("vllm")
+    cfg = Config(backend="vllm", quant="bf16", ctx=512, batch=16, kv_dtype="fp8_ds_mla")
+    profile = Profile(rigtune_version="test", hardware_hash="test", hardware=hw_a100, model_id=pm.spec.hf_id,
+                      objective="throughput", backend="vllm", backend_version=None, config=cfg, prepared=pm,
+                      launch_args=[])
+    _print_profile(profile)
+    note = " ".join(capsys.readouterr().out.split())
+    assert "ordinary attention" in note and "fp8_ds_mla" in note and "may be far" in note
