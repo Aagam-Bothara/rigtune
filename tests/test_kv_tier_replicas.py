@@ -9,6 +9,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from typer.testing import CliRunner
 
 import rigtune.backends.sglang as sg
 import rigtune.backends.vllm as vl
@@ -26,7 +27,7 @@ from rigtune.memlog import MeasuredMemory
 from rigtune.memory import host_tier_budget
 from rigtune.models import Config, GiB, MemoryObservation, StartupCost, TrialMetrics, TrialResult
 from rigtune.pipeline import tier_variants_fn
-from tests.test_layout_by_level import _metrics
+from tests.test_layout_by_level import _LevelRunner, _metrics, _with_reference
 from tests.test_session_replay import _Server, gated_engine
 from tests.test_tpxdp import _gpus
 
@@ -424,3 +425,220 @@ def test_a_replicas_trial_reads_its_smallest_engines_pool(engines, prepared_vllm
     assert res.memory is None or res.memory.predicted is None  # not a row of `rigtune memory-report`
     res, _ = _layout_trial(monkeypatch, prepared_vllm, _cfg(), logs=logs)
     assert res.memory is None  # read for --kv-tier auto only
+
+
+# --------------------------------------------------------------------------- the one extra trial of --layout
+
+@pytest.fixture
+def four_gpus(no_network, spec):
+    """A single-GPU calibration on a 4-GPU machine: what --layout starts from."""
+    from rigtune.pipeline import calibrate, prepare_and_plan, select
+    from tests.test_objectives_and_search import FakeRunner
+
+    hw = _gpus(4)
+    candidates, reg = select(hw, spec, force="vllm")
+    return hw, reg, calibrate(hw, spec, "throughput", prepare_and_plan(hw, spec, candidates, reg), reg,
+                              runner=FakeRunner())
+
+
+FAST = {(1, 4): {8: 900, 64: 3000}, (2, 2): {8: 700, 64: 2000}, (4, 1): {8: 800, 64: 1500}}
+
+
+class _SessionRunner(_LevelRunner):
+    """Every layout on a session file whose live conversations hold `tokens` at 64 users; a tier is worth `gain`."""
+
+    def __init__(self, by_shape=FAST, tokens=800_000, gain=1.3, fail=False):
+        super().__init__(by_shape)
+        self.tokens, self.gain, self.fail, self.ran = tokens, gain, fail, []
+
+    def _seen(self, res):
+        cfg, shape = res.config, (res.config.tp, res.replicas)
+        self.ran.append((shape, cfg.kv_tier))
+        if cfg.kv_tier and self.fail:
+            return TrialResult(config=cfg, stage="layout", metrics=TrialMetrics(), launched=False, replicas=4,
+                               error="replicas failed to start: GPU 0 rc=1\nand a traceback")
+        gain = self.gain if cfg.kv_tier else 1.0
+        m = _metrics({users: t * gain for users, t in self.by_shape[shape].items()})
+        for level in [m, *m.by_concurrency.values()]:
+            processes = min(2 * res.replicas, level.concurrency)
+            level.effective_pool = 64 / processes
+            level.working_set_tokens = self.tokens // processes
+        return res.model_copy(update={"metrics": m, "memory": MemoryObservation(
+            measured=MeasuredMemory(kv_mb=POOL / 2**20))})
+
+    def run_replicas(self, cfg, gpus, stage):
+        return self._seen(super().run_replicas(cfg, gpus, stage))
+
+    def run(self, cfg, stage):
+        return self._seen(super().run(cfg, stage))
+
+    @property
+    def tiers(self):
+        return [tier for _, tier in self.ran if tier is not None]
+
+
+def _layouts(four_gpus, runner, kv_tier="auto", layout="auto", free_gib=1000, tune_trials=0, ref=None, pick=None):
+    from rigtune.layout import calibrate_layout
+
+    hw, reg, base = four_gpus
+    hw = hw.model_copy(deep=True)
+    hw.cpu.ram_total_bytes = hw.cpu.ram_free_bytes = free_gib * GiB
+    base = _with_reference(base, ref or {8: 400, 64: 900})
+    base.config = base.config.model_copy(update=pick or {})
+    return calibrate_layout(hw, "throughput", base, reg, layout, workload=_sessions(), replica_runner=runner,
+                            tp_runner=runner, tune_trials=tune_trials, kv_tier=kv_tier)
+
+
+def _about_tiers(p):
+    return [n for n in p.notes if "KV-cache tier" in n or "--kv-tier" in n]
+
+
+@pytest.mark.parametrize("layout", ["replicas", "auto"])
+def test_the_replicas_the_pick_would_serve_get_one_trial_with_a_tier(engines, four_gpus, layout):
+    runner = _SessionRunner()
+    p = _layouts(four_gpus, runner, layout=layout)
+    assert runner.ran[-1] == ((1, 4), "host:26") and runner.tiers == ["host:26"]  # 1.25 x 21.4 GiB, once, and last
+    assert p.replicas == 4 and p.config.kv_tier == "host:26" and p.config.tp == 1
+    transfer = json.loads(p.launch_args[p.launch_args.index("--kv-transfer-config") + 1])
+    assert transfer["kv_connector_extra_config"]["cpu_bytes_to_use"] == 26 * GiB
+    [note] = _about_tiers(p)
+    assert note.startswith("KV-cache tier tried on 4 vllm replicas (host:26 on each, 104 GiB in all): working set")
+    assert note.endswith("; it measured better and is served")
+    assert p.calibration_trials == four_gpus[2].calibration_trials + len(runner.ran)
+    without = next(r for r in p.calibration_table if r.replicas == 4 and r.config.tp == 1 and r.config.kv_tier is None)
+    assert p.config == without.config.model_copy(update={"kv_tier": "host:26"})  # nothing else changes
+
+
+@pytest.mark.parametrize("tune_trials", [0, 4])
+@pytest.mark.parametrize("gain", [1.02, 1.0, 0.9])
+def test_a_tier_that_does_not_measure_better_is_not_served(engines, four_gpus, gain, tune_trials):
+    runner = _SessionRunner(gain=gain)
+    p = _layouts(four_gpus, runner, tune_trials=tune_trials)
+    assert len(runner.tiers) == 1 and p.replicas == 4 and p.config.kv_tier is None
+    assert "--kv-transfer-config" not in p.launch_args
+    [note] = [n for n in _about_tiers(p) if n.startswith("KV-cache tier tried")]
+    assert note.endswith("; it did not win (a tier must measure better by more than the noise), so none is served")
+
+
+def test_a_tier_trial_that_fails_is_said_and_not_served(engines, four_gpus):
+    runner = _SessionRunner(fail=True)
+    p = _layouts(four_gpus, runner)
+    assert len(runner.tiers) == 1 and p.replicas == 4 and p.config.kv_tier is None
+    assert _about_tiers(p)[0].endswith("; it failed (replicas failed to start: GPU 0 rc=1), so none is served")
+
+
+@pytest.mark.parametrize("by_shape, ref, served", [
+    ({**FAST, (4, 1): {8: 2000, 64: 6000}}, None, "tp=4"),
+    ({**FAST, (2, 2): {8: 2000, 64: 6000}}, None, "2 replicas of tp=2"),
+    (FAST, {8: 9000, 64: 9000}, "one GPU")])
+def test_only_replicas_of_one_gpu_engines_get_a_tier(engines, four_gpus, by_shape, ref, served):
+    runner = _SessionRunner(by_shape)
+    p = _layouts(four_gpus, runner, ref=ref)
+    assert runner.tiers == [] and p.config.kv_tier is None
+    assert _about_tiers(p) == [f"no KV-cache tier tried: {served} would be served, and under --layout a tier is tried on "
+                               "replicas of one-GPU engines only"]
+
+
+def test_no_trial_is_spent_where_the_pools_hold_the_load_or_ram_cannot(engines, four_gpus):
+    runner = _SessionRunner(tokens=200_000)
+    p = _layouts(four_gpus, runner)
+    assert runner.tiers == [] and "is 0.53x its GPU pool" in _about_tiers(p)[0]
+    runner = _SessionRunner()
+    p = _layouts(four_gpus, runner, free_gib=120)  # 22 GiB an engine, and 8 GiB for each beside it
+    assert runner.tiers == [] and "holding all of it on 4 engines takes 88 GiB of host RAM" in _about_tiers(p)[0]
+
+
+def test_the_single_gpu_picks_own_tier_never_reaches_a_layout(engines, four_gpus):
+    for kv_tier, tiers in (("off", []), ("auto", ["host:26"])):
+        runner = _SessionRunner()
+        p = _layouts(four_gpus, runner, kv_tier=kv_tier, pick={"kv_tier": "host:40"})
+        assert runner.tiers == tiers and p.config.kv_tier == (tiers[0] if tiers else None)
+        assert any("without the single-GPU pick's KV-cache tier (host:40)" in n for n in p.notes)
+
+
+@pytest.mark.parametrize("layout, kv_tier", [("auto", "off"), ("replicas", "off"), ("tp", "off"), ("tp", "auto")])
+def test_without_the_option_or_under_tp_nothing_changes(engines, four_gpus, layout, kv_tier):
+    runner = _SessionRunner()
+    p = _layouts(four_gpus, runner, kv_tier=kv_tier, layout=layout)
+    assert runner.tiers == [] and _about_tiers(p) == [] and "tier" not in p.options
+
+
+def test_labels_tell_a_tier_trial_from_its_twin(engines, four_gpus):
+    from rigtune.layout import layout_label
+
+    p = _layouts(four_gpus, _SessionRunner(), layout="replicas")
+    rows = [r for r in p.calibration_table if r.replicas == 4]
+    assert [layout_label(r, rows) for r in rows] == ["4 replicas, KV-cache tier none", "4 replicas, KV-cache tier host:26"]
+
+
+def _resolved(monkeypatch, spec, base, layout, notes):
+    """pipeline._resolve_layout with its calibrations stubbed: (the profile, the options of the single-GPU search,
+    what calibrate_layout was asked)."""
+    import rigtune.layout
+    import rigtune.pipeline as pl
+
+    asked = {}
+
+    def resolve(*a, options=None, **k):
+        asked["single"] = options.kv_tier
+        return base
+
+    def layouts(hw, objective, base, *a, **k):
+        asked["layout"] = k.get("kv_tier")
+        return base.model_copy(update={"notes": list(notes), "options": {"layout": layout}})
+
+    monkeypatch.setattr(pl, "resolve_profile", resolve)
+    monkeypatch.setattr(pl, "select", lambda *a, **k: ([], {}))
+    monkeypatch.setattr(rigtune.layout, "calibrate_layout", layouts)
+    monkeypatch.setattr(pl.profile_cache, "load", lambda *a, **k: None)
+    monkeypatch.setattr(pl.profile_cache, "save", lambda p, requested=None: None)
+    p = pl._resolve_layout(spec, "throughput", None, True, _sessions(), None, None, _machine(400), None, "off",
+                           pl.SearchOptions(kv_tier="auto"), layout)
+    return p, asked
+
+
+def test_the_layout_stage_is_asked_for_the_tier_and_the_single_gpu_search_is_not(engines, monkeypatch, spec, four_gpus):
+    said = "KV-cache tier tried on 4 vllm replicas (host:26 on each, 104 GiB in all): ..."
+    p, asked = _resolved(monkeypatch, spec, four_gpus[2], "auto", [said])
+    assert asked == {"single": "off", "layout": "auto"} and p.options == {"layout": "auto", "tier": "auto"}
+    assert _about_tiers(p) == [said]  # not also that none was tried
+    for layout, notes in (("tp", []), ("auto", ["--layout auto: multi-GPU layouts need two NVIDIA GPUs"])):
+        p, _ = _resolved(monkeypatch, spec, four_gpus[2], layout, notes)
+        assert p.notes[-1] == (f"--kv-tier auto was not tried under --layout {layout}: a KV-cache tier's host RAM is "
+                               "budgeted for one engine on one GPU")
+
+
+@pytest.mark.parametrize("layout", ["replicas", "tp"])
+def test_bench_asks_the_layout_stage_for_the_tier_too(engines, monkeypatch, four_gpus, tmp_path, layout):
+    import rigtune.hardware
+    import rigtune.layout
+    import rigtune.pipeline as pl
+    from rigtune import cli
+    from tests.test_session_replay import _file
+
+    asked, saved = {}, []
+
+    def calibrate(*a, options=None, **k):
+        asked["single"] = options.kv_tier
+        return four_gpus[2]
+
+    def layouts(hw, objective, base, reg, layout, **k):
+        asked["layout"] = k.get("kv_tier")
+        return base.model_copy(update={"options": {"layout": layout}})
+
+    plan = SimpleNamespace(all_feasible=[], total_considered=0)
+    monkeypatch.setattr(rigtune.hardware, "probe", lambda: _machine(400))
+    monkeypatch.setattr(pl, "select", lambda *a, **k: (["vllm"], {}))
+    monkeypatch.setattr(pl, "prepare_and_plan", lambda *a, **k: plan)
+    monkeypatch.setattr(pl, "calibrate", calibrate)
+    monkeypatch.setattr(rigtune.layout, "calibrate_layout", layouts)
+    monkeypatch.setattr("rigtune.cache.save", lambda p, requested=None: saved.append(p))
+    r = CliRunner().invoke(cli.app, ["bench", "x/y", "--workload-file", str(_file(tmp_path)), "--sessions", "--kv-tier",
+                                     "auto", "--layout", layout, "--save"])
+    assert r.exit_code == 0, r.output
+    warned = "--kv-tier auto is not tried under --layout" in " ".join(r.output.split())
+    if layout == "tp":  # as before: nothing is tried, and the profile keeps its name
+        assert asked == {"single": "off", "layout": "off"} and warned and "tier" not in saved[0].options
+    else:  # cached under the name `rigtune serve --kv-tier auto` looks it up by
+        assert asked == {"single": "off", "layout": "auto"} and not warned and saved[0].options["tier"] == "auto"
+        assert "--kv-tier auto was not tried under --layout replicas" in saved[0].notes[-1]  # the stub said nothing

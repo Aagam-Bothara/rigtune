@@ -1326,9 +1326,13 @@ def bench(
         check_goal_measurable(objective, cons, opts, hw, layout, phases)
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from None
+    layout_tier = "off"
     if layout != "single" and opts.kv_tier != "off":  # as pipeline._resolve_layout does
-        err.print(f"[yellow]--kv-tier {opts.kv_tier} is not tried under --layout {layout}: a KV-cache tier's "
-                  "host RAM is budgeted for one engine on one GPU[/]")
+        if layout == "tp":
+            err.print(f"[yellow]--kv-tier {opts.kv_tier} is not tried under --layout {layout}: a KV-cache tier's "
+                      "host RAM is budgeted for one engine on one GPU[/]")
+        else:
+            layout_tier = opts.kv_tier  # calibrate_layout tries one on replicas
         opts.kv_tier = "off"
     result = prepare_and_plan(hw, spec, candidates, reg, materialize=True, workload=wl, quants=opts.search_quants(),
                               speculative_all=opts.speculative_all, drafts=opts.drafts, draft=opts.draft, hub=opts.hub)
@@ -1347,7 +1351,12 @@ def bench(
         from rigtune.layout import calibrate_layout
 
         profile = calibrate_layout(hw, objective, profile, reg, layout, workload=wl, constraints=cons,
-                                   progress=view.progress)
+                                   progress=view.progress, kv_tier=layout_tier,
+                                   log_dir=profile_cache.logs_dir() / spec.safe_id if layout_tier != "off" else None)
+        if layout_tier != "off":
+            from rigtune.pipeline import record_layout_tier
+
+            record_layout_tier(profile, layout_tier, layout)
     view.stop()
     console.print(_trial_table(profile.calibration_table, winner=_winner_key(profile)))
     _print_profile(profile)

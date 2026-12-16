@@ -677,7 +677,7 @@ def repick_for_mix(profile: Profile, mix: Dict[int, float], launch_args: Callabl
 
 # Settings that tell apart two trials of one shape (the batch tp_candidates doubles, or what tuning changed).
 _LABEL_FIELDS = (("batch", "batch"), ("kv_dtype", "KV"), ("prefill_budget", "token budget"), ("kernels", "kernels"),
-                 ("gpu_memory_utilization", "memory"), ("spec_decode", "drafting"))
+                 ("gpu_memory_utilization", "memory"), ("spec_decode", "drafting"), ("kv_tier", "KV-cache tier"))
 
 
 def layout_label(r: TrialResult, rows: Sequence[TrialResult]) -> str:
@@ -689,7 +689,8 @@ def layout_label(r: TrialResult, rows: Sequence[TrialResult]) -> str:
     for field, words in _LABEL_FIELDS:
         if len({repr(getattr(x.config, field)) for x in twins}) > 1:
             v = getattr(r.config, field)
-            parts.append(f"{words} " + ("default" if v is None else f"{v:.2f}" if isinstance(v, float) else str(v)))
+            unset = "none" if field == "kv_tier" else "default"
+            parts.append(f"{words} " + (unset if v is None else f"{v:.2f}" if isinstance(v, float) else str(v)))
     return ", ".join(parts)
 
 
@@ -927,6 +928,22 @@ def _pick_tuned(results: Sequence[TrialResult], objective: str, cons: Optional[C
     return _layout_pick(results, objective, cons, prefer=variant_key(end)) if end is not None else (first, said)
 
 
+def _replica_tier(chosen: TrialResult, objective: str, cons: Constraints, backend: BaseBackend,
+                  hw: HardwareDescriptor, model: PreparedModel, workload: Workload) -> Tuple[Optional[Config], str]:
+    """--kv-tier auto under a layout: (the trial that would be served with a KV-cache tier on each engine, or None
+    where none is worth a trial, a note saying why). The engines offer none with tensor parallelism."""
+    from types import SimpleNamespace
+
+    from rigtune.pipeline import tier_variants_fn
+
+    if chosen.replicas <= 1 or chosen.config.tp > 1:
+        return None, (f"no KV-cache tier tried: {_shape(chosen)} would be served, and under --layout a tier is tried "
+                      "on replicas of one-GPU engines only")
+    variants, note = tier_variants_fn(hw, {backend.name: backend}, SimpleNamespace(prepared={backend.name: model}),
+                                      objective, cons, workload)(chosen)
+    return (variants[0] if variants else None), note or ""
+
+
 def calibrate_layout(
     hw: HardwareDescriptor,
     objective: str,
@@ -940,9 +957,12 @@ def calibrate_layout(
     tp_runner: Optional[Any] = None,
     log_dir: Optional[Path] = None,
     tune_trials: int = LAYOUT_TUNE_TRIALS,
+    kv_tier: str = "off",
 ) -> Profile:
     """Measure multi-GPU layouts around the single-GPU winner, tune the best of them for themselves (up to
-    `tune_trials` more trials), and decide."""
+    `tune_trials` more trials), and decide. With `kv_tier` "auto", replicas of one-GPU engines that would be served
+    get one more trial, with a host-RAM KV-cache tier on each engine, where their own trial says it can help
+    (_replica_tier); it is served if the pick then chooses it. Layout "tp" never tries one."""
     from rigtune.calibrate.search import SubprocessTrialRunner
     from rigtune.calibrate.workload import get_workload
     from rigtune.memory import estimate
@@ -992,7 +1012,10 @@ def calibrate_layout(
         if progress:
             progress("layout", res.config, res)
 
-    replica_runner = replica_runner or LayoutTrialRunner(backend, model, hw, workload, log_dir=log_dir)
+    if layout == "tp":
+        kv_tier = "off"
+    replica_runner = replica_runner or LayoutTrialRunner(backend, model, hw, workload, log_dir=log_dir,
+                                                         **({"read_pools": True} if kv_tier != "off" else {}))
     tp_runner = tp_runner or SubprocessTrialRunner(backends={backend.name: backend}, models={backend.name: model},
                                                    hw=hw, workload=workload, log_dir=log_dir)
     if layout in ("replicas", "auto"):
@@ -1040,19 +1063,35 @@ def calibrate_layout(
     against = layout == "auto" or start > 1  # whether the search's own pick competes: under tp it is one too
     tuning, tuned = _tune_layouts(results, ref, objective, constraints, backend, hw, model, _run_tuned,
                                   tune_trials, auto=against)
-    elapsed = time.monotonic() - t0
 
     ok = [r for r in results if r.ok]
     if not ok:
         errors = "; ".join(sorted({(r.error or "failed").splitlines()[0] for r in results})) or "nothing to try"
         return _fallback(base, "auto" if start > 1 else layout, f"every multi-GPU trial failed ({errors})")
-    best, said = _pick_tuned(ok, objective, constraints, tuned)
-    chosen = best
-    pool = ok
-    if ref is not None:
+
+    def _decide() -> Tuple[Optional[TrialResult], Optional[TrialResult], Optional[TrialResult], List[str]]:
+        """Over every trial so far: (the best layout, the best with one GPU beside them, the trial served, why)."""
+        best, said = _pick_tuned(ok, objective, constraints, tuned)
+        if ref is None:
+            return best, None, best, said
         winner, said_auto = _pick_tuned([ref] + ok, objective, constraints, tuned)
-        if against:
-            chosen, pool, said = winner, [ref] + ok, said_auto
+        return (best, winner, winner, said_auto) if against else (best, winner, best, said)
+
+    best, winner, chosen, said = _decide()
+    if kv_tier != "off" and chosen is not None:
+        tiered, note = _replica_tier(chosen, objective, constraints, backend, hw, model, workload)
+        if tiered is not None:
+            res = _run_tuned(tiered, chosen.replicas)
+            if res.ok:
+                ok.append(res)
+                best, winner, chosen, said = _decide()
+                note += ("; it measured better and is served" if chosen is res else
+                         "; it did not win (a tier must measure better by more than the noise), so none is served")
+            else:
+                note += f"; it failed ({(res.error or 'failed').splitlines()[0]}), so none is served"
+        tier_note.append(note)
+    elapsed = time.monotonic() - t0
+    pool = [ref] + ok if ref is not None and against else ok
     notes: List[str] = list(tuning) + said
     refusal = strict_refusal(chosen, pool, objective, constraints, "layout")
     if refusal:  # under auto a single GPU that meets them is served instead; a requested layout is not swapped

@@ -470,6 +470,7 @@ def combination_fits(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: 
 
 # The gate and the sizing, from the design reviewed for this stage (docs/decisions.md). Starting points, not
 # measurements: the GPU validation in docs/benchmarks.md is what would confirm or move them.
+TIER_NOTES = ("KV-cache tier tried", "no KV-cache tier tried")  # how tier_variants_fn's notes start
 TIER_WORKING_SET_GATE = 0.8  # try a tier once the working set is over 0.8x the GPU pool
 TIER_HEADROOM = 1.25  # a tier sized at 1.25x the working set
 TIER_OVER_POOL = 1.2  # and offered only above 1.2x the GPU pool: offloading is immediate, so a smaller tier
@@ -1822,6 +1823,15 @@ def _drop_pressure_note(profile: Profile, base: Profile) -> None:
         profile.notes = [n for n in profile.notes if not n.startswith(PRESSURE_NOTE)]
 
 
+def record_layout_tier(profile: Profile, kv_tier: str, layout: str) -> None:
+    """Leave --kv-tier on a --layout profile: the option, so it is cached where it is looked up, and why no tier was
+    tried where the layout stage did not get to say (--layout tp, or no layout measured)."""
+    profile.options = {**profile.options, "tier": kv_tier}
+    if not any(n.startswith(TIER_NOTES) for n in profile.notes):
+        profile.notes.append(f"--kv-tier {kv_tier} was not tried under --layout {layout}: a KV-cache "
+                             "tier's host RAM is budgeted for one engine on one GPU")
+
+
 def _resolve_layout(spec: ModelSpec, objective: str, force_backend: Optional[str], recalibrate: bool,
                     workload: Workload, constraints: Optional[Constraints], progress: Optional[ProgressFn],
                     hw: HardwareDescriptor, on_stage: Optional[Callable[[str], None]], power_mode: str,
@@ -1840,7 +1850,7 @@ def _resolve_layout(spec: ModelSpec, objective: str, force_backend: Optional[str
         raise RuntimeError(f"--layout {layout} is not possible here: multi-GPU layouts need two NVIDIA GPUs; "
                            f"{len(gpus)} visible")
     single = options
-    if options.kv_tier != "off":  # a tier is budgeted for one engine on one GPU: no tier stage under a layout
+    if options.kv_tier != "off":  # one sized for one engine on one GPU is no use here: calibrate_layout tries its own
         import dataclasses
 
         single = dataclasses.replace(options, kv_tier="off")
@@ -1851,11 +1861,10 @@ def _resolve_layout(spec: ModelSpec, objective: str, force_backend: Optional[str
     _, reg = select(hw, spec, force=base.backend, workload=workload, report_reuse=options.report_reuse)
     say("layout")
     profile = calibrate_layout(hw, objective, base, reg, layout, workload=workload, constraints=constraints,
-                               progress=progress, log_dir=profile_cache.logs_dir() / spec.safe_id)
+                               progress=progress, log_dir=profile_cache.logs_dir() / spec.safe_id,
+                               kv_tier=options.kv_tier)
     _drop_pressure_note(profile, base)
     if single is not options:
-        profile.options = {**profile.options, "tier": options.kv_tier}  # cached where it is looked up
-        profile.notes.append(f"--kv-tier {options.kv_tier} was not tried under --layout {layout}: a KV-cache "
-                             "tier's host RAM is budgeted for one engine on one GPU")
+        record_layout_tier(profile, options.kv_tier, layout)
     profile_cache.save(profile, spec)
     return profile
