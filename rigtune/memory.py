@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple
 
 from rigtune.hfconfig import kv_element_bytes
-from rigtune.models import ArchInfo, Config, GiB, HardwareDescriptor, MemoryEstimate, MiB, PreparedModel
+from rigtune.models import ArchInfo, Config, GiB, HardwareDescriptor, MemoryEstimate, MiB, PreparedModel, flag_name
 
 logger = logging.getLogger(__name__)
 
@@ -88,8 +88,14 @@ def mla_size_note(model: PreparedModel, cfg: Optional[Config] = None) -> Optiona
     if model.backend == "vllm" and os.getenv("VLLM_MLA_DISABLE", "0") != "0":
         return "MLA cache has unknown size with VLLM_MLA_DISABLE set"
     if cfg is not None:
-        if model.backend == "vllm" and cfg.extra.get("kv_cache_dtype_skip_layers"):
-            return "MLA cache has unknown size with mixed per-layer KV dtypes"
+        if model.backend == "vllm":
+            # render_extra drops False and None, but layer number 0 is a real value. argparse
+            # accepts unique prefixes after --kv-cache-dtype (vLLM engine/arg_utils.py:1397,1416).
+            for key, value in cfg.extra.items():
+                name = flag_name(key)
+                if (value is not None and value is not False and len(name) > len("kv_cache_dtype")
+                        and "kv_cache_dtype_skip_layers".startswith(name)):
+                    return "MLA cache has unknown size with mixed per-layer KV dtypes"
         dtype = cfg.kv_dtype if cfg.kv_dtype != "auto" else arch.torch_dtype
         if dtype.lower() not in ("bf16", "bfloat16", "fp16", "float16", "half", "fp8", "fp8_e4m3", "fp8_e5m2"):
             return f"MLA cache has unknown size for KV dtype {dtype}"

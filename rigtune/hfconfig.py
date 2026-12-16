@@ -123,7 +123,7 @@ _OTHER_MLA_ARCHS = {
 }
 
 
-def _mla_layout(outer: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[str, Any]:
+def _mla_layout(outer: Dict[str, Any], cfg: Dict[str, Any], has_mm_config: bool) -> Dict[str, Any]:
     """Only size ordinary causal MLA. A latent width alone says nothing about index and recurrent pools."""
     language = outer.get("language_config")
     configs = (outer, cfg, language) if isinstance(language, dict) else (outer, cfg)
@@ -155,7 +155,7 @@ def _mla_layout(outer: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[str, Any]:
     if text.get("use_mla") is False and ("deepseek_vl_v2" in types or names & {
             "DeepseekVL2ForCausalLM", "DeepseekVLV2ForCausalLM", "DeepseekOCRForCausalLM"}):
         return {}
-    if (types - _MLA_TYPES or names - _MLA_DECODERS or not (types or names)
+    if (has_mm_config or types - _MLA_TYPES or names - _MLA_DECODERS or not (types or names)
             or isinstance(language, dict) or cfg.get("use_mla") is False):
         return {"mla_unknown": "unverified decoder or wrapper"}
     # vLLM model_executor/models/deepseek_v2.py:1138 tests presence, even if the value is null.
@@ -259,7 +259,7 @@ def arch_from_config(cfg: Dict[str, Any], *, for_tp: bool = False) -> ArchInfo:
         stored_as=quant.label if quant else None,
         loop_extra_layers=loop_extra_layers(cfg, layers),
         **(_tp_constraints(cfg) if for_tp else {}),
-        **_mla_layout(outer, cfg),
+        **_mla_layout(outer, cfg, mm),
         **hybrid_layout(cfg, layers, dtype),
     )
 

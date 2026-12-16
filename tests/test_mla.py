@@ -170,9 +170,26 @@ def test_modelopt_sidecar_can_set_a_different_cache_dtype(hw_a100, tmp_path):
     assert "unknown size" in (layout_note(pm, VllmBackend().memory_model(hw_a100)) or "")
 
 
-def test_mixed_layer_dtypes_are_not_planned_as_uniform_fp8(hw_a100):
+@pytest.mark.parametrize("raw", [
+    {"vision_config": {"hidden_size": 1152}, "text_config": V3},
+    dict(V3, audio_config={"hidden_size": 1024}),
+])
+def test_unverified_multimodal_wrapper_cannot_borrow_plain_mla_layout(hw_a100, raw):
+    pm = prepared("vllm", raw)
+    mm = VllmBackend().memory_model(hw_a100)
+    assert pm.arch.has_mm_config and pm.arch.mla_head_dim is None
+    assert "unknown size" in (layout_note(pm, mm) or "")
+    cfg = Config(backend="vllm", quant="bf16", ctx=512, batch=16, tp=8)
+    assert not plan(hw_a100, pm, [cfg], mm)
+
+
+@pytest.mark.parametrize("key,value", [
+    ("kv_cache_dtype_skip_layers", "0"), ("kv-cache-dtype-skip-layers", "0"),
+    ("--kv-cache-dtype-skip-layers", "0"), ("kv-cache-dtype-skip-layers", 0), ("kv-cache-dtype-skip", 0),
+])
+def test_mixed_layer_dtypes_are_not_planned_as_uniform_fp8(hw_a100, key, value):
     cfg = Config(backend="vllm", quant="bf16", ctx=512, batch=16, tp=8, kv_dtype="fp8",
-                 extra={"kv_cache_dtype_skip_layers": "0"})
+                 extra={key: value})
     assert not plan(hw_a100, prepared("vllm"), [cfg], VllmBackend().memory_model(hw_a100))
 
 
@@ -204,3 +221,10 @@ def test_ordinary_decoders_keep_the_pre_mla_plan(hw_a100, raw):
 ])
 def test_missing_mla_dimensions_do_not_prove_ordinary_attention(raw):
     assert arch_from_config(raw).mla_unknown
+
+
+@pytest.mark.parametrize("extra", [{"kv_cache_dtype_skip_layers": False}, {"kv-cache-dtype-skip-layers": None},
+                                   {"kv-cache-dtype": "fp8"}])
+def test_ordinary_or_omitted_kv_flags_do_not_imply_mixed_layers(hw_a100, extra):
+    cfg = Config(backend="vllm", quant="bf16", ctx=512, batch=16, tp=8, kv_dtype="fp8", extra=extra)
+    assert plan(hw_a100, prepared("vllm"), [cfg], VllmBackend().memory_model(hw_a100))
