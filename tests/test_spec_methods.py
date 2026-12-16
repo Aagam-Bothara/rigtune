@@ -189,3 +189,10 @@ def test_vllm_looks_for_a_head_only_under_all_and_notes_an_unreachable_hub(monke
     monkeypatch.setattr(speculative, "find_eagle3_head", offline)
     plan = prepare_and_plan(hw_rtx4090, llama, ["vllm"], reg, speculative_all=True)
     assert plan.notes and "the Hub could not be asked" in plan.notes[0]
+
+
+@pytest.mark.parametrize("kind", ["draft", "eagle3", "dflash", "dspark"])
+def test_vllm_loads_the_second_model_at_the_commit_that_was_checked(kind):
+    """EAGLE-3's was left out, so a head updated after the check was the one that ran."""
+    assert speculative.vllm_config(f"{kind}:org/head:3", "c0mm1t")["revision"] == "c0mm1t"
+    assert "revision" not in speculative.vllm_config(f"{kind}:org/head:3")

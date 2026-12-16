@@ -10,6 +10,8 @@
 - **A level of long conversations reaches the users it says:** a session file replayed at more than about 12 turns a
   conversation (`--session-turns`; the default is 8) drew too few conversations for its users, so a level of 16 users
   on 40-turn conversations had 5 busy. It now draws at least one per user. Calibrations at the default are unchanged.
+- **vLLM loads the EAGLE-3 head that was checked:** its launch left out the head's commit, so a head updated since the
+  check was loaded instead.
 
 ## 0.6.1 (2026-12-15)
 

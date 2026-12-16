@@ -735,7 +735,10 @@ def vllm_config(spec: str, revision: Optional[str] = None, head_quant: Optional[
             out["revision"] = revision
         return out
     if kind == "eagle3":  # vLLM 0.29 reads the head's architecture from its config
-        return {"method": "eagle3", "model": model_id, "num_speculative_tokens": k}
+        out = {"method": "eagle3", "model": model_id, "num_speculative_tokens": k}
+        if revision:  # the commit that was checked, not whatever the default branch holds now
+            out["revision"] = revision
+        return out
     if kind in BLOCK_DRAFTERS:  # the method is named, never left to vLLM's guess from the repository's name
         out = {"method": kind, "num_speculative_tokens": k}
         if model_id is not None:  # else the checkpoint's own: vLLM takes the target as the draft's model
