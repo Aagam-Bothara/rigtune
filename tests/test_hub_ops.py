@@ -702,6 +702,43 @@ def test_search_fairness_defeats_5_hostile_accounts_250_spam_repos_40_other_gpus
     assert len(res5.truncation_reasons) >= 1
 
 
+def test_pull_ranks_matching_gpu_and_vram_above_higher_download_other_gpu():
+    # Group G: on a 24 GB RTX 4090, a 24 GB RTX 4090 pick ("close" due to engine version drift)
+    # MUST beat a 48 GB L40S pick with far more downloads (and even admitted=True)!
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+
+    e_l40s = _entry(
+        model_id="Qwen/Qwen3-8B",
+        gpu_name="NVIDIA L40S",
+        cc=[8, 9],
+        vram_gib=48,
+        engine_version="0.33.0",
+        admitted=True,
+        title="l40s-48gb",
+    )
+    push(e_l40s, "popular/rigtune-qwen:l40s", hub, public=True)
+    hub.set_stats("popular/rigtune-qwen", downloads=50_000, likes=500)
+
+    e_4090 = _entry(
+        model_id="Qwen/Qwen3-8B",
+        gpu_name="NVIDIA GeForce RTX 4090",
+        cc=[8, 9],
+        vram_gib=24,
+        engine_version="0.32.0",
+        admitted=None,
+        title="4090-24gb",
+    )
+    push(e_4090, "alice/rigtune-qwen:rtx4090", hub, public=True)
+    hub.set_stats("alice/rigtune-qwen", downloads=2, likes=0)
+
+    hw_4090 = _hw(name="NVIDIA GeForce RTX 4090", cc=(8, 9), vram_gib=24, version="0.33.0")
+    pulled = pull("Qwen/Qwen3-8B", hw_4090, hub)
+    assert pulled.repo == "alice/rigtune-qwen"
+    assert pulled.tag == "rtx4090"
+
+
+
 
 
 

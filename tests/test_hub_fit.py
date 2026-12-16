@@ -400,3 +400,44 @@ def test_fit_catches_disk_first_kv_tier_mixed_gpus_incompatible_spec_and_kernels
     assert res_smaller_vram.level == "close"
     assert any("vram" in r.lower() or "40" in r for r in res_smaller_vram.reasons)
 
+
+def test_fit_refuses_impossible_ctx_batch_own_dspark_on_vllm_033_and_invalid_kv_tier_combos():
+    # Group G:
+    # 1. ctx=2M with batch=4096 on an 80 GiB GPU cannot be "same" (physically impossible KV footprint).
+    huge = _entry(settings={"ctx": 2_000_000, "batch": 4096, "prefill_budget": 16384})
+    res_huge = fit(huge, _hw(), {})
+    assert res_huge.level == "no"
+    assert any("ctx" in r.lower() or "batch" in r.lower() or "memory" in r.lower() for r in res_huge.reasons)
+
+    # 2. Checkpoint's own DSpark (dspark:7) on vLLM 0.33.0 or 0.34.0 must NOT be "same" (requires vLLM main post-0.34).
+    for ver in ("0.33.0", "0.34.0"):
+        own_ds = _entry(engine={"version": ver}, settings={"spec_decode": "dspark:7"})
+        res_ds = fit(own_ds, _hw(version=ver), {})
+        assert res_ds.level == "no"
+        assert any("dspark" in r.lower() for r in res_ds.reasons)
+
+    # 3. kv_tier with tp=2 is refused on BOTH vLLM and SGLang (both backends' tier_refusal refuse tp > 1).
+    vllm_tp2_tier = _entry(hardware={"gpu_count": 2}, settings={"tp": 2, "kv_tier": "host:32"})
+    res_vllm_tp2 = fit(vllm_tp2_tier, _hw(gpu_count=2, ram_gib=256), {})
+    assert res_vllm_tp2.level == "no"
+    assert any("tp" in r.lower() or "tensor" in r.lower() for r in res_vllm_tp2.reasons)
+
+    sg_tp2_tier = _entry(
+        hardware={"gpu_count": 2},
+        engine={"name": "sglang", "version": "0.5.23", "libs": {}},
+        settings={"tp": 2, "kv_tier": "host:32"},
+    )
+    res_sg_tp2 = fit(sg_tp2_tier, _hw(gpu_count=2, backend="sglang", version="0.5.23", libs={}, ram_gib=256), {})
+    assert res_sg_tp2.level == "no"
+    assert any("tp" in r.lower() or "tensor" in r.lower() for r in res_sg_tp2.reasons)
+
+    # 4. kv_tier with prefix_cache=False on SGLang is refused (SGLang refuses --disable-radix-cache with hicache).
+    sg_noprefix = _entry(
+        engine={"name": "sglang", "version": "0.5.23", "libs": {}},
+        settings={"prefix_cache": False, "kv_tier": "host:32"},
+    )
+    res_sg_np = fit(sg_noprefix, _hw(backend="sglang", version="0.5.23", libs={}, ram_gib=256), {})
+    assert res_sg_np.level == "no"
+    assert any("prefix" in r.lower() or "radix" in r.lower() for r in res_sg_np.reasons)
+
+

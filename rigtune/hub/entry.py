@@ -289,6 +289,18 @@ class EntrySettings(_StrictModel):
         for key, val in parsed.items():
             if val.startswith("-"):
                 raise ValueError(f"kernel setting {key!r} value must not start with '-' ({val!r})")
+            if key in ("cgmax", "cgpmax", "tcmax"):
+                n = int(val)
+                if not (1 <= n <= 65_536):
+                    raise ValueError(f"kernel setting {key!r} must be 1..65536, not {n}")
+            elif key == "O":
+                n = int(val)
+                if not (0 <= n <= 3):
+                    raise ValueError(f"kernel setting 'O' must be 0..3, not {n}")
+            elif key == "cgsizes":
+                parts = [int(p) for p in val.split("+")]
+                if len(parts) > 64 or any(not (1 <= p <= 65_536) for p in parts):
+                    raise ValueError(f"kernel setting 'cgsizes' exceeds allowed bounds ({val!r})")
         return kernels.format_settings(parsed)
 
     @model_validator(mode="after")

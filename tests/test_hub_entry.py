@@ -788,6 +788,22 @@ def test_pack_refuses_external_gguf_paths_and_parse_refuses_prequantized_methods
         assert parse(json.dumps(d).encode("utf-8")).settings.quant == own_q
 
 
+def test_parse_rejects_absurd_kernel_integer_bounds():
+    # Group G: absurd cgmax / cgpmax / tcmax / cgsizes / O values must be refused!
+    for bad_k in (
+        "cgmax=99999999999999999999",
+        "cgpmax=99999999999999999999",
+        "tcmax=99999999999999999999",
+        "cgsizes=1+999999999999",
+        "O=99",
+    ):
+        d = _sample_dict()
+        d["settings"]["kernels"] = bad_k
+        with pytest.raises(HubError, match="kernel|bounds|exceeds|must be"):
+            parse(json.dumps(d).encode("utf-8"))
+
+
+
 
 
 

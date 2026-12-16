@@ -168,12 +168,32 @@ def parse_ref(ref: str) -> ParsedRef:
     return ParsedRef(kind=kind, repo=repo, tag=tag, revision=revision)
 
 
-def _rank_key(item: Found) -> Tuple[int, int, int, int, int, str, str, str]:
-    """Deterministic search ranking: fit -> accuracy -> sanity -> downloads -> recency.
+def _hw_match_key(entry: HubEntry, hw: Optional[HardwareDescriptor]) -> Tuple[int, int]:
+    """How closely `entry.hardware` matches local `hw`: exact GPU+VRAM (0) -> close VRAM (1) -> other (2)."""
+    if hw is None:
+        return (0, 0)
+    if not hw.gpus:
+        return (0 if entry.hardware.gpu_count == 0 else 2, 0)
+    used = hw.gpus[: max(1, min(len(hw.gpus), entry.settings.tp))]
+    local_vram = round(min(g.vram_total_bytes for g in used) / 2**30)
+    vram_diff = abs(entry.hardware.vram_gib - local_vram) if entry.hardware.vram_gib > 0 else 10_000
+    same_name = all(g.name.strip().lower() == entry.hardware.gpu_name.strip().lower() for g in used)
+    if same_name and vram_diff <= 1:
+        return (0, vram_diff)
+    if vram_diff <= 2:
+        return (1, vram_diff)
+    return (2, vram_diff)
+
+
+def _rank_key(
+    item: Found, hw: Optional[HardwareDescriptor] = None
+) -> Tuple[int, Tuple[int, int], int, int, int, int, str, str, str]:
+    """Deterministic search ranking: fit -> GPU/VRAM match -> accuracy -> sanity -> downloads -> recency.
 
     Self-reported `tok_s` is intentionally excluded so inflated numbers cannot game ranking.
     """
     fit_order = _FIT_RANK[item.fit.level] if item.fit is not None else 0
+    hw_match = _hw_match_key(item.entry, hw)
     acc = item.entry.accuracy
     acc_order = 0 if (acc is not None and acc.admitted is True) else (2 if (acc is not None and acc.admitted is False) else 1)
     bad_signal = 1 if (item.entry.metrics.suspect or bool(item.entry.metrics.looping_answers)) else 0
@@ -181,6 +201,7 @@ def _rank_key(item: Found) -> Tuple[int, int, int, int, int, str, str, str]:
     inv_time = "".join(chr(max(0, 0x7F - ord(ch))) for ch in item.entry.created_at if ord(ch) < 0x80)
     return (
         fit_order,
+        hw_match,
         acc_order,
         bad_signal,
         -item.downloads,
@@ -467,7 +488,7 @@ def search(
                 next_authors.append(author_key)
         active_authors = next_authors
 
-    results.sort(key=_rank_key)
+    results.sort(key=lambda item: _rank_key(item, hw))
     return SearchResults(
         results[:limit],
         truncated=bool(truncation_reasons),
@@ -638,7 +659,7 @@ def pull(
         candidates.append(Found(repo=parsed.repo, author=author, commit=commit, tag=tag, entry=entry, fit=entry_fit))
     if not candidates:
         raise HubError(f"repository {parsed.repo}@{commit[:12]} has no valid picks")
-    candidates.sort(key=_rank_key)
+    candidates.sort(key=lambda item: _rank_key(item, hw))
     usable = [c for c in candidates if c.fit is not None and c.fit.level in ("same", "close")]
     if not usable:
         best = candidates[0]
