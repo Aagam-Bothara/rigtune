@@ -7,6 +7,9 @@
   every job at every load; the table shows the winner of each job, ties within the noise between runs, where more users
   stopped adding throughput, and the one setup closest to the best everywhere. Every setup gets the same prompts, and
   no prompt is sent twice to one engine. `--dry-run` checks the file and starts nothing. Not yet run on a GPU.
+- **A level of long conversations reaches the users it says:** a session file replayed at more than about 12 turns a
+  conversation (`--session-turns`; the default is 8) drew too few conversations for its users, so a level of 16 users
+  on 40-turn conversations had 5 busy. It now draws at least one per user. Calibrations at the default are unchanged.
 
 ## 0.6.1 (2026-12-15)
 

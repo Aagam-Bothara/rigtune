@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import hashlib
 import json
 import logging
@@ -203,3 +205,13 @@ def test_session_options_shape_the_name_and_flat_files_refuse_them(tmp_path):
     flat = _write(tmp_path, ['{"prompt": "x"}'], name="flat.jsonl")
     with pytest.raises(ValueError, match="--session-pool"):
         workload_from_file(flat, session_pool=8)
+
+
+def test_a_level_of_long_sessions_draws_one_for_every_user(tmp_path):
+    """16 users on 40-turn conversations drew the 5 that hold its 96 turns, and 5 users were ever busy."""
+    p = _conversations(tmp_path, n=200, turns=40)
+    wl = workload_from_file(p, replace(get_workload("chat"), concurrencies=(16,)), turns_cap=40).ensure_prompts()
+    assert wl.n_prompts >= 16 and wl.level_requests(16) == 16
+    short = workload_from_file(_conversations(tmp_path, n=200, turns=3, name="short.jsonl"),
+                               replace(get_workload("chat"), concurrencies=(16,))).ensure_prompts()
+    assert short.level_requests(16) == 64  # as before: twice its turns' worth
