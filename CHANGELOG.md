@@ -10,6 +10,9 @@
   also grades every setup's answers, and one that may be worse than the first setup cannot win.
   `--improve JOB` tunes the setup that won a job and measures rigtune's version beside the others. `--dry-run` checks the
   file and starts nothing. Not yet run on a GPU.
+- **`rigtune serve --routing sticky` keeps long conversations where their history is:** with several engines, a
+  conversation that comes back stays on its engine through more extra load before it is moved and read again. Meant
+  for agents that wait on tools. Simulated only, so it is off by default.
 - **Models too big for one GPU can be calibrated:** with `--layout auto` (or `tp`), a model no single GPU holds is
   searched on the fewest GPUs that do, then compared with the other ways to split it; it was refused before any of them
   was tried. Without `--layout`, the refusal and `rigtune plan` say how many GPUs it needs. Not yet run on a GPU.

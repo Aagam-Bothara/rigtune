@@ -35,6 +35,7 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+from rigtune.serve import affinity
 from rigtune.serve.affinity import Balancer, EngineReading, PrefixDirectory, Prompt
 
 BLOCK = 64  # tokens, the balancer's own block (256 characters)
@@ -65,14 +66,6 @@ class Blind(Balancer):
         i = random.randrange(len(self.inflight))
         self.inflight[i] += 1
         return i
-
-
-class Sticky(Balancer):
-    """Today's balancer, allowed to run a replica up to twice as busy as the average before a conversation must
-    leave it (serve/affinity.py: a quarter more). The cost per request in flight still moves the cheap ones."""
-
-    def max_ahead(self, pool: Sequence[int]) -> int:
-        return max(8, round(sum(self.inflight[i] for i in pool) / len(pool)))
 
 
 class Step:
@@ -324,7 +317,8 @@ def simulate(setup: str, sessions: List[List[Step]], users: int, rounds: int, l1
     pool = level() if pooled else None
     engines = [Engine(l1, pool if pooled else level()) for _ in range(n)]
     directory = PrefixDirectory(n, ttl_s=a["ttl"], max_entries=a["directory"], clock=lambda: clock[0])
-    lb = {"sticky": Sticky, "random": Blind}.get(router, Balancer)(n, directory=directory, clock=lambda: clock[0])
+    lb = (Blind if router == "random" else Balancer)(n, directory=directory, clock=lambda: clock[0],
+                                                     routing="sticky" if router == "sticky" else "balanced")
     seen: Set[int] = set()
     home: Dict[int, int] = {}
     where = [[u, 0] for u in range(users)]  # session index, step
@@ -483,6 +477,8 @@ def working_set(sessions: List[List[Step]]) -> Tuple[float, int]:
 
 def job(args: Tuple[str, float, float, int, Tuple[str, ...], Dict[str, Any]]) -> List[Dict[str, Any]]:
     work, overload, ram, seed, setups, a = args
+    if a["sticky_min"]:
+        affinity.STICKY_AHEAD_MIN = a["sticky_min"]
     sharegpt = Path(a["sharegpt"]) if a["sharegpt"] else None
     l1 = a["l1"] // BLOCK
     own, common = working_set(make(work, 200, 900 + seed, sharegpt))
@@ -514,6 +510,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--beta", type=float, default=0.03, help="slow-down per extra request running")
     p.add_argument("--no-think", action="store_true", help="send the next step at once, as our measured runs do")
     p.add_argument("--users", type=int, help="this many users, whatever --overload says")
+    p.add_argument("--sticky-min", type=int, help="try another affinity.STICKY_AHEAD_MIN")
     p.add_argument("--ttl", type=float, default=600.0, help="seconds the router remembers a prompt")
     p.add_argument("--directory", type=int, default=16384, help="blocks the router remembers per engine")
     p.add_argument("--sharegpt", help="ShareGPT_V3_unfiltered_cleaned_split.json, for chat")

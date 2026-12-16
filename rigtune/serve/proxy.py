@@ -214,6 +214,7 @@ def create_app(
     poll_s: Optional[float] = POLL_S,
     prefills: Any = None,
     decodes: Any = None,
+    routing: str = "balanced",
 ) -> FastAPI:
     """The proxy in front of the local engine. With `spillover` and `max_local_in_flight`, a POST that finds every
     local slot taken goes to `spillover` instead (hybrid.py), unless it is marked local-only; without them the proxy
@@ -225,6 +226,8 @@ def create_app(
     does). `gpu_hourly_usd` is what all the local GPUs cost per hour together. Every `poll_s` (None: never) it reads
     each replica's /metrics: the engine's queue steers the balancer (vLLM's; SGLang's only with --enable-metrics), a
     refused connection marks the replica gone before a request finds out, and an answer marks it reachable again.
+
+    `routing` "sticky" keeps a conversation on its replica through more extra load than "balanced" does.
 
     With `prefills` and `decodes` (each a URL, a list of them, or a zero-arg callable returning either, so
     supervisor restarts update the routes) it stands in front of disaggregated engines instead: a completion goes to
@@ -253,7 +256,7 @@ def create_app(
     if pd:  # here, not at the top: rigtune.disagg imports the calibration code, which a plain proxy never needs
         from rigtune.disagg import decode_request_body, prefill_request_body
     urls: List[str] = [u.rstrip("/") for u in replicas] if replicas is not None else []
-    bal: Optional[Balancer] = Balancer(len(urls)) if urls else None
+    bal: Optional[Balancer] = Balancer(len(urls), routing=routing) if urls else None
     tracker: Optional[HybridTracker] = (
         HybridTracker(max_local_in_flight=max_local_in_flight, gpu_hourly_usd=gpu_hourly_usd)
         if spillover is not None and max_local_in_flight is not None else None

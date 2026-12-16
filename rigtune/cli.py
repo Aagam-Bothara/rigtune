@@ -528,6 +528,15 @@ def _percentile(value: int) -> int:
     return value
 
 
+def _routing(value: str) -> str:
+    from rigtune.serve.affinity import ROUTINGS
+
+    v = value.strip().lower()
+    if v not in ROUTINGS:
+        raise typer.BadParameter(f"{value!r} is not one of {', '.join(ROUTINGS)}")
+    return v
+
+
 def _kv_tier(value: str) -> str:
     if value not in ("off", "auto"):
         raise typer.BadParameter("expected off or auto")
@@ -2079,6 +2088,11 @@ def serve(
         0.5, "--background-share",
         help="With --max-in-flight and --queue-order priority: the share of its slots that requests marked "
              "X-Rigtune-Priority: background may hold at once"),
+    routing: str = typer.Option(
+        "balanced", "--routing", callback=_routing,
+        help="Replicas only. `balanced`: no engine gets far ahead of the others. `sticky`: keep a conversation on the "
+             "engine that holds its history through more extra load, for long conversations with waits between "
+             "requests, such as coding agents (simulated, not yet measured on a GPU)"),
     idle_timeout: Optional[float] = typer.Option(None, "--idle-timeout",
                                                  help="Close a stream that sends nothing for this many seconds, "
                                                       "with an SSE error event. Off by default"),
@@ -2255,6 +2269,9 @@ def serve(
                      if spillover_target.omit_fields else "")
                   + (f"; spilled requests set {', '.join(n for n, _ in spillover_target.set_fields)}"
                      if spillover_target.set_fields else "") + "[/]")
+    if routing != "balanced" and (profile.disagg is not None or profile.replicas <= 1):
+        err.print(f"[yellow]--routing {routing} changes nothing here: it chooses between replicas, and this profile "
+                  "serves " + ("disaggregated engines" if profile.disagg is not None else "one engine") + "[/]")
     if profile.disagg is not None:
         from rigtune.disagg import DisaggSupervisor, create_pd_app
 
@@ -2277,7 +2294,7 @@ def serve(
                   f"{sup.groups if profile.config.tp > 1 else sup.gpus} ...[/]")
         sup.start()
         app_ = create_lb_app(sup.urls, profile=profile, status_fn=sup.status, spillover=spillover_target,
-                             max_local_in_flight=max_local, gpu_hourly_usd=local_gpus_hourly_usd)
+                             max_local_in_flight=max_local, gpu_hourly_usd=local_gpus_hourly_usd, routing=routing)
         upstream = ", ".join(sup.urls)
     else:
         sup = Supervisor(be, profile.config, profile.prepared,

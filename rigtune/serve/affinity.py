@@ -47,6 +47,14 @@ DOWN_S = 5.0  # a replica that could not be reached is left out for this long
 BIG_BODY = 256 * 1024  # bytes: a request body this large is digested in a worker thread
 AHEAD_MIN = 2  # a replica may run this many requests ahead of the least busy one,
 AHEAD_SHARE = 0.25  # or this share of the average load per replica, if that is more
+# `sticky` routing's bound, for a request that continues a prompt the replica answered. With few requests in flight and
+# long conversations waiting on their tools, the bound above moves a 40k-token history for two extra requests. A new
+# conversation keeps the bound above, whatever system prompt it shares, or a few users would all sit on one replica. The
+# cost per request in flight still applies. Simulated only (benchmarks/sim_cache_levels.py): not the default until a GPU
+# has measured it.
+STICKY_AHEAD_MIN = 8
+STICKY_AHEAD_SHARE = 1.0
+ROUTINGS = ("balanced", "sticky")
 POLL_S = 1.0  # how often the front end reads each replica's /metrics (each read costs vLLM's API server a few ms)
 READING_FRESH_S = 3.0  # an engine reading older than this is ignored
 
@@ -153,6 +161,7 @@ class PrefixDirectory:
     def __init__(self, n: int, ttl_s: float = TTL_S, max_entries: int = MAX_ENTRIES,
                  clock: Callable[[], float] = time.monotonic):
         self._seen: List[OrderedDict[bytes, float]] = [OrderedDict() for _ in range(n)]
+        self._ends: List[OrderedDict[bytes, float]] = [OrderedDict() for _ in range(n)]  # each prompt's last block
         self.ttl_s = ttl_s
         self.max_entries = max_entries
         self._clock = clock
@@ -185,11 +194,31 @@ class PrefixDirectory:
                 seen.move_to_end(b)
             while len(seen) > self.max_entries:
                 seen.popitem(last=False)
+            ends = self._ends[i]
+            ends[prompt.blocks[-1]] = now
+            ends.move_to_end(prompt.blocks[-1])
+            while len(ends) > self.max_entries:
+                ends.popitem(last=False)
+
+    def continued(self, prompt: Prompt) -> List[Optional[bytes]]:
+        """Per replica, the end of the longest prompt it answered that this one goes on from, or None. A prompt that
+        only shares a system prompt with others goes past where they part, so it finds none (but for a question
+        shorter than a block, and spend() lets only one request have each)."""
+        cutoff = self._clock() - self.ttl_s
+        with self._lock:
+            return [next((b for b in reversed(prompt.blocks) if ends.get(b, cutoff - 1.0) >= cutoff), None)
+                    for ends in self._ends]
+
+    def spend(self, i: int, end: bytes) -> None:
+        """A request now goes on from `end` on replica i: no other does, until that one is answered."""
+        with self._lock:
+            self._ends[i].pop(end, None)
 
     def forget(self, i: int) -> None:
         """Replica i restarted or could not be reached: whatever it held is gone."""
         with self._lock:
             self._seen[i].clear()
+            self._ends[i].clear()
 
     def sizes(self) -> List[int]:
         """Per replica, the blocks it is still expected to hold."""
@@ -206,9 +235,12 @@ class Balancer:
     """
 
     def __init__(self, n: int, load_tokens: float = LOAD_TOKENS, directory: Optional[PrefixDirectory] = None,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic, routing: str = "balanced"):
         if n < 1:
             raise ValueError("a balancer needs at least one replica")
+        if routing not in ROUTINGS:
+            raise ValueError(f"routing must be one of {', '.join(ROUTINGS)}")
+        self.routing = routing
         self.inflight = [0] * n
         self.chosen = [0] * n
         self.chosen_cached = [0] * n  # chosen where the directory expected some of the prompt cached
@@ -224,15 +256,19 @@ class Balancer:
         self._rr = itertools.count()
         self._lock = threading.Lock()
 
-    def max_ahead(self, pool: Sequence[int]) -> int:
-        """How many requests a replica may have beyond the least busy one in `pool`."""
+    def max_ahead(self, pool: Sequence[int], returning: bool = False) -> int:
+        """How many requests a replica may have beyond the least busy one in `pool`; more, under `sticky`, for a
+        conversation `returning` to it."""
         mean = sum(self.inflight[i] for i in pool) / len(pool)
+        if returning:
+            return max(STICKY_AHEAD_MIN, math.ceil(STICKY_AHEAD_SHARE * mean))
         return max(AHEAD_MIN, math.ceil(AHEAD_SHARE * mean))
 
     def choose(self, prompt: Prompt, exclude: Sequence[int] = ()) -> int:
         """The cheapest replica not in `exclude` and not too far ahead of the least busy one, with a slot taken on
         it; release it with release(). A replica that could not be reached lately is left out unless every one is."""
         cached = self.directory.cached_tokens(prompt)
+        ends = self.directory.continued(prompt) if self.routing == "sticky" else [None] * len(cached)
         now = self._clock()
         with self._lock:
             pool = [i for i in range(len(self.inflight)) if i not in exclude]
@@ -240,13 +276,17 @@ class Balancer:
                 raise ValueError("no replica to choose from")
             pool = [i for i in pool if self._down_until[i] <= now] or pool
             least = min(self.inflight[i] for i in pool)
-            ahead = self.max_ahead(pool)
-            pool = [i for i in pool if self.inflight[i] < least + ahead]  # the least busy always qualifies
+            ahead, back = self.max_ahead(pool), self.max_ahead(pool, returning=True)
+            pool = [i for i in pool  # the least busy always qualifies
+                    if self.inflight[i] < least + (back if ends[i] is not None else ahead)]
             costs = {i: max(0, prompt.tokens - cached[i]) + self.load_tokens * (self.inflight[i] + self._queued(i, now))
                      for i in pool}
             low = min(costs.values())
             tied = [i for i in pool if costs[i] == low]
             i = tied[next(self._rr) % len(tied)]
+            end = ends[i]
+            if end is not None:
+                self.directory.spend(i, end)
             self.inflight[i] += 1
             self.chosen[i] += 1
             if cached[i]:
@@ -328,4 +368,4 @@ class Balancer:
                                   "engine": self._engine_view(i, now),
                                   "left_out_for_s": round(max(0.0, self._down_until[i] - now), 1)}
                                  for i in range(len(self.inflight))],
-                    "load_tokens": self.load_tokens}
+                    "load_tokens": self.load_tokens, "routing": self.routing}
