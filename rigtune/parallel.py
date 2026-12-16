@@ -138,10 +138,16 @@ def config_error(cfg: Config) -> Optional[str]:
         chunk = cfg.prefill_budget if cfg.prefill_budget is not None else 2048
         if chunk <= 0 or chunk % (64 * degree):
             return "attention DP needs page-aligned SGLang prefill chunks per group"
+    if reason := control_error(cfg):
+        return f"{label}: {reason}"
+    return None
+
+
+def control_error(cfg: Config) -> Optional[str]:
     if cfg.spec_decode or cfg.kv_tier or cfg.kernels or cfg.extra:
-        return f"{label} needs the standard kernels without speculation, KV tiers or extra engine flags"
+        return "splits need standard kernels without speculation, KV tiers or extra engine flags"
     if cfg.kv_dtype != "auto" or cfg.quant not in ("bf16", "fp16"):
-        return f"{label} requires ordinary half-precision weights and automatic KV dtype"
+        return "splits require ordinary half-precision weights and automatic KV dtype"
     return None
 
 

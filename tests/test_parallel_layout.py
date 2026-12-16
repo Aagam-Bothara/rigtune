@@ -44,6 +44,7 @@ def measure(job, runner, **kw):
 
 
 @pytest.mark.parametrize("pressure,why", [
+    ({"cache_peak": .899, "waiting_peak": 1}, "pressure"),
     ({}, "unknown"), ({"waiting_peak": 3}, "pressure"), ({"cache_peak": 0.2, "waiting_peak": 8}, "pressure"),
     ({"cache_peak": 0.95}, "pressure"), ({"cache_peak": 1, "waiting_peak": 0, "preempted": 0}, "pressure"),
 ])

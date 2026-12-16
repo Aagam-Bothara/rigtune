@@ -213,3 +213,69 @@ def test_early_pool_leaves_graph_and_activation_room_on_every_rank(eight):
     assert [c.gpu_memory_utilization for c in runner.calls if c.attn_dp > 1] == [.51]
     assert out.config.gpu_memory_utilization == .51 and base.config.gpu_memory_utilization == .90
     assert out.launch_args[out.launch_args.index("--mem-fraction-static") + 1] == "0.51"
+
+
+def test_only_fitting_width_uses_an_eligible_measured_sibling(eight):
+    _, base = eight
+    base.config.tp = 8
+    base.config.kv_dtype = "fp8_e5m2"
+    base.prepared.weights_bytes["bf16"] = 100 * 2**30
+    runner = Busy()
+    ref = runner.run(base.config, "grid")
+    sibling = runner.run(base.config.model_copy(update={"kv_dtype": "auto"}), "grid")
+    ref.metrics = _metrics({32: 1600})
+    base.calibration_table = [ref, sibling]
+    runner.calls.clear()
+    out = measure(eight, runner)
+    assert [(c.dcp, c.attn_dp) for c in runner.calls] == [(2, 1), (1, 4)]
+    assert any("eligible" in n and "control" in n for n in out.notes)
+    assert out.config.attn_dp == 4
+
+
+def test_splits_use_the_best_eligible_tuned_row_and_run_last(eight):
+    _, base = eight
+    base.config.kv_dtype = "fp8_e5m2"
+    base.config.prefill_budget = 2048
+
+    class Tuned(Busy):
+        def run(self, cfg, stage):
+            r = super().run(cfg, stage)
+            # The ordinary winner uses FP8 KV. Its slower, measured auto KV sibling
+            # is the only eligible control, and the only one that saw preemptions.
+            r.metrics = _metrics({32: 2000 if cfg.kv_dtype != "auto" else 1000})
+            if cfg.kv_dtype == "auto":
+                r.metrics.by_concurrency["32"].cache_pressure = {"preempted": 1}
+            return r
+
+    runner = Tuned()
+    out = measure(eight, runner)
+    assert [(c.dcp, c.attn_dp) for c in runner.calls[-2:]] == [(2, 1), (1, 4)]
+    for cfg in runner.calls[-2:]:
+        assert cfg.model_copy(update={"dcp": 1, "attn_dp": 1}) in runner.calls[:-2]
+    assert any("eligible" in n and "control" in n for n in out.notes)
+    assert len(runner.calls) <= 6
+
+
+@pytest.mark.parametrize("users,requests", [(3, 32), (32, 3)])
+def test_two_actual_requests_per_group(eight, users, requests):
+    class Partial(Busy):
+        def run(self, cfg, stage):
+            r = super().run(cfg, stage)
+            r.metrics.by_concurrency[str(users)].requests = requests
+            return r
+
+    runner = Partial(users=users, pressure=False)
+    measure(eight, runner)
+    assert not any(c.attn_dp > 1 for c in runner.calls)
+
+
+def test_replica_cannot_be_a_split_control(eight):
+    from rigtune.calibrate.objectives import Constraints
+    from rigtune.layout import _split_trials
+
+    hw, base = eight
+    row = Busy().run(base.config.model_copy(update={"tp": 4}), "layout")
+    row.replicas = 2
+    _, spent = _split_trials(hw, base.prepared, get_backend(base.backend), base, [row], 4,
+                              lambda *_: pytest.fail("split on replicas"), "throughput", Constraints())
+    assert spent == 0

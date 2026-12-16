@@ -866,7 +866,7 @@ def _beats(new: TrialResult, old: TrialResult, start: TrialResult, home: Optiona
 def _tune_layouts(results: List[TrialResult], ref: Optional[TrialResult], objective: str,
                   cons: Optional[Constraints], backend: BaseBackend, hw: HardwareDescriptor, model: PreparedModel,
                   run: Callable[[Config, int], TrialResult], trials: int,
-                  auto: bool) -> Tuple[List[str], Dict[_Shape, TrialResult]]:
+                  auto: bool, reserved: Callable[[], int]) -> Tuple[List[str], Dict[_Shape, TrialResult]]:
     """Tune layouts for themselves, from each one's best trial, one setting at a time: the layout the pick would
     serve (else, when one GPU would be served, the best layout) judged as the pick is, and each other layout best
     at some level of users judged at those levels. `run(cfg, replicas)` measures and records one trial; at most
@@ -905,6 +905,9 @@ def _tune_layouts(results: List[TrialResult], ref: Optional[TrialResult], object
     left = trials
     while left > 0 and any(steps.values()):
         for shape in order:
+            if left <= reserved():
+                left = 0
+                break
             while left > 0 and steps[shape]:
                 what, change = steps[shape].pop(0)
                 cfg = change(current[shape].config)
@@ -1003,10 +1006,10 @@ def _dcp_trial(row: TrialResult, degrees: Sequence[int]) -> Tuple[Optional[Confi
 
 
 def _split_trials(hw: HardwareDescriptor, model: PreparedModel, backend: BaseBackend, base: Profile,
-                  rows: Sequence[TrialResult], slots: int, run: Callable[[Config, int], TrialResult],
+                  rows: Sequence[TrialResult], slots: int, run: Optional[Callable[[Config, int], TrialResult]],
                   objective: str, constraints: Constraints) -> Tuple[List[str], int]:
-    """Use a successful single-engine TP measurement as the control. Never retune a split."""
-    from rigtune.parallel import choices
+    """Use a measured TP control. With run=None count only slots we can actually spend."""
+    from rigtune.parallel import choices, control_error
 
     singles = [r for r in rows if r.ok and r.replicas == 1 and r.config.tp > 1 and r.disagg is None]
     reason = None
@@ -1020,16 +1023,34 @@ def _split_trials(hw: HardwareDescriptor, model: PreparedModel, backend: BaseBac
         reason = "KV tiers and disaggregation are excluded"
     if reason:
         return [f"DCP and attention DP skipped: {reason}"], 0
-    row, _ = _layout_pick(singles, objective, constraints)
+    best, _ = _layout_pick(singles, objective, constraints)
+    eligible = [r for r in singles if not control_error(r.config)]
+    # A large checkpoint can start at the widest TP, with no layout-stage
+    # controls at all. Its ordinary calibration still measured alternatives.
+    if not eligible and base.config.tp > 1 and best is not None:
+        eligible = [r for r in base.calibration_table
+                    if r.ok and r.replicas == 1 and not r.disagg and not r.metrics.open_loop
+                    and r.config.backend == backend.name and r.config.tp == best.config.tp
+                    and r.config.quant == best.config.quant and r.config.ctx == best.config.ctx
+                    and r.config.text_only == best.config.text_only and not control_error(r.config)
+                    and r.config.attn_dp == r.config.dcp == 1 and r.config.power_limit_w is None
+                    and r.config.sm_clock_mhz is None and r.stage != "layout"]
+    row, _ = _layout_pick(eligible, objective, constraints) if eligible else (None, [])
     if row is None:
-        return ["DCP and attention DP skipped: no usable TP control"], 0
+        why = control_error(best.config) if best else None
+        return [f"DCP and attention DP skipped: {why or 'no usable TP control'}"], 0
     options = choices(backend.name, base.backend_version, model.arch, row.config.tp)
     notes = []
+    if row is not best:
+        notes.append(f"using the best eligible TP control {row.config.key()} for splits because "
+                     f"{control_error(best.config)}")
     spent = 0
 
     def attempt(name: str, cfg: Config, why: str) -> None:
         nonlocal spent
         spent += 1  # a failed launch costs a slot too
+        if run is None:
+            return
         result = run(cfg, 1)
         notes.append(f"{name} tried on {_shape(result)}: {why}" + ("" if result.ok else " (trial failed)"))
 
@@ -1209,10 +1230,18 @@ def calibrate_layout(
         return results[-1]
 
     ref = _single_reference(base)
-    ordinary = list(results)
-    controls = ordinary + ([ref] if ref is not None and start > 1 else [])
-    split_notes, spent = _split_trials(hw, model, backend, base, controls, tune_trials, _run_tuned,
-                                       objective, constraints)
+    against = layout == "auto" or start > 1
+    initial = len(results)
+
+    def splits(run=None):
+        # Newly measured ordinary controls can open a split or remove its pressure signal.
+        controls = results + ([ref] if ref is not None and start > 1 else [])
+        return _split_trials(hw, model, backend, base, controls, tune_trials - (len(results) - initial),
+                             run, objective, constraints)
+
+    tuning, tuned = _tune_layouts(list(results), ref, objective, constraints, backend, hw, model, _run_tuned,
+                                  tune_trials, auto=against, reserved=lambda: splits()[1])
+    split_notes, _ = splits(_run_tuned)
     tier_note.extend(split_notes)
     if start > 1 and not results:  # it takes every GPU here, and no other split of them holds it
         out = base.model_copy(deep=True)
@@ -1220,9 +1249,6 @@ def calibrate_layout(
         out.notes = list(base.notes) + tier_note + [f"no other arrangement of these {len(gpus)} GPUs holds the model: "
                                                     f"serving on {_shape(base)}"]
         return out
-    against = layout == "auto" or start > 1  # whether the search's own pick competes: under tp it is one too
-    tuning, tuned = _tune_layouts(ordinary, ref, objective, constraints, backend, hw, model, _run_tuned,
-                                  tune_trials - spent, auto=against)
 
     ok = [r for r in results if r.ok]
     if not ok:
