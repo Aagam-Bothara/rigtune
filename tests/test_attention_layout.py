@@ -41,6 +41,7 @@ def eight(job):  # noqa: F811
 @pytest.mark.parametrize("slots,attempts", [(0, []), (1, [(2, 1)]), (2, [(2, 1), (1, 4)]),
                                             (4, [(2, 1), (1, 4)])])
 def test_split_attempts_share_existing_slots(eight, slots, attempts):
+    eight[1].config.batch, eight[1].config.prefill_budget = 512, 32768  # lead already at both limits
     runner = Busy()
     out = measure(eight, runner, tune_trials=slots)
     assert [(c.dcp, c.attn_dp) for c in runner.calls if c.attn_dp > 1 or c.dcp > 1] == attempts
@@ -85,6 +86,7 @@ def test_attention_dp_without_pressure_can_win_and_replay(eight, engine, monkeyp
 
 @pytest.mark.parametrize("speed", [0, 1000, 1002])
 def test_no_retry_or_win_for_noisy_or_failed_split(eight, speed):
+    eight[1].config.batch, eight[1].config.prefill_budget = 512, 32768
     runner = Busy(speed=speed, pressure=False)
     out = measure(eight, runner, tune_trials=1)
     assert [c.attn_dp for c in runner.calls] == [1, 1, 4]
@@ -238,6 +240,7 @@ def test_splits_use_the_best_eligible_tuned_row_and_run_last(eight):
     _, base = eight
     base.config.kv_dtype = "fp8_e5m2"
     base.config.prefill_budget = 2048
+    base.config.batch = 512  # two ordinary steps, then both splits
 
     class Tuned(Busy):
         def run(self, cfg, stage):
@@ -348,3 +351,28 @@ def test_fp8_weights_with_auto_kv_split_and_replay(eight, engine, quant):
             model.arch = arch_from_config({**raw, "quantization_config": {**raw["quantization_config"], **bad}},
                                           for_tp=True)
             assert reason()
+
+
+def test_full_lead_tuning_survives_losing_splits(eight):
+    _, base = eight
+    base.config.kv_dtype = "fp8_e5m2"
+    base.config.prefill_budget = 2048
+
+    class Losing(Busy):
+        def run(self, cfg, stage):
+            r = super().run(cfg, stage)
+            score = 2000 if cfg.kv_dtype != "auto" else 2400
+            if (cfg.prefill_budget or 0) > 2048:
+                score *= 1.27
+            if cfg.dcp > 1 or cfg.attn_dp > 1:
+                score *= .95
+            r.metrics = _metrics({32: score})
+            r.metrics.by_concurrency["32"].cache_pressure = {"preempted": 1}
+            return r
+
+    runner = Losing()
+    out = measure(eight, runner)
+    assert (out.config.prefill_budget or 0) > 2048
+    assert out.config.kv_dtype == "auto"
+    assert any(r.config == out.config and r.metrics.tok_s == 3048 for r in out.calibration_table)
+    assert len(runner.calls) <= 6 and runner.calls[-1].dcp == 2

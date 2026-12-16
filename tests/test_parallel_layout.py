@@ -71,6 +71,7 @@ def test_single_dcp_trial_can_win_and_round_trip(job, pressure):
 
 @pytest.mark.parametrize("speed", [0, 1000, 1001])
 def test_no_win_on_failure_or_noise_and_no_extra_budget(job, speed):
+    job[1].config.batch, job[1].config.prefill_budget = 512, 32768
     runner = Runner({"preempted": 2}, speed)
     out = measure(job, runner, tune_trials=1)
     assert [c.dcp for c in runner.calls] == [1, 1, 2]

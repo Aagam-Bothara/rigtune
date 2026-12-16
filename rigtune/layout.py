@@ -870,7 +870,7 @@ def _tune_layouts(results: List[TrialResult], ref: Optional[TrialResult], object
     """Tune layouts for themselves, from each one's best trial, one setting at a time: the layout the pick would
     serve (else, when one GPU would be served, the best layout) judged as the pick is, and each other layout best
     at some level of users judged at those levels. `run(cfg, replicas)` measures and records one trial; at most
-    `trials` run in all, a setting for each layout in turn, the served one first. Returns what each did, for the
+    `trials` run in all, protecting the lead before reserving any split trials. Returns what each did, for the
     notes, and the trial each layout's tuning ended at, which the pick then prefers in a tie as the tuning did
     (_pick_tuned)."""
     from types import SimpleNamespace
@@ -905,9 +905,14 @@ def _tune_layouts(results: List[TrialResult], ref: Optional[TrialResult], object
     left = trials
     while left > 0 and any(steps.values()):
         for shape in order:
-            if left <= reserved():
-                left = 0
-                break
+            # A possible split may displace a secondary layout's turn, never
+            # the lead's budget step. Without splits keep the old round robin.
+            if shape != order[0] and (slots := reserved()):
+                if steps[order[0]]:
+                    break
+                if left <= slots:
+                    left = 0
+                    break
             while left > 0 and steps[shape]:
                 what, change = steps[shape].pop(0)
                 cfg = change(current[shape].config)
