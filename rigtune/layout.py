@@ -21,6 +21,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import math
+import os
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -35,7 +36,9 @@ from rigtune.calibrate.objectives import (METRICS, Constraints, MixScore, Ranked
                                           ranked_level, resolve_goal, strict_refusal, variant_key)
 from rigtune.calibrate.workload import Workload, with_minimum_requests
 from rigtune.disagg import ProcessServer, _free_ports, nvidia_gpus
-from rigtune.models import Config, HardwareDescriptor, PreparedModel, Profile, TrialMetrics, TrialResult
+from rigtune.models import (ArchInfo, Config, GPUInfo, HardwareDescriptor, MemoryEstimate, PreparedModel, Profile,
+                            TrialMetrics, TrialResult)
+from rigtune.quantized import is_stored
 from rigtune.serve.affinity import POLL_S
 from rigtune.serve.hybrid import SpilloverTarget
 from rigtune.serve.proxy import create_app
@@ -243,6 +246,150 @@ class ReplicaSupervisor:
 # Memory fraction for tensor-parallel engines. NCCL's buffers and the sharded engine's extra graphs
 # live outside the planner's model: at 0.95, a 2-way engine ran out of memory on each of two A40s.
 TP_MAX_GPU_MEMORY_UTILIZATION = 0.90
+
+
+def _tp_devices(hw: HardwareDescriptor) -> List[GPUInfo]:
+    """Restore CUDA's requested order after hardware.visible_gpus filtered the probe in NVML order."""
+    gpus = nvidia_gpus(hw)
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible is None:
+        return gpus
+    ordered: List[GPUInfo] = []
+    for token in visible.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        matches = [g for g in gpus if str(g.index) == token or (g.uuid and g.uuid.startswith(token))]
+        if len(matches) != 1 or matches[0] in ordered:
+            return []  # an ambiguous UUID or repeated device cannot establish a fit
+        ordered.append(matches[0])
+    return ordered
+
+
+def _fp8_split_reason(a: ArchInfo, tp: int) -> Optional[str]:
+    """Check ordinary block FP8 shards without relying on backend-specific scale refinement or padding."""
+    if a.tp_fp8_block is None:
+        return None
+    if not a.tp_fp8_block:
+        return "unknown FP8 block shape"
+    block_n, block_k = a.tp_fp8_block
+    # Merged gate/up outputs and expert weights must align even on one GPU. Row-parallel
+    # input alignment applies only when split (vLLM fp8_utils.py:1318-1373, SGLang fp8.py:592-610,1584-1601).
+    for width in a.tp_intermediate_sizes:
+        shard = width // tp
+        if shard % block_n or (tp > 1 and shard % block_k):
+            return f"cannot verify FP8 gate/up and down projections with intermediate shard {shard}"
+
+    heads = a.num_attention_heads // tp
+    if a.mla_head_dim is not None:
+        if tp == 1:  # MLA's Q and KV expansion projections are separate, unsharded matrices here.
+            return None
+        nope, rope, value = a.tp_mla_dims
+        if not (nope and rope and value):
+            return "unknown FP8 MLA projection dimensions"
+        # deepseek_v2.py (vLLM:1031-1112, SGLang:2051-2162) shards the B and output projections.
+        if heads * (nope + rope) % block_n or heads * (nope + value) % block_n or heads * value % block_k:
+            return "cannot verify FP8 MLA Q, KV and output projection alignment"
+    else:
+        # A copied K or V head is still a full output partition of the merged QKV matrix.
+        for kv, dim in ((a.num_kv_heads, a.head_dim), (a.full_kv_heads, a.full_head_dim or a.head_dim)):
+            if kv is None:
+                continue
+            q, k = heads * dim, max(1, kv // tp) * dim
+            if q % block_n or k % block_n or (tp > 1 and q % block_k):
+                return "cannot verify FP8 QKV and output projection alignment"
+    return None
+
+
+def _tp_width_reason(model: PreparedModel, tp: int) -> Optional[str]:
+    """Return the first split we cannot establish before considering memory savings."""
+    a = model.arch
+    if a.num_attention_heads <= 0 or a.num_attention_heads % tp:
+        return "query heads do not split evenly"
+    if a.mla_head_dim is None:
+        for heads in (a.num_kv_heads, a.full_kv_heads):
+            if heads is not None and (heads <= 0 or (heads % tp and tp % heads)):
+                return "KV heads cannot split or replicate evenly"
+    if tp > 1 and any(n <= 0 or n % tp for n in a.tp_linear_heads):
+        return "linear attention key or value heads are missing or do not split evenly"
+    # SGLang deepseek_v2.py:714-718 and deepseek.py:119-124 check this independently of attention.
+    if model.backend == "sglang" and a.routed_experts and tp > a.routed_experts:
+        return "more ranks than routed experts"
+    if any(width % tp for width in a.tp_intermediate_sizes):
+        return "an MLP or expert intermediate width does not split evenly"
+    return _fp8_split_reason(a, tp)
+
+
+def smallest_tp_plan(
+    hw: HardwareDescriptor,
+    model: PreparedModel,
+    grid: Sequence[Config],
+    backend: BaseBackend,
+) -> List[Tuple[Config, MemoryEstimate]]:
+    """Give an unseeded search its first fitting grid, at one width only. Never launch or widen a user command.
+
+    Use the engine's visible card order. Keep the estimate with least room to spare for each
+    survivor. A model that leaves a card idle can still be the smallest fitting split.
+    """
+    from rigtune.memory import mla_size_note, plan
+
+    gpus = _tp_devices(hw)
+    if not gpus or not backend.supports_tp or backend.name != model.backend:
+        return []
+    # Ordinary plans retain the legacy K/V approximation. Never use it to pick a GPU count.
+    if reason := mla_size_note(model):
+        logger.info("Skipping automatic TP for %s: %s", backend.name, reason)
+        return []
+    verified = []
+    for c in grid:
+        if reason := mla_size_note(model, c):
+            logger.info("Skipping automatic TP for %s: %s", c.key(), reason)
+        else:
+            verified.append(c)
+    if not verified:
+        return []
+    # Device defaults (e.g. prefill budget and sliding window pool) depend on the selected card.
+    # Workspace and margin overrides are calibrated against the complete machine's hardware hash.
+    machine = backend.memory_model(hw)
+    ranks = []
+    for tp in range(1, len(gpus) + 1):
+        reason = _tp_width_reason(model, tp)
+        if reason:
+            logger.info("Skipping %s TP%d: %s", backend.name, tp, reason)
+            continue
+        candidates: Dict[str, Config] = {}
+        for c in verified:
+            if c.tp != 1 or c.backend != backend.name or c.quant not in model.weights_bytes:
+                continue
+            cfg = c if tp == 1 else _replica_cfg(c.model_copy(update={"tp": tp}))
+            if not backend.known_failure(cfg) and not backend.config_refusal(cfg, model):
+                candidates.setdefault(cfg.key(), cfg)  # different fractions can meet at the TP cap
+
+        remaining = list(candidates.values())
+        limiting: Dict[str, MemoryEstimate] = {}
+        for i, gpu in enumerate(gpus[:tp]):
+            if not remaining:
+                break
+            if i == len(ranks):
+                rank = hw.model_copy(update={"gpus": [gpu]})
+                mm = backend.memory_model(rank)
+                if machine.calibrated:
+                    mm.runtime_workspace = machine.runtime_workspace
+                    mm.margin_fraction = machine.margin_fraction
+                    mm.calibrated = True
+                ranks.append((rank, mm, backend.supported_quants(rank), backend.kv_dtypes(rank)))
+            rank, mm, supported, kv = ranks[i]
+            remaining = [c for c in remaining if (is_stored(c.quant) or c.quant in supported)
+                         and (c.kv_dtype == "auto" or c.kv_dtype in kv)]
+            rows = plan(rank, model, remaining, mm)
+            remaining = [c for c, _ in rows]
+            for _, est in rows:
+                prior = limiting.get(est.config_key)
+                if prior is None or est.budget - est.total < prior.budget - prior.total:
+                    limiting[est.config_key] = est
+        if remaining:
+            return [(c, limiting[c.key()]) for c in remaining]
+    return []
 
 
 def tp_candidates(cfg: Config, n: int) -> List[Config]:

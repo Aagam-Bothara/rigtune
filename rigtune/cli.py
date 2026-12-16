@@ -113,7 +113,10 @@ def _print_profile(p: Profile) -> None:
     if p.launch_env:
         _print_field("env", " ".join(f"{k}={v}" for k, v in p.launch_env.items()))
     from rigtune.explain import explain as explain_lines
+    from rigtune.memory import mla_size_note
 
+    if p.prepared and (note := mla_size_note(p.prepared, p.config)):
+        console.print(f"note: {note}", style="yellow", markup=False)
     told = explain_lines(p)  # a seeded profile: what became of the command, said once, after the other notes
     for n in p.notes:  # notes quote commands and engine output: printed as text, never read as markup
         if not (told and n.startswith(("seed", "the seed ", "rule "))):
@@ -1098,8 +1101,11 @@ def plan(
                               drafts=drafts, draft=draft, hub=hub)
     from rigtune.memory import layout_note
 
-    # A hybrid-attention model whose KV fell back to the every-layer-full estimate (rigtune/memory.py).
-    notes = {name: n for name, p in result.prepared.items() if (n := layout_note(p, reg[name].memory_model(hw)))}
+    notes = {}
+    for name, p in result.prepared.items():
+        configs = [c for c, _ in result.feasible.get(name, [])]
+        if note := layout_note(p, reg[name].memory_model(hw), configs):
+            notes[name] = note
     if as_json:
         out = {
             name: [{"config": c.model_dump(), "estimate": e.model_dump()} for c, e in cfgs]
