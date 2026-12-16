@@ -116,3 +116,8 @@ async def test_refine_the_gap_for_both_policies_without_replaying_a_load(base, t
     assert not result.chosen.slots if base == tuned else result.chosen.slots == tuned // 2
     loads = [r.users for r in result.runs if r.stage == "search" and r.slots is None]
     assert len(loads) == len(set(loads)) and tuned + 1 in loads
+
+
+def test_deadline_misses_separate_late_and_cancelled_starts():
+    row = tuner.score(2, None, "search", 20, [1.0] * 18 + [1.01, None], 1.0)
+    assert row.misses == {"too slow": 1, "unfinished": 1}

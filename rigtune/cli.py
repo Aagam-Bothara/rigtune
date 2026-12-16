@@ -1184,7 +1184,11 @@ def tune_agents(
     for row in result.runs:
         policy = f"priority, {row.slots} slots" if row.slots else "defaults"
         verdict = "pass" if row.passed else "incomplete" if not row.complete else "miss"
+        if row.filler_error:
+            verdict = f"invalid load, filler failed with {row.filler_error}"
         console.print(f"{row.users} agents, {policy}, {row.stage}: {row.on_time}/{row.started} on time ({verdict})")
+        if row.misses:
+            console.print("  " + ", ".join(f"{cause}={n}" for cause, n in row.misses.items()), soft_wrap=True)
     if result.timed_out:
         console.print("Search budget exhausted. Only completed comparisons can qualify.")
     if result.default is not None:

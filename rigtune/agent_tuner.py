@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 from time import monotonic
 from typing import Awaitable, Callable, Iterator, List, Optional, Sequence, Tuple
 
+from rigtune.agent_replay import Outcome, Timings
 from rigtune.calibrate.datasets import Session, Step
 from rigtune.serve.limits import ServingLimits
 
 MIN_TASKS = 20  # one miss is five percentage points
-Trial = Callable[[Sequence[Session], int, ServingLimits], Awaitable[List[Optional[float]]]]
+Trial = Callable[[Sequence[Session], int, ServingLimits], Awaitable[Sequence[Outcome]]]
 
 
 def levels(available: int, ceiling: int) -> Iterator[Tuple[int, int]]:
@@ -32,19 +34,31 @@ class Run:
     started: int
     on_time: int
     complete: bool
+    misses: dict[str, int]
+    filler_error: Optional[str]
 
     @property
     def passed(self) -> bool:
-        return self.complete and self.started >= MIN_TASKS and 20 * self.on_time >= 19 * self.started
+        return (self.complete and not self.filler_error and self.started >= MIN_TASKS
+                and 20 * self.on_time >= 19 * self.started)
 
 
-def score(users: int, slots: Optional[int], stage: str, planned: int, durations: Sequence[Optional[float]],
+def score(users: int, slots: Optional[int], stage: str, planned: int, durations: Sequence[Outcome],
           within: float, *, expired: bool = False) -> Run:
     """Every started task counts. A refusal, error or unfinished task has no completion time."""
-    on_time = sum(t is not None and t <= within for t in durations)
+    misses: Counter[str] = Counter()
+    for t in durations:
+        if isinstance(t, str):
+            misses[t] += 1
+        elif t is None:
+            misses["unfinished"] += 1
+        elif t > within:
+            misses["too slow"] += 1
+    on_time = len(durations) - sum(misses.values())
+    filler_error = durations.filler_error if isinstance(durations, Timings) else None
     # Even the last task can be cancelled. Do not credit a rival for beating a shortened trial.
     complete = len(durations) == planned and not expired
-    return Run(users, slots, stage, planned, len(durations), on_time, complete)
+    return Run(users, slots, stage, planned, len(durations), on_time, complete, dict(misses), filler_error)
 
 
 @dataclass
@@ -100,6 +114,9 @@ async def search(sessions: Sequence[Session], ceiling: int, within: float, deadl
             policies.reverse()
 
         tested.add(users)
+        if any(r.filler_error and r.slots is None for r in pair):
+            result.rejected[users] = "could not sustain the default load"
+            return
         if len(pair) != 2 * len(policies):
             result.rejected[users] = "missed"
             return

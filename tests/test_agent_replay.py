@@ -83,7 +83,7 @@ async def test_queue_time_counts_and_a_refusal_cannot_disappear(monkeypatch):
     tasks = [_single(i) for i in ("one", "two", "three")]
     first, second, refused = await _run(tasks, 3, ServingLimits(max_in_flight=1, queue=1))
     assert seen[:2] == ["one", "two"] and "three" not in seen[:2]
-    assert first > 0 and second > first and refused is None
+    assert first > 0 and second > first and refused == "queue refused"
 
 
 async def test_the_real_admission_order_controls_followups(monkeypatch):
@@ -129,7 +129,9 @@ async def test_a_failed_step_counts_once_and_stops_its_task(monkeypatch):
              _single("length"), _single("good")]
     times = await _run(tasks, 6)
     assert "never sent" not in seen
-    assert times[:5] == [None] * 5 and times[5] is not None
+    assert times[:2] == ["invalid reply", "invalid reply"]
+    assert times[2] in ("HTTP 502", "transport error")
+    assert times[3:5] == ["empty", "token limit"] and isinstance(times[5], float)
 
 
 async def test_timeout_keeps_finished_work_and_cancels_judged_and_filler_requests(monkeypatch):
@@ -213,3 +215,24 @@ async def test_an_early_finisher_must_not_leave_a_two_agent_load_at_one(monkeypa
     times = await _run([_single("slow"), _single("fast")], 2, budget=2)
     assert ready.is_set() and salts[0] == salts[1] != salts[2]
     assert len(times) == 2 and all(t is not None for t in times)
+
+
+async def test_failed_fillers_are_flagged_separately_from_the_fixed_scores(monkeypatch):
+    release = asyncio.Event()
+    keys = []
+
+    async def reply(body):
+        key = body["cache_salt"]
+        keys.append(key)
+        if len(keys) == 1:
+            await release.wait()
+            await asyncio.sleep(0)
+        if key != keys[0]:
+            release.set()
+            return httpx.Response(400, text="PRIVATE")
+        return _ok()
+
+    _engine(monkeypatch, reply)
+    times = await _run([_single("slow"), _single("fast")], 2)
+    assert len(times) == 2 and all(isinstance(t, float) for t in times)
+    assert times.filler_error == "HTTP 400"

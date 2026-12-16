@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from typing import List, Optional, Sequence
+from typing import Optional, Sequence
 
 import httpx
 
@@ -14,22 +14,41 @@ from rigtune.serve.limits import ServingLimits, ServingMiddleware
 from rigtune.serve.proxy import create_app
 
 
-def _answered(response: httpx.Response) -> bool:
-    """A 200 can still mean an empty answer, a generation error or a token limit cut."""
+Outcome = float | str | None  # elapsed seconds, a fixed failure category, or unfinished
+
+
+class Timings(list[Outcome]):
+    """A failed load generator can invalidate the comparison without changing the judged denominator."""
+
+    filler_error: Optional[str] = None
+
+
+def _failure(response: httpx.Response, queued: bool) -> Optional[str]:
+    """Only return fixed labels or an HTTP status. Engine messages can quote the user's prompt."""
     if response.status_code != 200:
-        return False
+        if queued and response.status_code == 429:
+            try:
+                if response.json()["error"]["type"] == "serving_limit_error":
+                    return "queue refused"
+            except (ValueError, TypeError, KeyError):
+                pass
+        return f"HTTP {response.status_code}"
     try:
         choice = response.json()["choices"][0]
+        if choice["finish_reason"] == "length":
+            return "token limit"
+        if choice["finish_reason"] not in ("stop", "tool_calls", "function_call"):
+            return "generation error"
         message = choice["message"]
-        return (choice["finish_reason"] in ("stop", "tool_calls", "function_call")
-                and isinstance(message, dict)
-                and any(message.get(key) for key in ("content", "tool_calls", "function_call")))
+        if isinstance(message, dict) and any(message.get(k) for k in ("content", "tool_calls", "function_call")):
+            return None
+        return "empty"
     except (ValueError, TypeError, KeyError, IndexError):
-        return False
+        return "invalid reply"
 
 
 async def replay(base_url: str, model: str, sessions: Sequence[Session], users: int, limits: ServingLimits, *,
-                 deadline: float, max_tokens: int) -> List[Optional[float]]:
+                 deadline: float, max_tokens: int) -> Timings:
     """Keep one task per agent until the fixed list finishes. Only the list contributes scores.
 
     Refill from the list in order, then cycle through copies under fresh salts. Drain any outstanding
@@ -38,16 +57,16 @@ async def replay(base_url: str, model: str, sessions: Sequence[Session], users: 
     if users < 1 or len(sessions) < users:
         raise ValueError("need at least one task per agent")
     if time.monotonic() >= deadline:
-        return []
+        return Timings()
 
     app = create_app(base_url)
     if limits.active:
         app.add_middleware(ServingMiddleware, limits=limits)
     salt = uuid.uuid4().hex
-    times: List[Optional[float]] = []
+    times = Timings()
     draining = False
 
-    async def run(session: Session, key: str, started: float) -> Optional[float]:
+    async def run(session: Session, key: str, started: float) -> Outcome:
         messages = [{"role": "system", "content": session.system}] if session.system else []
         for step in session.steps:
             if draining or time.monotonic() >= deadline:
@@ -62,9 +81,9 @@ async def replay(base_url: str, model: str, sessions: Sequence[Session], users: 
                     "max_tokens": step.max_tokens or max_tokens, "cache_salt": key,
                 })
             except httpx.HTTPError:
-                return None
-            if not _answered(reply):
-                return None
+                return "transport error"
+            if failure := _failure(reply, limits.active):
+                return failure
             if step.answer is not None:
                 messages.append({"role": "assistant", "content": step.answer})
         ended = time.monotonic()
@@ -102,6 +121,8 @@ async def replay(base_url: str, model: str, sessions: Sequence[Session], users: 
                     if index < len(sessions):
                         times[index] = elapsed
                         finished += 1
+                    elif not draining and isinstance(elapsed, str):
+                        times.filler_error = elapsed
         finally:
             for task in pending:
                 task.cancel()

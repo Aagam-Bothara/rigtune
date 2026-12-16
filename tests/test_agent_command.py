@@ -151,3 +151,23 @@ def test_visible_gap_between_measured_loads(job, monkeypatch):
     monkeypatch.setattr(agent_replay, "replay", trial)
     run = CliRunner().invoke(app, args)
     assert run.exit_code == 0 and "3 passed, 4 missed" in run.output
+
+
+def test_show_miss_counts_but_never_the_engine_error_or_prompt(job, monkeypatch):
+    import httpx
+
+    args, _ = job
+
+    async def reply(self, request):
+        name = json.loads(request.content)["messages"][-1]["content"]
+        if name in ("0", "1"):
+            return httpx.Response(400 if name == "0" else 429, json={"error": {"message": "PRIVATE_PROMPT"}})
+        finish = "length" if name == "2" else "stop"
+        return httpx.Response(200, json={"choices": [{"message": {"content": ""}, "finish_reason": finish}]})
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", reply)
+    run = CliRunner().invoke(app, args[:-4] + ["--max-agents", "1"] + args[-2:])
+    assert run.exit_code == 1 and "PRIVATE_PROMPT" not in run.output
+    for why in ("HTTP 400=1", "HTTP 429=1", "token limit=1", "empty=17"):
+        assert why in run.output
+    assert "queue refused" not in run.output
