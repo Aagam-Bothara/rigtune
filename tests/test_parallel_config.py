@@ -380,3 +380,57 @@ def test_old_profile_keeps_measured_settings_beside_parallel_extra(backend, flag
     for flag, value in zip(flags[:5] + ["quantization"], ["4096", "256", "0.90", "8192", "2", "fp8"]):
         assert args.count("--" + flag) == 1 and args[args.index("--" + flag) + 1] == value
     assert "--" + flags[5] in args
+
+
+@pytest.mark.parametrize("command,flags", [
+    ("vllm serve m", "-dp=1 -dcp 1"),
+    ("vllm serve m", "--data-parallel-size 1 --decode_context_parallel_size=1"),
+    ("sglang serve --model-path m", "--attn-dp-size 1 --dcp-size=1"),
+    ("sglang serve --model-path m", "--attention-data-parallel-size=1 --decode-context-parallel-size 1"),
+    ("sglang serve --model-path m", "--enable-dp-attention --dp-size 1"),
+    ("sglang serve --model-path m", "--enable-dp-attention"),
+])
+def test_default_parallel_flags_are_unset(command, flags):
+    from rigtune.parallel import explicit_parallel_flags
+    from rigtune.seed import canonical, parse_command
+
+    seed = parse_command(command + " " + flags)
+    assert seed.fixed_args is None
+    assert canonical(command + " " + flags) == canonical(command)
+    assert not explicit_parallel_flags({"decode_context_parallel_size": 1, "attn_dp_size": "1"})
+    assert not explicit_parallel_flags(["--attention-data-parallel-size=1"])
+
+
+@pytest.mark.parametrize("command", [
+    "vllm serve m -tp 4 -dp 2 -dp 1",
+    "sglang serve --model-path m --tp-size 4 --attn-dp-size 2 --attention-data-parallel-size 1",
+    "sglang serve --model-path m --tp-size 4 --decode-context-parallel-size 2 --dcp-size 1",
+    "sglang serve --model-path m --tp-size 4 --enable-dp-attention --dp-size 2 --data-parallel-size 1",
+])
+def test_last_degree_wins_even_when_it_is_the_default(command):
+    from rigtune.seed import parse_command
+
+    seed = parse_command(command)
+    assert seed.fields["tp"] == 4 and seed.fixed_args is None and not seed.extra
+
+
+def test_short_parallel_names_cannot_hide_a_group():
+    from rigtune.seed import parse_command
+
+    with pytest.raises(ValueError, match="short"):
+        parse_command("sglang serve --model-path m --tp-size 8 --attn-dp-s 2")
+
+
+@pytest.mark.usefixtures("no_network")
+def test_default_dcp_runs_ordinary_search(hw_a100, spec):
+    from rigtune.pipeline import SearchOptions, calibrate, prepare_and_plan, select
+    from rigtune.seed import parse_command
+    from tests.test_objectives_and_search import FakeRunner
+
+    seed = f"vllm serve {spec.hf_id} --decode-context-parallel-size 1"
+    assert parse_command(seed + " --compilation-config '{}'").fixed_args is None
+    candidates, reg = select(hw_a100, spec, force="vllm")
+    planned = prepare_and_plan(hw_a100, spec, candidates, reg)
+    runner = FakeRunner()
+    calibrate(hw_a100, spec, "throughput", planned, reg, runner=runner, options=SearchOptions(seed=seed))
+    assert len(runner.calls) > 1

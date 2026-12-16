@@ -115,11 +115,12 @@ class Unmodelled(ValueError):
 # The flags each reader below names (the engine-specific ones; the tables above hold the rest).
 READ = {
     "vllm": ("model", "max-model-len", "max-num-seqs", "gpu-memory-utilization", "max-num-batched-tokens",
-             "tensor-parallel-size", "data-parallel-size", "speculative-config"),
+             "tensor-parallel-size", "data-parallel-size", "decode-context-parallel-size", "speculative-config"),
     "sglang": ("model-path", "model", "context-length", "max-running-requests", "mem-fraction-static",
                "chunked-prefill-size", "tp-size", "tp", "tensor-parallel-size", "speculative-algorithm",
                "speculative-draft-model-path", "speculative-num-steps", "speculative-num-draft-tokens",
-               "speculative-eagle-topk", "speculative-dspark-block-size"),
+               "speculative-eagle-topk", "speculative-dspark-block-size", "dcp-size",
+               "decode-context-parallel-size", "attn-dp-size", "attention-data-parallel-size"),
 }
 COMMON = ("revision", "quantization", "dtype", "kv-cache-dtype", "config")
 TLS = ("ssl-keyfile", "ssl-certfile", "ssl-ca-certs", "ssl-cert-reqs", "ssl-keyfile-password", "enable-ssl-refresh")
@@ -596,8 +597,23 @@ def parse_command(command: str) -> Seed:
         raise ValueError("the command is empty")
     engine, model, rest = _engine_and_model(tokens, notes)
     seed = Seed(engine=engine, model=model or "", notes=notes)
+    from rigtune.parallel import PARALLEL_SIZES, explicit_parallel_flags
+
     flags = _flags(engine, rest)
+    # Validate before dropping defaults. Otherwise ordinary tuning would inherit an
+    # extra flag for every proposal, including a conflicting flag on a split trial.
+    # argparse stores the last occurrence, including when an alias resets it.
+    aliases = {"decode-context-parallel-size": "dcp-size", "data-parallel-size": "dp-size",
+               "attention-data-parallel-size": "attn-dp-size"}
+    last = {}
+    for i, (name, value) in enumerate(flags):
+        if name in PARALLEL_SIZES:
+            last[aliases.get(name, name)] = i if _int(name, value) != 1 else None
+    flags = [(n, v) for i, (n, v) in enumerate(flags)
+             if n not in PARALLEL_SIZES or last[aliases.get(n, n)] == i]
     by_name = dict(flags)
+    if not explicit_parallel_flags(by_name):
+        flags = [(n, v) for n, v in flags if n != "enable-dp-attention"]
     # SGLang's deprecated switch moves --dp-size into TP, leaving one replica. A
     # separate --attn-dp-size can leave replicas active, so don't relax that case.
     legacy = engine == "sglang" and "enable-dp-attention" in by_name and not (
@@ -606,8 +622,6 @@ def parse_command(command: str) -> Seed:
     refused = [n for n in by_name if n in REFUSED[engine] and n not in allowed]
     if refused:  # before any other reading: whatever else the command says, rigtune cannot plan its launch
         raise Unmodelled(refused)
-    from rigtune.parallel import explicit_parallel_flags
-
     fixed = explicit_parallel_flags(by_name)
     if fixed:
         for name in by_name:

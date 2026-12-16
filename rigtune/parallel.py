@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Iterable, Optional
+from typing import Iterable, Mapping, Optional
 
 from rigtune.models import ArchInfo, Config, flag_name
 
@@ -74,10 +74,20 @@ def choices(backend: str, version: str, arch: ArchInfo, tp: int) -> Choices:
     return Choices(dcp=dcp, attn_dp=groups, notes=tuple(notes))
 
 
+PARALLEL_SIZES = ("decode-context-parallel-size", "dcp-size", "data-parallel-size", "attn-dp-size",
+                  "attention-data-parallel-size", "dp-size")
+
+
 def explicit_parallel_flags(keys: Iterable[str]) -> bool:
-    names = ("decode_context_parallel_size", "dcp_size", "data_parallel_size", "attn_dp_size",
-             "attention_data_parallel_size", "enable_dp_attention")
-    return any(name.startswith(flag_name(k)) for k in keys for name in names)
+    """The legacy SGLang switch takes its degree from dp-size, which also defaults to one."""
+    for key in keys:
+        name = flag_name(key).replace("_", "-")
+        if not any(size.startswith(name) for size in PARALLEL_SIZES):
+            continue
+        value = keys[key] if isinstance(keys, Mapping) and "=" not in key else key.partition("=")[2]
+        if str(value).strip() != "1":
+            return True  # includes ambiguous or invalid counts, never tune through them
+    return False
 
 
 def explicit_parallel(cfg: Config) -> bool:
