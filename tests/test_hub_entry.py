@@ -94,8 +94,6 @@ def _profile(
         prefix_cache=True,
         spec_decode="mtp:1",
         tp=1,
-        power_limit_w=250,
-        sm_clock_mhz=1410,
     )
     if cfg_updates:
         cfg = cfg.model_copy(update=cfg_updates)
@@ -460,5 +458,184 @@ def test_pack_refuses_external_prequantized_hf_paths_in_schema_1():
         p = p.model_copy(update={"prepared": pm, "prepared_all": {p.backend: pm}})
         with pytest.raises(HubError, match="hf_paths|another repository|pin|pre-quantized"):
             pack(p)
+
+
+def test_pack_reads_every_metric_from_served_concurrency_level():
+    # Item 7: top-level TrialMetrics has the fastest level (64 users = 4000 tok/s),
+    # while served_concurrency is 8 users (300 tok/s). Every figure must come from level "8".
+    p = _profile(cfg_updates={"power_limit_w": None, "sm_clock_mhz": None})
+    cfg = p.config
+    lvl8 = TrialMetrics(
+        tok_s=300.0, ttft_ms=50.0, ttft_p95_ms=90.0, tpot_ms=25.0,
+        duration_s=12.0, requests=80, failed=1, output_tokens=3600, concurrency=8,
+        prefix_reuse=0.42,
+    )
+    lvl64 = TrialMetrics(
+        tok_s=4000.0, ttft_ms=800.0, ttft_p95_ms=1500.0, tpot_ms=40.0,
+        duration_s=30.0, requests=640, failed=0, output_tokens=120000, concurrency=64,
+        prefix_reuse=0.05,
+    )
+    win_metrics = lvl64.model_copy(update={"by_concurrency": {"8": lvl8, "64": lvl64}})
+
+    base8 = TrialMetrics(tok_s=200.0, duration_s=15.0, requests=80, failed=0, output_tokens=3000, concurrency=8)
+    base64 = TrialMetrics(tok_s=2500.0, duration_s=30.0, requests=640, failed=0, output_tokens=75000, concurrency=64)
+    base_metrics = base64.model_copy(update={"by_concurrency": {"8": base8, "64": base64}})
+    base_cfg = Config(backend="vllm", quant="bf16", ctx=32768, batch=16)
+
+    p = p.model_copy(update={
+        "served_concurrency": 8,
+        "calibration_table": [
+            TrialResult(config=base_cfg, stage="baseline", metrics=base_metrics, replicas=1),
+            TrialResult(config=cfg, stage="grid", metrics=win_metrics, replicas=1),
+        ],
+    })
+    entry = pack(p)
+    assert entry.metrics.served_concurrency == 8
+    assert entry.metrics.tok_s == 300.0
+    assert entry.metrics.ttft_p50_ms == 50.0
+    assert entry.metrics.ttft_p95_ms == 90.0
+    assert entry.metrics.tpot_ms == 25.0
+    assert entry.metrics.requests == 80
+    assert entry.metrics.failed == 1
+    assert entry.metrics.duration_s == 12.0
+    assert entry.metrics.prefix_reuse == 0.42
+    assert entry.metrics.baseline_tok_s == 200.0
+
+
+def test_pack_never_borrows_accuracy_from_another_config():
+    # Item 8: an fp8-cache pick must NOT inherit an auto-cache config's accuracy/admitted=True.
+    p = _profile(cfg_updates={"kv_dtype": "fp8", "power_limit_w": None, "sm_clock_mhz": None})
+    other_cfg = p.config.model_copy(update={"kv_dtype": "auto"})
+    p = p.model_copy(update={
+        "accuracy": [
+            PrecisionAccuracy(
+                config=other_cfg.key(),
+                backend="vllm",
+                quant="bf16",
+                items=100,
+                correct=96,
+                answered=100,
+                accuracy=0.96,
+                ci95=(0.90, 0.99),
+                delta_points=-0.5,
+                delta_ci95=(-1.5, 0.5),
+                admitted=True,
+            )
+        ]
+    })
+    entry = pack(p)
+    assert entry.accuracy is None
+
+
+def test_config_model_fields_every_field_is_carried_or_refused():
+    # Item 9 + Tests: every field on Config must be explicitly carried through pack->parse->config_of
+    # OR explicitly refused by pack(). Any new field added to Config fails this test until decided.
+    carried = {
+        "backend",
+        "quant",
+        "ctx",
+        "batch",
+        "gpu_memory_utilization",
+        "n_gpu_layers",
+        "n_batch",
+        "prefill_budget",
+        "kv_dtype",
+        "prefix_cache",
+        "spec_decode",
+        "spec_head_quant",
+        "tp",
+        "kv_tier",
+        "kernels",
+        "text_only",
+        "gmu_before_spec",
+    }
+    refused = {
+        "extra",
+        "power_limit_w",
+        "sm_clock_mhz",
+    }
+    assert carried.isdisjoint(refused)
+    assert set(Config.model_fields) == carried | refused
+
+    # Verify every refused field causes pack() to raise HubError.
+    for field_name, bad_val in (
+        ("extra", {"foo": "bar"}),
+        ("power_limit_w", 250),
+        ("sm_clock_mhz", 1410),
+    ):
+        p = _profile(cfg_updates={"power_limit_w": None, "sm_clock_mhz": None, field_name: bad_val})
+        with pytest.raises(HubError):
+            pack(p)
+
+    # Verify every carried field round-trips faithfully through pack -> to_json -> parse -> config_of.
+    # Test 1: vLLM / GPU-rich config carrying almost all carried fields.
+    p1 = _profile(
+        cfg_updates={
+            "backend": "vllm",
+            "quant": "fp8",
+            "ctx": 16384,
+            "batch": 32,
+            "gpu_memory_utilization": 0.82,
+            "gmu_before_spec": 0.92,
+            "prefill_budget": 8192,
+            "kv_dtype": "fp8_e4m3",
+            "prefix_cache": False,
+            "spec_decode": "mtp:2",
+            "spec_head_quant": "fp8",
+            "tp": 2,
+            "kv_tier": "host:32+disk:64",
+            "kernels": "attn=flashinfer,cg=full",
+            "text_only": True,
+            "power_limit_w": None,
+            "sm_clock_mhz": None,
+        },
+        replicas=1,
+    )
+    # Give p1 2 GPUs so tp=2 matches hardware.
+    p1 = p1.model_copy(update={"hardware": _hw(gpu_count=2)})
+    cfg1, rep1 = config_of(parse(pack(p1).to_json()))
+    assert rep1 == 1
+    assert cfg1.backend == "vllm"
+    assert cfg1.quant == "fp8"
+    assert cfg1.ctx == 16384
+    assert cfg1.batch == 32
+    assert cfg1.gpu_memory_utilization == 0.82
+    assert cfg1.gmu_before_spec == 0.92
+    assert cfg1.prefill_budget == 8192
+    assert cfg1.kv_dtype == "fp8_e4m3"
+    assert cfg1.prefix_cache is False
+    assert cfg1.spec_decode == "mtp:2"
+    assert cfg1.spec_head_quant == "fp8"
+    assert cfg1.tp == 2
+    assert cfg1.kv_tier == "host:32+disk:64"
+    assert cfg1.kernels == "attn=flashinfer,cg=full"
+    assert cfg1.text_only is True
+
+    # Test 2: llama.cpp fields (n_gpu_layers, n_batch).
+    p2 = _profile(
+        cfg_updates={
+            "backend": "llamacpp-cuda",
+            "quant": "Q4_K_M",
+            "ctx": 8192,
+            "batch": 8,
+            "gpu_memory_utilization": None,
+            "gmu_before_spec": None,
+            "prefill_budget": None,
+            "kv_dtype": "q8_0",
+            "prefix_cache": None,
+            "spec_decode": None,
+            "spec_head_quant": None,
+            "n_gpu_layers": 40,
+            "n_batch": 1024,
+            "power_limit_w": None,
+            "sm_clock_mhz": None,
+        }
+    )
+    p2 = p2.model_copy(update={"backend": "llamacpp-cuda"})
+    cfg2, _ = config_of(parse(pack(p2).to_json()))
+    assert cfg2.backend == "llamacpp-cuda"
+    assert cfg2.n_gpu_layers == 40
+    assert cfg2.n_batch == 1024
+
 
 

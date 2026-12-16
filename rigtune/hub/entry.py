@@ -22,7 +22,7 @@ from rigtune import kernels, speculative
 from rigtune.cache import _looks_local_path
 from rigtune.calibrate.workload import WORKLOAD_NAMES
 from rigtune.evalset import BUNDLED as BUNDLED_EVAL_SETS
-from rigtune.models import Config, Profile, TrialResult, parse_kv_tier
+from rigtune.models import Config, Profile, TrialMetrics, TrialResult, parse_kv_tier
 from rigtune.pairing import is_local
 
 SCHEMA = 1
@@ -206,6 +206,7 @@ class EntrySettings(_StrictModel):
     ctx: int = Field(ge=128, le=2_097_152)
     batch: int = Field(ge=1, le=4096)
     gpu_memory_utilization: Optional[float] = None
+    gmu_before_spec: Optional[float] = None
     prefill_budget: Optional[int] = Field(default=None, ge=1, le=2_097_152)
     kv_dtype: str = "auto"
     prefix_cache: Optional[bool] = None
@@ -240,7 +241,7 @@ class EntrySettings(_StrictModel):
             raise ValueError(f"invalid spec_head_quant {v!r}")
         return v
 
-    @field_validator("gpu_memory_utilization")
+    @field_validator("gpu_memory_utilization", "gmu_before_spec")
     @classmethod
     def _v_gmu(cls, v: Optional[float]) -> Optional[float]:
         return _check_finite(v, "gpu_memory_utilization", min_v=0.10, max_v=0.99)
@@ -541,6 +542,37 @@ def parse(data: bytes) -> HubEntry:
 # --------------------------------------------------------------------------- allow-list packer
 
 
+def _metrics_for_served_level(metrics: TrialMetrics, served: Optional[int]) -> Tuple[TrialMetrics, int]:
+    """Return `(level_metrics, served_concurrency)` from the exact concurrency level measured.
+
+    Never mixes top-level fastest-concurrency `tok_s` with a different `served_concurrency`.
+    """
+    by_c = metrics.by_concurrency
+    if by_c:
+        if served is not None:
+            level = by_c.get(str(served))
+            if level is None:
+                raise HubError(
+                    f"cannot pack profile: served_concurrency={served} was not measured in "
+                    f"by_concurrency ({sorted(by_c)})"
+                )
+            return level, served
+        level = by_c.get(str(metrics.concurrency))
+        if level is not None:
+            return level, metrics.concurrency
+        # Fall back to the highest-throughput valid level in by_concurrency and label with THAT level.
+        valid = [(int(k), v) for k, v in by_c.items() if k.isdigit() and v.tok_s > 0]
+        if valid:
+            best_c, best_m = max(valid, key=lambda kv: kv[1].tok_s)
+            return best_m, best_c
+    if served is not None and served != metrics.concurrency:
+        raise HubError(
+            f"cannot pack profile: served_concurrency={served} does not match trial concurrency "
+            f"{metrics.concurrency} and no per-concurrency breakdown was recorded"
+        )
+    return metrics, metrics.concurrency
+
+
 def _winning_trial(profile: Profile) -> Optional[TrialResult]:
     key = profile.config.key()
     matches = [
@@ -548,15 +580,32 @@ def _winning_trial(profile: Profile) -> Optional[TrialResult]:
         if t.ok and t.config.key() == key and t.disagg is None and t.replicas == profile.replicas
         and not t.metrics.open_loop
     ]
-    return max(matches, key=lambda t: t.metrics.tok_s) if matches else None
+    if not matches:
+        return None
+    served = profile.served_concurrency
+
+    def _score(t: TrialResult) -> float:
+        if served is not None and str(served) in t.metrics.by_concurrency:
+            return t.metrics.by_concurrency[str(served)].tok_s
+        return t.metrics.tok_s
+
+    return max(matches, key=_score)
 
 
-def _baseline_tok_s(profile: Profile) -> Optional[float]:
+def _baseline_tok_s(profile: Profile, served: int) -> Optional[float]:
     base = [
         t for t in profile.calibration_table
         if t.ok and t.stage in ("baseline", "seed") and not t.metrics.open_loop
     ]
-    return max((t.metrics.tok_s for t in base), default=None)
+    vals: List[float] = []
+    for t in base:
+        if t.metrics.by_concurrency:
+            lvl = t.metrics.by_concurrency.get(str(served))
+            if lvl is not None and lvl.tok_s > 0:
+                vals.append(lvl.tok_s)
+        elif t.metrics.concurrency == served and t.metrics.tok_s > 0:
+            vals.append(t.metrics.tok_s)
+    return max(vals, default=None)
 
 
 def _sanitised_workload_name(profile: Profile) -> str:
@@ -571,11 +620,6 @@ def _pick_accuracy(profile: Profile) -> Optional[EntryAccuracy]:
         return None
     key = profile.config.key()
     chosen = next((a for a in profile.accuracy if a.config == key), None)
-    if chosen is None:
-        chosen = next(
-            (a for a in profile.accuracy if a.backend == profile.backend and a.quant == profile.config.quant),
-            None,
-        )
     if chosen is None:
         return None
     raw_eval = (profile.eval_set.name or "").strip()
@@ -603,6 +647,11 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
         raise HubError(
             "cannot share a profile with Config.extra flags "
             f"({', '.join(sorted(profile.config.extra))}): Hub entries allow typed settings only"
+        )
+    if profile.config.power_limit_w is not None or profile.config.sm_clock_mhz is not None:
+        raise HubError(
+            "cannot share a profile calibrated with GPU power_limit_w or sm_clock_mhz locks: "
+            "Hub entries do not apply device power or clock limits"
         )
     models = [profile.prepared, *profile.prepared_all.values()]
     if any(pm is not None and pm.spec.trust_remote_code for pm in models):
@@ -671,19 +720,21 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
     recorded = profile.hardware.backends.get(profile.backend)
     libs = dict(recorded.libs) if recorded is not None else {}
     ws = profile.workload_spec or {}
+    m, in_flight = _metrics_for_served_level(winner.metrics, profile.served_concurrency)
     concs = tuple(int(c) for c in ws.get("concurrencies", ()) if isinstance(c, int) and c >= 1)
-    if not concs and winner.metrics.concurrency >= 1:
-        concs = (winner.metrics.concurrency,)
-    seen_p = winner.metrics.prompt_tokens_seen or {}
+    if not concs and winner.metrics.by_concurrency:
+        concs = tuple(sorted(int(k) for k in winner.metrics.by_concurrency if k.isdigit() and int(k) >= 1))
+    if not concs and in_flight >= 1:
+        concs = (in_flight,)
+    seen_p = m.prompt_tokens_seen or winner.metrics.prompt_tokens_seen or {}
     p50 = seen_p.get("p50") or (int(ws["prefill_tokens"]) if isinstance(ws.get("prefill_tokens"), int) else None)
     p90 = seen_p.get("p90")
     decode_t = int(ws["decode_tokens"]) if isinstance(ws.get("decode_tokens"), int) else None
-    in_flight = profile.served_concurrency or winner.metrics.concurrency
     overload_val = ws.get("overload")
     overload = float(overload_val) if isinstance(overload_val, (int, float)) and not isinstance(overload_val, bool) else None
     cons = profile.calibration_constraints or {}
+    base_tok = _baseline_tok_s(profile, in_flight)
 
-    m = winner.metrics
     try:
         entry = HubEntry(
             schema_version=SCHEMA,
@@ -698,6 +749,7 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
                 ctx=cfg.ctx,
                 batch=cfg.batch,
                 gpu_memory_utilization=cfg.gpu_memory_utilization,
+                gmu_before_spec=cfg.gmu_before_spec,
                 prefill_budget=cfg.prefill_budget,
                 kv_dtype=cfg.kv_dtype,
                 prefix_cache=cfg.prefix_cache,
@@ -738,7 +790,7 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
                 duration_s=round(m.duration_s, 3),
                 prefix_reuse=round(m.prefix_reuse, 4) if m.prefix_reuse is not None else None,
                 spec_accept_rate=round(m.spec_acceptance.rate, 4) if m.spec_acceptance is not None else None,
-                baseline_tok_s=round(_baseline_tok_s(profile), 3) if _baseline_tok_s(profile) is not None else None,
+                baseline_tok_s=round(base_tok, 3) if base_tok is not None else None,
                 suspect=bool(m.suspect),
                 client_bound=bool(m.client_bound),
                 looping_answers=m.answers.looping_answers if m.answers is not None else None,
@@ -788,6 +840,7 @@ def config_of(entry: HubEntry) -> Tuple[Config, int]:
         "ctx": s.ctx,
         "batch": s.batch,
         "gpu_memory_utilization": s.gpu_memory_utilization,
+        "gmu_before_spec": s.gmu_before_spec,
         "n_gpu_layers": s.n_gpu_layers,
         "n_batch": s.n_batch,
         "prefill_budget": s.prefill_budget,
