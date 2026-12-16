@@ -40,6 +40,10 @@ _DASH_RUN_RE = re.compile(r"-{2,}")
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
+class HubNotFoundError(HubError):
+    """A Hub repository, revision, or file was not found (404)."""
+
+
 # --------------------------------------------------------------------------- tags, slugs, index, card
 
 
@@ -372,15 +376,15 @@ class FakeHub:
     def resolve_commit(self, repo_id: str, revision: str = "main") -> str:
         state = self.repos.get(repo_id)
         if state is None:
-            raise HubError(f"Hub repository {repo_id!r} was not found")
+            raise HubNotFoundError(f"Hub repository {repo_id!r} was not found")
         if _HEX40_RE.fullmatch(revision):
             if revision not in state.commits:
-                raise HubError(f"commit {revision} was not found in {repo_id!r}")
+                raise HubNotFoundError(f"commit {revision} was not found in {repo_id!r}")
             sha = revision
         elif revision in state.refs:
             sha = state.refs[revision]
         else:
-            raise HubError(f"revision {revision!r} was not found in {repo_id!r}")
+            raise HubNotFoundError(f"revision {revision!r} was not found in {repo_id!r}")
         if self.on_after_resolve is not None:
             self.on_after_resolve(repo_id, sha)
         return sha
@@ -392,12 +396,12 @@ class FakeHub:
         clean_path = _validate_rel_path(filename)
         state = self.repos.get(repo_id)
         if state is None:
-            raise HubError(f"Hub repository {repo_id!r} was not found")
+            raise HubNotFoundError(f"Hub repository {repo_id!r} was not found")
         tree = state.commits.get(sha)
         if tree is None:
-            raise HubError(f"commit {sha} was not found in {repo_id!r}")
+            raise HubNotFoundError(f"commit {sha} was not found in {repo_id!r}")
         if clean_path not in tree:
-            raise HubError(f"file {clean_path!r} was not found in {repo_id}@{sha[:12]}")
+            raise HubNotFoundError(f"file {clean_path!r} was not found in {repo_id}@{sha[:12]}")
         data = tree[clean_path]
         if len(data) > max_bytes:
             raise HubError(
@@ -457,8 +461,8 @@ def _translate_hf_error(action: str, exc: Exception) -> HubError:
             f"Hugging Face Hub refused {action} (authentication or permission error): "
             "run `hf auth login` or set HF_TOKEN with write access"
         )
-    if status == 404 or "404" in msg or "EntryNotFoundError" in type(exc).__name__:
-        return HubError(f"not found on Hugging Face Hub while {action}: {msg}")
+    if status == 404 or "404" in msg or "NotFoundError" in type(exc).__name__:
+        return HubNotFoundError(f"not found on Hugging Face Hub while {action}: {msg}")
     return HubError(f"Hugging Face Hub failed while {action}: {msg}")
 
 
@@ -554,7 +558,7 @@ class HFHub:
             except Exception as exc:
                 raise _translate_hf_error(f"checking size of {repo_id}:{clean_path}", exc) from None
             if not infos:
-                raise HubError(f"file {clean_path!r} was not found in {repo_id}@{sha[:12]}")
+                raise HubNotFoundError(f"file {clean_path!r} was not found in {repo_id}@{sha[:12]}")
             size = getattr(infos[0], "size", None)
             if isinstance(size, int) and size > max_bytes:
                 raise HubError(
