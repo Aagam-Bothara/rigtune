@@ -3,6 +3,7 @@
 import pytest
 
 from rigtune import agent_tuner as tuner
+from rigtune.agent_replay import Timings
 
 
 def test_levels_allow_tail_fillers_but_never_estimate_from_a_small_file():
@@ -79,6 +80,18 @@ async def test_deadline_before_first_trial_no_calls_and_no_invented_capacity():
     assert answer.timed_out and not answer.runs and answer.chosen is None and answer.default is None
 
 
+async def test_a_tuned_setting_whose_fillers_failed_cannot_win():
+    async def trial(tasks, users, limits):
+        out = Timings([0.1 if limits.active or users < 4 else None] * len(tasks))
+        if limits.active and users == 4:
+            out.filler_error = "HTTP 500"  # the load was not kept up, so finishing on time proves nothing
+        return out
+
+    answer = await tuner.search(list(range(80)), 4, 1, float("inf"), trial)
+    assert not any(r.passed for r in answer.runs if r.users == 4)
+    assert answer.chosen.users == 3 and answer.rejected[4] == "missed"
+
+
 async def test_no_setting_passed():
     async def trial(tasks, users, limits):
         return [None] * len(tasks)
@@ -99,7 +112,8 @@ async def test_cold_engine_is_warmed_once_at_the_top_without_using_a_recorded_ta
     assert answer.default == answer.chosen.users == 32
     warm, level, limits = calls[0]
     assert level == len(warm) == 32 and not limits.active
-    assert len({s.steps[0].user for s in warm}) == 32
+    assert len({s.steps[0].user.split()[0] for s in warm}) == 32  # no prompt starts like another
+    assert all(1600 < len(s.steps[0].user) < 2400 for s in warm)  # about 500 tokens, as calibration's warm-up
     assert len(calls) == 1 + len(answer.runs)
     assert all(r.started == r.on_time == 32 for r in answer.runs)
 

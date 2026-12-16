@@ -208,7 +208,7 @@ def test_keep_agent_tool_and_reasoning_flags(run, pick, backend):
 def test_refuse_sharing_and_server_overrides_by_name_only(run, pick, backend, flags):
     pick.backend = pick.config.backend = pick.prepared.backend = backend
     pick.backend_version = pick.hardware.backend_version(backend)
-    for name in flags.split() + ["port", "hos", "served-model-name", "tool_server"]:
+    for name in flags.split() + ["port", "hos", "served-model-name", "tool_server", "ssl_ciphers"]:
         pick.config.extra = {name: "NEVER_SHOW"}
         with pytest.raises(ValueError) as err, run.launch():
             pytest.fail("unsafe profile started")

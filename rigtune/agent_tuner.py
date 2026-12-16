@@ -84,9 +84,11 @@ async def search(sessions: Sequence[Session], ceiling: int, within: float, deadl
     if monotonic() >= deadline:
         result.timed_out = True
         return result
-    # Compile the first batch on synthetic prompts, outside all scored trials and their cache namespaces.
-    warm = [Session(f"warm{i}", "", (Step(user=f"Write the number {i} in words.", max_tokens=8, primer=True),))
-            for i in range(top)]
+    # Compile the first batch on synthetic prompts, outside all scored trials and their cache namespaces. They are
+    # about 500 tokens long, as calibration's are: kernels that first run on a long prompt would otherwise be
+    # compiled inside the first scored trial. Each starts with its own number, so none reuses another's prefix.
+    warm = [Session(f"warm{i}", "", (Step(user=f"{i}: " + f"Write the number {i} in words. " * 64, max_tokens=16,
+                                          primer=True),)) for i in range(top)]
     await trial(warm, top, ServingLimits())
     tested = set()
     holdout_end = len(sessions)
