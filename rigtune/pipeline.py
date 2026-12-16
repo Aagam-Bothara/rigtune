@@ -22,7 +22,9 @@ from rigtune.calibrate.objectives import (
     capacity_level,
     close_call_level,
     parse_goal,
+    pick,
     resolve_goal,
+    strict_refusal,
 )
 from rigtune.calibrate.pressure import NOTE as PRESSURE_NOTE, allow_overload, pressure_note
 from rigtune.calibrate.search import ProgressFn, StagedSearch, SubprocessTrialRunner, TrialRunner
@@ -42,6 +44,7 @@ from rigtune.models import (
     Profile,
     TrialResult,
 )
+from rigtune.parallel import explicit_parallel
 from rigtune.quantized import PREQUANTIZED, STORED, is_stored
 from rigtune.selector import select_backends
 
@@ -310,6 +313,22 @@ def _usable(cached: Optional[Profile], opts: SearchOptions, force_backend: Optio
     pick made for the old one. A profile that recorded no constraints (written before they were) is recalibrated."""
     if cached is None or (force_backend is not None and cached.backend != force_backend):
         return False
+    if opts.seed:
+        # Older searches could carry the command's flags onto other widths or even choose
+        # another engine. Keep the cache name, but only replay the actual command.
+        from rigtune.seed import RECIPE, parse_command
+
+        if opts.seed != RECIPE:
+            try:
+                seed = parse_command(opts.seed)
+            except ValueError:
+                return False
+            if explicit_parallel(Config(backend=seed.engine, quant=cached.config.quant, extra=seed.extra)):
+                rows = cached.calibration_table
+                if (cached.replicas != 1 or cached.disagg is not None or len(rows) != 1
+                        or rows[0].stage != "seed" or rows[0].config != cached.config
+                        or cached.config.tp != seed.fields.get("tp", 1) or cached.config.extra != seed.extra):
+                    return False
     if opts.drafts == "verified" or opts.draft:
         from rigtune.pairing import restore_local_paths
         models = list(cached.prepared_all.values()) + ([cached.prepared] if cached.prepared else [])
@@ -1371,8 +1390,13 @@ def calibrate(
         constraints = dataclasses.replace(constraints, arrival_rate=opts.arrival_rate)
         workload = dataclasses.replace(workload, arrival_rate_rps=opts.arrival_rate)
     seed_cfg, seed_notes = seed_for(hw, spec, plan, reg, opts.seed, opts)
+    fixed = seed_cfg is not None and explicit_parallel(seed_cfg)
+    if fixed:
+        if opts.eval_set or opts.confirm_rounds != 1:
+            raise OptionRefused("an explicit parallel command runs once. Leave out --eval-set and --confirm-rounds")
+        seed_notes.append("seed: measured the explicit parallel command once, without tuning alternatives")
     keeps: Optional[Callable[[Config], bool]] = None
-    if seed_cfg is not None and opts.keep:
+    if not fixed and seed_cfg is not None and opts.keep:
         plan, held = keeping_seed(hw, plan, reg, seed_cfg, opts.keep, workload)
         seed_notes += held
         keeps = seed_keeper(seed_cfg, opts.keep)
@@ -1390,7 +1414,7 @@ def calibrate(
 
         return held
 
-    if seed_cfg is not None and seed_cfg.extra:
+    if not fixed and seed_cfg is not None and seed_cfg.extra:
         plan, carried = with_seed_flags(hw, plan, reg, seed_cfg)
         seed_notes += carried
     feasible = plan.all_feasible
@@ -1418,7 +1442,7 @@ def calibrate(
     controller, points, power_notes = None, [], []
     if power_points is not None:  # injected (tests, or a caller that already probed the GPU)
         controller, points = power_controller, list(power_points)
-    elif power_mode != "off":
+    elif power_mode != "off" and not fixed:
         controller, points, power_notes = setup_power(hw, power_mode, power_controller)
     from rigtune import kvtier
 
@@ -1482,7 +1506,7 @@ def calibrate(
     from rigtune.predict import Predictor
     from rigtune.spec_length import refine as refine_lengths
 
-    proposals, proposal_notes = seed_proposals_for(hw, plan, reg, seed_cfg, workload, opts)
+    proposals, proposal_notes = seed_proposals_for(hw, plan, reg, None if fixed else seed_cfg, workload, opts)
     seed_notes += proposal_notes
     if keeps is not None:
         held_back = [p[0] for p in proposals if not keeps(p[1])]
@@ -1500,7 +1524,7 @@ def calibrate(
                           feasible_fn=fits if keeps is None else (lambda c: fits(c) and keeps(c)),
                           quality=probe, gate=gate,
                           explore_space=([c for c in search_space(hw, plan, reg, workload, opts)
-                                          if keeps is None or keeps(c)] if opts.explore else []),
+                                          if keeps is None or keeps(c)] if opts.explore and not fixed else []),
                           spec_first=True, spec_beam=3 if opts.speculative_all else 2, rate_check=opts.rate_check,
                           decide_after_spec=opts.speculative_all,
                           retry_floor=retry_floor_fn(hw, reg, plan) if opts.speculative_all else None,
@@ -1514,7 +1538,21 @@ def calibrate(
                           on_skip=ledger.trial if ledger is not None else None)
     t0 = time.monotonic()
     try:
-        winner, notes = search.run(feasible)
+        if fixed and seed_cfg is not None:
+            # Even a single-candidate search can retry a startup failure with different flags.
+            if progress:
+                progress("seed", seed_cfg, None)
+            trial = runner.run(seed_cfg, "seed")
+            search.results.append(trial)
+            if progress:
+                progress("seed", seed_cfg, trial)
+            winner, notes = pick(search.results, objective, constraints)
+            if winner is None and trial.error:
+                notes.append(trial.error.splitlines()[0])
+            if refusal := strict_refusal(winner, search.results, objective, constraints):
+                raise RuntimeError(refusal)
+        else:
+            winner, notes = search.run(feasible)
     finally:
         if controller is not None and getattr(controller, "applied", None) is not None:
             controller.restore()  # type: ignore[attr-defined]
@@ -1769,6 +1807,9 @@ def _resolve_phased(spec: ModelSpec, objective: str, force_backend: Optional[str
                            recalibrate=recalibrate, workload=workload, constraints=constraints, progress=progress,
                            hw=hw, on_stage=on_stage, power_mode=power_mode if phases == "auto" else "off",
                            options=options)
+    if explicit_parallel(base.config):
+        note = "kept the explicit parallel command unified without splitting prefill and decode"
+        return base.model_copy(update={"notes": [*base.notes, note]})
     _, reg = select(hw, spec, force=base.backend, workload=workload,
                     report_reuse=bool(options is not None and options.report_reuse))
     say("disaggregate")

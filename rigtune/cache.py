@@ -150,9 +150,29 @@ def load(hw: HardwareDescriptor, model: ModelSpec, objective: str, workload: str
     return profile
 
 
+def _parallel_error(profile: Profile, hw: HardwareDescriptor) -> Optional[str]:
+    from rigtune.parallel import VERSIONS, validate_parallel
+
+    cfg = profile.config
+    if cfg.dcp == 1:
+        return None
+    if (profile.backend not in VERSIONS or hw.backend_version(profile.backend) != VERSIONS[profile.backend]
+            or cfg.backend != profile.backend or profile.backend_version != VERSIONS[profile.backend]):
+        return "DCP requires a verified engine version"
+    if profile.replicas != 1 or profile.disagg or not profile.prepared:
+        return "DCP requires one prepared engine"
+    try:
+        validate_parallel(cfg, profile.prepared.arch)
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
 def invalid_reason(profile: Profile, hw: HardwareDescriptor) -> Optional[str]:
     if profile.hardware_hash != hardware_hash(hw):
         return "hardware changed"
+    if why := _parallel_error(profile, hw):
+        return why
     current = hw.backend_version(profile.backend)
     if profile.backend_version != current:
         return f"{profile.backend} version changed ({profile.backend_version} -> {current})"
@@ -221,6 +241,8 @@ def portable_problems(profile: Profile, hw: HardwareDescriptor,
     changed, _ = library_changes(profile, hw)
     if changed:
         refuse.append(f"{profile.backend}'s libraries differ ({', '.join(changed)})")
+    if why := _parallel_error(profile, hw):
+        refuse.append(why)
     cfg, prepared = profile.config, profile.prepared
     host = []
     if cfg.kv_tier is not None:

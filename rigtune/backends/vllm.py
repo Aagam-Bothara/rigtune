@@ -1282,6 +1282,11 @@ class VllmBackend(BaseBackend):
         runs through the same EAGLE proposer (config/speculative.py SpeculativeConfig.use_eagle covers "mtp"). That is
         by analogy and unproven: no MTP trial has run with this cache; spec_notes says so in the profile, and the GPU
         validation in docs/benchmarks.md runs the pair once by hand."""
+        if cfg.dcp > 1:
+            from rigtune.parallel import config_error
+
+            if why := config_error(cfg):
+                return why
         spec = cfg.spec_decode or ""
         if spec.startswith("eagle3:") and cfg.kv_dtype == AMPERE_FP8_KV:
             return "EAGLE3 with the fp8 KV cache through FlashInfer (the draft model failed so on an A40)"
@@ -1412,6 +1417,10 @@ class VllmBackend(BaseBackend):
 
     def launch_spec(self, cfg: Config, model: PreparedModel, port: int,
                     gpus: Optional[Sequence[int]] = None) -> LaunchSpec:
+        if cfg.dcp > 1:
+            from rigtune.parallel import validate_parallel
+
+            validate_parallel(cfg, model.arch)
         refusal = self.config_refusal(cfg, model)
         if refusal:
             raise ValueError(refusal)
@@ -1450,6 +1459,8 @@ class VllmBackend(BaseBackend):
             args += ["--speculative-config", json.dumps(payload)]
         if cfg.tp > 1:
             args += ["--tensor-parallel-size", str(cfg.tp)]
+        if cfg.dcp > 1:  # DCP stripes the KV cache within the same TP ranks.
+            args += ["--decode-context-parallel-size", str(cfg.dcp)]
         if model.spec.revision and cfg.quant not in PREQUANTIZED:
             args += ["--revision", model.spec.revision]
         if remote_code_allowed(cfg, model):
@@ -1538,6 +1549,8 @@ class VllmBackend(BaseBackend):
 
     def disagg_launch_spec(self, cfg: Config, model: PreparedModel, port: int, role: str,
                            kv_transfer_config: dict, gpu_index: int, side_channel_port: int) -> LaunchSpec:
+        if cfg.dcp > 1:
+            raise ValueError("DCP is not offered with split prefill and decode")
         # One --kv-transfer-config per engine: the phases' connector, never a KV-cache tier besides it.
         spec = self.launch_spec(cfg.model_copy(update={"kv_tier": None}), model, port)
         spec.args += ["--kv-transfer-config", json.dumps(kv_transfer_config)]

@@ -432,6 +432,8 @@ def _shape(r: Any) -> str:
         return "one GPU"
     if r.replicas > 1 and r.config.tp > 1:
         return f"{r.replicas} replicas of tp={r.config.tp}"
+    if r.config.dcp > 1:
+        return f"tp={r.config.tp}, dcp={r.config.dcp}"
     return f"{r.replicas} replicas" if r.replicas > 1 else f"tp={r.config.tp}"
 
 
@@ -722,9 +724,13 @@ def _level_notes(chosen: TrialResult, pool: Sequence[TrialResult], objective: st
 LAYOUT_TUNE_TRIALS = 4
 
 
-def _shape_of(r: TrialResult) -> Tuple[int, int]:
-    """(replicas, tensor-parallel size): what makes two trials the same layout."""
-    return (max(1, r.replicas), max(1, r.config.tp or 1))
+_Shape = Tuple[int, ...]
+
+
+def _shape_of(r: TrialResult) -> _Shape:
+    """Group only trials with the same replica count, GPU width and cache split."""
+    ordinary = (max(1, r.replicas), max(1, r.config.tp or 1))
+    return ordinary + (r.config.dcp,) if r.config.dcp > 1 else ordinary
 
 
 def _tuning_steps(backend: BaseBackend) -> List[Tuple[str, Callable[[Config], Optional[Config]]]]:
@@ -802,7 +808,7 @@ def _beats(new: TrialResult, old: TrialResult, start: TrialResult, home: Optiona
 def _tune_layouts(results: List[TrialResult], ref: Optional[TrialResult], objective: str,
                   cons: Optional[Constraints], backend: BaseBackend, hw: HardwareDescriptor, model: PreparedModel,
                   run: Callable[[Config, int], TrialResult], trials: int,
-                  auto: bool) -> Tuple[List[str], Dict[Tuple[int, int], TrialResult]]:
+                  auto: bool) -> Tuple[List[str], Dict[_Shape, TrialResult]]:
     """Tune layouts for themselves, from each one's best trial, one setting at a time: the layout the pick would
     serve (else, when one GPU would be served, the best layout) judged as the pick is, and each other layout best
     at some level of users judged at those levels. `run(cfg, replicas)` measures and records one trial; at most
@@ -819,14 +825,14 @@ def _tune_layouts(results: List[TrialResult], ref: Optional[TrialResult], object
     pool = ([ref] if ref is not None else []) + ok
     served, _ = _layout_pick(pool if auto else ok, objective, cons)
     lead = served if served is not ref else _layout_pick(ok, objective, cons)[0]  # else the best layout
-    home: Dict[Tuple[int, int], Optional[List[int]]] = {_shape_of(lead): None}  # None: judged as the pick is
+    home: Dict[_Shape, Optional[List[int]]] = {_shape_of(lead): None}  # None: judged as the pick is
     for level, ranked in rank_by_level(pool, objective, cons).items():
         shape = _shape_of(ranked[0].result)
         if ranked[0].result is not ref and home.get(shape, []) is not None:
             home.setdefault(shape, []).append(level)
     order = list(home)  # the lead first, then the others in level order
     judged = pool if auto else ok  # what the pick chooses among, and so what sets its limits; grows with each trial
-    current: Dict[Tuple[int, int], TrialResult] = {}
+    current: Dict[_Shape, TrialResult] = {}
     for shape in order:
         mine = [r for r in ok if _shape_of(r) == shape]
         current[shape] = lead if shape == _shape_of(lead) else mine[0]
@@ -835,7 +841,7 @@ def _tune_layouts(results: List[TrialResult], ref: Optional[TrialResult], object
                 current[shape] = r
     start = dict(current)  # where each layout's tuning begins: no chain of ties may end measurably below it
     steps = {shape: _tuning_steps(backend) for shape in order}
-    tried: Dict[Tuple[int, int], List[str]] = {shape: [] for shape in order}
+    tried: Dict[_Shape, List[str]] = {shape: [] for shape in order}
     measured = {(_shape_of(r), r.config.key()) for r in results}
     fits = combination_fits(hw, {backend.name: backend}, SimpleNamespace(prepared={backend.name: model}))
     left = trials
@@ -874,13 +880,84 @@ def _tune_layouts(results: List[TrialResult], ref: Optional[TrialResult], object
 
 
 def _pick_tuned(results: Sequence[TrialResult], objective: str, cons: Optional[Constraints],
-                ends: Dict[Tuple[int, int], TrialResult]) -> Tuple[Optional[TrialResult], List[str]]:
+                ends: Dict[_Shape, TrialResult]) -> Tuple[Optional[TrialResult], List[str]]:
     """The layout pick (_layout_pick), where a tie within the winning layout goes to where its tuning ended: a tuning
     keeps a change only where it measurably helps, so the setting it kept is the one served when the two measure
     alike. (the trial; the pick's notes)"""
     first, said = _layout_pick(results, objective, cons)
     end = ends.get(_shape_of(first)) if first is not None else None
     return _layout_pick(results, objective, cons, prefer=variant_key(end)) if end is not None else (first, said)
+
+
+def _split_fit(hw: HardwareDescriptor, model: PreparedModel, backend: BaseBackend, cfg: Config) -> Optional[str]:
+    """A smaller KV pool alone does not prove every shard fits its actual GPU."""
+    from rigtune.memory import estimate
+    from rigtune.parallel import config_error
+
+    if reason := config_error(cfg) or _tp_width_reason(model, cfg.tp):
+        return reason
+    if why := backend.known_failure(cfg) or backend.config_refusal(cfg, model):
+        return str(why)
+    devices = _tp_devices(hw)[:cfg.tp]
+    if len(devices) != cfg.tp or any(g.cc < (8, 0) for g in devices):
+        return "requires a known group of Ampere or newer NVIDIA GPUs"
+    mm = backend.memory_model(hw)
+    for g in devices:
+        rank = hw.model_copy(update={"gpus": [g]})
+        if cfg.quant not in backend.supported_quants(rank) or not estimate(rank, model, cfg, mm).feasible:
+            return f"cannot verify fit and precision on GPU {g.index}"
+    return None
+
+
+def _dcp_trial(row: TrialResult, degrees: Sequence[int]) -> Tuple[Optional[Config], str]:
+    """Use evidence from a single successful level, never an average or a queue alone."""
+    levels = _levels(row)
+    if not any(m.cache_pressure for m in levels):
+        return None, "cache pressure unknown"
+    for m in sorted(levels, key=lambda level: level.concurrency, reverse=True):
+        p = m.cache_pressure
+        if p.get("preempted", 0) > 0:
+            why = "preemptions"
+        elif 0.90 <= p.get("cache_peak", 0) <= 1 and p.get("waiting_peak", 0) > 0:
+            why = "at least 90% KV use and waiting requests"
+        else:
+            continue
+        # Peaks do not measure how many more tokens were wanted. Start with the least communication.
+        return row.config.model_copy(update={"dcp": degrees[0]}), f"{why} at {m.concurrency} users"
+    return None, "no measured KV pressure with contention"
+
+
+def _split_trials(hw: HardwareDescriptor, model: PreparedModel, backend: BaseBackend, base: Profile,
+                  rows: Sequence[TrialResult], slots: int, run: Callable[[Config, int], TrialResult],
+                  objective: str, constraints: Constraints) -> Tuple[List[str], int]:
+    """Use a successful single-engine TP measurement as the control. Never retune a split."""
+    from rigtune.parallel import choices
+
+    singles = [r for r in rows if r.ok and r.replicas == 1 and r.config.tp > 1 and r.disagg is None]
+    reason = None
+    if slots <= 0:
+        reason = "no tuning slots"
+    elif not singles:
+        reason = "no successful single-engine TP measurement"
+    elif hw.backend_version(backend.name) != base.backend_version:
+        reason = "engine version changed"
+    elif base.config.kv_tier or base.disagg is not None:
+        reason = "KV tiers and disaggregation are excluded"
+    if reason:
+        return [f"DCP skipped: {reason}"], 0
+    row, _ = _layout_pick(singles, objective, constraints)
+    if row is None:
+        return ["DCP skipped: no usable TP control"], 0
+    options = choices(backend.name, base.backend_version, model.arch, row.config.tp)
+    if not options.dcp:
+        return ["DCP skipped: " + "; ".join(options.notes)], 0
+    proposed, why = _dcp_trial(row, options.dcp)
+    if proposed is None:
+        return [f"DCP skipped: {why}"], 0
+    if problem := _split_fit(hw, model, backend, proposed):
+        return [f"DCP skipped: {problem}"], 0
+    result = run(proposed, 1)
+    return [f"DCP tried on {_shape(result)}: {why}" + ("" if result.ok else " (trial failed)")], 1
 
 
 def calibrate_layout(
@@ -905,6 +982,13 @@ def calibrate_layout(
 
     if layout not in ("replicas", "tp", "auto"):
         raise ValueError("calibrate_layout needs layout 'replicas', 'tp' or 'auto'")
+    from rigtune.parallel import explicit_parallel
+
+    if explicit_parallel(base.config):
+        out = base.model_copy(deep=True)
+        out.layout, out.options = layout, {**base.options, "layout": layout}
+        out.notes.append("DCP search skipped: keeping the explicitly requested parallel layout")
+        return out
     # The single-GPU search's --min-requests holds for the layouts' measurements too.
     workload = with_minimum_requests(workload or get_workload(base.workload),
                                      int(base.options["samples"]) if "samples" in base.options else None)
@@ -985,6 +1069,11 @@ def calibrate_layout(
         return results[-1]
 
     ref = _single_reference(base)
+    ordinary = list(results)
+    controls = ordinary + ([ref] if ref is not None and start > 1 else [])
+    split_notes, spent = _split_trials(hw, model, backend, base, controls, tune_trials, _run_tuned,
+                                       objective, constraints)
+    tier_note.extend(split_notes)
     if start > 1 and not results:  # it takes every GPU here, and no other split of them holds it
         out = base.model_copy(deep=True)
         out.layout, out.options = layout, {**base.options, "layout": layout}
@@ -992,14 +1081,16 @@ def calibrate_layout(
                                                     f"serving on {_shape(base)}"]
         return out
     against = layout == "auto" or start > 1  # whether the search's own pick competes: under tp it is one too
-    tuning, tuned = _tune_layouts(results, ref, objective, constraints, backend, hw, model, _run_tuned,
-                                  tune_trials, auto=against)
+    tuning, tuned = _tune_layouts(ordinary, ref, objective, constraints, backend, hw, model, _run_tuned,
+                                  tune_trials - spent, auto=against)
     elapsed = time.monotonic() - t0
 
     ok = [r for r in results if r.ok]
     if not ok:
         errors = "; ".join(sorted({(r.error or "failed").splitlines()[0] for r in results})) or "nothing to try"
-        return _fallback(base, "auto" if start > 1 else layout, f"every multi-GPU trial failed ({errors})")
+        out = _fallback(base, "auto" if start > 1 else layout, f"every multi-GPU trial failed ({errors})")
+        out.notes.extend(split_notes)
+        return out
     best, said = _pick_tuned(ok, objective, constraints, tuned)
     chosen = best
     pool = ok

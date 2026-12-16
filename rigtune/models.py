@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import time
-from typing import Any, ClassVar, Dict, List, Literal, Optional, Tuple
+from typing import Any, ClassVar, Dict, List, Literal, Mapping, Optional, Tuple
 
 from pydantic import AliasChoices, BaseModel, Field, field_validator, model_serializer
 
@@ -319,7 +319,8 @@ class Config(BaseModel):
     # speculative decoding: "ngram|ngram_gpu|suffix|mtp:<k>" | "draft|eagle3:<hf_id>:<k>"
     spec_decode: Optional[str] = None
     spec_head_quant: Optional[str] = None
-    tp: int = 1  # tensor-parallel degree across GPUs
+    tp: int = 1  # GPUs per engine, including ranks that split the KV cache
+    dcp: int = Field(default=1, ge=1)  # decode context parallelism within this width
     # A KV-cache tier below the GPU pool (vLLM's offloading connector, SGLang's hierarchical cache):
     # "host:<GiB>" of host RAM, or "host:<GiB>+disk:<GiB>" with a directory under rigtune's own cache dir
     # behind it. None = GPU only, as in every profile before tiers. Only --kv-tier auto tries one.
@@ -339,6 +340,17 @@ class Config(BaseModel):
     power_limit_w: Optional[int] = None  # board power cap
     sm_clock_mhz: Optional[int] = None  # upper bound of the locked SM clock range
 
+    def model_copy(self, *, update: Optional[Mapping[str, Any]] = None, deep: bool = False) -> Config:
+        """A split chosen for one width need not fit another. Keep only an explicitly supplied new split."""
+        if update and update.get("tp", self.tp) != self.tp:
+            update = {"dcp": 1, **update}
+        return super().model_copy(update=update, deep=deep)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "tp" and value != self.tp:
+            self.dcp = 1
+        super().__setattr__(name, value)
+
     def key(self) -> str:
         parts = [self.backend, self.quant, f"ctx{self.ctx}", f"b{self.batch}"]
         if self.gpu_memory_utilization is not None:
@@ -357,6 +369,8 @@ class Config(BaseModel):
             parts.append(f"sd={self.spec_decode}")  # no brackets: rich reads [..] as console markup
         if self.tp > 1:
             parts.append(f"tp{self.tp}")
+        if self.dcp > 1:
+            parts.append(f"dcp{self.dcp}")
         if self.kv_tier is not None:
             parts.append("tier=" + self.kv_tier.replace(":", ""))  # host16, host16+disk40
         for k in sorted(self.extra):
@@ -384,6 +398,8 @@ class Config(BaseModel):
     @model_serializer(mode="wrap")
     def _omit_unset_head_quant(self, handler) -> Dict[str, Any]:
         data = handler(self)
+        if self.dcp == 1:
+            data.pop("dcp", None)
         if self.spec_head_quant is None:
             data.pop("spec_head_quant", None)
         if self.kernels is None:  # written only when set, so every profile from before it is saved as it was

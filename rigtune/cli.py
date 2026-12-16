@@ -106,7 +106,8 @@ def _print_profile(p: Profile) -> None:
         each = "one per GPU" if p.config.tp <= 1 else f"each a tensor-parallel engine on {p.config.tp} GPUs"
         console.print(f"[bold]layout[/]:  {p.replicas} replicas, {each}, behind a load balancer")
     elif p.config.tp > 1:
-        console.print(f"[bold]layout[/]:  tensor parallel across {p.config.tp} GPUs")
+        split = f", DCP {p.config.dcp}" if p.config.dcp > 1 else ""
+        console.print(f"[bold]layout[/]:  tensor parallel across {p.config.tp} GPUs{split}")
     if p.options:
         console.print(f"[bold]options[/]: {', '.join(f'{k}={v}' for k, v in sorted(p.options.items()))}")
     _print_field("launch", " ".join(p.launch_args))

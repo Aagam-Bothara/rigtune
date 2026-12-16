@@ -247,7 +247,14 @@ def estimate(
             "full_attention_layers": (arch.full_attention_layers + extra_layers
                                       if arch.full_attention_layers is not None else None)})
         model = model.model_copy(update={"arch": grown})
-    kv = kv_cache_bytes(model, cfg, mm.kv_tokens_fn(cfg), mm.hybrid_for(cfg, model.arch))
+    tokens = mm.kv_tokens_fn(cfg)
+    if cfg.dcp > 1:
+        # Uniform full attention only. One local page covers D logical pages across the group.
+        # Allow larger page alignment for MLA. This is a planning estimate, not measured capacity.
+        page = 64 if mla else 16
+        streams = max(1, cfg.batch)
+        tokens = -(-tokens // (streams * page * cfg.dcp)) * streams * page
+    kv = kv_cache_bytes(model, cfg, tokens, mm.hybrid_for(cfg, model.arch))
 
     # Partial GPU offload (llama.cpp): only the offloaded fraction lands on the device.
     if mm.device == "gpu" and cfg.n_gpu_layers is not None:

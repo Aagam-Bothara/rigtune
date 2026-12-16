@@ -608,6 +608,8 @@ class BaseBackend:
         """One full engine pinned to one GPU, or to a group of cfg.tp GPUs, for the replicas layout. Without a
         KV-cache tier: its host RAM was budgeted for one engine, and every replica would take it again. A group's
         tensor-parallel engine judges peer-to-peer by NVLink between the group's own GPUs (launch_spec's `gpus`)."""
+        if cfg.dcp > 1:
+            raise ValueError("DCP is not supported in a replica group")
         group = [gpu_index] if isinstance(gpu_index, int) else list(gpu_index)
         tier_free = cfg.model_copy(update={"kv_tier": None})
         if len(group) > 1 and self.supports_tp:

@@ -71,13 +71,16 @@ BARE = {
     "vllm": ("enable-prefix-caching", "no-enable-prefix-caching", "trust-remote-code", "enforce-eager",
              "enable-chunked-prefill", "no-enable-chunked-prefill", "disable-log-requests", "disable-log-stats",
              "enable-auto-tool-choice", "language-model-only", "disable-custom-all-reduce", "enable-ssl-refresh",
-             "enable-prompt-tokens-details", "async-scheduling", "no-async-scheduling", "enable-expert-parallel"),
+             "enable-prompt-tokens-details", "async-scheduling", "no-async-scheduling", "enable-expert-parallel",
+             "dcp-q-replicate", "no-dcp-q-replicate"),
     "sglang": ("disable-radix-cache", "trust-remote-code", "enable-torch-compile", "disable-cuda-graph",
                "disable-overlap-schedule", "enable-mixed-chunk", "enable-dp-attention", "enable-metrics",
-               "skip-server-warmup", "enable-cache-report", "enable-ssl-refresh", "enable-hierarchical-cache"),
+               "skip-server-warmup", "enable-cache-report", "enable-ssl-refresh", "enable-hierarchical-cache",
+               "dcp-replicate-q-proj", "no-dcp-replicate-q-proj"),
 }
-# Single-dash short forms, as the engines spell them (vLLM's -tp, -pp and -q).
-SHORT = {"vllm": {"-tp": "tensor-parallel-size", "-pp": "pipeline-parallel-size", "-q": "quantization"}, "sglang": {}}
+# Keep an explicit DCP size in extra, as for the long spelling. Automatic layouts must leave it alone.
+SHORT = {"vllm": {"-tp": "tensor-parallel-size", "-pp": "pipeline-parallel-size", "-q": "quantization",
+                  "-dcp": "decode-context-parallel-size"}, "sglang": {}}
 # Other names an engine takes for a flag rigtune reads, read as that flag.
 ALIAS = {"vllm": {}, "sglang": {"speculative-draft-model": "speculative-draft-model-path",
                                 "enable-hicache": "enable-hierarchical-cache"}}
@@ -177,8 +180,9 @@ def _flags(engine: str, rest: List[str],
     while i < len(rest):
         start = i
         tok = rest[i]
-        if tok in SHORT[engine]:
-            tok = "--" + SHORT[engine][tok]
+        short, sep, arg = tok.partition("=")
+        if short in SHORT[engine]:
+            tok = "--" + SHORT[engine][short] + sep + arg
         if not tok.startswith("--"):
             raise ValueError(f"unexpected argument at position {i + 1} of the command's flags (not a --flag)")
         name, eq, value = tok[2:].partition("=")

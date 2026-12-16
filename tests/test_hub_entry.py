@@ -544,6 +544,7 @@ def test_config_model_fields_every_field_is_carried_or_refused():
         "spec_decode",
         "spec_head_quant",
         "tp",
+        "dcp",
         "kv_tier",
         "kernels",
         "text_only",
@@ -610,6 +611,10 @@ def test_config_model_fields_every_field_is_carried_or_refused():
     assert cfg1.kv_tier == "host:32+disk:64"
     assert cfg1.kernels == "attn=flashinfer,cg=full"
     assert cfg1.text_only is True
+
+    split = _profile(cfg_updates={"tp": 2, "dcp": 2, "power_limit_w": None, "sm_clock_mhz": None})
+    split = split.model_copy(update={"hardware": _hw(gpu_count=2)})
+    assert config_of(parse(pack(split).to_json()))[0].dcp == 2
 
     # Test 2: llama.cpp fields (n_gpu_layers, n_batch).
     p2 = _profile(
