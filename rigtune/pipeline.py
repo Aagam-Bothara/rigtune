@@ -1595,7 +1595,8 @@ def calibrate(
         if controller is not None and getattr(controller, "applied", None) is not None:
             controller.restore()  # type: ignore[attr-defined]
     if winner is None:
-        raise RuntimeError("calibration failed: " + "; ".join(notes))
+        error = ParallelTrialFailed if fixed and not constraints.strict else RuntimeError
+        raise error("calibration failed: " + "; ".join(notes))
     elapsed = time.monotonic() - t0
     notes = (power_notes + version_notes + list(plan.notes) + tier_notes + client_notes + gate_notes + seed_notes
              + notes + spec_notes)
@@ -1670,6 +1671,10 @@ def distributed_arrangement(hw: HardwareDescriptor, layout: str = "single", phas
     if phases != "unified" and (phases != "auto" or two):
         return f"--phases {phases}"
     return None
+
+
+class ParallelTrialFailed(RuntimeError):
+    """The one measurement of an explicit parallel command produced no usable result."""
 
 
 class OptionRefused(ValueError):

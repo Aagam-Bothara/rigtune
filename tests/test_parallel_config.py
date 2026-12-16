@@ -458,3 +458,66 @@ def test_explain_shows_changed_split(hw_a100, backend, field, flag):
     assert any(flag in line and "1 -> 2" in line for line in lines), lines
     if backend == "vllm" and field == "attn_dp":
         assert any("--tensor-parallel-size" in line and "4 -> 2" in line for line in lines)
+
+
+@pytest.mark.parametrize("command", [
+    "vllm serve M -tp 2 -dp 2",
+    "vllm serve M -tp 2 --decode_context_parallel_size=2",
+    "sglang serve --model-path M --tp-size 4 --attn-dp-size 2",
+])
+def test_parallel_dropin_announces_one_trial_instead_of_search(command):
+    from rigtune.cli import drop_in_argv
+
+    said = []
+    drop_in_argv(command.split(), {}, said=said)
+    message = " ".join(said).lower()
+    assert "20m" not in message and "changes to it" not in message and "drafters" not in message
+    assert "once" in message or "one trial" in message or "one measurement" in message
+    as_is = []
+    drop_in_argv(["--as-is", *command.split()], {}, said=as_is)
+    assert "nothing is measured" in " ".join(as_is)
+    ordinary = []
+    drop_in_argv("vllm serve M -tp 2 -dp 1".split(), {}, said=ordinary)
+    assert "changes to it" in " ".join(ordinary)
+
+
+@pytest.mark.usefixtures("no_network")
+def test_failed_dropin_keeps_original_command(monkeypatch, spec):
+    from rigtune import cli, pipeline
+    from rigtune.backends.vllm import VllmBackend
+    from rigtune.models import TrialMetrics, TrialResult
+    from tests.test_tpxdp import _gpus
+
+    hw = _gpus(4)
+    hw.backends["vllm"].version = "0.33.0"
+    candidates, reg = pipeline.select(hw, spec, force="vllm")
+    plan = pipeline.prepare_and_plan(hw, spec, candidates, reg)
+    calls, served = [], []
+
+    class Failed:
+        def run(self, cfg, stage):
+            calls.append(cfg)
+            return TrialResult(config=cfg, stage=stage, metrics=TrialMetrics(), error="benchmark timed out")
+
+    def stop(profile):
+        served.append(profile)
+        raise SystemExit(0)  # stop before serving
+
+    calibrate = pipeline.calibrate
+    monkeypatch.setattr(pipeline, "probe", lambda: hw)
+    monkeypatch.setattr(pipeline, "prepare_and_plan", lambda *a, **kw: plan)
+    monkeypatch.setattr(pipeline, "calibrate", lambda *a, **kw: calibrate(*a, **kw, runner=Failed()))
+    monkeypatch.setattr(pipeline.profile_cache, "load", lambda *a, **kw: None)
+    monkeypatch.setattr(pipeline.profile_cache, "save", lambda *a, **kw: pytest.fail("cached failed trial"))
+    monkeypatch.setattr(VllmBackend, "materialize", lambda self, model, quants: model)
+    monkeypatch.setattr(cli, "_print_profile", stop)
+    command = f"vllm serve {spec.hf_id} -tp 2 -dp 2 --max-num-seqs 17".split()
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(command)
+    assert len(calls) == 1
+    assert stopped.value.code == 0 and len(served) == 1
+    assert served[0].config == calls[0]
+    args = served[0].launch_args
+    for flag, value in [("--tensor-parallel-size", "2"), ("--data-parallel-size", "2"), ("--max-num-seqs", "17")]:
+        assert args.count(flag) == 1 and args[args.index(flag) + 1] == value
+    assert "uncalibrated" in str(served[0].notes).lower()
