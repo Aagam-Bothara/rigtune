@@ -50,6 +50,11 @@ from rigtune.models import HardwareDescriptor
 logger = logging.getLogger(__name__)
 
 MAX_REPOS_PER_AUTHOR = 3
+MAX_DOWNLOADS_PER_AUTHOR = 12
+MAX_SEARCH_REPOS = 30
+MAX_SEARCH_DOWNLOADS = 60
+MAX_SEARCH_BYTES = 4 * 1024 * 1024
+MAX_SEARCH_LIST_LIMIT = 500
 _FIT_RANK = {"same": 0, "close": 1, "no": 2}
 
 
@@ -176,19 +181,48 @@ def search(
         return []
 
     tags = ["rigtune", f"rigtune-v{SCHEMA}", model_tag(clean_model)]
-    repos = hub.search_repos(tags, limit=max(limit * 3, 50))
+    list_limit = min(MAX_SEARCH_LIST_LIMIT, max(limit * 10, 200))
+    repos = hub.search_repos(tags, limit=list_limit)
 
     author_counts: Dict[str, int] = {}
+    author_downloads: Dict[str, int] = {}
+    repos_tried = 0
+    total_downloads = 0
+    total_bytes = 0
     results: List[Found] = []
     ver_map = versions or {}
 
+    def _download_bounded(repo_id: str, filename: str, commit: str, max_bytes: int, author_key: str) -> Optional[bytes]:
+        nonlocal total_downloads, total_bytes
+        if total_downloads >= MAX_SEARCH_DOWNLOADS or total_bytes >= MAX_SEARCH_BYTES:
+            return None
+        if author_downloads.get(author_key, 0) >= MAX_DOWNLOADS_PER_AUTHOR:
+            return None
+        remaining = MAX_SEARCH_BYTES - total_bytes
+        if remaining <= 0:
+            return None
+        total_downloads += 1
+        author_downloads[author_key] = author_downloads.get(author_key, 0) + 1
+        data = hub.download_bytes(repo_id, filename, revision=commit, max_bytes=min(max_bytes, remaining))
+        total_bytes += len(data)
+        return data
+
     for repo in repos:
+        if repos_tried >= MAX_SEARCH_REPOS or total_downloads >= MAX_SEARCH_DOWNLOADS or total_bytes >= MAX_SEARCH_BYTES:
+            break
         author_key = repo.author.lower()
         if author_counts.get(author_key, 0) >= MAX_REPOS_PER_AUTHOR:
             continue
+        if author_downloads.get(author_key, 0) >= MAX_DOWNLOADS_PER_AUTHOR:
+            continue
+        # Count every repository tried against the author cap so invalid/spoofed repos cannot bypass it.
+        author_counts[author_key] = author_counts.get(author_key, 0) + 1
+        repos_tried += 1
         try:
             commit = repo.sha if repo.sha else hub.resolve_commit(repo.repo_id, "main")
-            idx_bytes = hub.download_bytes(repo.repo_id, "index.json", revision=commit, max_bytes=MAX_INDEX_BYTES)
+            idx_bytes = _download_bounded(repo.repo_id, "index.json", commit, MAX_INDEX_BYTES, author_key)
+            if idx_bytes is None:
+                continue
             idx = parse_index(idx_bytes)
         except Exception as exc:
             logger.debug("skipping hub repo %s: %s", repo.repo_id, exc)
@@ -197,12 +231,15 @@ def search(
             logger.debug("skipping tag-spoofed repo %s (index model %s != %s)", repo.repo_id, idx["model"], clean_model)
             continue
 
-        repo_added = False
         for tag in sorted(idx["picks"]):
+            if total_downloads >= MAX_SEARCH_DOWNLOADS or total_bytes >= MAX_SEARCH_BYTES:
+                break
+            if author_downloads.get(author_key, 0) >= MAX_DOWNLOADS_PER_AUTHOR:
+                break
             try:
-                raw = hub.download_bytes(
-                    repo.repo_id, f"picks/{tag}.json", revision=commit, max_bytes=MAX_ENTRY_BYTES
-                )
+                raw = _download_bounded(repo.repo_id, f"picks/{tag}.json", commit, MAX_ENTRY_BYTES, author_key)
+                if raw is None:
+                    break
                 entry = parse(raw)
             except Exception as exc:
                 logger.debug("skipping invalid pick %s:%s: %s", repo.repo_id, tag, exc)
@@ -228,9 +265,6 @@ def search(
                     last_modified=repo.last_modified,
                 )
             )
-            repo_added = True
-        if repo_added:
-            author_counts[author_key] = author_counts.get(author_key, 0) + 1
 
     results.sort(key=_rank_key)
     return results[:limit]

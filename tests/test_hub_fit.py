@@ -246,9 +246,9 @@ def test_fit_no_on_missing_engine_insufficient_tp_vendor_cc_and_vram():
     assert res_cc.level == "no"
     assert any("compute capability" in r.lower() or "9.0" in r for r in res_cc.reasons)
 
-    # Too little VRAM (< 90% of entry)
+    # Smaller VRAM defers exact fit judgement to the memory planner ("close", not guessed "no").
     res_vram = fit(_entry(), _hw(name="NVIDIA A100-PCIE-40GB", cc=(8, 0), vram_gib=40), {})
-    assert res_vram.level == "no"
+    assert res_vram.level == "close"
     assert any("vram" in r.lower() or "40" in r for r in res_vram.reasons)
 
 
@@ -340,3 +340,63 @@ def test_fit_allows_known_or_same_owner_draft_without_flag(target: str, spec: st
     )
     res = fit(entry, _hw(), {})
     assert res.level == "same", res.reasons
+
+
+def test_fit_catches_disk_first_kv_tier_mixed_gpus_incompatible_spec_and_kernels_and_defers_vram():
+    # Item 12:
+    # 1. disk:4096+host:1024 MUST check host RAM (not only host: prefix!) AND disk tier support.
+    disk_first = _entry(
+        engine={"name": "sglang", "version": "0.5.23", "libs": {}},
+        settings={"kv_tier": "disk:4096+host:1024"},
+    )
+    res_tier = fit(disk_first, _hw(backend="sglang", version="0.5.23", libs={}, ram_gib=256), {})
+    assert res_tier.level == "no"
+    assert any("ram" in r.lower() or "host" in r.lower() for r in res_tier.reasons)
+
+    # vLLM has no disk tier (tier_disk_refusal) -> must be "no" even with huge RAM!
+    vllm_disk = _entry(settings={"kv_tier": "host:32+disk:64"})
+    res_vllm_disk = fit(vllm_disk, _hw(ram_gib=256), {})
+    assert res_vllm_disk.level == "no"
+    assert any("disk" in r.lower() for r in res_vllm_disk.reasons)
+
+    # 2. Suffix decoding on SGLang -> "no" (SGLang has no suffix speculative decoding).
+    sg_suffix = _entry(
+        engine={"name": "sglang", "version": "0.5.23", "libs": {}},
+        settings={"spec_decode": "suffix:24"},
+    )
+    res_sg_suffix = fit(sg_suffix, _hw(backend="sglang", version="0.5.23", libs={}), {})
+    assert res_sg_suffix.level == "no"
+    assert any("suffix" in r.lower() for r in res_sg_suffix.reasons)
+
+    # 3. vLLM-only kernels on SGLang (e.g. O=2, gp=1, mode=3) -> "no".
+    sg_vllm_k = _entry(
+        engine={"name": "sglang", "version": "0.5.23", "libs": {}},
+        settings={"kernels": "O=2,gp=1"},
+    )
+    res_sg_k = fit(sg_vllm_k, _hw(backend="sglang", version="0.5.23", libs={}), {})
+    assert res_sg_k.level == "no"
+    assert any("kernel" in r.lower() or "sglang" in r.lower() for r in res_sg_k.reasons)
+
+    # 4. Mixed A100 + A40 machine on a 2x A100 entry MUST NOT return "same"!
+    tp2_a100 = _entry(hardware={"gpu_count": 2}, settings={"tp": 2})
+    mixed_hw = _hw(gpu_count=1).model_copy(update={
+        "gpus": [
+            GPUInfo(
+                vendor="nvidia", name="NVIDIA A100-SXM4-80GB", index=0,
+                compute_capability=(8, 0), vram_total_bytes=80 * 1024**3, vram_free_bytes=78 * 1024**3,
+            ),
+            GPUInfo(
+                vendor="nvidia", name="NVIDIA A40", index=1,
+                compute_capability=(8, 6), vram_total_bytes=48 * 1024**3, vram_free_bytes=46 * 1024**3,
+            ),
+        ]
+    })
+    res_mixed = fit(tp2_a100, mixed_hw, {})
+    assert res_mixed.level != "same"
+    assert any("A40" in r or "8.6" in r or "48" in r for r in res_mixed.reasons)
+
+    # 5. Smaller GPU VRAM (e.g., 40 GiB vs 80 GiB) returns "close" so the memory planner decides, not "no".
+    res_smaller_vram = fit(_entry(), _hw(name="NVIDIA A100-PCIE-40GB", cc=(8, 0), vram_gib=40), {})
+    assert res_smaller_vram.level == "close"
+    assert any("vram" in r.lower() or "40" in r for r in res_smaller_vram.reasons)
+

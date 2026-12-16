@@ -638,4 +638,38 @@ def test_config_model_fields_every_field_is_carried_or_refused():
     assert cfg2.n_batch == 1024
 
 
+def test_parse_enforces_gpu_count_equals_tp_times_replicas_tp_limit_without_spec_and_spec_head_quant():
+    # Item 12:
+    # 1. gpu_count: 0 on a GPU engine must be refused (must equal tp * replicas).
+    d = _sample_dict()
+    d["hardware"]["gpu_count"] = 0
+    with pytest.raises(HubError, match="gpu_count|tp"):
+        parse(json.dumps(d).encode("utf-8"))
+
+    # 2. gpu_count != tp * replicas must be refused.
+    d2 = _sample_dict()
+    d2["hardware"]["gpu_count"] = 1
+    d2["settings"]["tp"] = 2
+    d2["settings"]["replicas"] = 1
+    with pytest.raises(HubError, match="gpu_count|tp"):
+        parse(json.dumps(d2).encode("utf-8"))
+
+    # 3. tp * replicas > 64 must be refused even when spec_decode is None!
+    d3 = _sample_dict()
+    d3["hardware"]["gpu_count"] = 64
+    d3["settings"]["spec_decode"] = None
+    d3["settings"]["tp"] = 8
+    d3["settings"]["replicas"] = 9  # 72 > 64
+    with pytest.raises(HubError, match="64|tp"):
+        parse(json.dumps(d3).encode("utf-8"))
+
+    # 4. spec_head_quant with ngram (not mtp) must be refused!
+    d4 = _sample_dict()
+    d4["settings"]["spec_decode"] = "ngram:4"
+    d4["settings"]["spec_head_quant"] = "fp8"
+    with pytest.raises(HubError, match="spec_head_quant|mtp"):
+        parse(json.dumps(d4).encode("utf-8"))
+
+
+
 

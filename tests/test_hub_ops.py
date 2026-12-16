@@ -431,3 +431,66 @@ def test_push_aborts_on_old_pick_error_enforces_limit_refuses_unrelated_repo_and
         commit_push(prep_b, hub)
 
 
+def test_search_defeats_author_spam_counts_invalid_repos_and_caps_downloads_and_bytes():
+    # Item 13:
+    # 1. 60 spam repos from one author (invalid OR valid, with high downloads) must NOT bury the honest repo,
+    #    and invalid repos must STILL count against MAX_REPOS_PER_AUTHOR!
+    hub = FakeHub()
+    honest = _entry(model_id="Qwen/Qwen3-8B", title="honest-pick")
+    push(honest, "honest/rigtune-qwen:ok", hub, public=True)
+    hub.set_stats("honest/rigtune-qwen", downloads=1)
+
+    readme_tag = render_card_readme("spammer/junk", "Qwen/Qwen3-8B", {"p": honest})
+    for i in range(60):
+        repo_id = f"spammer/invalid-{i:02d}"
+        hub.commit_files(
+            repo_id,
+            {"index.json": b"{broken", "README.md": readme_tag},
+            message="spam",
+            public=True,
+        )
+        hub.set_stats(repo_id, downloads=100_000 - i)
+
+    dl_calls = {"count": 0, "bytes": 0}
+    orig_dl = hub.download_bytes
+
+    def counting_dl(repo_id: str, filename: str, *, revision: str, max_bytes: int) -> bytes:
+        dl_calls["count"] += 1
+        data = orig_dl(repo_id, filename, revision=revision, max_bytes=max_bytes)
+        dl_calls["bytes"] += len(data)
+        return data
+
+    hub.download_bytes = counting_dl  # type: ignore[method-assign]
+    found = search("Qwen/Qwen3-8B", _hw(), hub, limit=20)
+    assert [f.repo for f in found] == ["honest/rigtune-qwen"]
+    # Spammer's 60 invalid repos must be cut off after MAX_REPOS_PER_AUTHOR (3) attempts, NOT 60!
+    assert dl_calls["count"] <= MAX_REPOS_PER_AUTHOR + 5
+
+    # 2. Many authors with huge repos must still hit hard download & byte caps in one search().
+    from rigtune.hub.ops import MAX_SEARCH_BYTES, MAX_SEARCH_DOWNLOADS
+
+    hub2 = FakeHub()
+    big_picks = {f"p{j:03d}": _entry(model_id="Qwen/Qwen3-8B", title=f"p{j:03d}") for j in range(50)}
+    for a in range(25):
+        repo_id = f"author{a:02d}/qwen-picks"
+        files = {f"picks/{t}.json": e.to_json() for t, e in big_picks.items()}
+        files["index.json"] = build_index("Qwen/Qwen3-8B", big_picks)
+        files["README.md"] = render_card_readme(repo_id, "Qwen/Qwen3-8B", big_picks)
+        hub2.commit_files(repo_id, files, message="many", public=True)
+
+    dl2 = {"count": 0, "bytes": 0}
+    orig_dl2 = hub2.download_bytes
+
+    def counting_dl2(repo_id: str, filename: str, *, revision: str, max_bytes: int) -> bytes:
+        dl2["count"] += 1
+        data = orig_dl2(repo_id, filename, revision=revision, max_bytes=max_bytes)
+        dl2["bytes"] += len(data)
+        return data
+
+    hub2.download_bytes = counting_dl2  # type: ignore[method-assign]
+    search("Qwen/Qwen3-8B", _hw(), hub2, limit=20)
+    assert dl2["count"] <= MAX_SEARCH_DOWNLOADS
+    assert dl2["bytes"] <= MAX_SEARCH_BYTES
+
+
+

@@ -272,9 +272,13 @@ class EntrySettings(_StrictModel):
 
     @model_validator(mode="after")
     def _v_spec_decode_and_pin(self) -> "EntrySettings":
+        if self.tp * self.replicas > 64:
+            raise ValueError("tp * replicas must be <= 64")
         if self.spec_decode is None:
             if self.spec_revision is not None:
                 raise ValueError("spec_revision requires spec_decode")
+            if self.spec_head_quant is not None:
+                raise ValueError("spec_head_quant requires spec_decode")
             return self
         _check_clean_text(self.spec_decode, "spec_decode", max_len=220)
         try:
@@ -285,9 +289,11 @@ class EntrySettings(_StrictModel):
             raise ValueError(f"unknown speculative method {kind!r}")
         if not (1 <= k <= 64):
             raise ValueError(f"spec_decode draft count must be 1..64, not {k}")
-        if kind in speculative.SECOND_MODEL:
-            if not second:
-                raise ValueError(f"spec_decode {kind!r} requires a draft repository id")
+        if self.spec_head_quant is not None and (kind != "mtp" or self.spec_head_quant != "fp8"):
+            raise ValueError("spec_head_quant is only valid as 'fp8' with an mtp speculative head")
+        if second is not None:
+            if kind not in speculative.SECOND_MODEL:
+                raise ValueError(f"spec_decode {kind!r} must not name a second repository")
             _check_hub_repo(second, "spec_decode draft repo")
             if self.spec_revision is None:
                 raise ValueError(
@@ -295,12 +301,10 @@ class EntrySettings(_StrictModel):
                     "40-character spec_revision commit SHA"
                 )
         else:
-            if second is not None:
-                raise ValueError(f"spec_decode {kind!r} must not name a second repository")
+            if kind in speculative.SECOND_MODEL and not speculative.own_drafter(self.spec_decode):
+                raise ValueError(f"spec_decode {kind!r} requires a draft repository id")
             if self.spec_revision is not None:
-                raise ValueError(f"spec_decode {kind!r} takes no spec_revision")
-        if self.tp * self.replicas > 64:
-            raise ValueError("tp * replicas must be <= 64")
+                raise ValueError(f"spec_decode {self.spec_decode!r} takes no spec_revision")
         return self
 
 
@@ -466,6 +470,23 @@ class HubEntry(_StrictModel):
         if v:
             raise ValueError("artifacts must be empty in schema 1 (compiled kernels are not supported yet)")
         return v
+
+    @model_validator(mode="after")
+    def _v_hardware_matches_engine(self) -> "HubEntry":
+        if self.engine.name.endswith("-cpu"):
+            if self.hardware.gpu_count != 0:
+                raise ValueError(
+                    f"CPU engine {self.engine.name!r} requires hardware.gpu_count == 0, got {self.hardware.gpu_count}"
+                )
+            if self.settings.tp != 1:
+                raise ValueError(f"CPU engine {self.engine.name!r} requires settings.tp == 1, got {self.settings.tp}")
+        else:
+            expected_gpus = self.settings.tp * self.settings.replicas
+            if self.hardware.gpu_count != expected_gpus:
+                raise ValueError(
+                    f"hardware.gpu_count ({self.hardware.gpu_count}) must equal tp * replicas ({expected_gpus})"
+                )
+        return self
 
     def to_json(self) -> bytes:
         """Canonical UTF-8 JSON bytes with sorted keys (deterministic for hashing and diffs)."""
@@ -695,7 +716,7 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
 
     need_gpus = max(1, cfg.tp) * max(1, profile.replicas)
     gpus = profile.hardware.gpus
-    if gpus:
+    if gpus and not profile.backend.endswith("-cpu"):
         g0 = gpus[0]
         hw_entry = EntryHardware(
             gpu_vendor=g0.vendor if g0.vendor in KNOWN_VENDORS else "unknown",

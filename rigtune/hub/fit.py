@@ -12,16 +12,15 @@ import re
 from dataclasses import dataclass
 from typing import Dict, List, Literal, Optional, Tuple
 
-from rigtune import cache, speculative
+from rigtune import cache, kernels, kvtier, speculative
 from rigtune.backends import get_backend
 from rigtune.backends import vllm as vllm_backend
 from rigtune.hub.entry import HubEntry, HubError, config_of
-from rigtune.memory import HOST_TIER_RESERVE
-from rigtune.models import GiB, HardwareDescriptor
+from rigtune.memory import disk_tier_budget
+from rigtune.models import GiB, GPUInfo, HardwareDescriptor, parse_kv_tier
 
 FitLevel = Literal["same", "close", "no"]
 
-_HOST_TIER_RE = re.compile(r"^host:(\d+)")
 _VER_PAIR_RE = re.compile(r"(\d+)\.(\d+)")
 
 
@@ -117,88 +116,268 @@ def _local_interconnect(hw: HardwareDescriptor, count: int) -> str:
     return "unknown"
 
 
+def _append_unique(items: List[str], reason: str) -> None:
+    if reason not in items:
+        items.append(reason)
+
+
+def _check_spec_support(
+    entry: HubEntry,
+    local_version: Optional[str],
+    no_reasons: List[str],
+) -> None:
+    """Ask rigtune's speculative helpers whether `entry.engine.name` can run this speculation setting."""
+    spec = entry.settings.spec_decode
+    head_quant = entry.settings.spec_head_quant
+    if not spec:
+        if head_quant is not None:
+            _append_unique(no_reasons, "spec_head_quant requires spec_decode")
+        return
+
+    engine_name = entry.engine.name
+    try:
+        kind, _second, _k = speculative.parse(spec)
+    except ValueError as exc:
+        _append_unique(no_reasons, f"invalid spec_decode {spec!r}: {exc}")
+        return
+
+    if engine_name == "vllm":
+        try:
+            speculative.vllm_config(
+                spec,
+                revision=entry.settings.spec_revision or entry.model.revision,
+                head_quant=head_quant,
+            )
+        except ValueError as exc:
+            _append_unique(no_reasons, f"vllm refuses spec_decode {spec!r}: {exc}")
+            return
+        if local_version:
+            if kind == "draft" and not speculative.vllm_supports_draft(local_version):
+                _append_unique(no_reasons, f"vllm {local_version} does not support draft-model speculation")
+            elif kind == "ngram_gpu" and not speculative.vllm_supports_ngram_gpu(local_version):
+                _append_unique(no_reasons, f"vllm {local_version} does not support ngram_gpu speculation")
+            elif kind == "eagle3" and not speculative.vllm_supports_eagle3(local_version):
+                _append_unique(no_reasons, f"vllm {local_version} does not support eagle3 speculation")
+            elif kind == "suffix" and not speculative.vllm_suffix_release(local_version):
+                _append_unique(no_reasons, f"vllm {local_version} does not support suffix decoding")
+            elif kind in speculative.BLOCK_DRAFTERS and not speculative.vllm_supports_block_drafter(
+                kind, local_version
+            ):
+                _append_unique(no_reasons, f"vllm {local_version} does not support {kind} speculation")
+    elif engine_name == "sglang":
+        if head_quant is not None:
+            _append_unique(no_reasons, "sglang does not support spec_head_quant")
+        try:
+            speculative.sglang_config(
+                spec,
+                model_path=entry.model.id,
+                revision=entry.model.revision,
+                draft_revision=entry.settings.spec_revision,
+            )
+        except ValueError as exc:
+            _append_unique(no_reasons, str(exc))
+    elif engine_name in ("llamacpp-cuda", "llamacpp-cpu"):
+        if head_quant is not None:
+            _append_unique(no_reasons, f"{engine_name} does not support spec_head_quant")
+        if kind not in ("ngram", "draft"):
+            _append_unique(no_reasons, f"{engine_name} does not support {kind!r} speculative decoding")
+    else:
+        _append_unique(no_reasons, f"{engine_name} does not support speculative decoding ({spec!r})")
+
+
+def _check_kernels_for_gpu(
+    entry: HubEntry,
+    backend: object,
+    hw_view: HardwareDescriptor,
+    cfg: object,
+    local_version: Optional[str],
+    no_reasons: List[str],
+) -> None:
+    """Validate `cfg.kernels` keys and rules against `entry.engine.name` and one GPU view."""
+    kstr = entry.settings.kernels
+    if not kstr:
+        return
+    engine_name = entry.engine.name
+    try:
+        parsed_k = kernels.parse(kstr)
+    except ValueError as exc:
+        _append_unique(no_reasons, f"invalid kernel settings {kstr!r}: {exc}")
+        return
+
+    if engine_name == "vllm":
+        for key in sorted(parsed_k):
+            if key not in kernels.VLLM_KEYS and not key.startswith(kernels.PASS_PREFIX):
+                _append_unique(no_reasons, f"vllm has no kernel setting {key!r}")
+        cap = hw_view.gpu.compute_capability if hw_view.gpu is not None else None
+        ver_for_rules = local_version or entry.engine.version
+        refusal = kernels.vllm_refusal(parsed_k, entry.settings.kv_dtype, ver_for_rules, cap)
+        if refusal:
+            _append_unique(no_reasons, refusal)
+    elif engine_name == "sglang":
+        for key in sorted(parsed_k):
+            if key not in kernels.SGLANG_KEYS:
+                _append_unique(no_reasons, f"sglang has no kernel setting {key!r}")
+        if parsed_k.get("tc") == "0" and "tcmax" in parsed_k:
+            _append_unique(no_reasons, "sglang refuses tcmax when tc=0")
+    else:
+        _append_unique(no_reasons, f"{engine_name} does not support kernel settings ({kstr!r})")
+
+    kernel_refusal = backend.kernels_refusal(cfg, hw_view)  # type: ignore[attr-defined]
+    if kernel_refusal:
+        _append_unique(no_reasons, f"{engine_name} refuses kernel settings: {kernel_refusal}")
+
+
 def _check_backend_capabilities(
     entry: HubEntry,
     hw: HardwareDescriptor,
+    used_gpus: List[GPUInfo],
     local_version: Optional[str],
     local_libs: Dict[str, str],
     no_reasons: List[str],
     close_reasons: List[str],
 ) -> None:
-    """Delegate precision, KV cache, kernel, and known-failure checks to rigtune's backend."""
+    """Delegate precision, KV cache, speculation, kernel, KV-tier, and known-failure checks to rigtune's backend."""
     try:
         cfg, _ = config_of(entry)
     except HubError as exc:
-        no_reasons.append(str(exc))
+        _append_unique(no_reasons, str(exc))
         return
 
     try:
         backend = get_backend(entry.engine.name)
     except KeyError:
-        no_reasons.append(f"unknown engine {entry.engine.name!r}")
+        _append_unique(no_reasons, f"unknown engine {entry.engine.name!r}")
         return
 
-    # 1. Quantization support via backend.supported_quants(hw).
-    supported_quants = backend.supported_quants(hw)
-    if supported_quants and not cfg.quant.startswith("ckpt-"):
-        allowed_quants = set(supported_quants)
-        if "bf16" in allowed_quants:
-            # precisions(hw) chooses bf16 as the search default on Ampere+, while fp16 still runs.
-            allowed_quants.add("fp16")
-        if cfg.quant not in allowed_quants:
-            no_reasons.append(
-                f"{entry.engine.name} does not support quant {cfg.quant!r} on this hardware "
-                f"(supported: {', '.join(supported_quants)})"
-            )
-    # VllmBackend.precisions() checks importlib.metadata for vllm version, which may be absent when
-    # vllm lives in another environment or tests pass `versions=`; apply the same version rule here.
-    if (
-        entry.engine.name == "vllm"
-        and cfg.quant == "fp8"
-        and hw.gpu is not None
-        and (8, 0) <= hw.gpu.cc < (8, 9)
-    ):
-        ver = _version_pair(local_version)
-        if ver is not None and ver >= vllm_backend.FP8_ON_AMPERE_BROKEN_FROM:
-            no_reasons.append(
-                f"vllm {local_version} cannot run fp8 weights on Ampere (cc {hw.gpu.cc[0]}.{hw.gpu.cc[1]})"
-            )
+    # Deduplicate identical GPU profiles while checking EVERY distinct GPU in `used_gpus`.
+    hw_views: List[HardwareDescriptor] = []
+    if used_gpus:
+        seen_sigs = set()
+        for g in used_gpus:
+            sig = (g.vendor, g.name, g.compute_capability, g.vram_total_bytes)
+            if sig not in seen_sigs:
+                seen_sigs.add(sig)
+                hw_views.append(hw.model_copy(update={"gpus": [g]}))
+    else:
+        hw_views.append(hw)
 
-    # 2. KV cache dtype support via backend.kv_dtypes(hw).
-    if cfg.kv_dtype != "auto":
-        allowed_kv = list(backend.kv_dtypes(hw))
-        kv_ok = cfg.kv_dtype in allowed_kv
-        if not kv_ok and entry.engine.name == "vllm" and hw.gpu is not None:
-            # VllmBackend.kv_dtypes() checks find_spec("flashinfer") in the current interpreter;
-            # also honour flashinfer recorded in hw.backends["vllm"].libs.
-            if (
-                cfg.kv_dtype == vllm_backend.AMPERE_FP8_KV
-                and hw.gpu.cc >= (8, 0)
-                and "flashinfer" in local_libs
-            ):
-                kv_ok = True
-            elif (
-                cfg.kv_dtype == vllm_backend.INT8_KV
-                and hw.gpu.cc >= (8, 9)
-                and (_version_pair(local_version) or (0, 0)) >= vllm_backend.INT8_KV_FROM
-            ):
-                kv_ok = True
-                close_reasons.append(
-                    f"kv_dtype {cfg.kv_dtype!r} was not confirmed by local vllm probe; verify on launch"
+    for hw_view in hw_views:
+        # 1. Quantization support via backend.supported_quants(hw_view).
+        supported_quants = backend.supported_quants(hw_view)
+        if supported_quants and not cfg.quant.startswith("ckpt-"):
+            allowed_quants = set(supported_quants)
+            if "bf16" in allowed_quants:
+                # precisions(hw) chooses bf16 as the search default on Ampere+, while fp16 still runs.
+                allowed_quants.add("fp16")
+            if cfg.quant not in allowed_quants:
+                _append_unique(
+                    no_reasons,
+                    f"{entry.engine.name} does not support quant {cfg.quant!r} on {hw_view.gpu.name if hw_view.gpu else 'this hardware'} "
+                    f"(supported: {', '.join(supported_quants)})",
                 )
-        if not kv_ok:
-            no_reasons.append(
-                f"{entry.engine.name} does not support kv_dtype {cfg.kv_dtype!r} on this hardware"
-            )
+        # VllmBackend.precisions() checks importlib.metadata for vllm version, which may be absent when
+        # vllm lives in another environment or tests pass `versions=`; apply the same version rule here.
+        if (
+            entry.engine.name == "vllm"
+            and cfg.quant == "fp8"
+            and hw_view.gpu is not None
+            and (8, 0) <= hw_view.gpu.cc < (8, 9)
+        ):
+            ver = _version_pair(local_version)
+            if ver is not None and ver >= vllm_backend.FP8_ON_AMPERE_BROKEN_FROM:
+                _append_unique(
+                    no_reasons,
+                    f"vllm {local_version} cannot run fp8 weights on Ampere (cc {hw_view.gpu.cc[0]}.{hw_view.gpu.cc[1]})",
+                )
 
-    # 3. Known engine failure combinations & kernel refusals.
+        # 2. KV cache dtype support via backend.kv_dtypes(hw_view).
+        if cfg.kv_dtype != "auto":
+            allowed_kv = list(backend.kv_dtypes(hw_view))
+            kv_ok = cfg.kv_dtype in allowed_kv
+            if not kv_ok and entry.engine.name == "vllm" and hw_view.gpu is not None:
+                # VllmBackend.kv_dtypes() checks find_spec("flashinfer") in the current interpreter;
+                # also honour flashinfer recorded in hw.backends["vllm"].libs.
+                if (
+                    cfg.kv_dtype == vllm_backend.AMPERE_FP8_KV
+                    and hw_view.gpu.cc >= (8, 0)
+                    and "flashinfer" in local_libs
+                ):
+                    kv_ok = True
+                elif (
+                    cfg.kv_dtype == vllm_backend.INT8_KV
+                    and hw_view.gpu.cc >= (8, 9)
+                    and (_version_pair(local_version) or (0, 0)) >= vllm_backend.INT8_KV_FROM
+                ):
+                    kv_ok = True
+                    _append_unique(
+                        close_reasons,
+                        f"kv_dtype {cfg.kv_dtype!r} was not confirmed by local vllm probe; verify on launch",
+                    )
+            if not kv_ok:
+                _append_unique(
+                    no_reasons,
+                    f"{entry.engine.name} does not support kv_dtype {cfg.kv_dtype!r} on this hardware",
+                )
+
+        # 3. Kernel settings compatibility & source refusals per GPU.
+        _check_kernels_for_gpu(entry, backend, hw_view, cfg, local_version, no_reasons)
+
+    # 4. Speculative decoding compatibility with this engine.
+    _check_spec_support(entry, local_version, no_reasons)
+
+    # 5. Known engine failure combinations.
     failure = backend.known_failure(cfg)
     if failure:
-        no_reasons.append(f"{entry.engine.name} known failure: {failure}")
+        _append_unique(no_reasons, f"{entry.engine.name} known failure: {failure}")
 
-    kernel_refusal = backend.kernels_refusal(cfg, hw)
-    if kernel_refusal:
-        no_reasons.append(f"{entry.engine.name} refuses kernel settings: {kernel_refusal}")
+    # 6. KV-cache tier (host RAM and disk) using rigtune's parse_kv_tier + backend rules.
+    if entry.settings.kv_tier is not None:
+        if entry.engine.name not in ("vllm", "sglang"):
+            _append_unique(no_reasons, f"{entry.engine.name} does not support kv_tier")
+        else:
+            host_gib, disk_gib = parse_kv_tier(entry.settings.kv_tier)
+            tier_failed = False
+            if host_gib > 0 and hw.cpu.ram_total_bytes > 0:
+                reserve = backend.tier_host_reserve()
+                need_bytes = host_gib * GiB + reserve
+                if hw.cpu.ram_total_bytes < need_bytes:
+                    _append_unique(
+                        no_reasons,
+                        f"kv_tier={entry.settings.kv_tier!r} needs ~{need_bytes / GiB:.0f} GiB host RAM "
+                        f"(including reserve); local machine has {hw.cpu.ram_total_bytes / GiB:.0f} GiB",
+                    )
+                    tier_failed = True
+            if disk_gib > 0:
+                disk_refusal = backend.tier_disk_refusal()
+                if disk_refusal:
+                    _append_unique(no_reasons, disk_refusal)
+                    tier_failed = True
+                else:
+                    mount_refusal = kvtier.refusal()
+                    if mount_refusal:
+                        _append_unique(no_reasons, mount_refusal)
+                        tier_failed = True
+                    else:
+                        disk_budget = disk_tier_budget(kvtier.tier_root())
+                        if disk_budget <= 0:
+                            _append_unique(
+                                no_reasons,
+                                f"kv_tier={entry.settings.kv_tier!r} needs {disk_gib} GiB disk space, "
+                                "but free local disk space could not be verified",
+                            )
+                            tier_failed = True
+                        elif disk_gib * GiB > disk_budget:
+                            _append_unique(
+                                no_reasons,
+                                f"kv_tier={entry.settings.kv_tier!r} needs {disk_gib} GiB disk space; "
+                                f"local disk budget is {disk_budget / GiB:.0f} GiB",
+                            )
+                            tier_failed = True
+            if not tier_failed:
+                _append_unique(
+                    close_reasons,
+                    f"entry uses kv_tier={entry.settings.kv_tier!r}, sized for another host's RAM/disk",
+                )
 
 
 def fit(
@@ -252,93 +431,82 @@ def fit(
     if lib_patch:
         notes.append(f"{engine_name} patch-level library difference ({', '.join(lib_patch)})")
 
-    # 4. Hardware checks: CPU-only vs GPU entries.
-    is_cpu_entry = engine_name.endswith("-cpu") or entry.hardware.gpu_count == 0
+    # 4. Hardware checks: CPU-only vs GPU entries (never let gpu_count == 0 skip GPU checks on a GPU engine).
+    is_cpu_entry = engine_name.endswith("-cpu")
+    used_gpus: List[GPUInfo] = []
     if is_cpu_entry:
         if engine_name == "vllm-cpu" and not hw.cpu.avx512:
-            no_reasons.append("vllm-cpu requires CPU AVX-512 support")
+            _append_unique(no_reasons, "vllm-cpu requires CPU AVX-512 support")
     else:
         if not hw.gpus:
-            no_reasons.append(f"entry requires {entry.settings.tp} GPU(s), but this machine has none")
+            _append_unique(
+                no_reasons, f"entry requires {entry.settings.tp} GPU(s), but this machine has none"
+            )
         else:
             need_tp = max(1, entry.settings.tp)
             need_total = need_tp * max(1, entry.settings.replicas)
             if len(hw.gpus) < need_tp:
-                no_reasons.append(
-                    f"entry requires tp={need_tp} GPUs, but this machine has {len(hw.gpus)}"
+                _append_unique(
+                    no_reasons,
+                    f"entry requires tp={need_tp} GPUs, but this machine has {len(hw.gpus)}",
                 )
             elif len(hw.gpus) < need_total:
-                close_reasons.append(
+                _append_unique(
+                    close_reasons,
                     f"entry used {need_total} GPUs (tp={need_tp}, replicas={entry.settings.replicas}); "
-                    f"this machine has {len(hw.gpus)} GPU(s), so replicas will scale down"
+                    f"this machine has {len(hw.gpus)} GPU(s), so replicas will scale down",
                 )
 
-            used = hw.gpus[: min(len(hw.gpus), need_total)]
-            first = used[0]
-            if first.vendor != entry.hardware.gpu_vendor:
-                no_reasons.append(
-                    f"entry is for {entry.hardware.gpu_vendor} GPUs, local GPU is {first.vendor}"
-                )
-
-            local_cc = first.compute_capability
+            used_gpus = hw.gpus[: min(len(hw.gpus), need_total)]
             entry_cc = entry.hardware.compute_capability
-            if local_cc is not None and entry_cc is not None:
-                if local_cc[0] != entry_cc[0]:
-                    no_reasons.append(
-                        f"entry is for compute capability {entry_cc[0]}.{entry_cc[1]}, "
-                        f"local GPU is {local_cc[0]}.{local_cc[1]}"
-                    )
-                elif local_cc != entry_cc:
-                    close_reasons.append(
-                        f"compute capability differs ({entry_cc[0]}.{entry_cc[1]} -> "
-                        f"{local_cc[0]}.{local_cc[1]})"
+            entry_gpu_norm = entry.hardware.gpu_name.strip().lower()
+            for gpu in used_gpus:
+                if gpu.vendor != entry.hardware.gpu_vendor:
+                    _append_unique(
+                        no_reasons,
+                        f"entry is for {entry.hardware.gpu_vendor} GPUs, local GPU {gpu.index} is {gpu.vendor}",
                     )
 
-            local_vram_gib = min(g.vram_total_bytes for g in used) / GiB
-            if entry.hardware.vram_gib > 0:
-                if local_vram_gib < entry.hardware.vram_gib * 0.90:
-                    no_reasons.append(
-                        f"entry was measured on {entry.hardware.vram_gib} GiB VRAM; "
-                        f"local GPU has {local_vram_gib:.0f} GiB"
-                    )
-                elif abs(local_vram_gib - entry.hardware.vram_gib) > 1.0:
-                    close_reasons.append(
-                        f"GPU VRAM differs ({entry.hardware.vram_gib} GiB -> {local_vram_gib:.0f} GiB)"
+                local_cc = gpu.compute_capability
+                if local_cc is not None and entry_cc is not None:
+                    if local_cc[0] != entry_cc[0]:
+                        _append_unique(
+                            no_reasons,
+                            f"entry is for compute capability {entry_cc[0]}.{entry_cc[1]}, "
+                            f"local GPU {gpu.index} ({gpu.name}) is {local_cc[0]}.{local_cc[1]}",
+                        )
+                    elif local_cc != entry_cc:
+                        _append_unique(
+                            close_reasons,
+                            f"compute capability differs on GPU {gpu.index} "
+                            f"({entry_cc[0]}.{entry_cc[1]} -> {local_cc[0]}.{local_cc[1]})",
+                        )
+
+                gpu_vram_gib = gpu.vram_total_bytes / GiB
+                if entry.hardware.vram_gib > 0 and abs(gpu_vram_gib - entry.hardware.vram_gib) > 1.0:
+                    # Leave exact OOM/fit judgement to rigtune's memory planner rather than guessing a VRAM cutoff.
+                    _append_unique(
+                        close_reasons,
+                        f"GPU {gpu.index} VRAM differs ({entry.hardware.vram_gib} GiB -> {gpu_vram_gib:.0f} GiB); "
+                        "memory planner will verify fit",
                     )
 
-            if first.name.strip().lower() != entry.hardware.gpu_name.strip().lower():
-                close_reasons.append(
-                    f"GPU model differs ({entry.hardware.gpu_name} -> {first.name})"
-                )
+                if gpu.name.strip().lower() != entry_gpu_norm:
+                    _append_unique(
+                        close_reasons,
+                        f"GPU {gpu.index} model differs ({entry.hardware.gpu_name} -> {gpu.name})",
+                    )
 
             if need_tp > 1 and entry.hardware.interconnect != "unknown":
                 local_ic = _local_interconnect(hw, need_tp)
                 if local_ic != "unknown" and local_ic != entry.hardware.interconnect:
-                    close_reasons.append(
-                        f"multi-GPU interconnect differs ({entry.hardware.interconnect} -> {local_ic})"
+                    _append_unique(
+                        close_reasons,
+                        f"multi-GPU interconnect differs ({entry.hardware.interconnect} -> {local_ic})",
                     )
 
-    # 5. Host KV-tier check.
-    if entry.settings.kv_tier is not None:
-        m = _HOST_TIER_RE.match(entry.settings.kv_tier)
-        if m and hw.cpu.ram_total_bytes > 0:
-            need_bytes = int(m.group(1)) * GiB + HOST_TIER_RESERVE
-            if hw.cpu.ram_total_bytes < need_bytes:
-                no_reasons.append(
-                    f"kv_tier={entry.settings.kv_tier!r} needs ~{need_bytes / GiB:.0f} GiB host RAM "
-                    f"(including reserve); local machine has {hw.cpu.ram_total_bytes / GiB:.0f} GiB"
-                )
-            else:
-                close_reasons.append(
-                    f"entry uses kv_tier={entry.settings.kv_tier!r}, sized for another host's RAM"
-                )
-        else:
-            close_reasons.append(
-                f"entry uses kv_tier={entry.settings.kv_tier!r}, sized for another host's RAM"
-            )
-
-    # 6. Backend capability, known_failure, kernels_refusal, and config_of checks.
-    _check_backend_capabilities(entry, hw, local_version, local_libs, no_reasons, close_reasons)
+    # 5. Backend capability, speculation, kernels, kv_tier, known_failure, and config_of checks.
+    _check_backend_capabilities(entry, hw, used_gpus, local_version, local_libs, no_reasons, close_reasons)
 
     if no_reasons:
         return Fit(level="no", reasons=no_reasons)
