@@ -24,6 +24,7 @@ from typing import Dict, List, Literal, Optional, Tuple
 
 from rigtune.hub.client import (
     MAX_INDEX_BYTES,
+    MAX_PICKS_PER_REPO,
     Hub,
     HubNotFoundError,
     build_index,
@@ -388,17 +389,31 @@ def check_push_visibility(repo_id: str, public: bool, hub: Hub) -> Optional[bool
     return existing_private
 
 
-def push(entry: HubEntry, ref: str, hub: Hub, public: bool = False) -> str:
-    """Publish `entry` to `ref` (`owner/repo` or `owner/repo:tag`) in one atomic commit.
+@dataclass(frozen=True)
+class PreparedPush:
+    """Exact files and metadata assembled before previewing and committing a Hub push."""
 
-    Repositories are created private by default (`public=False`). Returns the Hub commit URL.
+    repo_id: str
+    tag: str
+    public: bool
+    existing_private: Optional[bool]
+    parent_commit: Optional[str]
+    files: Dict[str, bytes]
+    message: str
+
+
+def prepare_push(entry: HubEntry, ref: str, hub: Hub, public: bool = False) -> PreparedPush:
+    """Build and verify the exact bytes for `picks/<tag>.json`, `index.json`, and `README.md`.
+
+    Checks visibility, refuses unrelated repositories without `index.json`, aborts if any existing
+    pick cannot be read, and enforces `MAX_PICKS_PER_REPO` before anything is uploaded.
     """
     parsed = parse_ref(ref)
     if parsed.revision is not None:
         raise HubError(f"cannot push to a pinned commit ({ref!r}); omit '@<sha>'")
     repo_id = parsed.repo
     tag = validate_tag(parsed.tag or default_pick_tag(entry))
-    check_push_visibility(repo_id, public, hub)
+    existing_private = check_push_visibility(repo_id, public, hub)
 
     # Defense in depth: verify canonical JSON round-trips cleanly through the strict parser.
     entry_bytes = entry.to_json()
@@ -415,7 +430,15 @@ def push(entry: HubEntry, ref: str, hub: Hub, public: bool = False) -> str:
             idx_bytes = hub.download_bytes(repo_id, "index.json", revision=prev_sha, max_bytes=MAX_INDEX_BYTES)
         except HubNotFoundError:
             idx_bytes = None
-        if idx_bytes is not None:
+        if idx_bytes is None:
+            existing_files = [f for f in hub.list_repo_files(repo_id, revision=prev_sha) if f != ".gitattributes"]
+            if existing_files:
+                sample = ", ".join(existing_files[:3])
+                raise HubError(
+                    f"repository {repo_id} already contains files ({sample}) without a rigtune index.json; "
+                    "refusing to overwrite an unrelated dataset repository"
+                )
+        else:
             idx = parse_index(idx_bytes)
             if idx["model"].lower() != entry.model.id.lower():
                 raise HubError(
@@ -425,24 +448,49 @@ def push(entry: HubEntry, ref: str, hub: Hub, public: bool = False) -> str:
             for old_tag in sorted(idx["picks"]):
                 if old_tag == tag:
                     continue
-                try:
-                    old_raw = hub.download_bytes(
-                        repo_id, f"picks/{old_tag}.json", revision=prev_sha, max_bytes=MAX_ENTRY_BYTES
-                    )
-                    existing_picks[old_tag] = parse(old_raw)
-                except HubError as exc:
-                    logger.warning("dropping unreadable existing pick %s:%s during push: %s", repo_id, old_tag, exc)
+                old_raw = hub.download_bytes(
+                    repo_id, f"picks/{old_tag}.json", revision=prev_sha, max_bytes=MAX_ENTRY_BYTES
+                )
+                existing_picks[old_tag] = parse(old_raw)
 
     picks = {**existing_picks, tag: entry}
+    if len(picks) > MAX_PICKS_PER_REPO:
+        raise HubError(
+            f"repository {repo_id} cannot exceed {MAX_PICKS_PER_REPO} picks "
+            f"(currently has {len(existing_picks)}); start a new repository or overwrite an existing tag"
+        )
+
     files = {
         f"picks/{tag}.json": entry_bytes,
         "index.json": build_index(entry.model.id, picks),
         "README.md": render_card_readme(repo_id, entry.model.id, picks),
     }
-    commit_sha = hub.commit_files(
-        repo_id,
-        files,
-        message=f"Add rigtune pick {tag} for {entry.model.id}",
+    return PreparedPush(
+        repo_id=repo_id,
+        tag=tag,
         public=public,
+        existing_private=existing_private,
+        parent_commit=prev_sha,
+        files=files,
+        message=f"Add rigtune pick {tag} for {entry.model.id}",
     )
-    return hub.commit_url(repo_id, commit_sha)
+
+
+def commit_push(prepared: PreparedPush, hub: Hub) -> str:
+    """Upload the exact files in `prepared` in one atomic commit pinned to `parent_commit`."""
+    commit_sha = hub.commit_files(
+        prepared.repo_id,
+        prepared.files,
+        message=prepared.message,
+        public=prepared.public,
+        parent_commit=prepared.parent_commit,
+    )
+    return hub.commit_url(prepared.repo_id, commit_sha)
+
+
+def push(entry: HubEntry, ref: str, hub: Hub, public: bool = False) -> str:
+    """Publish `entry` to `ref` (`owner/repo` or `owner/repo:tag`) in one atomic commit.
+
+    Repositories are created private by default (`public=False`). Returns the Hub commit URL.
+    """
+    return commit_push(prepare_push(entry, ref, hub, public=public), hub)

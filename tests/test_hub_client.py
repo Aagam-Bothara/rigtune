@@ -216,6 +216,11 @@ class _MockHfApi:
             paths = [paths]
         return [SimpleNamespace(path=p, size=self.file_size) for p in paths]
 
+    def list_repo_files(self, *args: Any, **kwargs: Any):
+        bound = _bind_hf("list_repo_files", *args, **kwargs)
+        self.calls.append(("list_repo_files", bound))
+        return ["README.md", "index.json", "picks/v1.json"]
+
     def create_repo(self, *args: Any, **kwargs: Any):
         bound = _bind_hf("create_repo", *args, **kwargs)
         self.calls.append(("create_repo", bound))
@@ -284,12 +289,18 @@ def test_hf_hub_adapter_uses_dataset_repos_commit_pins_private_default_and_size_
         hf_big.download_bytes("alice/rigtune-qwen", "picks/v1.json", revision=SHA_COMMIT_1, max_bytes=65536)
     assert big_downloads == []
 
-    # Atomic commit defaults to private=True
+    # Atomic commit defaults to private=True and forwards parent_commit when given
+    assert hf.list_repo_files("alice/rigtune-qwen", revision=SHA_COMMIT_1) == [
+        "README.md",
+        "index.json",
+        "picks/v1.json",
+    ]
     sha_new = hf.commit_files(
         "alice/rigtune-qwen",
         {"picks/v1.json": entry.to_json(), "index.json": b"{}", "README.md": b"hi"},
         message="add pick",
         public=False,
+        parent_commit=SHA_COMMIT_1,
     )
     assert sha_new == SHA_COMMIT_2
     create_repo_call = [kw for name, kw in api.calls if name == "create_repo"][-1]
@@ -297,6 +308,7 @@ def test_hf_hub_adapter_uses_dataset_repos_commit_pins_private_default_and_size_
     assert create_repo_call["private"] is True
     commit_call = [kw for name, kw in api.calls if name == "create_commit"][-1]
     assert commit_call["paths"] == ["README.md", "index.json", "picks/v1.json"]
+    assert commit_call["parent_commit"] == SHA_COMMIT_1
     assert hf.commit_url("alice/rigtune-qwen", sha_new) == (
         f"https://huggingface.co/datasets/alice/rigtune-qwen/commit/{SHA_COMMIT_2}"
     )
@@ -325,4 +337,25 @@ def test_commit_on_main_checks_real_list_repo_commits_signature_and_ancestry():
     assert api.calls[-1][1]["repo_type"] == "model"
     assert api.calls[-1][1]["revision"] == "main"
     assert hf.commit_on_main("Qwen/Qwen3-8B", "f" * 40, repo_type="model") is False
+
+
+def test_translate_hf_error_uses_status_or_type_not_404_substring():
+    # Item 10: a 503 whose message happens to contain '67404abc' MUST NOT become HubNotFoundError!
+    from rigtune.hub.client import HubNotFoundError, _translate_hf_error
+
+    class _Fake503(Exception):
+        response = SimpleNamespace(status_code=503)
+
+    err = _translate_hf_error("downloading index.json", _Fake503("503 Service Unavailable req=67404abc"))
+    assert not isinstance(err, HubNotFoundError)
+    assert isinstance(err, HubError)
+
+    # Status 412 conflict translates to a clear retry message (and is not HubNotFoundError).
+    class _Fake412(Exception):
+        response = SimpleNamespace(status_code=412)
+
+    err412 = _translate_hf_error("committing", _Fake412("Precondition Failed"))
+    assert not isinstance(err412, HubNotFoundError)
+    assert "someone else pushed" in str(err412).lower() or "try again" in str(err412).lower()
+
 

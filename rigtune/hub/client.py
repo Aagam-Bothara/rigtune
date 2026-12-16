@@ -44,6 +44,10 @@ class HubNotFoundError(HubError):
     """A Hub repository, revision, or file was not found (404)."""
 
 
+class HubConflictError(HubError):
+    """A Hub push conflicted with a newer commit on the remote branch (412)."""
+
+
 # --------------------------------------------------------------------------- tags, slugs, index, card
 
 
@@ -142,7 +146,7 @@ def build_index(model_id: str, picks: Dict[str, HubEntry]) -> bytes:
             "created_at": e.created_at,
         }
     payload = {"schema": SCHEMA, "model": model_id, "picks": rows}
-    return (json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("utf-8")
+    return (json.dumps(payload, sort_keys=True, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
 
 
 def parse_index(data: bytes) -> Dict[str, Any]:
@@ -300,12 +304,20 @@ class Hub(Protocol):
 
     def resolve_commit(self, repo_id: str, revision: str = "main") -> str: ...
 
+    def list_repo_files(self, repo_id: str, *, revision: str) -> List[str]: ...
+
     def download_bytes(
         self, repo_id: str, filename: str, *, revision: str, max_bytes: int
     ) -> bytes: ...
 
     def commit_files(
-        self, repo_id: str, files: Dict[str, bytes], *, message: str, public: bool = False
+        self,
+        repo_id: str,
+        files: Dict[str, bytes],
+        *,
+        message: str,
+        public: bool = False,
+        parent_commit: Optional[str] = None,
     ) -> str: ...
 
     def commit_url(self, repo_id: str, commit_sha: str) -> str: ...
@@ -411,6 +423,16 @@ class FakeHub:
             self.on_after_resolve(repo_id, sha)
         return sha
 
+    def list_repo_files(self, repo_id: str, *, revision: str) -> List[str]:
+        sha = _require_commit_sha(revision)
+        state = self.repos.get(repo_id)
+        if state is None:
+            raise HubNotFoundError(f"Hub repository {repo_id!r} was not found")
+        tree = state.commits.get(sha)
+        if tree is None:
+            raise HubNotFoundError(f"commit {sha} was not found in {repo_id!r}")
+        return sorted(tree.keys())
+
     def download_bytes(
         self, repo_id: str, filename: str, *, revision: str, max_bytes: int
     ) -> bytes:
@@ -432,7 +454,13 @@ class FakeHub:
         return data
 
     def commit_files(
-        self, repo_id: str, files: Dict[str, bytes], *, message: str, public: bool = False
+        self,
+        repo_id: str,
+        files: Dict[str, bytes],
+        *,
+        message: str,
+        public: bool = False,
+        parent_commit: Optional[str] = None,
     ) -> str:
         try:
             _check_hub_repo(repo_id, "repo_id")
@@ -441,10 +469,16 @@ class FakeHub:
         author = repo_id.split("/", 1)[0]
         state = self.repos.get(repo_id)
         if state is None:
+            if parent_commit is not None:
+                raise HubConflictError(f"someone else modified {repo_id}; try again")
             state = FakeRepoState(repo_id=repo_id, author=author, private=not public)
             self.repos[repo_id] = state
         # Like HfApi.create_repo(exist_ok=True), committing never mutates an existing repo's visibility.
         parent_sha = state.refs.get("main")
+        if parent_commit is not None:
+            want = _require_commit_sha(parent_commit)
+            if parent_sha != want:
+                raise HubConflictError(f"someone else pushed to {repo_id}; try again")
         snapshot = dict(state.commits[parent_sha]) if parent_sha else {}
         for path, data in files.items():
             snapshot[_validate_rel_path(path)] = bytes(data)
@@ -475,15 +509,26 @@ class FakeHub:
 # --------------------------------------------------------------------------- HFHub (huggingface_hub)
 
 
+_NOT_FOUND_ERROR_NAMES = frozenset({
+    "RepositoryNotFoundError",
+    "EntryNotFoundError",
+    "RevisionNotFoundError",
+    "RemoteEntryNotFoundError",
+})
+
+
 def _translate_hf_error(action: str, exc: Exception) -> HubError:
     status = getattr(getattr(exc, "response", None), "status_code", None)
+    exc_name = type(exc).__name__
     msg = str(exc)
-    if status in (401, 403) or "401" in msg or "403" in msg or "Unauthorized" in msg:
+    if status in (401, 403) or exc_name in ("GatedRepoError",):
         return HubError(
             f"Hugging Face Hub refused {action} (authentication or permission error): "
             "run `hf auth login` or set HF_TOKEN with write access"
         )
-    if status == 404 or "404" in msg or "NotFoundError" in type(exc).__name__:
+    if status == 412:
+        return HubConflictError(f"someone else pushed while {action}; try again")
+    if status == 404 or exc_name in _NOT_FOUND_ERROR_NAMES:
         return HubNotFoundError(f"not found on Hugging Face Hub while {action}: {msg}")
     return HubError(f"Hugging Face Hub failed while {action}: {msg}")
 
@@ -593,6 +638,15 @@ class HFHub:
             raise HubError(f"Hub did not return a 40-character commit SHA for {repo_id}@{revision}")
         return sha
 
+    def list_repo_files(self, repo_id: str, *, revision: str) -> List[str]:
+        sha = _require_commit_sha(revision)
+        api = self._get_api()
+        try:
+            files = api.list_repo_files(repo_id=repo_id, repo_type="dataset", revision=sha)
+        except Exception as exc:
+            raise _translate_hf_error(f"listing files in {repo_id}@{sha[:12]}", exc) from None
+        return sorted(str(f) for f in files)
+
     def download_bytes(
         self, repo_id: str, filename: str, *, revision: str, max_bytes: int
     ) -> bytes:
@@ -636,7 +690,13 @@ class HFHub:
         return data
 
     def commit_files(
-        self, repo_id: str, files: Dict[str, bytes], *, message: str, public: bool = False
+        self,
+        repo_id: str,
+        files: Dict[str, bytes],
+        *,
+        message: str,
+        public: bool = False,
+        parent_commit: Optional[str] = None,
     ) -> str:
         from huggingface_hub import CommitOperationAdd
 
@@ -644,6 +704,8 @@ class HFHub:
             _check_hub_repo(repo_id, "repo_id")
         except ValueError as exc:
             raise HubError(str(exc)) from None
+        if parent_commit is not None:
+            parent_commit = _require_commit_sha(parent_commit)
         api = self._get_api()
         try:
             api.create_repo(repo_id=repo_id, repo_type="dataset", private=not public, exist_ok=True)
@@ -654,13 +716,16 @@ class HFHub:
             CommitOperationAdd(path_in_repo=_validate_rel_path(path), path_or_fileobj=bytes(data))
             for path, data in sorted(files.items())
         ]
+        commit_kwargs: Dict[str, Any] = {
+            "repo_id": repo_id,
+            "repo_type": "dataset",
+            "operations": operations,
+            "commit_message": message,
+        }
+        if parent_commit is not None:
+            commit_kwargs["parent_commit"] = parent_commit
         try:
-            info = api.create_commit(
-                repo_id=repo_id,
-                repo_type="dataset",
-                operations=operations,
-                commit_message=message,
-            )
+            info = api.create_commit(**commit_kwargs)
         except Exception as exc:
             raise _translate_hf_error(f"committing pick to {repo_id}", exc) from None
         oid = getattr(info, "oid", None)

@@ -156,15 +156,17 @@ def test_cli_push_previews_exact_json_defaults_private_and_respects_confirmation
     # Pushing with --public to an existing PRIVATE repo is refused before preview
     res_mismatch = runner.invoke(
         hub_app,
-        ["push", "alice/rigtune-qwen:a100", "--profile", str(prof_file), "--public", "--yes"],
+        ["push", "alice/rigtune-qwen:a100", "--profile", str(prof_file), "--public"],
+        input="y\n",
     )
     assert res_mismatch.exit_code != 0
     assert "PRIVATE" in res_mismatch.output
 
-    # --public --yes on a new repo prints exact preview and publishes publicly
+    # --public on a new repo prints exact preview and publishes publicly after confirmation
     res_pub = runner.invoke(
         hub_app,
-        ["push", "alice/rigtune-qwen-pub:a100", "--profile", str(prof_file), "--public", "--yes"],
+        ["push", "alice/rigtune-qwen-pub:a100", "--profile", str(prof_file), "--public"],
+        input="y\n",
     )
     assert res_pub.exit_code == 0, res_pub.output
     assert "PUBLIC" in res_pub.output
@@ -240,3 +242,39 @@ def test_cli_search_escapes_rich_markup_injection(monkeypatch):
     assert res_pull.exit_code == 0, res_pull.output
     # Literal bracket text must survive intact (not stripped/rendered as rich markup)
     assert "[bold red]FAKE-OFFICIAL[/bold red]" in res_pull.output
+
+
+def test_cli_push_shows_all_uploaded_files_forbids_yes_flag_and_uploads_exact_previewed_bytes(tmp_path: Path, monkeypatch):
+    # Item 11 + Tests: push must have NO --yes flag, must show picks/<tag>.json, index.json,
+    # and README.md in the preview, and must upload the exact bytes that were shown.
+    hub = FakeHub()
+    monkeypatch.setattr("rigtune.hub.cli._default_hub", lambda: hub)
+
+    prof_file = tmp_path / "profile.json"
+    prof_file.write_text(_profile().model_dump_json(indent=2), encoding="utf-8")
+
+    # --yes / -y must not exist (PLAN.md section 4 rule 5: no upload without confirmation).
+    for flag in ("--yes", "-y"):
+        res_bad = runner.invoke(
+            hub_app,
+            ["push", "alice/rigtune-qwen:a100", "--profile", str(prof_file), flag],
+        )
+        assert res_bad.exit_code != 0
+        assert "alice/rigtune-qwen" not in hub.repos
+
+    res = runner.invoke(
+        hub_app,
+        ["push", "alice/rigtune-qwen:a100", "--profile", str(prof_file)],
+        input="y\n",
+        env={"COLUMNS": "200"},
+    )
+    assert res.exit_code == 0, res.output
+    sha = hub.resolve_commit("alice/rigtune-qwen", "main")
+    uploaded = hub.repos["alice/rigtune-qwen"].commits[sha]
+    assert set(uploaded) == {"picks/a100.json", "index.json", "README.md"}
+
+    # Every uploaded file's exact text must appear in the preview printed to the user!
+    for path, raw in uploaded.items():
+        assert path in res.output
+        assert raw.decode("utf-8").strip() in res.output
+

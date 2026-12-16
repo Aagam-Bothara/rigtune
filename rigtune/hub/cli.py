@@ -16,9 +16,9 @@ from rich.table import Table
 from rich.text import Text
 
 from rigtune import cache, hardware
-from rigtune.hub.client import HFHub, Hub, default_pick_tag
+from rigtune.hub.client import HFHub, Hub
 from rigtune.hub.entry import HubError, config_of, pack, pins_of
-from rigtune.hub.ops import check_push_visibility, parse_ref, pull, push, search
+from rigtune.hub.ops import commit_push, prepare_push, pull, search
 from rigtune.models import HardwareDescriptor, ModelSpec, Profile
 
 hub_app = typer.Typer(
@@ -225,44 +225,46 @@ def push_cmd(
     public: bool = typer.Option(
         False, "--public", help="Create or update the Hub dataset repository as PUBLIC (default: private)."
     ),
-    yes: bool = typer.Option(
-        False, "--yes", "-y", help="Skip interactive confirmation (exact JSON preview is still printed)."
-    ),
 ) -> None:
-    """Pack a local measured profile, preview the exact JSON bytes, and push to the Hugging Face Hub."""
+    """Pack a local measured profile, preview every file to upload, and push after confirmation."""
     out = _console()
     err = _err_console()
     hub = _default_hub()
     try:
-        parsed = parse_ref(ref)
-        if parsed.revision is not None:
-            raise HubError(f"cannot push to a pinned commit ({ref!r}); omit '@<sha>'")
         profile = _load_profile(profile_path, model, objective, workload)
         entry = pack(profile, title=title)
-        tag = parsed.tag or default_pick_tag(entry)
-        existing_private = check_push_visibility(parsed.repo, public, hub)
-        canonical = entry.to_json().decode("utf-8")
+        prepared = prepare_push(entry, ref, hub, public=public)
     except HubError as exc:
         err.print(f"[red]error:[/] {escape(str(exc))}")
         raise typer.Exit(code=1)
 
-    if existing_private is None:
-        visibility = "PUBLIC (new repository)" if public else "PRIVATE (new repository; pass --public to share)"
+    if prepared.existing_private is None:
+        visibility = (
+            "PUBLIC (new repository)"
+            if prepared.public
+            else "PRIVATE (new repository; pass --public to share)"
+        )
     else:
-        visibility = "PUBLIC (existing repository)" if not existing_private else "PRIVATE (existing repository)"
-    out.print(f"[bold]target[/]:     {escape(parsed.repo)}:{escape(tag)}")
+        visibility = (
+            "PUBLIC (existing repository)"
+            if not prepared.existing_private
+            else "PRIVATE (existing repository)"
+        )
+    out.print(f"[bold]target[/]:     {escape(prepared.repo_id)}:{escape(prepared.tag)}")
     out.print(f"[bold]visibility[/]: {visibility}")
-    out.print("[bold]payload[/]:    exact canonical JSON to upload:")
-    out.print(Text(canonical.rstrip("\n")))
+    out.print(f"[bold]files[/]:      {len(prepared.files)} file(s) to upload (exact bytes):")
+    for path in sorted(prepared.files):
+        raw = prepared.files[path]
+        out.print(f"\n[bold]--- {escape(path)} ({len(raw)} bytes) ---[/]")
+        out.print(Text(raw.decode("utf-8").rstrip("\n")), soft_wrap=True)
 
-    if not yes:
-        confirmed = typer.confirm("Upload this exact entry to the Hugging Face Hub?", default=False)
-        if not confirmed:
-            out.print("Aborted; nothing was uploaded.")
-            return
+    confirmed = typer.confirm("Upload these exact files to the Hugging Face Hub?", default=False)
+    if not confirmed:
+        out.print("Aborted; nothing was uploaded.")
+        return
 
     try:
-        url = push(entry, f"{parsed.repo}:{tag}", hub, public=public)
+        url = commit_push(prepared, hub)
     except HubError as exc:
         err.print(f"[red]error:[/] {escape(str(exc))}")
         raise typer.Exit(code=1)

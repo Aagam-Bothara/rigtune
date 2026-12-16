@@ -371,3 +371,63 @@ def test_pull_refuses_model_or_draft_commit_not_on_main_branch():
     pulled_draft = pull("alice/rigtune-qwen:draft", _hw(), hub)
     assert pulled_draft.entry.settings.spec_revision == SHA_DRAFT
 
+
+def test_push_aborts_on_old_pick_error_enforces_limit_refuses_unrelated_repo_and_detects_conflict():
+    # Item 10:
+    # 1. Timeout / error reading an existing pick must abort push instead of dropping it.
+    hub = FakeHub()
+    push(_entry(title="pick-1"), "alice/rigtune-qwen:p1", hub, public=False)
+
+    orig_dl = hub.download_bytes
+
+    def fail_old_pick(repo_id: str, filename: str, *, revision: str, max_bytes: int) -> bytes:
+        if filename == "picks/p1.json":
+            raise HubError("timed out downloading picks/p1.json")
+        return orig_dl(repo_id, filename, revision=revision, max_bytes=max_bytes)
+
+    hub.download_bytes = fail_old_pick  # type: ignore[method-assign]
+    with pytest.raises(HubError, match="timed out"):
+        push(_entry(title="pick-2"), "alice/rigtune-qwen:p2", hub, public=False)
+    hub.download_bytes = orig_dl  # type: ignore[method-assign]
+    # Repo still has p1 untouched.
+    sha = hub.resolve_commit("alice/rigtune-qwen", "main")
+    idx = json.loads(hub.download_bytes("alice/rigtune-qwen", "index.json", revision=sha, max_bytes=262144))
+    assert set(idx["picks"]) == {"p1"}
+
+    # 2. Pushing to an unrelated dataset (has files, no index.json) must be refused!
+    hub.commit_files(
+        "alice/unrelated-dataset",
+        {"README.md": b"# Important dataset\n", "data.parquet": b"PAR1"},
+        message="unrelated",
+        public=False,
+    )
+    with pytest.raises(HubError, match="unrelated|index.json|already contains"):
+        push(_entry(), "alice/unrelated-dataset:p1", hub, public=False)
+    sha_unrel = hub.resolve_commit("alice/unrelated-dataset", "main")
+    assert hub.download_bytes("alice/unrelated-dataset", "README.md", revision=sha_unrel, max_bytes=1024) == b"# Important dataset\n"
+
+    # 3. 201st pick must be refused BEFORE uploading!
+    from rigtune.hub.client import MAX_PICKS_PER_REPO
+
+    hub_full = FakeHub()
+    many = {f"p{i:03d}": _entry(title=f"p{i:03d}") for i in range(MAX_PICKS_PER_REPO)}
+    files_200 = {f"picks/{t}.json": e.to_json() for t, e in many.items()}
+    files_200["index.json"] = build_index("Qwen/Qwen3-8B", many)
+    files_200["README.md"] = render_card_readme("alice/full-repo", "Qwen/Qwen3-8B", many)
+    hub_full.commit_files("alice/full-repo", files_200, message="200 picks", public=False)
+    sha_200 = hub_full.resolve_commit("alice/full-repo", "main")
+
+    with pytest.raises(HubError, match=f"{MAX_PICKS_PER_REPO}|limit"):
+        push(_entry(title="p201"), "alice/full-repo:p201", hub_full, public=False)
+    assert hub_full.resolve_commit("alice/full-repo", "main") == sha_200
+
+    # 4. Concurrent push conflict (parent_commit mismatch) must raise HubError ("someone else pushed").
+    from rigtune.hub.ops import commit_push, prepare_push
+
+    prep_a = prepare_push(_entry(title="a"), "alice/rigtune-qwen:pa", hub, public=False)
+    prep_b = prepare_push(_entry(title="b"), "alice/rigtune-qwen:pb", hub, public=False)
+    commit_push(prep_a, hub)
+    with pytest.raises(HubError, match="someone else pushed|try again"):
+        commit_push(prep_b, hub)
+
+
