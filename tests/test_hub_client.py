@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List
 
 import pytest
+from huggingface_hub import HfApi, hf_hub_download
 
 from rigtune.hub import HubError, parse
 from rigtune.hub.client import (
@@ -166,16 +168,23 @@ def test_fake_hub_commits_immutably_resolves_and_searches_by_tags():
 # --------------------------------------------------------------------------- HFHub (mocked HfApi, zero network)
 
 
-class _MockHfApi:
-    """Minimal fake for huggingface_hub.HfApi verifying exact kwargs and zero network."""
+def _bind_hf(method_name: str, *args: Any, **kwargs: Any) -> Dict[str, Any]:
+    """Bind arguments against the real `huggingface_hub.HfApi` signature so any wrong kwarg raises TypeError."""
+    sig = inspect.signature(getattr(HfApi, method_name))
+    bound = sig.bind(object(), *args, **kwargs)
+    return dict(bound.arguments)
 
-    def __init__(self, *, support_expand: bool = True, file_size: int = 120):
-        self.support_expand = support_expand
+
+class _MockHfApi:
+    """Signature-checked fake for huggingface_hub.HfApi verifying exact kwargs and zero network."""
+
+    def __init__(self, *, file_size: int = 120):
         self.file_size = file_size
         self.calls: List[tuple[str, Dict[str, Any]]] = []
 
-    def list_datasets(self, *, tags=None, limit=None, expand=None, full=None):
-        self.calls.append(("list_datasets", {"tags": tags, "limit": limit, "expand": expand, "full": full}))
+    def list_datasets(self, *args: Any, **kwargs: Any):
+        bound = _bind_hf("list_datasets", *args, **kwargs)
+        self.calls.append(("list_datasets", bound))
         return [
             SimpleNamespace(
                 id="alice/rigtune-qwen",
@@ -189,28 +198,36 @@ class _MockHfApi:
             )
         ]
 
-    def repo_info(self, *, repo_id, repo_type, revision=None):
-        self.calls.append(("repo_info", {"repo_id": repo_id, "repo_type": repo_type, "revision": revision}))
-        return SimpleNamespace(id=repo_id, sha=SHA_COMMIT_1)
+    list_datasets.__signature__ = inspect.signature(HfApi.list_datasets)  # type: ignore[attr-defined]
 
-    def get_paths_info(self, *, repo_id, paths, repo_type, revision=None):
-        self.calls.append(("get_paths_info", {"repo_id": repo_id, "paths": paths, "repo_type": repo_type, "revision": revision}))
+    def repo_info(self, *args: Any, **kwargs: Any):
+        bound = _bind_hf("repo_info", *args, **kwargs)
+        self.calls.append(("repo_info", bound))
+        return SimpleNamespace(id=bound["repo_id"], sha=SHA_COMMIT_1, private=True)
+
+    def get_paths_info(self, *args: Any, **kwargs: Any):
+        bound = _bind_hf("get_paths_info", *args, **kwargs)
+        self.calls.append(("get_paths_info", bound))
+        paths = bound["paths"]
+        if isinstance(paths, str):
+            paths = [paths]
         return [SimpleNamespace(path=p, size=self.file_size) for p in paths]
 
-    def create_repo(self, *, repo_id, repo_type, private, exist_ok):
-        self.calls.append(("create_repo", {"repo_id": repo_id, "repo_type": repo_type, "private": private, "exist_ok": exist_ok}))
-        return f"https://huggingface.co/datasets/{repo_id}"
+    def create_repo(self, *args: Any, **kwargs: Any):
+        bound = _bind_hf("create_repo", *args, **kwargs)
+        self.calls.append(("create_repo", bound))
+        return f"https://huggingface.co/datasets/{bound['repo_id']}"
 
-    def create_commit(self, *, repo_id, repo_type, operations, commit_message):
+    def create_commit(self, *args: Any, **kwargs: Any):
+        bound = _bind_hf("create_commit", *args, **kwargs)
         self.calls.append((
             "create_commit",
             {
-                "repo_id": repo_id,
-                "repo_type": repo_type,
-                "paths": [op.path_in_repo for op in operations],
-                "commit_message": commit_message,
+                **bound,
+                "paths": [op.path_in_repo for op in bound["operations"]],
             },
         ))
+        repo_id = bound["repo_id"]
         return SimpleNamespace(oid=SHA_COMMIT_2, commit_url=f"https://huggingface.co/datasets/{repo_id}/commit/{SHA_COMMIT_2}")
 
 
@@ -222,18 +239,20 @@ def test_hf_hub_adapter_uses_dataset_repos_commit_pins_private_default_and_size_
     api = _MockHfApi(file_size=len(entry.to_json()))
     downloads: List[Dict[str, Any]] = []
 
-    def fake_download(**kwargs):
-        downloads.append(kwargs)
+    def fake_download(*args: Any, **kwargs: Any):
+        bound = inspect.signature(hf_hub_download).bind(*args, **kwargs)
+        downloads.append(dict(bound.arguments))
         return str(local_file)
 
     hf = HFHub(api=api, download_fn=fake_download)
     assert isinstance(hf, Hub)
 
-    # Search uses expand (not cardData!) and returns HubRepo objects
+    # Search uses filter= (real HfApi.list_datasets kwarg) + expand (not cardData!)
     repos = hf.search_repos(["rigtune", "rigtune-v1"], limit=10)
     assert len(repos) == 1 and repos[0].repo_id == "alice/rigtune-qwen" and repos[0].downloads == 42
     call_name, call_kw = api.calls[-1]
     assert call_name == "list_datasets"
+    assert call_kw["filter"] == ["rigtune", "rigtune-v1"]
     assert call_kw["expand"] is not None
     assert "cardData" not in call_kw
 

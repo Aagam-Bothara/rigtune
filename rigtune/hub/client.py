@@ -501,7 +501,7 @@ class HFHub:
     def search_repos(self, tags: Sequence[str], limit: int = 50) -> List[HubRepo]:
         api = self._get_api()
         params = inspect.signature(api.list_datasets).parameters
-        kwargs: Dict[str, Any] = {"tags": list(tags), "limit": limit}
+        kwargs: Dict[str, Any] = {"filter": list(tags), "limit": limit}
         if "expand" in params:
             kwargs["expand"] = ["tags", "sha", "downloads", "likes", "lastModified", "author"]
         elif "full" in params:
