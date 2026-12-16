@@ -281,15 +281,22 @@ def _trace(which: str) -> None:
     console.print(view.render())
 
 
+def _overload(wl, overload: Optional[float]):
+    """The workload with --overload on it, from which planning, the trials and the profile's name all read it."""
+    from dataclasses import replace
+
+    return replace(wl, overload=overload) if overload and overload > 1 else wl
+
+
 def _workload(name: str, file: Optional[Path] = None, sessions: bool = False, session_pool: Optional[int] = None,
               session_turns: Optional[int] = None, history: Optional[str] = None,
-              session_system: Optional[Path] = None):
+              session_system: Optional[Path] = None, max_prompt_tokens: Optional[int] = None):
     from rigtune.calibrate.workload import WORKLOAD_NAMES, get_workload, workload_from_file
 
     if name not in WORKLOAD_NAMES:
         raise typer.BadParameter(f"workload must be one of {', '.join(WORKLOAD_NAMES)}")
     options = {"--sessions": sessions or None, "--session-pool": session_pool, "--session-turns": session_turns,
-               "--history": history, "--session-system": session_system}
+               "--history": history, "--session-system": session_system, "--max-prompt-tokens": max_prompt_tokens}
     if file is None:
         given = [k for k, v in options.items() if v is not None]
         if given:
@@ -298,7 +305,8 @@ def _workload(name: str, file: Optional[Path] = None, sessions: bool = False, se
     try:
         system = session_system.read_text(encoding="utf-8-sig") if session_system is not None else None
         return workload_from_file(file, template=get_workload(name), session_pool=session_pool,
-                                  turns_cap=session_turns, history=history, session_system=system, sessions=sessions)
+                                  turns_cap=session_turns, history=history, session_system=system, sessions=sessions,
+                                  max_prompt_tokens=max_prompt_tokens)
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc), param_hint="--workload-file")
 
@@ -418,6 +426,12 @@ HISTORY_OPT = typer.Option(
     None, "--history",
     help="Session files: what a later turn carries as the earlier answers: generated (the model's own, default) or "
          "recorded (the file's, the same for every configuration)")
+MAX_PROMPT_OPT = typer.Option(None, "--max-prompt-tokens", min=64,
+                              help="With --workload-file: size the job for prompts up to this many tokens (default: the "
+                                   "file's longest, at most 32768). Longer prompts are cut, and sessions stop there")
+OVERLOAD_OPT = typer.Option(None, "--overload", min=1.0,
+                            help="vLLM, SGLang: also try setups whose KV cache holds only 1/N of what rigtune otherwise "
+                                 "plans for (2 = half), and record how full it got. For jobs that may queue")
 SESSION_SYSTEM_OPT = typer.Option(None, "--session-system",
                                   help="Session files: a text file whose contents are every session's system prompt, "
                                        "in place of the file's own")
@@ -1052,6 +1066,8 @@ def plan(
     sessions: bool = SESSIONS_OPT,
     session_pool: Optional[int] = SESSION_POOL_OPT,
     session_turns: Optional[int] = SESSION_TURNS_OPT,
+    max_prompt_tokens: Optional[int] = MAX_PROMPT_OPT,
+    overload: Optional[float] = OVERLOAD_OPT,
     history: Optional[str] = HISTORY_OPT,
     session_system: Optional[Path] = SESSION_SYSTEM_OPT,
     as_json: bool = typer.Option(False, "--json"),
@@ -1065,13 +1081,15 @@ def plan(
     from rigtune.hardware import probe as _probe
     from rigtune.pipeline import prepare_and_plan, select
 
-    wl = _workload(workload, workload_file, sessions, session_pool, session_turns, history, session_system)
+    wl = _workload(workload, workload_file, sessions, session_pool, session_turns, history, session_system,
+                   max_prompt_tokens)
+    wl = _overload(wl, overload)
     hw = _probe()
     spec = ModelSpec(hf_id=model, trust_remote_code=trust_remote_code)
     if drafts == "verified" or draft:
         from rigtune.pairing import pin_target
         spec = pin_target(spec, draft=draft, hub=hub)
-    candidates, reg = select(hw, spec, force=backend)
+    candidates, reg = select(hw, spec, force=backend, workload=wl if wl.overload else None)
     if not candidates:
         err.print("[red]no candidate backends for this machine/model[/]")
         raise typer.Exit(2)
@@ -1123,6 +1141,8 @@ def bench(
     sessions: bool = SESSIONS_OPT,
     session_pool: Optional[int] = SESSION_POOL_OPT,
     session_turns: Optional[int] = SESSION_TURNS_OPT,
+    max_prompt_tokens: Optional[int] = MAX_PROMPT_OPT,
+    overload: Optional[float] = OVERLOAD_OPT,
     history: Optional[str] = HISTORY_OPT,
     session_system: Optional[Path] = SESSION_SYSTEM_OPT,
     backend: Optional[str] = typer.Option(None, "--backend"),
@@ -1175,7 +1195,9 @@ def bench(
         select,
     )
 
-    wl = _workload(workload, workload_file, sessions, session_pool, session_turns, history, session_system)
+    wl = _workload(workload, workload_file, sessions, session_pool, session_turns, history, session_system,
+                   max_prompt_tokens)
+    wl = _overload(wl, overload)
     objective, cons, ttft_percentile, max_accuracy_loss = _goal(
         objective, optimise, limit, ttft_ceiling, ttft_percentile, tok_s_floor, tpot_ceiling, wl, arrival_rate,
         strict_constraints, eval_set, max_accuracy_loss, gpu_hourly_usd, kwh_usd)
@@ -1246,6 +1268,8 @@ def recalibrate(
     sessions: bool = SESSIONS_OPT,
     session_pool: Optional[int] = SESSION_POOL_OPT,
     session_turns: Optional[int] = SESSION_TURNS_OPT,
+    max_prompt_tokens: Optional[int] = MAX_PROMPT_OPT,
+    overload: Optional[float] = OVERLOAD_OPT,
     history: Optional[str] = HISTORY_OPT,
     session_system: Optional[Path] = SESSION_SYSTEM_OPT,
     backend: Optional[str] = typer.Option(None, "--backend"),
@@ -1289,7 +1313,9 @@ def recalibrate(
     """Force a calibration rerun and overwrite the cached profile."""
     from rigtune.pipeline import resolve_profile
 
-    wl = _workload(workload, workload_file, sessions, session_pool, session_turns, history, session_system)
+    wl = _workload(workload, workload_file, sessions, session_pool, session_turns, history, session_system,
+                   max_prompt_tokens)
+    wl = _overload(wl, overload)
     objective, cons, ttft_percentile, max_accuracy_loss = _goal(
         objective, optimise, limit, ttft_ceiling, ttft_percentile, tok_s_floor, tpot_ceiling, wl, arrival_rate,
         strict_constraints, eval_set, max_accuracy_loss, gpu_hourly_usd, kwh_usd)
@@ -1328,6 +1354,8 @@ def compare(
     sessions: bool = SESSIONS_OPT,
     session_pool: Optional[int] = SESSION_POOL_OPT,
     session_turns: Optional[int] = SESSION_TURNS_OPT,
+    max_prompt_tokens: Optional[int] = MAX_PROMPT_OPT,
+    overload: Optional[float] = OVERLOAD_OPT,
     history: Optional[str] = HISTORY_OPT,
     session_system: Optional[Path] = SESSION_SYSTEM_OPT,
     eval_workload_file: Optional[Path] = typer.Option(
@@ -1429,7 +1457,9 @@ def compare(
     from rigtune.hardware import probe as _probe
     from rigtune.pipeline import prepare_and_plan, resolve_profile, select
 
-    wl = _workload(workload, workload_file, sessions, session_pool, session_turns, history, session_system)
+    wl = _workload(workload, workload_file, sessions, session_pool, session_turns, history, session_system,
+                   max_prompt_tokens if workload_file or not eval_workload_file else None)  # it may be for the other file
+    wl = _overload(wl, overload)
     objective, cons, ttft_percentile, max_accuracy_loss = _goal(
         objective, optimise, limit, ttft_ceiling, ttft_percentile, tok_s_floor, tpot_ceiling, wl, arrival_rate,
         strict_constraints, eval_set, max_accuracy_loss, gpu_hourly_usd, kwh_usd)
@@ -1444,7 +1474,9 @@ def compare(
     _check_kv_tier(kv_tier, wl)
     _check_min_requests(min_requests, wl)
     # Held-out prompts are read before calibrating, so a bad file fails in seconds rather than after the search.
-    eval_wl = _workload(workload, eval_workload_file, sessions, session_pool, session_turns, history, session_system) if eval_workload_file else wl
+    eval_wl = _workload(workload, eval_workload_file, sessions, session_pool, session_turns, history, session_system,
+                        max_prompt_tokens) if eval_workload_file else wl
+    eval_wl = _overload(eval_wl, overload)
     # So are added rows. The expert rows' labels (`*-expert-*`) are reserved whether or not --expert is given,
     # so a label means the same row in every results file.
     extra: dict = {}
@@ -1640,6 +1672,7 @@ def predict(
     sessions: bool = SESSIONS_OPT,
     session_pool: Optional[int] = SESSION_POOL_OPT,
     session_turns: Optional[int] = SESSION_TURNS_OPT,
+    max_prompt_tokens: Optional[int] = MAX_PROMPT_OPT,
     history: Optional[str] = HISTORY_OPT,
     session_system: Optional[Path] = SESSION_SYSTEM_OPT,
     backend: Optional[str] = typer.Option(None, "--backend"),
@@ -1650,7 +1683,8 @@ def predict(
     from rigtune.pipeline import prepare_and_plan, select
     from rigtune.predict import Predictor
 
-    wl = _workload(workload, workload_file, sessions, session_pool, session_turns, history, session_system)
+    wl = _workload(workload, workload_file, sessions, session_pool, session_turns, history, session_system,
+                   max_prompt_tokens)
     hw = _probe()
     spec = ModelSpec(hf_id=model)
     candidates, reg = select(hw, spec, force=backend)
@@ -1662,7 +1696,7 @@ def predict(
     rows = []
     for name, cfgs in planned.feasible.items():
         for cfg, _ in cfgs:
-            p = pred.best_level(planned.prepared[name], cfg, wl.prefill_tokens, wl.decode_tokens, wl.concurrencies,
+            p = pred.best_level(planned.prepared[name], cfg, wl.longest_sent, wl.decode_tokens, wl.concurrencies,
                                 wl.ttft_ceiling_ms)
             rows.append((cfg, p))
     rows.sort(key=lambda r: -r[1].tok_s)
@@ -1880,6 +1914,8 @@ def serve(
     sessions: bool = SESSIONS_OPT,
     session_pool: Optional[int] = SESSION_POOL_OPT,
     session_turns: Optional[int] = SESSION_TURNS_OPT,
+    max_prompt_tokens: Optional[int] = MAX_PROMPT_OPT,
+    overload: Optional[float] = OVERLOAD_OPT,
     history: Optional[str] = HISTORY_OPT,
     session_system: Optional[Path] = SESSION_SYSTEM_OPT,
     port: int = typer.Option(8000, "--port"),
@@ -2042,7 +2078,9 @@ def serve(
             background_share=background_share)
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from None
-    wl = _workload(workload, workload_file, sessions, session_pool, session_turns, history, session_system)
+    wl = _workload(workload, workload_file, sessions, session_pool, session_turns, history, session_system,
+                   max_prompt_tokens)
+    wl = _overload(wl, overload)
     if mix is not None and profile_file is None and set(mix) - set(wl.concurrencies):
         raise typer.BadParameter(f"levels {', '.join(str(n) for n in sorted(set(mix) - set(wl.concurrencies)))} "
                                  f"are not measured by this workload ({', '.join(map(str, wl.concurrencies))} users)",

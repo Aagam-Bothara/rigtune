@@ -239,7 +239,8 @@ def files(base: Optional[Path] = None) -> List[Path]:
 
 
 _TEXT_SETTINGS = ("prefix_text", "session_system")  # text a workload sends: in the fingerprint by hash only
-_STATE = ("fitted", "prefix_fixed")  # whether prompts were sized yet, not what was asked for
+_STATE = ("fitted", "prefix_fixed", "longest_prompt")  # what sizing the prompts found, not what was asked for
+_SINCE = ("max_prompt_tokens", "overload")  # settings added later: in the fingerprint only when set, so earlier ones still match
 
 
 def workload_summary(workload: Any) -> Dict[str, Any]:
@@ -260,6 +261,8 @@ def workload_summary(workload: Any) -> Dict[str, Any]:
             value = hashlib.sha256(value.encode("utf-8")).hexdigest() if value else ""
         elif f.name == "source":
             value = re.split(r"[\\/]", value)[-1]
+        if f.name in _SINCE and value is None:
+            continue
         if f.name not in _STATE and (value is None or isinstance(value, (bool, int, float, str))):
             settings[f.name] = value
     return {"name": workload.name, "levels": list(workload.concurrencies), "sessions": bool(workload.sessions),

@@ -1032,6 +1032,10 @@ def compare(
     if kept_note:
         result.notes.append(kept_note)
 
+    if profile.config.ctx < workload.min_ctx:
+        result.notes.append(f"rigtune's pick was calibrated for a context of {profile.config.ctx:,} tokens, and "
+                            f"`{measured_on}` may need {workload.min_ctx:,}, so the pick may refuse its longest "
+                            "requests; calibrate on prompts as long (--workload-file)")
     if profile.workload and profile.workload != measured_on:
         result.calibrated_on = profile.workload
         result.notes.append(f"rigtune's pick was calibrated on `{profile.workload}`; every row here was measured on "
@@ -1180,6 +1184,8 @@ def compare(
     ps_ok = ps.ok and ps.meets_slo
     if not ps_ok:
         result.notes.append("rigtune row failed or missed the SLO in this run; inspect before reporting")
+    if workload.left_out:  # some of it is found only while measuring, after the spec was taken
+        result.workload_spec["left_out"] = list(workload.left_out)
     return result
 
 

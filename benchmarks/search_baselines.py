@@ -39,6 +39,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("model")
     ap.add_argument("--workload", default="chat")
     ap.add_argument("--workload-file", type=Path, default=None)
+    ap.add_argument("--max-prompt-tokens", type=int, help="as `rigtune --max-prompt-tokens`, for both files")
     ap.add_argument("--eval-workload-file", type=Path, default=None, help="measure every row on these prompts")
     ap.add_argument("--objective", default="balanced")
     ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1])
@@ -50,8 +51,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = ap.parse_args(argv)
 
     template = get_workload(args.workload)
-    wl = workload_from_file(args.workload_file, template=template) if args.workload_file else template
-    eval_wl = workload_from_file(args.eval_workload_file, template=template) if args.eval_workload_file else wl
+
+    def from_file(path: Path):
+        return workload_from_file(path, template=template, max_prompt_tokens=args.max_prompt_tokens)
+
+    wl = from_file(args.workload_file) if args.workload_file else template
+    eval_wl = from_file(args.eval_workload_file) if args.eval_workload_file else wl
     cons = Constraints(ttft_ceiling_ms=wl.ttft_ceiling_ms, tpot_ceiling_ms=wl.tpot_ceiling_ms)
     hw, spec = probe(), ModelSpec(hf_id=args.model)
 

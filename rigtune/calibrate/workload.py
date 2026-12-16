@@ -29,6 +29,7 @@ import hashlib
 import logging
 import random
 import re
+import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -51,7 +52,11 @@ _PREFIX = "Prompt {i}: "
 _SUFFIX = "\n\nContinue the text:"
 CTX_HEADROOM = 64  # tokens of slack for chat templates / special tokens
 MIN_LEVEL_REQUESTS = 8  # fewest requests a level sends when requests_per_slot caps it
-MAX_FILE_PREFILL = 32768  # a longer prompt in a --workload-file is cut to this many tokens, keeping its start
+# A longer prompt in a --workload-file is cut to this many tokens, keeping its start, and a session stopped before one,
+# unless --max-prompt-tokens says otherwise: one huge prompt among short ones would make every configuration reserve
+# its context. What is left out is said (Workload.left_out).
+MAX_FILE_PREFILL = 32768
+MIN_PROMPT_LIMIT = 64  # datasets.sample keeps at least 64 characters of a prompt, so a limit near that could not hold
 # Session files. A level replays a budget of turns rather than a number of sessions: TURNS_PER_SLOT per concurrency
 # slot, from at least twice as many sessions' worth of turns, so the level stays closed-loop at its concurrency
 # until the budget is spent instead of thinning out as its last sessions end.
@@ -127,6 +132,16 @@ class Workload:
     # --arrival-rate: requests per second the profile's energy was scored for. Recorded, not driven: calibration
     # levels stay closed-loop. The server compares live traffic against it (drift.py).
     arrival_rate_rps: Optional[float] = None
+    # What of a --workload-file is not sent as the file has it (prompts cut, sessions stopped early, turns not
+    # replayed), a sentence each: a measurement on cut prompts looks like any other.
+    left_out: List[str] = field(default_factory=list)
+    # --max-prompt-tokens, and the file's longest prompt by a count of characters when the option may have made
+    # prefill_tokens, the room planned for, larger than any prompt sent.
+    max_prompt_tokens: Optional[int] = None
+    # --overload: configurations whose KV cache holds only 1/overload of what the planner otherwise asks for are
+    # measured too, and each level's cache use is recorded (calibrate/pressure.py). The load itself is unchanged.
+    overload: Optional[float] = None
+    longest_prompt: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.shared_prefix_tokens and not self.prefix_text:
@@ -188,6 +203,11 @@ class Workload:
         return "Context: " + " ".join(rng.choice(_WORDS) for _ in range(n_words)) + "\n\n"
 
     @property
+    def longest_sent(self) -> int:
+        """About the longest prompt sent: what a warm-up or a prediction should assume, not the room planned for."""
+        return min(self.prefill_tokens, self.longest_prompt or self.prefill_tokens)
+
+    @property
     def min_ctx(self) -> int:
         """Smallest per-request context a config must offer to run this workload."""
         return self.prefill_tokens + self.decode_tokens + CTX_HEADROOM
@@ -195,6 +215,29 @@ class Workload:
     def _words(self, i: int, n_words: int) -> List[str]:
         rng = random.Random(self.seed * 100_003 + i)
         return [rng.choice(_WORDS) for _ in range(n_words)]
+
+    def leave_out(self, line: str) -> None:
+        """Say once, and keep, something of the file that is not sent. A level's copy shares the list with the
+        workload it was copied from, so the profile written from that one has it too."""
+        if line not in self.left_out:
+            logger.warning("%s: %s", self.name, line)
+            self.left_out.append(line)
+
+    def _say_cut_by_length(self) -> None:
+        from rigtune.calibrate import datasets
+
+        texts = datasets.pool(self.source)
+        over = sum(len(body) + len(tail) > self.prefill_tokens * CHARS_PER_TOKEN for body, tail in texts)
+        if over:
+            self.leave_out(f"no tokenizer was at hand, so at {CHARS_PER_TOKEN} characters a token {over} of its "
+                           f"{len(texts)} prompts are longer than {self.prefill_tokens} tokens and are cut there, keeping "
+                           "their start")
+
+    def stopped_sessions(self) -> None:
+        """Say that replay stopped sessions before a prompt over the limit, as the tokenizer counted it: the file was
+        sized by characters, and a generated answer can run longer than the recorded one."""
+        self.leave_out(f"some sessions stopped before a prompt longer than {self.prefill_tokens} tokens by the model's "
+                       "own tokenizer; --max-prompt-tokens N leaves room for longer ones")
 
     def _generate(self) -> List[str]:
         if self.sessions:
@@ -220,6 +263,8 @@ class Workload:
         Real-text prompts keep their own length; only those over the cap are cut, from the body so
         their instruction survives."""
         if not counter.available:
+            if self.max_prompt_tokens and not self.sessions:
+                self._say_cut_by_length()
             return self
         if self.sessions:
             # A session's turns are never cut: one whose next prompt would not fit is stopped during replay.
@@ -231,8 +276,18 @@ class Workload:
 
             self.ensure_prompts()
             fitted_real: List[str] = []
+            cut = False
+            if self.max_prompt_tokens:
+                # The prompts were cut at CHARS_PER_TOKEN, short of the limit asked for where a token is longer
+                # than that (most English). With a tokenizer at hand, only its count cuts them.
+                whole = datasets.sample(self.source, self.n_prompts, self.sample_offset, sys.maxsize)
+                starts = [longest_start(text, self.prefill_tokens, counter) for text in whole]
+                self.prompts, fitted_real = [], [s for s, _ in starts]
+                cut = any(len(s) < len(text) for s, text in zip(fitted_real, whole))
+                self.longest_prompt = max([n for _, n in starts if n is not None], default=self.longest_prompt)
             for i, prompt in enumerate(self.prompts):
                 n, chars = counter.count(prompt), len(prompt)
+                cut = cut or (n is not None and n > self.prefill_tokens)
                 for _ in range(max_iter):
                     if n is None or n <= self.prefill_tokens:
                         break
@@ -243,6 +298,11 @@ class Workload:
             self.prompts = fitted_real
             self.token_counts = []
             self.fitted = True
+            # Sized at CHARS_PER_TOKEN before a tokenizer was at hand; code, JSON or Chinese has fewer to a token.
+            line = (f"some prompts are longer than {self.prefill_tokens} tokens by the model's own tokenizer and are cut "
+                    "to that, keeping their start; --max-prompt-tokens N sizes the job for longer ones")
+            if cut and self.source.startswith(datasets.FILE_PREFIX):
+                self.leave_out(line)
             return self
         if self.shared_prefix_tokens and not self.prefix_fixed:
             n_words = max(4, int(self.shared_prefix_tokens * 0.8))
@@ -353,6 +413,8 @@ class Workload:
             **({"prompt_tokens_seen": stats} if stats else {}),
             **(self._session_spec(served) if self.sessions else {}),
             **({"arrival_rate_rps": self.arrival_rate_rps} if self.arrival_rate_rps is not None else {}),
+            **({"left_out": list(self.left_out)} if self.left_out else {}),
+            **({"overload": self.overload} if self.overload else {}),
         }
 
     def _session_spec(self, served: Optional[object] = None) -> Dict[str, object]:
@@ -420,7 +482,7 @@ def get_workload(name: str = "default") -> Workload:
 def workload_from_file(path, template: Optional[Workload] = None, session_pool: Optional[int] = None,
                        turns_cap: Optional[int] = None, history: Optional[str] = None,
                        session_system: Optional[str] = None, sessions: bool = False,
-                       finish_sessions: bool = False) -> Workload:
+                       finish_sessions: bool = False, max_prompt_tokens: Optional[int] = None) -> Workload:
     """Your own prompts as a workload, shaped like `template` (default `default`): its concurrency levels
     and latency ceilings are kept, and the prompts come from the file (see datasets.read_prompt_file).
 
@@ -431,14 +493,19 @@ def workload_from_file(path, template: Optional[Workload] = None, session_pool: 
 
     A file whose lines name a session, or any file with `sessions` set, becomes a session workload instead
     (_session_workload); the session options apply only to one, and a flat file given any of them is refused.
-    `finish_sessions` (Workload.finish_sessions) deals each level the filler sessions it needs as well."""
+    `finish_sessions` (Workload.finish_sessions) deals each level the filler sessions it needs as well.
+    `max_prompt_tokens` sizes the workload for prompts up to that many tokens, in place of the file's longest by a
+    count of characters, at most MAX_FILE_PREFILL; the name then carries it. Whatever is still not sent as the file
+    has it is logged and kept in Workload.left_out."""
     from rigtune.calibrate import datasets
 
+    if max_prompt_tokens is not None and max_prompt_tokens < MIN_PROMPT_LIMIT:
+        raise ValueError(f"--max-prompt-tokens must be at least {MIN_PROMPT_LIMIT}")
     p = Path(path).expanduser().resolve()
     found = datasets.read_sessions(p, force=sessions)
     if found:
         return _session_workload(p, found, template or get_workload("default"), session_pool, turns_cap,
-                                 history, session_system, sessions, finish_sessions)
+                                 history, session_system, sessions, finish_sessions, max_prompt_tokens)
     given = [name for name, v in (("--session-pool", session_pool), ("--session-turns", turns_cap),
                                   ("--history", history), ("--session-system", session_system)) if v is not None]
     if given:
@@ -467,9 +534,22 @@ def workload_from_file(path, template: Optional[Workload] = None, session_pool: 
     if len(prompts) < levels:
         logger.warning("%s has fewer prompts than concurrency levels, so levels repeat prompts and the prefix cache "
                        "can make later levels look faster", p.name)
-    longest = max(len(x) for x in prompts) // CHARS_PER_TOKEN + 1
-    return replace(t, name=f"file-{stem}-{digest}", source=FILE_PREFIX + str(p), natural_stop=True,
-                   n_prompts=per_level, prefill_tokens=min(MAX_FILE_PREFILL, -(-longest // 256) * 256),
+    longest = -(-(max(len(x) for x in prompts) // CHARS_PER_TOKEN + 1) // 256) * 256
+    cap = max_prompt_tokens or min(MAX_FILE_PREFILL, longest)
+    over = sum(len(x) > cap * CHARS_PER_TOKEN for x in prompts)
+    left_out: List[str] = []
+    if over:
+        line = (f"at {CHARS_PER_TOKEN} characters a token, {over} of its {len(prompts)} prompts are longer than {cap} "
+                f"tokens (the longest about {max(len(x) for x in prompts) // CHARS_PER_TOKEN})")
+        if max_prompt_tokens:  # an estimate: what is really cut is known, and kept, once fit_prompts has counted
+            logger.warning("%s: %s; whatever is over the limit when they are sent is cut, keeping its start", p.name, line)
+        else:
+            left_out.append(line + " and are cut there, keeping their start; --max-prompt-tokens N sends longer ones")
+            logger.warning("%s: %s", p.name, left_out[0])
+    return replace(t, name=f"file-{stem}-{digest}" + (f"-p{max_prompt_tokens}" if max_prompt_tokens else ""),
+                   source=FILE_PREFIX + str(p), natural_stop=True, n_prompts=per_level, prefill_tokens=cap,
+                   left_out=left_out, max_prompt_tokens=max_prompt_tokens,
+                   longest_prompt=longest if max_prompt_tokens else None,
                    decode_tokens=max(t.decode_tokens, 512), shared_prefix_tokens=0, prefix_text="", prefix_fixed=False,
                    prompts=[], fitted=False, requests_per_slot=per_slot, sample_offset=0)
 
@@ -497,7 +577,8 @@ def sessions_for(budget: int, mean_turns: float, pool: int = 0) -> int:
 
 def _session_workload(p: Path, sessions: List[Session], t: Workload, session_pool: Optional[int],
                       turns_cap: Optional[int], history: Optional[str], session_system: Optional[str],
-                      forced: bool, finish_sessions: bool = False) -> Workload:
+                      forced: bool, finish_sessions: bool = False,
+                      max_prompt_tokens: Optional[int] = None) -> Workload:
     """A file of conversations as a workload, replayed turn by turn.
 
     prefill_tokens is the longest prompt a session can reach: its system prompt, every user turn, and the answers
@@ -540,7 +621,8 @@ def _session_workload(p: Path, sessions: List[Session], t: Workload, session_poo
     stem = re.sub(r"[^A-Za-z0-9_.-]+", "-", p.stem)[:40] or "prompts"
     cut = turns_cap is not None if explicit else cap != DEFAULT_TURNS_CAP
     name = (f"file-{stem}-{digest}-sessions" + ("-explicit" if explicit else "") + (f"-t{cap}" if cut else "")
-            + (f"-pool{pool}" if pool else "") + ("-recorded" if hist == "recorded" else ""))
+            + (f"-pool{pool}" if pool else "") + ("-recorded" if hist == "recorded" else "")
+            + (f"-p{max_prompt_tokens}" if max_prompt_tokens else ""))
     decode = max(t.decode_tokens, 512)
 
     # An explicit file may say how many characters its text runs per token (a generated one does: about 6, so sizing
@@ -601,9 +683,22 @@ def _session_workload(p: Path, sessions: List[Session], t: Workload, session_poo
     if len(sessions) < 2 * levels:
         logger.warning("%s has fewer sessions than concurrency levels and re-measures, so levels repeat sessions and "
                        "the prefix cache can make later levels look faster", p.name)
-    worst = max(longest(s) for s in capped)
+    sizes = [longest(s) for s in capped]
+    prefill = max_prompt_tokens or min(MAX_FILE_PREFILL, -(-max(sizes) // 256) * 256)
+    left_out = []
+    over = sum(n > prefill for n in sizes)
+    if over:
+        left_out.append(f"by the length of their text, {over} of its {len(sessions)} sessions reach prompts longer than "
+                        f"{prefill} tokens (the longest about {max(sizes)}), and a session stops before one; "
+                        "--max-prompt-tokens N sends longer ones")
+    long = [s.turns for s in sessions if s.turns > cap]
+    if long and turns_cap is None and not explicit:  # explicit files replay windows spread over each session instead
+        left_out.append(f"{len(long)} of its {len(sessions)} sessions have more than {cap} turns (up to {max(long)}); only "
+                        f"each one's first {cap} are replayed; --session-turns N replays more")
+    for line in left_out:
+        logger.warning("%s: %s", p.name, line)
     return replace(t, name=name, source=FILE_PREFIX + str(p), natural_stop=True, n_prompts=per_level,
-                   prefill_tokens=min(MAX_FILE_PREFILL, -(-worst // 256) * 256), decode_tokens=decode,
+                   prefill_tokens=prefill, decode_tokens=decode, left_out=left_out,
                    shared_prefix_tokens=0, prefix_text="", prefix_fixed=False, prompts=[], fitted=False,
                    requests_per_slot=0, sample_offset=0, sessions=True, force_sessions=forced, turns_cap=cap,
                    history=hist, session_pool=pool, turns_per_slot=per_slot, session_system=system,
@@ -612,6 +707,36 @@ def _session_workload(p: Path, sessions: List[Session], t: Workload, session_poo
 
 def workload_table() -> List[Dict[str, object]]:
     return [_PRESETS[n].spec() for n in WORKLOAD_NAMES]
+
+
+_STARTS: Dict[Tuple[str, int, str], Tuple[str, Optional[int]]] = {}  # longest_start's answers
+
+
+def longest_start(text: str, limit: int, counter: TokenCounter) -> Tuple[str, Optional[int]]:
+    """The start of `text` that holds up to `limit` tokens (at least 98% of it when the text is longer), and its count.
+
+    It counts growing starts instead of the whole text, whose length nothing bounds, and narrows between one that
+    fits and one that doesn't: text can be denser at one end than at the other. Answers are kept, since every trial
+    sizes the same prompts again. A tokenizer that fails leaves the cut at CHARS_PER_TOKEN."""
+    key = (counter.name, limit, text)
+    if key in _STARTS:
+        return _STARTS[key]
+    fits, count, over, end = 0, 0, len(text) + 1, min(len(text), limit * CHARS_PER_TOKEN)
+    out: Tuple[str, Optional[int]] = (text[:end], None)
+    for _ in range(24):
+        n = counter.count(text[:end])
+        if n is None:
+            return out
+        if n <= limit:
+            fits, count = end, n
+        else:
+            over = end
+        out = (text[:fits], count)
+        if fits == len(text) or over - fits <= 1 or (fits and count >= 0.98 * limit):
+            break
+        end = (fits + over) // 2 if over <= len(text) else min(len(text), 2 * end)
+    _STARTS[key] = out
+    return out
 
 
 def with_minimum_requests(workload: Workload, minimum: Optional[int]) -> Workload:
