@@ -942,6 +942,41 @@ def test_s2_search_scores_index_engine_version_and_reports_per_publisher_truncat
     assert any("per-publisher" in r.lower() or "publisher" in r.lower() for r in res.truncation_reasons)
 
 
+def test_s3_network_timeouts_do_not_drop_honest_publisher_and_all_timeouts_report_unreachable():
+    # S3 Case 1: two download timeouts on an honest publisher with 4 picks must NOT drop the publisher
+    # as "bad picks" — its remaining 2 good picks must still be downloaded!
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    e = _entry(model_id="Qwen/Qwen3-8B")
+    picks4 = {f"p{i}": e for i in range(4)}
+    files4 = {f"picks/{t}.json": e.to_json() for t in picks4}
+    files4["index.json"] = build_index("Qwen/Qwen3-8B", picks4)
+    files4["README.md"] = render_card_readme("alice/flaky-net", "Qwen/Qwen3-8B", picks4)
+    hub.commit_files("alice/flaky-net", files4, message="4 picks", public=True)
+
+    orig_dl = hub.download_bytes
+
+    def flaky_dl(repo_id: str, filename: str, *, revision: str, max_bytes: int) -> bytes:
+        if filename in ("picks/p0.json", "picks/p1.json"):
+            raise HubError("timed out connecting to huggingface.co")
+        return orig_dl(repo_id, filename, revision=revision, max_bytes=max_bytes)
+
+    hub.download_bytes = flaky_dl  # type: ignore[method-assign]
+    res = search("Qwen/Qwen3-8B", _hw(), hub, limit=20)
+    assert sorted(f.tag for f in res) == ["p2", "p3"]
+    assert res.download_errors == 2
+
+    # S3 Case 2: when EVERY download times out, pull() must say the Hub could not be reached
+    # (NOT misleading "no Hub picks found")!
+    def all_timeout(repo_id: str, filename: str, *, revision: str, max_bytes: int) -> bytes:
+        raise HubError("connection timed out")
+
+    hub.download_bytes = all_timeout  # type: ignore[method-assign]
+    with pytest.raises(HubError, match="could not reach|unreachable|download error"):
+        pull("Qwen/Qwen3-8B", _hw(), hub)
+
+
+
 
 
 

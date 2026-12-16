@@ -100,6 +100,13 @@ def search_cmd(
         raise typer.Exit(code=1)
 
     if not found:
+        dl_errs = getattr(found, "download_errors", 0)
+        if dl_errs > 0:
+            err.print(
+                f"[red]error:[/] could not reach the Hugging Face Hub while searching for "
+                f"{escape(model)} ({dl_errs} download error(s))"
+            )
+            raise typer.Exit(code=1)
         out.print(f"No Hub picks found for {escape(model)}.")
         if getattr(found, "truncated", False):
             out.print(

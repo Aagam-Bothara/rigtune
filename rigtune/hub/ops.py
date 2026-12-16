@@ -105,6 +105,7 @@ class SearchResults(List[Found]):
         repos_scanned: int = 0,
         downloads_used: int = 0,
         bytes_downloaded: int = 0,
+        download_errors: int = 0,
     ) -> None:
         super().__init__(items)
         self.truncated = truncated
@@ -113,6 +114,7 @@ class SearchResults(List[Found]):
         self.repos_scanned = repos_scanned
         self.downloads_used = downloads_used
         self.bytes_downloaded = bytes_downloaded
+        self.download_errors = download_errors
 
 
 @dataclass(frozen=True)
@@ -374,6 +376,7 @@ def search(
     author_bad_picks: Dict[str, int] = {}
     repos_scanned = 0
     total_downloads = 0
+    download_errors = 0
     index_bytes_used = 0
     pick_bytes_used = 0
     index_byte_budget = max(1, MAX_SEARCH_BYTES // 2)
@@ -460,9 +463,17 @@ def search(
             )
             if idx_bytes is None:
                 continue
+        except HubNotFoundError as exc:
+            logger.debug("skipping hub repo %s without index.json: %s", repo.repo_id, exc)
+            continue
+        except Exception as exc:
+            download_errors += 1
+            logger.debug("download error reading index for %s: %s", repo.repo_id, exc)
+            continue
+        try:
             idx = parse_index(idx_bytes)
         except Exception as exc:
-            logger.debug("skipping hub repo %s: %s", repo.repo_id, exc)
+            logger.debug("skipping invalid hub index %s: %s", repo.repo_id, exc)
             continue
         if idx["model"].lower() != clean_model.lower():
             logger.debug("skipping tag-spoofed repo %s (index model %s != %s)", repo.repo_id, idx["model"], clean_model)
@@ -514,6 +525,23 @@ def search(
                 )
                 if raw is None:
                     continue
+            except HubNotFoundError as exc:
+                logger.debug("skipping missing pick %s:%s: %s", repo.repo_id, tag, exc)
+                author_bad_picks[author_key] = author_bad_picks.get(author_key, 0) + 1
+                if queue and author_bad_picks[author_key] < MAX_BAD_PICKS_PER_AUTHOR:
+                    next_authors.append(author_key)
+                continue
+            except Exception as exc:
+                # Transient network/Hub errors do NOT mark an honest publisher as serving invalid picks.
+                download_errors += 1
+                logger.debug("download error reading pick %s:%s: %s", repo.repo_id, tag, exc)
+                if queue:
+                    if author_downloads.get(author_key, 0) < MAX_DOWNLOADS_PER_AUTHOR:
+                        next_authors.append(author_key)
+                    else:
+                        _note_cut(f"per-publisher download cap ({MAX_DOWNLOADS_PER_AUTHOR}) reached")
+                continue
+            try:
                 entry = parse(raw)
             except Exception as exc:
                 logger.debug("skipping invalid pick %s:%s: %s", repo.repo_id, tag, exc)
@@ -561,6 +589,7 @@ def search(
         repos_scanned=repos_scanned,
         downloads_used=total_downloads,
         bytes_downloaded=index_bytes_used + pick_bytes_used,
+        download_errors=download_errors,
     )
 
 
@@ -679,6 +708,12 @@ def pull(
             allow_third_party_draft=allow_third_party_draft,
         )
         if not matches:
+            dl_errs = getattr(matches, "download_errors", 0)
+            if dl_errs > 0:
+                raise HubError(
+                    f"could not reach the Hugging Face Hub while searching for {parsed.repo} "
+                    f"({dl_errs} download error(s))"
+                )
             cut_note = (
                 f" (search was cut short: {'; '.join(matches.truncation_reasons)})"
                 if getattr(matches, "truncated", False)
