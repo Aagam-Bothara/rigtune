@@ -692,6 +692,17 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
         _check_hub_repo(profile.model_id, "model_id")
     except ValueError as exc:
         raise HubError(f"cannot share this profile: {exc}") from None
+    if not profile.model_revision or not _HEX40_RE.fullmatch(profile.model_revision):
+        raise HubError(
+            f"cannot share {profile.model_id!r} without a pinned 40-character model_revision commit SHA "
+            "(local models and unpinned checkpoints cannot be shared on the Hub)"
+        )
+    for pm in models:
+        if pm is not None and pm.spec.revision and pm.spec.revision != profile.model_revision:
+            raise HubError(
+                f"cannot share {profile.model_id!r}: prepared model revision ({pm.spec.revision!r}) "
+                f"does not match profile.model_revision ({profile.model_revision!r})"
+            )
 
     winner = _winning_trial(profile)
     if winner is None:

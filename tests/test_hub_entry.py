@@ -700,6 +700,22 @@ def test_should_fix_kernel_dash_values_own_dspark_custom_goal_and_llamacpp_cpu_t
     assert "Config.extra" in str(exc_info.value) and "CPU" in str(exc_info.value)
 
 
+def test_pack_refuses_missing_or_unpinned_model_revision_even_outside_local_dir(tmp_path, monkeypatch):
+    # Group B: a local model like 'models/acme-finetune' has model_revision=None.
+    # Packing from a different working directory (where models/acme-finetune does not exist) must STILL refuse!
+    monkeypatch.chdir(tmp_path)
+    p_local_elsewhere = _profile(model_id="models/acme-finetune", model_revision=None)
+    with pytest.raises(HubError, match="model_revision|commit|pin"):
+        pack(p_local_elsewhere)
+
+    # Even a Hub-looking repo id with model_revision=None or empty string must be refused.
+    for bad_rev in (None, "", "main"):
+        p_unpinned = _profile(model_id="Qwen/Qwen3.5-9B", model_revision=bad_rev)
+        with pytest.raises(HubError, match="model_revision|commit|pin"):
+            pack(p_unpinned)
+
+
+
 
 
 
