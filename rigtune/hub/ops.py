@@ -274,11 +274,32 @@ def search(
 
 def _verify_entry_pins(entry: HubEntry, hub: Hub, ref_label: str) -> None:
     """Require every pinned model and draft commit SHA to be in its repository's main branch history."""
-    for repo, sha in pins_of(entry).items():
+    from rigtune import speculative
+
+    pins_of(entry)  # enforces no conflicting commits for the same repo
+    checks: List[Tuple[str, str]] = [(entry.model.id, entry.model.revision)]
+    if entry.settings.spec_decode and entry.settings.spec_revision:
+        _, second, _ = speculative.parse(entry.settings.spec_decode)
+        if second:
+            checks.append((second, entry.settings.spec_revision))
+    seen: set[Tuple[str, str]] = set()
+    for repo, sha in checks:
+        pair = (repo.lower(), sha)
+        if pair in seen:
+            continue
+        seen.add(pair)
         if not hub.commit_on_main(repo, sha, repo_type="model"):
             raise HubError(
                 f"refused pick {ref_label}: commit {sha} for {repo} is not in its main branch history"
             )
+
+
+def _verify_dataset_commit(repo_id: str, commit: str, hub: Hub) -> None:
+    """Require the pick repository's own commit SHA to be in its main branch history."""
+    if not hub.commit_on_main(repo_id, commit, repo_type="dataset"):
+        raise HubError(
+            f"refused pick from {repo_id}@{commit}: commit {commit} is not in {repo_id}'s main branch history"
+        )
 
 
 def _pull_exact_tag(
@@ -291,6 +312,7 @@ def _pull_exact_tag(
     versions: Dict[str, str],
     allow_third_party_draft: bool,
 ) -> Pulled:
+    _verify_dataset_commit(repo_id, commit, hub)
     raw = hub.download_bytes(repo_id, f"picks/{tag}.json", revision=commit, max_bytes=MAX_ENTRY_BYTES)
     entry = parse(raw)
     digest = hashlib.sha256(raw).hexdigest()
@@ -367,6 +389,7 @@ def pull(
 
     # Specific pick reference: resolve commit SHA FIRST so every download is immutable (anti-TOCTOU).
     commit = hub.resolve_commit(parsed.repo, parsed.revision or "main")
+    _verify_dataset_commit(parsed.repo, commit, hub)
     if parsed.tag is not None:
         return _pull_exact_tag(
             parsed.repo,

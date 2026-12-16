@@ -560,6 +560,31 @@ def test_pull_skips_bad_top_ranked_pick_and_records_passed_over_reasons():
     assert "mixed/rigtune-qwen:bad-top" in pulled_at.skipped[0][0]
 
 
+def test_pull_refuses_dataset_pr_commit_not_on_main_branch():
+    # Group C: owner/repo:tag@<sha> and owner/repo@<sha> must verify the pick repo's own commit
+    # is on that dataset repository's main branch history (not an unmerged PR commit).
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    e = _entry(title="official-main")
+    push(e, "official/rigtune-qwen:a100", hub, public=True)
+
+    # Simulate an unmerged PR commit on official/rigtune-qwen (exists in commits, NOT in main_history).
+    pr_entry = _entry(title="stranger-pr-pick")
+    pr_sha = "9" * 40
+    hub.repos["official/rigtune-qwen"].commits[pr_sha] = {
+        "picks/a100.json": pr_entry.to_json(),
+        "index.json": build_index(pr_entry.model.id, {"a100": pr_entry}),
+        "README.md": render_card_readme("official/rigtune-qwen", pr_entry.model.id, {"a100": pr_entry}),
+    }
+
+    with pytest.raises(HubError, match="main branch"):
+        pull(f"official/rigtune-qwen:a100@{pr_sha}", _hw(), hub)
+
+    with pytest.raises(HubError, match="main branch"):
+        pull(f"official/rigtune-qwen@{pr_sha}", _hw(), hub)
+
+
+
 
 
 

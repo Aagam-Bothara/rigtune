@@ -110,7 +110,7 @@ class _StrictModel(BaseModel):
 
 class EntryModel(_StrictModel):
     id: str
-    revision: Optional[str] = None
+    revision: str
 
     @field_validator("id")
     @classmethod
@@ -119,8 +119,11 @@ class EntryModel(_StrictModel):
 
     @field_validator("revision")
     @classmethod
-    def _v_rev(cls, v: Optional[str]) -> Optional[str]:
-        return _check_commit(v, "model.revision")
+    def _v_rev(cls, v: str) -> str:
+        sha = _check_commit(v, "model.revision")
+        if not sha:
+            raise ValueError("model.revision must be a 40-character lowercase hex commit SHA")
+        return sha
 
 
 class EntryHardware(_StrictModel):
@@ -490,6 +493,13 @@ class HubEntry(_StrictModel):
                 raise ValueError(
                     f"hardware.gpu_count ({self.hardware.gpu_count}) must equal tp * replicas ({expected_gpus})"
                 )
+        if self.settings.spec_decode and self.settings.spec_revision:
+            _, second, _ = speculative.parse(self.settings.spec_decode)
+            if second and second.lower() == self.model.id.lower() and self.settings.spec_revision != self.model.revision:
+                raise ValueError(
+                    f"conflicting commits for the same repository {self.model.id!r}: "
+                    f"model.revision={self.model.revision} vs spec_revision={self.settings.spec_revision}"
+                )
         return self
 
     def to_json(self) -> bytes:
@@ -850,14 +860,24 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
 
 
 def pins_of(entry: HubEntry) -> Dict[str, str]:
-    """Pinned Hub commits (`repo_id -> 40-char SHA`) for the target model and any draft model."""
-    out: Dict[str, str] = {}
-    if entry.model.revision:
-        out[entry.model.id] = entry.model.revision
+    """Pinned Hub commits (`repo_id -> 40-char SHA`) for the target model and any draft model.
+
+    Refuses entries that pin the same repository (case-insensitively) to two different commits.
+    """
+    out: Dict[str, str] = {entry.model.id: entry.model.revision}
+    by_lower: Dict[str, str] = {entry.model.id.lower(): entry.model.revision}
     if entry.settings.spec_decode and entry.settings.spec_revision:
         _, second, _ = speculative.parse(entry.settings.spec_decode)
         if second:
-            out[second] = entry.settings.spec_revision
+            key = second.lower()
+            if key in by_lower and by_lower[key] != entry.settings.spec_revision:
+                raise HubError(
+                    f"conflicting commits for the same repository {second!r}: "
+                    f"{by_lower[key]} vs {entry.settings.spec_revision}"
+                )
+            if key not in by_lower:
+                out[second] = entry.settings.spec_revision
+                by_lower[key] = entry.settings.spec_revision
     return out
 
 

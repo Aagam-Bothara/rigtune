@@ -715,6 +715,30 @@ def test_pack_refuses_missing_or_unpinned_model_revision_even_outside_local_dir(
             pack(p_unpinned)
 
 
+def test_parse_refuses_null_model_revision_and_conflicting_same_repo_draft_pin():
+    # Group C:
+    # 1. Null or missing model.revision must be refused by parse().
+    for bad_model in (
+        {"id": "Qwen/Qwen3-8B", "revision": None},
+        {"id": "Qwen/Qwen3-8B"},
+    ):
+        d = _sample_dict()
+        d["model"] = bad_model
+        with pytest.raises(HubError, match="revision|commit|string|required"):
+            parse(json.dumps(d).encode("utf-8"))
+
+    # 2. Target and draft naming the same repo (exact or case-insensitive) with two different commits
+    # must be refused so the draft's valid commit cannot overwrite/hide a bogus target revision!
+    for draft_repo in ("Qwen/Qwen3-8B", "qwen/qwen3-8b"):
+        d = _sample_dict()
+        d["model"] = {"id": "Qwen/Qwen3-8B", "revision": "f" * 40}
+        d["settings"]["spec_decode"] = f"draft:{draft_repo}:4"
+        d["settings"]["spec_revision"] = SHA_MODEL
+        with pytest.raises(HubError, match="two different commits|conflicting|same repository"):
+            parse(json.dumps(d).encode("utf-8"))
+
+
+
 
 
 
