@@ -375,7 +375,14 @@ def search(
             return None
         total_downloads += 1
         author_downloads[author_key] = author_downloads.get(author_key, 0) + 1
-        data = hub.download_bytes(repo_id, filename, revision=commit, max_bytes=min(max_bytes, remaining))
+        cap = min(max_bytes, remaining)
+        try:
+            data = hub.download_bytes(repo_id, filename, revision=commit, max_bytes=cap)
+        except HubError:
+            if remaining < max_bytes:
+                _note_cut(f"byte cap ({MAX_SEARCH_BYTES} bytes) reached")
+                return None
+            raise
         total_bytes += len(data)
         return data
 
@@ -771,10 +778,17 @@ def prepare_push(entry: HubEntry, ref: str, hub: Hub, public: bool = False) -> P
             for old_tag in sorted(idx["picks"]):
                 if old_tag == tag:
                     continue
-                old_raw = hub.download_bytes(
-                    repo_id, f"picks/{old_tag}.json", revision=prev_sha, max_bytes=MAX_ENTRY_BYTES
-                )
-                existing_picks[old_tag] = parse(old_raw)
+                try:
+                    old_raw = hub.download_bytes(
+                        repo_id, f"picks/{old_tag}.json", revision=prev_sha, max_bytes=MAX_ENTRY_BYTES
+                    )
+                    existing_picks[old_tag] = parse(old_raw)
+                except HubError as exc:
+                    raise HubError(
+                        f"cannot update {repo_id}: existing pick {old_tag!r} (picks/{old_tag}.json) could not "
+                        f"be read ({exc}); retry if transient, overwrite {repo_id}:{old_tag} to repair it, "
+                        "or push to a new repository"
+                    ) from None
 
     picks = {**existing_picks, tag: entry}
     if len(picks) > MAX_PICKS_PER_REPO:

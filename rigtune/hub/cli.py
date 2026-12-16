@@ -180,8 +180,8 @@ def pull_cmd(
         raise typer.Exit(code=1)
 
     e = pulled.entry
-    out.print(f"[bold]pick[/]:     {escape(pulled.pinned_ref)}")
-    out.print(f"[bold]sha256[/]:   {escape(pulled.sha256)}")
+    out.print(f"[bold]pick[/]:     {escape(pulled.pinned_ref)}", soft_wrap=True)
+    out.print(f"[bold]sha256[/]:   {escape(pulled.sha256)}", soft_wrap=True)
     if e.title:
         out.print(Text.assemble(("title", "bold"), ":    " + e.title))
     out.print(f"[bold]model[/]:    {escape(e.model.id)}")
@@ -194,10 +194,10 @@ def pull_cmd(
             out.print(f"           - {escape(skipped_ref)}: {escape(why)}", soft_wrap=True)
 
     cfg_desc = f"{cfg.key()} x{replicas}" if replicas > 1 else cfg.key()
-    out.print(f"[bold]config[/]:   {escape(cfg_desc)}")
+    out.print(f"[bold]config[/]:   {escape(cfg_desc)}", soft_wrap=True)
     if pins:
         pin_text = ", ".join(f"{repo}@{sha}" for repo, sha in sorted(pins.items()))
-        out.print(f"[bold]pins[/]:     {escape(pin_text)}")
+        out.print(f"[bold]pins[/]:     {escape(pin_text)}", soft_wrap=True)
 
     delta = ""
     if e.metrics.baseline_tok_s and e.metrics.baseline_tok_s > 0:

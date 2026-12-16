@@ -356,4 +356,28 @@ def test_cli_pull_prints_passed_over_picks_when_higher_ranked_pick_fails_pin_che
     assert "skipped" in res.output.lower() or "passed over" in res.output.lower()
 
 
+def test_cli_pull_escapes_fit_reasons_and_does_not_wrap_pinned_ref_at_80_columns(monkeypatch):
+    # Missing test #3 + docs #2: fit.reasons must be Rich-escaped AND long 40-char pinned refs
+    # must NOT wrap across lines at 80 columns so the user can copy-paste them back verbatim!
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    monkeypatch.setattr("rigtune.hub.cli._default_hub", lambda: hub)
+    monkeypatch.setattr("rigtune.hub.cli._probe_hardware", _hw)
+
+    e = _entry(hardware={"gpu_name": "[bold red]FAKE-GPU[/bold red]"})
+    repo = "longpublishername/rigtune-qwen3-8b-benchmarks"
+    tag = "a100-sxm4-80gb-vllm-033"
+    push(e, f"{repo}:{tag}", hub, public=True)
+    sha = hub.resolve_commit(repo, "main")
+
+    res = runner.invoke(hub_app, ["pull", f"{repo}:{tag}"], env={"COLUMNS": "80"})
+    assert res.exit_code == 0, res.output
+    # Literal markup inside fit.reasons (GPU model differs ...) must survive unrendered!
+    assert "[bold red]FAKE-GPU[/bold red]" in res.output
+    # Full 40-char pinned reference must appear unbroken on a single line even at 80 columns!
+    expected_ref = f"{repo}:{tag}@{sha}"
+    assert any(expected_ref in line for line in res.output.splitlines()), res.output
+
+
+
 

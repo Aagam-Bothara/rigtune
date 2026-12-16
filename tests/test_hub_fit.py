@@ -441,3 +441,37 @@ def test_fit_refuses_impossible_ctx_batch_own_dspark_on_vllm_033_and_invalid_kv_
     assert any("prefix" in r.lower() or "radix" in r.lower() for r in res_sg_np.reasons)
 
 
+def test_fit_missing_disk_budget_and_triton_fp8_kernel_refusals(monkeypatch):
+    # Missing test #5: disk_tier_budget smaller than requested disk_gib must return "no"!
+    import importlib
+
+    from rigtune.backends.sglang import SglangBackend
+
+    fit_mod = importlib.import_module("rigtune.hub.fit")
+    monkeypatch.setattr(SglangBackend, "tier_disk_refusal", lambda self: None)
+    monkeypatch.setattr("rigtune.kvtier.refusal", lambda: None)
+    sg_disk = _entry(
+        engine={"name": "sglang", "version": "0.5.23", "libs": {}},
+        settings={"kv_tier": "host:32+disk:500"},
+    )
+    monkeypatch.setattr(fit_mod, "disk_tier_budget", lambda _root: 100 * 1024**3)
+    res_small_disk = fit(sg_disk, _hw(backend="sglang", version="0.5.23", libs={}, ram_gib=256), {})
+    assert res_small_disk.level == "no"
+    assert any("disk" in r.lower() for r in res_small_disk.reasons)
+
+    monkeypatch.setattr(fit_mod, "disk_tier_budget", lambda _root: 1000 * 1024**3)
+    res_big_disk = fit(sg_disk, _hw(backend="sglang", version="0.5.23", libs={}, ram_gib=256), {})
+    assert res_big_disk.level == "close"
+
+    # Missing test #7: vLLM TRITON_ATTN + fp8 KV cache on Ampere (cc 8.0 < 8.9) must be refused
+    # (catches removing BOTH kernels.vllm_refusal and backend.kernels_refusal together!).
+    triton_fp8 = _entry(
+        engine={"name": "vllm", "version": "0.33.0", "libs": {"flashinfer": "0.2.5"}},
+        settings={"kv_dtype": "fp8_e5m2", "kernels": "attn=TRITON_ATTN"},
+    )
+    res_triton = fit(triton_fp8, _hw(cc=(8, 0), version="0.33.0"), {})
+    assert res_triton.level == "no"
+    assert any("triton" in r.lower() or "8.9" in r for r in res_triton.reasons)
+
+
+

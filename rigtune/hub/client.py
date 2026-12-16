@@ -28,9 +28,10 @@ from rigtune.hub.entry import (
     _check_hub_repo,
     _no_duplicate_keys,
     _reject_constant,
+    _short_repr,
 )
 
-MAX_INDEX_BYTES = 256 * 1024  # 256 KiB cap before parsing index.json
+MAX_INDEX_BYTES = 512 * 1024  # 512 KiB cap before parsing index.json (comfortably fits 200 max-length picks)
 MAX_PICKS_PER_REPO = 200
 MAX_CARD_TAGS = 15
 
@@ -62,7 +63,7 @@ def validate_tag(tag: str) -> str:
     """Validate a pick tag name (`picks/<tag>.json`), rejecting traversal and unsafe chars."""
     if not isinstance(tag, str) or ".." in tag or not TAG_RE.fullmatch(tag):
         raise HubError(
-            f"invalid pick tag {ascii(tag)}: use 1-64 lowercase letters, digits, '.', '_', or '-' "
+            f"invalid pick tag {_short_repr(tag)}: use 1-64 lowercase letters, digits, '.', '_', or '-' "
             "(starting with a letter or digit, no '..')"
         )
     return tag

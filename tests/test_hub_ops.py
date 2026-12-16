@@ -738,6 +738,61 @@ def test_pull_ranks_matching_gpu_and_vram_above_higher_download_other_gpu():
     assert pulled.tag == "rtx4090"
 
 
+def test_group_h_push_names_unreadable_old_tag_and_missing_search_index_model_and_byte_cap(monkeypatch):
+    # Group H #2: unreadable old pick error must name the broken tag (and overwriting that tag still works!).
+    hub = FakeHub()
+    push(_entry(title="ok-1"), "alice/rigtune-qwen:broken-tag", hub, public=False)
+    orig_dl = hub.download_bytes
+
+    def fail_tag(repo_id: str, filename: str, *, revision: str, max_bytes: int) -> bytes:
+        if filename == "picks/broken-tag.json":
+            raise HubError("read timeout")
+        return orig_dl(repo_id, filename, revision=revision, max_bytes=max_bytes)
+
+    hub.download_bytes = fail_tag  # type: ignore[method-assign]
+    with pytest.raises(HubError) as exc_info:
+        push(_entry(title="new-2"), "alice/rigtune-qwen:other-tag", hub, public=False)
+    assert "broken-tag" in str(exc_info.value)
+    # Overwriting broken-tag itself skips reading the broken file and repairs the repository!
+    push(_entry(title="fixed"), "alice/rigtune-qwen:broken-tag", hub, public=False)
+
+    # Missing test #2: index.json's model check must reject a repo whose index.model != requested model
+    # even when the pick inside DOES match the requested model (and must not even download the pick!).
+    hub_idx = FakeHub()
+    e_qwen = _entry(model_id="Qwen/Qwen3-8B")
+    hub_idx.commit_files(
+        "spoof/wrong-index-model",
+        {
+            "picks/ok.json": e_qwen.to_json(),
+            "index.json": build_index("meta-llama/Llama-3.1-8B-Instruct", {"ok": e_qwen}),
+            "README.md": render_card_readme("spoof/wrong-index-model", "Qwen/Qwen3-8B", {"ok": e_qwen}),
+        },
+        message="spoof index model",
+        public=True,
+    )
+    downloaded_paths: list[str] = []
+    orig_dl2 = hub_idx.download_bytes
+
+    def track_dl(repo_id: str, filename: str, *, revision: str, max_bytes: int) -> bytes:
+        downloaded_paths.append(filename)
+        return orig_dl2(repo_id, filename, revision=revision, max_bytes=max_bytes)
+
+    hub_idx.download_bytes = track_dl  # type: ignore[method-assign]
+    assert search("Qwen/Qwen3-8B", _hw(), hub_idx) == []
+    assert "picks/ok.json" not in downloaded_paths
+
+    # Missing test #4: MAX_SEARCH_BYTES cap actually cuts off a search before MAX_SEARCH_DOWNLOADS is hit!
+    hub_bytes = FakeHub()
+    for i in range(10):
+        push(_entry(model_id="Qwen/Qwen3-8B", title=f"p{i}"), f"author{i}/rigtune-qwen:p{i}", hub_bytes, public=True)
+    monkeypatch.setattr("rigtune.hub.ops.MAX_SEARCH_BYTES", 3000)
+    res = search("Qwen/Qwen3-8B", _hw(), hub_bytes, limit=20)
+    assert res.truncated is True
+    assert any("byte cap" in r for r in res.truncation_reasons)
+    assert res.bytes_downloaded <= 3000
+
+
+
 
 
 

@@ -452,5 +452,27 @@ def test_hf_hub_first_push_rechecks_visibility_files_and_sends_parent_commit():
     assert not any(name == "create_commit" for name, _ in api_raced.calls)
 
 
+def test_largest_valid_200_pick_index_fits_under_max_index_bytes():
+    # Group H #4: 200 valid worst-case picks (max-length tags, gpu_name, engine_version, quant, workload)
+    # must produce an index.json that parse_index() accepts without hitting MAX_INDEX_BYTES!
+    from rigtune.hub.client import MAX_PICKS_PER_REPO
+
+    d = json.loads(_sample_entry().to_json().decode("utf-8"))
+    # Include non-ASCII chars that JSON ensure_ascii=True expands to \uXXXX (worst-case valid index size).
+    d["hardware"]["gpu_name"] = "é" * 120
+    d["engine"]["version"] = "1." + "0" * 62
+    d["settings"]["quant"] = "Q" * 32
+    d["workload"]["name"] = "W" * 64
+    worst_entry = parse(json.dumps(d).encode("utf-8"))
+
+    picks = {f"t{i:03d}-{'x' * 59}": worst_entry for i in range(MAX_PICKS_PER_REPO)}
+    raw_idx = build_index(worst_entry.model.id, picks)
+    assert len(raw_idx) > 256 * 1024
+    assert len(raw_idx) <= MAX_INDEX_BYTES
+    parsed = parse_index(raw_idx)
+    assert len(parsed["picks"]) == MAX_PICKS_PER_REPO
+
+
+
 
 

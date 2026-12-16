@@ -50,15 +50,25 @@ class HubError(RuntimeError):
     """A Hub operation failed for a reason the user can act on."""
 
 
-def _safe_error_text(text: str) -> str:
-    """Make an untrusted error fragment safe to print in any terminal (no control/BiDi/surrogates)."""
+def _safe_error_text(text: str, *, max_chars: int = 240) -> str:
+    """Make an untrusted error fragment safe and bounded to print in any terminal."""
     out: List[str] = []
     for ch in text:
         if unicodedata.category(ch) in _FORBIDDEN_CATEGORIES:
             out.append(ascii(ch)[1:-1])
         else:
             out.append(ch)
+        if len(out) >= max_chars:
+            return "".join(out) + f"... ({len(text)} chars)"
     return "".join(out)
+
+
+def _short_repr(value: Any, *, max_chars: int = 80) -> str:
+    """ASCII-escaped repr capped to `max_chars` so giant hostile keys never flood the terminal."""
+    raw = ascii(value)
+    if len(raw) <= max_chars:
+        return raw
+    return f"{raw[:max_chars]}... ({len(str(value))} chars)"
 
 
 def _check_clean_text(value: str, label: str, *, max_len: int = 160) -> str:
@@ -538,14 +548,14 @@ class HubEntry(_StrictModel):
 
 
 def _reject_constant(token: str) -> Any:
-    raise HubError(f"refused Hub entry: non-standard JSON constant {ascii(token)}")
+    raise HubError(f"refused Hub entry: non-standard JSON constant {_short_repr(token)}")
 
 
 def _no_duplicate_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     for k, v in pairs:
         if k in out:
-            raise HubError(f"refused Hub entry: duplicate JSON key {ascii(k)}")
+            raise HubError(f"refused Hub entry: duplicate JSON key {_short_repr(k)}")
         out[k] = v
     return out
 
@@ -582,19 +592,20 @@ def parse(data: bytes) -> HubEntry:
     except HubError:
         raise
     except (ValueError, RecursionError) as exc:
-        raise HubError(f"refused Hub entry: invalid JSON ({exc})") from None
+        raise HubError(f"refused Hub entry: invalid JSON ({_safe_error_text(str(exc))})") from None
     if not isinstance(raw, dict):
         raise HubError("refused Hub entry: top-level JSON must be an object")
     _check_depth(raw)
     if raw.get("schema") != SCHEMA:
         raise HubError(
-            f"refused Hub entry: schema {raw.get('schema')!r} is not supported (this rigtune reads schema {SCHEMA})"
+            f"refused Hub entry: schema {_short_repr(raw.get('schema'))} is not supported "
+            f"(this rigtune reads schema {SCHEMA})"
         )
     try:
         return HubEntry.model_validate(raw)
     except ValidationError as exc:
         first = exc.errors()[0]
-        loc_parts = [ascii(p) if isinstance(p, str) else repr(p) for p in first.get("loc", ())]
+        loc_parts = [_short_repr(p) if isinstance(p, str) else repr(p) for p in first.get("loc", ())]
         loc = ".".join(loc_parts)
         msg = _safe_error_text(str(first.get("msg", "validation failed")))
         raise HubError(f"refused Hub entry at {loc or 'root'}: {msg}") from None
@@ -803,13 +814,33 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
     need_gpus = max(1, cfg.tp) * max(1, profile.replicas)
     gpus = profile.hardware.gpus
     if gpus and not profile.backend.endswith("-cpu"):
-        g0 = gpus[0]
+        if len(gpus) < need_gpus:
+            raise HubError(
+                f"cannot share a {need_gpus}-GPU pick (tp={cfg.tp}, replicas={profile.replicas}) "
+                f"recorded with only {len(gpus)} GPU(s)"
+            )
+        used = gpus[:need_gpus]
+        g0 = used[0]
+        g0_vram_gib = max(0, round(g0.vram_total_bytes / 2**30))
+        for gx in used[1:]:
+            gx_vram_gib = max(0, round(gx.vram_total_bytes / 2**30))
+            if (
+                gx.vendor != g0.vendor
+                or gx.name.strip().lower() != g0.name.strip().lower()
+                or gx.compute_capability != g0.compute_capability
+                or abs(gx_vram_gib - g0_vram_gib) > 1
+            ):
+                names = ", ".join(x.name for x in used)
+                raise HubError(
+                    f"cannot share a multi-GPU pick measured on mixed GPUs ({names}): "
+                    f"schema {SCHEMA} describes homogeneous GPU groups only"
+                )
         hw_entry = EntryHardware(
             gpu_vendor=g0.vendor if g0.vendor in KNOWN_VENDORS else "unknown",
             gpu_name=g0.name,
             compute_capability=g0.compute_capability,
-            vram_gib=max(0, round(g0.vram_total_bytes / 2**30)),
-            gpu_count=min(len(gpus), need_gpus),
+            vram_gib=g0_vram_gib,
+            gpu_count=need_gpus,
             unified_memory=bool(g0.unified_memory),
             interconnect="single" if need_gpus == 1 else "unknown",
         )
@@ -841,6 +872,8 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
     overload = float(overload_val) if isinstance(overload_val, (int, float)) and not isinstance(overload_val, bool) else None
     cons = profile.calibration_constraints or {}
     base_tok = _baseline_tok_s(profile, in_flight)
+    spec_acc = m.spec_acceptance if m.spec_acceptance is not None else winner.metrics.spec_acceptance
+    ans = m.answers if m.answers is not None else winner.metrics.answers
 
     try:
         entry = HubEntry(
@@ -896,11 +929,11 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
                 failed=m.failed,
                 duration_s=round(m.duration_s, 3),
                 prefix_reuse=round(m.prefix_reuse, 4) if m.prefix_reuse is not None else None,
-                spec_accept_rate=round(m.spec_acceptance.rate, 4) if m.spec_acceptance is not None else None,
+                spec_accept_rate=round(spec_acc.rate, 4) if spec_acc is not None else None,
                 baseline_tok_s=round(base_tok, 3) if base_tok is not None else None,
-                suspect=bool(m.suspect),
-                client_bound=bool(m.client_bound),
-                looping_answers=m.answers.looping_answers if m.answers is not None else None,
+                suspect=bool(m.suspect or winner.metrics.suspect),
+                client_bound=bool(m.client_bound or winner.metrics.client_bound),
+                looping_answers=ans.looping_answers if ans is not None else None,
             ),
             accuracy=_pick_accuracy(profile),
             artifacts={},

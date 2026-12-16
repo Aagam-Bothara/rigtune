@@ -803,6 +803,78 @@ def test_parse_rejects_absurd_kernel_integer_bounds():
             parse(json.dumps(d).encode("utf-8"))
 
 
+def test_group_h_spec_acceptance_mixed_gpus_short_errors_replica_match_and_json_depth():
+    # Group H #1: spec_acceptance on the trial (when by_concurrency[served] has None) must be published!
+    p = _profile()
+    lvl8 = TrialMetrics(tok_s=500.0, duration_s=10.0, requests=50, failed=0, output_tokens=5000, concurrency=8)
+    trial_m = lvl8.model_copy(
+        update={
+            "spec_acceptance": SpecAcceptance(rate=0.73, mean_length=2.1, drafts=100, accepted=73, source="metrics"),
+            "by_concurrency": {"8": lvl8},
+        }
+    )
+    p_spec = p.model_copy(
+        update={
+            "calibration_table": [TrialResult(config=p.config, stage="spec", metrics=trial_m, replicas=1)],
+            "served_concurrency": 8,
+        }
+    )
+    assert pack(p_spec).metrics.spec_accept_rate == 0.73
+
+    # Group H #3: mixed A100 + A40 machine MUST be refused by pack(), never published as "2x A100"!
+    mixed_hw = _hw(gpu_count=1).model_copy(
+        update={
+            "gpus": [
+                GPUInfo(
+                    vendor="nvidia", name="NVIDIA A100-SXM4-80GB", index=0,
+                    compute_capability=(8, 0), vram_total_bytes=80 * 1024**3, vram_free_bytes=78 * 1024**3,
+                ),
+                GPUInfo(
+                    vendor="nvidia", name="NVIDIA A40", index=1,
+                    compute_capability=(8, 6), vram_total_bytes=48 * 1024**3, vram_free_bytes=46 * 1024**3,
+                ),
+            ]
+        }
+    )
+    p_mixed = _profile(cfg_updates={"tp": 2}).model_copy(update={"hardware": mixed_hw})
+    with pytest.raises(HubError, match="mixed|homogeneous"):
+        pack(p_mixed)
+
+    # Group H #5: 60,000-character unknown key (and duplicate key) must be shortened in HubError!
+    big_key = "k" * 60_000
+    d_big = _sample_dict()
+    d_big[big_key] = 1
+    with pytest.raises(HubError) as exc_info:
+        parse(json.dumps(d_big).encode("utf-8"))
+    assert len(str(exc_info.value)) < 400
+
+    # Missing test #1: replica match when choosing the winning trial in _winning_trial.
+    t_wrong_rep = TrialResult(
+        config=p.config,
+        stage="grid",
+        metrics=TrialMetrics(tok_s=9999.0, duration_s=10.0, requests=50, failed=0, output_tokens=99990, concurrency=8),
+        replicas=4,
+    )
+    t_right_rep = TrialResult(
+        config=p.config,
+        stage="grid",
+        metrics=TrialMetrics(tok_s=1100.0, duration_s=10.0, requests=50, failed=0, output_tokens=11000, concurrency=8),
+        replicas=1,
+    )
+    p_rep = p.model_copy(update={"replicas": 1, "calibration_table": [t_wrong_rep, t_right_rep]})
+    assert pack(p_rep).metrics.tok_s == 1100.0
+
+    # Missing test #6: JSON nesting depth check (> MAX_JSON_DEPTH) must be rejected with nesting/depth error!
+    nested: Any = 1
+    for _ in range(18):
+        nested = {"a": nested}
+    d_deep = _sample_dict()
+    d_deep["artifacts"] = nested
+    with pytest.raises(HubError, match="nesting|depth"):
+        parse(json.dumps(d_deep).encode("utf-8"))
+
+
+
 
 
 
