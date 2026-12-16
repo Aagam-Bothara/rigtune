@@ -983,11 +983,16 @@ def improve(base: Setup, run: Run, hw: Any, name: str, budget_s: Optional[float]
     from rigtune.goals import resolve as resolve_goal
     from rigtune.models import ModelSpec
     from rigtune.pipeline import SearchOptions, resolve_profile
+    from rigtune.parallel import explicit_parallel_flags
     from rigtune.seed import parse_command
 
     command = shlex.join([*(["vllm"] if Path(base.args[0]).name == "vllm" else base.args[:1]), *base.args[1:]])
     try:
         seed = parse_command(command)
+        if explicit_parallel_flags(seed.extra):
+            why = ("--data-parallel-size changes the GPU layout" if "data_parallel_size" in seed.extra
+                   else "an explicit parallel layout is measured as given")
+            raise ValueError(why)
     except ValueError as exc:
         raise RecipeError(f"{base.name} cannot be improved: {exc}") from None
     wl = run.tune

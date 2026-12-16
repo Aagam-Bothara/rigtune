@@ -32,6 +32,30 @@ def test_dcp_preserves_legacy_profile_and_key_and_round_trips_when_active(hw_a10
     assert Profile.model_validate_json(profile.model_dump_json()).config.dcp == 4
 
 
+def test_attention_dp_preserves_legacy_profile_and_key_and_round_trips_when_active():
+    old = Config(backend="vllm", quant="bf16", tp=8)
+    assert old.attn_dp == 1 and "attn_dp" not in old.model_dump()
+    assert old.key() == "vllm/bf16/ctx4096/b64/tp8"
+    enabled = old.model_copy(update={"attn_dp": 2})
+    assert enabled.key() == old.key() + "/attn_dp2"
+    assert enabled.base_key() == enabled.short() == enabled.key()
+    assert Config.model_validate_json(enabled.model_dump_json()).attn_dp == 2
+    with pytest.raises(ValidationError, match="attn_dp"):
+        Config(backend="sglang", quant="bf16", tp=8, attn_dp=0)
+
+
+def test_width_change_clears_inherited_attention_dp_and_keeps_explicit_replacement():
+    cfg = Config(backend="sglang", quant="bf16", tp=8, attn_dp=4)
+    assert cfg.model_copy(update={"tp": 4}, deep=True).attn_dp == 1
+    assert cfg.model_copy(update={"tp": 8}).attn_dp == 4
+    assert cfg.model_copy(update={"batch": 4}).attn_dp == 4
+    assert cfg.model_copy(update={"tp": 4, "attn_dp": 2}).attn_dp == 2
+    assert cfg.model_copy(update={"tp": 4, "dcp": 2}).attn_dp == 1
+    assert cfg.attn_dp == 4
+    cfg.tp = 2
+    assert cfg.attn_dp == 1
+
+
 def test_width_change_clears_inherited_dcp_and_keeps_explicit_replacement():
     cfg = Config(backend="sglang", quant="bf16", tp=8, dcp=4)
     updated = MappingProxyType({"tp": 4})
@@ -173,3 +197,162 @@ def test_explicit_parallel_command_is_never_split_into_separate_phases(hw_a100, 
                                    pipeline.SearchOptions(seed=f"vllm serve {spec.hf_id} -tp 8 -dcp 2"))
     assert out.config == cfg and out.phases == "unified" and out.disagg is None
     assert any("explicit parallel" in note for note in out.notes)
+
+
+@pytest.mark.parametrize("flags,width", [
+    ("--data-parallel-size 2 --tensor-parallel-size 4", 8),
+    ("-tp 4 -dp 2", 8),
+    ("-dp=2 -tp 4", 8),
+    ("--data_parallel_size=2", 2),
+])
+def test_vllm_data_parallel_seed_tracks_total_width_only_once(flags, width):
+    from rigtune.seed import canonical, parse_command
+
+    command = "vllm serve m " + flags
+    seed = parse_command(command)
+    assert seed.fields == {"tp": width}
+    assert seed.extra == {"data_parallel_size": "2"}
+    group = "" if width == 2 else " -tp 4"
+    assert canonical(command) == canonical("vllm serve m --data-parallel-size 2" + group)
+
+
+@pytest.mark.parametrize("flags", [
+    "--data-parallel-size 0", "-dp -2", "-tp 4 -dp 2 --data-parallel-size-local 1",
+    "-tp 4 -dp 2 --data-parallel-rank 1", "-tp 4 -dp 2 -pp 2",
+])
+def test_vllm_data_parallel_seed_cannot_hide_other_width_changes(flags):
+    from rigtune.seed import parse_command
+
+    with pytest.raises(ValueError):
+        parse_command("vllm serve m " + flags)
+
+
+@pytest.mark.parametrize("flags,extra", [
+    ("--attn-dp-size 2", {"attn_dp_size": "2"}),
+    ("--attention-data-parallel-size=2", {"attention_data_parallel_size": "2"}),
+    ("--enable-dp-attention --dp-size 2", {"enable_dp_attention": True, "dp_size": "2"}),
+    ("--data-parallel-size 2 --enable-dp-attention", {"data_parallel_size": "2", "enable_dp_attention": True}),
+])
+def test_sglang_attention_dp_seed_keeps_full_tp_and_explicit_spelling(flags, extra):
+    from rigtune.seed import parse_command
+
+    seed = parse_command("sglang serve --model-path m --tp-size 8 " + flags)
+    assert seed.fields == {"tp": 8}
+    assert seed.extra == extra
+
+
+@pytest.mark.parametrize("flags", [
+    "--dp-size 2", "--data-parallel-size 2", "--enable-dp-attention --dp-size 0",
+    "--enable-dp-attention --dp-size 3", "--enable-dp-attention --dp-size 2 --attn-dp-size 2",
+    "--enable-dp-attention --data-parallel-size 2 --attention-data-parallel-size 2",
+    "--enable-dp-attention --dp-size 2 --pp-size 2",
+])
+def test_sglang_attention_dp_seed_does_not_unlock_replication_or_invalid_legacy_pairs(flags):
+    from rigtune.seed import parse_command
+
+    with pytest.raises(ValueError):
+        parse_command("sglang serve --model-path m --tp-size 8 " + flags)
+
+
+@pytest.mark.parametrize("prefix,flags,kernel", [
+    ("vllm serve m -tp 4", "-dcp 2", "FLASH_ATTN"),
+    ("vllm serve m -tp 4", "-dp 2", "FLASH_ATTN"),
+    ("sglang serve --model-path m --tp-size 8", "--dcp-size 2", "fa3"),
+    ("sglang serve --model-path m --tp-size 8", "--attn-dp-size 2", "fa3"),
+])
+def test_explicit_parallel_seed_retains_attention_backend_in_either_order(prefix, flags, kernel):
+    from rigtune.seed import parse_command
+
+    backend = "--attention-backend " + kernel
+    for tail in (backend + " " + flags, flags + " " + backend):
+        seed = parse_command(prefix + " " + tail)
+        assert seed.extra["attention_backend"] == kernel
+        assert not any("--attention-backend is not kept" in n for n in seed.notes)
+    assert "attention_backend" not in parse_command(prefix + " " + backend).extra
+
+
+@pytest.mark.usefixtures("no_network")
+@pytest.mark.parametrize("backend,flags,width,option", [
+    ("vllm", "-tp 4 -dp 2", 8, "--data-parallel-size"),
+    ("vllm", "-dp 2", 2, "--data-parallel-size"),
+    ("sglang", "--tp-size 8 --attn-dp-size 2", 8, "--attn-dp-size"),
+    ("sglang", "--tp-size 8 --enable-dp-attention --dp-size 2", 8, "--dp-size"),
+])
+def test_attention_dp_seed_measured_without_fitting_a_single_gpu(hw_a100, spec, backend, flags, width, option,
+                                                                monkeypatch):
+    from rigtune.pipeline import SearchOptions, _usable, calibrate, prepare_and_plan, select
+    from tests.test_objectives_and_search import FakeRunner
+
+    monkeypatch.setattr("rigtune.backends.vllm._attention_backend_flag", lambda: True)
+    hw_a100.gpus = [hw_a100.gpu.model_copy(update={"index": i}) for i in range(width)]
+    candidates, reg = select(hw_a100, spec, force=backend)
+    plan = prepare_and_plan(hw_a100, spec, candidates, reg)
+    plan.feasible.clear()
+    assert not plan.all_feasible
+    runner = FakeRunner()
+    prefix = "vllm serve" if backend == "vllm" else "sglang serve --model-path"
+    kernel = "FLASH_ATTN" if backend == "vllm" else "fa3"
+    opts = SearchOptions(seed=f"{prefix} {spec.hf_id} {flags} --attention-backend {kernel}")
+    p = calibrate(hw_a100, spec, "throughput", plan, reg, runner=runner, options=opts)
+    assert runner.calls == [p.config.key()] and [r.stage for r in p.calibration_table] == ["seed"]
+    assert (p.config.tp, p.config.dcp, p.config.attn_dp) == (width, 1, 1)
+    assert _usable(p, opts, None)
+    assert not _usable(p.model_copy(update={"replicas": 2}), opts, None)
+    assert p.launch_args.count(option) == 1 and p.launch_args[p.launch_args.index(option) + 1] == "2"
+    assert p.launch_args.count("--attention-backend") == 1
+    assert p.launch_args[p.launch_args.index("--attention-backend") + 1] == kernel
+    if backend == "sglang":
+        assert p.launch_args[p.launch_args.index("--tp-size") + 1] == "8"
+    else:
+        tp = "--tensor-parallel-size"
+        group = int(p.launch_args[p.launch_args.index(tp) + 1]) if tp in p.launch_args else 1
+        assert group * 2 == width
+
+
+@pytest.mark.parametrize("engine,prefix,flags,ctx,batch,mem", [
+    ("vllm", "vllm serve m", "-tp 4 -dcp 2", "--max-model-len", "--max-num-seqs", "--gpu-memory-utilization"),
+    ("sglang", "sglang serve --model-path m", "--tp-size 8 --attn-dp-size 2",
+     "--context-length", "--max-running-requests", "--mem-fraction-static"),
+])
+def test_fixed_commands_leave_engine_defaults_alone_and_preserve_precision(
+        engine, prefix, flags, ctx, batch, mem, hw_a100, prepared_vllm, monkeypatch):
+    from rigtune.backends import get_backend
+    from rigtune.seed import parse_command, seed_config
+
+    monkeypatch.setattr("rigtune.backends.vllm.feature", lambda *args: False)
+    model = prepared_vllm.model_copy(update={"backend": engine})
+    for given in ("", f"{ctx} 4096 {batch} 37 {mem} 0.875 --dtype float16"):
+        seed = parse_command(f"{prefix} {flags} --attention-backend triton {given} --api-key dontsave")
+        cfg, notes = seed_config(seed, hw_a100, model, ["bf16"])
+        assert "dontsave" not in cfg.model_dump_json()
+        replay = Config.model_validate_json(cfg.model_dump_json())
+        args = get_backend(engine).launch_spec(replay, model, 8000).args
+        assert args.count("--attention-backend") == 1
+        assert args[args.index("--attention-backend") + 1] == "triton"
+        for option, value in [(ctx, "4096"), (batch, "37"), (mem, "0.875"), ("--dtype", "float16")]:
+            if given:
+                assert args.count(option) == 1 and args[args.index(option) + 1] == value
+            else:
+                assert option not in args and not any("launches 256" in n for n in notes)
+
+
+def test_fixed_vllm_preserves_explicit_ngram_limits(hw_a100, prepared_vllm):
+    from rigtune.backends import get_backend
+    from rigtune.seed import parse_command, seed_config
+
+    command = ("vllm serve m -tp 4 -dcp 2 --speculative-config.method ngram "
+               "--speculative-config.num_speculative_tokens 3 --speculative-config.prompt_lookup_max 8")
+    seed = parse_command(command)
+    cfg, _ = seed_config(seed, hw_a100, prepared_vllm, ["bf16"])
+    args = get_backend("vllm").launch_spec(cfg, prepared_vllm, 8000).args
+    assert args.count("--speculative-config") == 1
+    assert json.loads(args[args.index("--speculative-config") + 1]) == {
+        "method": "ngram", "num_speculative_tokens": 3, "prompt_lookup_max": 8}
+    assert not any("lookup" in n and "not kept" in n for n in seed.notes)
+
+
+def test_parallel_seed_never_silently_drops_an_owned_engine_option():
+    from rigtune.seed import parse_command
+
+    with pytest.raises(ValueError, match="kv-transfer-config"):
+        parse_command("vllm serve m -tp 4 -dcp 2 --kv-transfer-config '{}'")

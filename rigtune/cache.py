@@ -150,17 +150,23 @@ def load(hw: HardwareDescriptor, model: ModelSpec, objective: str, workload: str
     return profile
 
 
-def _parallel_error(profile: Profile, hw: HardwareDescriptor) -> Optional[str]:
+def parallel_error(profile: Profile, hw: HardwareDescriptor) -> Optional[str]:
+    """Check the active layout, including a different row selected for a traffic mix."""
     from rigtune.parallel import VERSIONS, validate_parallel
 
     cfg = profile.config
-    if cfg.dcp == 1:
+    if cfg.dcp == cfg.attn_dp == 1:
         return None
+    from rigtune.layout import split_devices
+
+    label = "DCP" if cfg.dcp > 1 else "attention DP"
+    if not split_devices(hw, cfg.tp):
+        return f"{label} needs {cfg.tp} visible Ampere or newer NVIDIA GPUs"
     if (profile.backend not in VERSIONS or hw.backend_version(profile.backend) != VERSIONS[profile.backend]
             or cfg.backend != profile.backend or profile.backend_version != VERSIONS[profile.backend]):
-        return "DCP requires a verified engine version"
+        return f"{label} requires a verified engine version"
     if profile.replicas != 1 or profile.disagg or not profile.prepared:
-        return "DCP requires one prepared engine"
+        return f"{label} requires one prepared engine"
     try:
         validate_parallel(cfg, profile.prepared.arch)
     except ValueError as exc:
@@ -171,7 +177,7 @@ def _parallel_error(profile: Profile, hw: HardwareDescriptor) -> Optional[str]:
 def invalid_reason(profile: Profile, hw: HardwareDescriptor) -> Optional[str]:
     if profile.hardware_hash != hardware_hash(hw):
         return "hardware changed"
-    if why := _parallel_error(profile, hw):
+    if why := parallel_error(profile, hw):
         return why
     current = hw.backend_version(profile.backend)
     if profile.backend_version != current:
@@ -241,7 +247,7 @@ def portable_problems(profile: Profile, hw: HardwareDescriptor,
     changed, _ = library_changes(profile, hw)
     if changed:
         refuse.append(f"{profile.backend}'s libraries differ ({', '.join(changed)})")
-    if why := _parallel_error(profile, hw):
+    if why := parallel_error(profile, hw):
         refuse.append(why)
     cfg, prepared = profile.config, profile.prepared
     host = []

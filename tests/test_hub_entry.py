@@ -545,6 +545,7 @@ def test_config_model_fields_every_field_is_carried_or_refused():
         "spec_head_quant",
         "tp",
         "dcp",
+        "attn_dp",
         "kv_tier",
         "kernels",
         "text_only",
@@ -615,6 +616,9 @@ def test_config_model_fields_every_field_is_carried_or_refused():
     split = _profile(cfg_updates={"tp": 2, "dcp": 2, "power_limit_w": None, "sm_clock_mhz": None})
     split = split.model_copy(update={"hardware": _hw(gpu_count=2)})
     assert config_of(parse(pack(split).to_json()))[0].dcp == 2
+    split.config.dcp = 1
+    split.config.attn_dp = 2
+    assert config_of(parse(pack(split).to_json()))[0].attn_dp == 2
 
     # Test 2: llama.cpp fields (n_gpu_layers, n_batch).
     p2 = _profile(

@@ -515,7 +515,7 @@ def _strategies(r: TrialResult) -> int:
     c = r.config
     return sum((c.kv_dtype != "auto", c.spec_decode is not None, c.prefill_budget is not None,
                 bool({"cache_reuse", "kv_unified"} & set(c.extra)), c.kv_tier is not None,
-                c.kernels is not None, c.dcp > 1))
+                c.kernels is not None, c.dcp > 1, c.attn_dp > 1))
 
 
 def _joules(x: Ranked) -> float:

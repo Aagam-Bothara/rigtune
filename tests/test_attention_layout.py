@@ -1,0 +1,196 @@
+"""One attempt per split, counted inside the shared budget, including failed attempts."""
+
+import io
+
+import pytest
+from rich.console import Console
+
+from rigtune import cli
+from rigtune.backends import get_backend
+from rigtune.cache import portable_problems
+from rigtune.layout import _replica_cfg, _shape_of, calibrate_layout, layout_label
+from rigtune.models import Profile, TrialResult
+from tests.test_attention_dp import moe
+from tests.test_layout_by_level import _metrics
+from tests.test_parallel_layout import job, measure  # noqa: F401
+from tests.test_tpxdp import _gpus
+
+
+class Busy:
+    def __init__(self, users=32, pressure=True, speed=3000):
+        self.calls = []
+        self.users, self.pressure, self.speed = users, pressure, speed
+
+    def run(self, cfg, stage):
+        self.calls.append(cfg)
+        t = self.speed if cfg.attn_dp > 1 else 2000 if cfg.dcp > 1 else 1000
+        m = _metrics({self.users: t})
+        if self.pressure:
+            m.by_concurrency[str(self.users)].cache_pressure = {"preempted": 1}
+        return TrialResult(config=cfg, stage=stage, metrics=m, error="failed" if not t else None)
+
+
+@pytest.fixture
+def eight(job):  # noqa: F811
+    hw, base = job
+    hw.gpus = _gpus(8).gpus
+    base.prepared.arch = moe()
+    return hw, base
+
+
+@pytest.mark.parametrize("slots,attempts", [(0, []), (1, [(2, 1)]), (2, [(2, 1), (1, 4)]),
+                                            (4, [(2, 1), (1, 4)])])
+def test_split_attempts_share_existing_slots(eight, slots, attempts):
+    runner = Busy()
+    out = measure(eight, runner, tune_trials=slots)
+    assert [(c.dcp, c.attn_dp) for c in runner.calls if c.attn_dp > 1 or c.dcp > 1] == attempts
+    assert len(runner.calls) <= 2 + slots
+    for name in ("DCP", "attention DP"):
+        assert any(name in n and ("tried" in n or "skipped" in n) for n in out.notes)
+    if slots >= 2:
+        assert out.config.attn_dp == 4
+
+
+@pytest.mark.parametrize("engine", ["vllm", "sglang"])
+def test_attention_dp_without_pressure_can_win_and_replay(eight, engine, monkeypatch):
+    hw, base = eight
+    if engine == "sglang":
+        hw.backends[engine] = hw.backends["vllm"].model_copy(update={"version": "0.5.23"})
+        base.config.backend = base.backend = base.prepared.backend = engine
+        base.backend_version = "0.5.23"
+    runner = Busy(pressure=False)
+    out = measure(eight, runner)
+    assert (out.config.tp, out.config.attn_dp, out.replicas) == (8, 4, 1)
+    assert len([c for c in runner.calls if c.attn_dp > 1]) == 1
+    assert all(c.dcp == 1 for c in runner.calls)
+    assert any("attention DP tried" in n and "32" in n for n in out.notes)
+    assert "--data-parallel-size" in out.launch_args or "--attn-dp-size" in out.launch_args
+    saved = Profile.model_validate_json(out.model_dump_json())
+    row = next(r for r in saved.calibration_table if r.config.attn_dp > 1)
+    assert _shape_of(row) != _shape_of(saved.calibration_table[0])
+    assert "4 attention groups of 2" in layout_label(row, saved.calibration_table)
+    assert row.config.key() == saved.config.key()
+    assert not any("attention DP" in r for r in portable_problems(saved, hw)[0])
+    stream = io.StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=stream, width=180))
+    cli._print_profile(saved)
+    assert "4 attention groups of 2 GPUs (8 GPUs total)" in stream.getvalue()
+    saved.backend_version = hw.backends[engine].version = "0.1"
+    assert any("attention DP" in r for r in portable_problems(saved, hw)[0])
+    with pytest.raises(ValueError, match="replica"):
+        get_backend(engine).replica_launch_spec(row.config, saved.prepared, 8000, 0)
+    with pytest.raises(ValueError, match="replica"):
+        _replica_cfg(row.config)
+
+
+@pytest.mark.parametrize("speed", [0, 1000, 1002])
+def test_no_retry_or_win_for_noisy_or_failed_split(eight, speed):
+    runner = Busy(speed=speed, pressure=False)
+    out = measure(eight, runner, tune_trials=1)
+    assert [c.attn_dp for c in runner.calls] == [1, 1, 4]
+    assert out.config.attn_dp == 1
+
+
+@pytest.mark.parametrize("case", ["idle", "version", "dense", "already_set", "one_gpu", "no_fit", "draft"])
+def test_attention_dp_skips_explain_why(eight, case):
+    hw, base = eight
+    runner = Busy(users=1 if case == "idle" else 32, pressure=False)
+    if case == "version":
+        base.backend_version = hw.backends["vllm"].version = "0.28.0"
+    elif case == "dense":
+        base.prepared.arch.architecture = "LlamaForCausalLM"
+    elif case == "already_set":
+        base.config.extra = {"data_parallel_size": "2"}
+        base.config.tp = 8
+    elif case == "one_gpu":
+        hw.gpus = hw.gpus[:1]
+    elif case == "no_fit":
+        base.prepared.weights_bytes["bf16"] = 360 * 2**30
+    elif case == "draft":
+        base.config.spec_decode = "mtp:1"
+    if case == "one_gpu":
+        out = calibrate_layout(hw, "throughput", base, {}, "auto", tp_runner=runner)
+    else:
+        out = measure(eight, runner)
+    assert not any(c.attn_dp > 1 for c in runner.calls)
+    assert any("attention DP" in n and "skipped" in n for n in out.notes)
+    if case == "already_set":
+        assert runner.calls == [] and out.config == base.config
+
+
+def test_fit_can_reduce_groups_before_spending_one_slot(eight):
+    hw, base = eight
+    base.prepared.weights_bytes["bf16"] = 160 * 2**30
+    runner = Busy(pressure=False)
+    out = measure(eight, runner)
+    assert [c.attn_dp for c in runner.calls if c.attn_dp > 1] == [2]
+    assert out.config.attn_dp == 2
+
+
+@pytest.mark.parametrize("degree", ["attn_dp", "dcp"])
+def test_replay_requires_the_actual_first_gpus_to_support_the_split(eight, degree, monkeypatch):
+    from rigtune.cache import invalid_reason
+    from rigtune.hardware import hardware_hash
+
+    hw, base = eight
+    hw.gpus = hw.gpus[:3]
+    hw.gpus[2].compute_capability = (7, 5)
+    base.prepared.arch = moe(num_kv_heads=1)
+    base.config = base.config.model_copy(update={"tp": 2, degree: 2})
+    base.hardware_hash = hardware_hash(hw)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2")
+    assert invalid_reason(base, hw) is None
+    for order in ("2,0,1", "0"):
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", order)
+        assert base.hardware_hash == hardware_hash(hw)
+        assert "GPU" in (invalid_reason(base, hw) or "")
+        assert any("GPU" in reason for reason in portable_problems(base, hw)[0])
+
+
+def test_traffic_mix_cannot_promote_an_unusable_cached_split(eight, monkeypatch):
+    from rigtune.layout import repick_for_mix
+
+    profile = measure(eight, Busy(pressure=False))
+    assert profile.config.attn_dp == 4
+    profile.config = profile.calibration_table[0].config
+    assert profile.config.attn_dp == 1
+    assert repick_for_mix(profile, {32: 1}, lambda _: []).config.attn_dp == 4
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    with pytest.raises(ValueError, match="GPU"):
+        repick_for_mix(profile, {32: 1}, lambda _: [])
+
+
+def test_busy_routed_mla_can_use_one_gpu_per_attention_group(eight, monkeypatch):
+    from tests.test_parallel import mla
+
+    hw, base = eight
+    base.prepared.arch = mla()
+    skipped = measure(eight, Busy(pressure=False))
+    assert skipped.config.attn_dp == 1
+    assert any("routed experts" in n for n in skipped.notes)
+    base.prepared.arch.routed_experts = 64
+    out = measure(eight, Busy(pressure=False))
+    assert (out.config.tp, out.config.attn_dp) == (8, 8)
+    row = next(r for r in out.calibration_table if r.config.attn_dp == 8)
+    assert layout_label(row, out.calibration_table) == "8 attention groups of 1 GPU"
+    stream = io.StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=stream, width=180))
+    cli._print_profile(out)
+    assert "8 attention groups of 1 GPU (8 GPUs total)" in stream.getvalue()
+
+
+def test_partial_level_is_not_reported_as_a_different_number_of_users(eight):
+    # The stand-in finishes 48 requests while the requested level is 64 users.
+    out = measure(eight, Busy(users=64, pressure=False))
+    assert not any("48 users" in n for n in out.notes)
+    assert any("attention DP" in n and "64" in n and "48" in n for n in out.notes)
+
+
+def test_different_skips_each_report_only_their_own_reason(eight):
+    from tests.test_parallel import arch
+
+    hw, base = eight
+    base.prepared.arch = arch(num_kv_heads=8)
+    notes = measure(eight, Busy()).notes
+    assert "DCP skipped: no evenly replicated KV heads" in notes
+    assert "attention DP skipped: reserved for verified MoE models" in notes

@@ -56,6 +56,8 @@ def _strip(cfg: Config) -> Config:
 def _replica_cfg(cfg: Config) -> Config:
     """What each replica runs: the configuration stripped of what one GPU's budget set, at its own tp (1 for one
     engine per GPU; more for replicas of tensor-parallel engines, with their memory fraction capped)."""
+    if cfg.dcp > 1 or cfg.attn_dp > 1:
+        raise ValueError("DCP and attention DP are not supported in a replica group")
     tp = max(1, cfg.tp or 1)
     out = _strip(cfg).model_copy(update={"tp": tp})
     if tp > 1 and out.gpu_memory_utilization is not None:
@@ -432,6 +434,10 @@ def _shape(r: Any) -> str:
         return "one GPU"
     if r.replicas > 1 and r.config.tp > 1:
         return f"{r.replicas} replicas of tp={r.config.tp}"
+    if r.config.attn_dp > 1:
+        from rigtune.parallel import attention_label
+
+        return attention_label(r.config)
     if r.config.dcp > 1:
         return f"tp={r.config.tp}, dcp={r.config.dcp}"
     return f"{r.replicas} replicas" if r.replicas > 1 else f"tp={r.config.tp}"
@@ -620,6 +626,11 @@ def repick_for_mix(profile: Profile, mix: Dict[int, float], launch_args: Callabl
         cons = recorded_constraints(profile.calibration_constraints)
         out.config = chosen.config
         out.replicas = chosen.replicas
+        # The original pick's cache checks did not cover the rest of the table.
+        from rigtune.cache import parallel_error
+
+        if why := parallel_error(out, out.hardware):
+            raise ValueError(why)
         out.launch_args = launch_args(chosen.config)
         out.served_concurrency = (capacity_level(chosen, profile.objective, cons)
                                   or ranked_level(chosen, choice.rows, profile.objective, cons))
@@ -730,7 +741,7 @@ _Shape = Tuple[int, ...]
 def _shape_of(r: TrialResult) -> _Shape:
     """Group only trials with the same replica count, GPU width and cache split."""
     ordinary = (max(1, r.replicas), max(1, r.config.tp or 1))
-    return ordinary + (r.config.dcp,) if r.config.dcp > 1 else ordinary
+    return ordinary if r.config.dcp == r.config.attn_dp == 1 else ordinary + (r.config.dcp, r.config.attn_dp)
 
 
 def _tuning_steps(backend: BaseBackend) -> List[Tuple[str, Callable[[Config], Optional[Config]]]]:
@@ -889,6 +900,12 @@ def _pick_tuned(results: Sequence[TrialResult], objective: str, cons: Optional[C
     return _layout_pick(results, objective, cons, prefer=variant_key(end)) if end is not None else (first, said)
 
 
+def split_devices(hw: HardwareDescriptor, width: int) -> List[GPUInfo]:
+    """CUDA visibility can reorder the cards without changing the hardware hash. Check again on replay."""
+    devices = _tp_devices(hw)[:width]
+    return devices if len(devices) == width and all(g.cc >= (8, 0) for g in devices) else []
+
+
 def _split_fit(hw: HardwareDescriptor, model: PreparedModel, backend: BaseBackend, cfg: Config) -> Optional[str]:
     """A smaller KV pool alone does not prove every shard fits its actual GPU."""
     from rigtune.memory import estimate
@@ -898,8 +915,8 @@ def _split_fit(hw: HardwareDescriptor, model: PreparedModel, backend: BaseBacken
         return reason
     if why := backend.known_failure(cfg) or backend.config_refusal(cfg, model):
         return str(why)
-    devices = _tp_devices(hw)[:cfg.tp]
-    if len(devices) != cfg.tp or any(g.cc < (8, 0) for g in devices):
+    devices = split_devices(hw, cfg.tp)
+    if not devices:
         return "requires a known group of Ampere or newer NVIDIA GPUs"
     mm = backend.memory_model(hw)
     for g in devices:
@@ -944,20 +961,58 @@ def _split_trials(hw: HardwareDescriptor, model: PreparedModel, backend: BaseBac
     elif base.config.kv_tier or base.disagg is not None:
         reason = "KV tiers and disaggregation are excluded"
     if reason:
-        return [f"DCP skipped: {reason}"], 0
+        return [f"DCP and attention DP skipped: {reason}"], 0
     row, _ = _layout_pick(singles, objective, constraints)
     if row is None:
-        return ["DCP skipped: no usable TP control"], 0
+        return ["DCP and attention DP skipped: no usable TP control"], 0
     options = choices(backend.name, base.backend_version, model.arch, row.config.tp)
+    notes = []
+    spent = 0
+
+    def attempt(name: str, cfg: Config, why: str) -> None:
+        nonlocal spent
+        spent += 1  # a failed launch costs a slot too
+        result = run(cfg, 1)
+        notes.append(f"{name} tried on {_shape(result)}: {why}" + ("" if result.ok else " (trial failed)"))
+
     if not options.dcp:
-        return ["DCP skipped: " + "; ".join(options.notes)], 0
-    proposed, why = _dcp_trial(row, options.dcp)
-    if proposed is None:
-        return [f"DCP skipped: {why}"], 0
-    if problem := _split_fit(hw, model, backend, proposed):
-        return [f"DCP skipped: {problem}"], 0
-    result = run(proposed, 1)
-    return [f"DCP tried on {_shape(result)}: {why}" + ("" if result.ok else " (trial failed)")], 1
+        notes.append("DCP skipped: " + options.reason_for("DCP"))
+    else:
+        proposed, why = _dcp_trial(row, options.dcp)
+        if proposed is None:
+            notes.append(f"DCP skipped: {why}")
+        elif problem := _split_fit(hw, model, backend, proposed):
+            notes.append(f"DCP skipped: {problem}")
+        else:
+            attempt("DCP", proposed, why)
+
+    if spent >= slots:
+        notes.append("attention DP skipped: no tuning slots left")
+    elif not options.attn_dp:
+        notes.append("attention DP skipped: " + options.reason_for("attention DP"))
+    elif model.arch.mla_head_dim and not model.arch.routed_experts:
+        notes.append("attention DP skipped: cannot verify routed experts in this MLA checkpoint")
+    else:
+        # Two active requests per group at the busiest successful level. Prefer using the
+        # copies already present. With no copies, try just one extra group. Fit before launch.
+        level = max(_levels(row), key=lambda m: min(m.concurrency, m.requests))
+        users = min(level.concurrency, level.requests)
+        heads = 1 if model.arch.mla_head_dim else model.arch.num_kv_heads
+        target = max(options.attn_dp[0], row.config.tp // heads)
+        reason = "too few concurrent requests to keep the groups busy"
+        for a in reversed(options.attn_dp):
+            if a > target or users < 2 * a:
+                continue
+            candidate = row.config.model_copy(update={"attn_dp": a})
+            if problem := _split_fit(hw, model, backend, candidate):
+                reason = problem
+                continue
+            attempt("attention DP", candidate, f"MoE at the {level.concurrency}-user setting "
+                    f"({level.requests} requests)")
+            break
+        else:
+            notes.append(f"attention DP skipped: {reason}")
+    return notes, spent
 
 
 def calibrate_layout(
@@ -987,7 +1042,7 @@ def calibrate_layout(
     if explicit_parallel(base.config):
         out = base.model_copy(deep=True)
         out.layout, out.options = layout, {**base.options, "layout": layout}
-        out.notes.append("DCP search skipped: keeping the explicitly requested parallel layout")
+        out.notes.append("DCP and attention DP skipped: keeping the explicitly requested parallel layout")
         return out
     # The single-GPU search's --min-requests holds for the layouts' measurements too.
     workload = with_minimum_requests(workload or get_workload(base.workload),
@@ -996,11 +1051,12 @@ def calibrate_layout(
                                              tpot_ceiling_ms=workload.tpot_ceiling_ms)
     gpus = [g.index for g in nvidia_gpus(hw)]
     if len(gpus) < 2:
-        return _fallback(base, layout, f"multi-GPU layouts need two NVIDIA GPUs; {len(gpus)} visible")
+        why = f"multi-GPU layouts need two NVIDIA GPUs; {len(gpus)} visible"
+        return _fallback(base, layout, f"DCP and attention DP skipped: {why}")
     backend = reg[base.backend]
     model = base.prepared_all.get(base.backend) or base.prepared
     if model is None:
-        return _fallback(base, layout, "the single-GPU profile has no prepared model")
+        return _fallback(base, layout, "DCP and attention DP skipped: the single-GPU profile has no prepared model")
     if layout == "tp" and not backend.supports_tp:
         return _fallback(base, layout, f"{backend.name} has no tensor parallelism")
     # Refused only now, when a multi-GPU arrangement will really be measured: each fallback above serves the single-GPU

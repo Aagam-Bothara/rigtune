@@ -44,7 +44,7 @@ from rigtune.models import (
     Profile,
     TrialResult,
 )
-from rigtune.parallel import explicit_parallel
+from rigtune.parallel import explicit_parallel, explicit_parallel_flags
 from rigtune.quantized import PREQUANTIZED, STORED, is_stored
 from rigtune.selector import select_backends
 
@@ -323,11 +323,11 @@ def _usable(cached: Optional[Profile], opts: SearchOptions, force_backend: Optio
                 seed = parse_command(opts.seed)
             except ValueError:
                 return False
-            if explicit_parallel(Config(backend=seed.engine, quant=cached.config.quant, extra=seed.extra)):
+            if explicit_parallel_flags(seed.extra):
                 rows = cached.calibration_table
                 if (cached.replicas != 1 or cached.disagg is not None or len(rows) != 1
                         or rows[0].stage != "seed" or rows[0].config != cached.config
-                        or cached.config.tp != seed.fields.get("tp", 1) or cached.config.extra != seed.extra):
+                        or cached.config.tp != seed.fields.get("tp", 1) or cached.config.extra != seed.fixed_args):
                     return False
     if opts.drafts == "verified" or opts.draft:
         from rigtune.pairing import restore_local_paths

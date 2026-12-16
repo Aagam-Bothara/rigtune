@@ -227,12 +227,20 @@ def estimate(
     if mm.extra_weights_fn is not None:
         weights += int(mm.extra_weights_fn(cfg, model))
     mla = model.arch.mla_head_dim is not None
-    if cfg.tp > 1 and not mla:  # the KV heads as held across all GPUs, copies included
+    width = cfg.tp
+    if cfg.attn_dp > 1 or (cfg.tp > 1 and cfg.extra):
+        from rigtune.parallel import attention_groups
+
+        # Budget even the experts at the smaller attention width. They can be sharded
+        # more widely, but the checkpoint's aggregate bytes do not identify their share.
+        # Do not assume balanced routing or stripe a single request's history across groups.
+        width //= attention_groups(cfg)
+    if width > 1 and not mla:  # the KV heads as held across the attention group, copies included
         # before a drafter's layers are counted in the target's, which hold heads of their own
         arch = model.arch
-        held = {"num_kv_heads": kv_heads_held(arch.num_kv_heads, cfg.tp)}
+        held = {"num_kv_heads": kv_heads_held(arch.num_kv_heads, width)}
         if arch.full_kv_heads:
-            held["full_kv_heads"] = kv_heads_held(arch.full_kv_heads, cfg.tp)
+            held["full_kv_heads"] = kv_heads_held(arch.full_kv_heads, width)
         model = model.model_copy(update={"arch": arch.model_copy(update=held)})
     extra_layers = int(mm.extra_layers_fn(cfg, model)) if mm.extra_layers_fn is not None else 0
     if mla and cfg.spec_decode:
@@ -264,10 +272,10 @@ def estimate(
 
     # Tensor parallel: weights and KV are sharded across GPUs (the KV as its heads are held, above, so a head copied
     # to several GPUs counts on each), and recurrent state evenly; workspace and margin stay per GPU.
-    if cfg.tp > 1:
-        weights //= cfg.tp
+    if width > 1:
+        weights //= width
         if not mla:  # Each TP rank already holds the entire compressed row.
-            kv //= cfg.tp
+            kv //= width
 
     if available is None:
         available = hw.gpu.vram_free_bytes if (mm.device == "gpu" and hw.gpu) else hw.cpu.ram_free_bytes

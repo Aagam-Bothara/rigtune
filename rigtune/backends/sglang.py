@@ -664,8 +664,14 @@ def head_context_env(args: List[str], ctx: int, target_ctx: int) -> Dict[str, st
 
 
 def sglang_graph_bytes(cfg: Config, vram_bytes: int, version: Optional[str]) -> int:
-    """CUDA-graph memory `cfg` adds by raising SGLang's decode cap (kernels.sglang_graph_extra_bytes); 0 for every
-    config without that setting, before anything else is looked at."""
+    """Extra graph reserve for attention DP or a raised decode cap. Automatic layouts exclude kernel overrides."""
+    if cfg.attn_dp > 1:
+        # SGLang 0.5.23 arg_groups/memory_hook.py:89-188,370-378. Use the full engine width and request cap
+        # before scheduler division. Use the largest default cap if the card or release is unknown.
+        cap = kernels.sglang_default_decode_cap(vram_bytes / (1024 * 1024), cfg.batch, cfg.tp, version)
+        if cap is None:
+            cap = min(512, cfg.batch)
+        return int(cap * cfg.attn_dp * (4.5 if cap > 300 else 3) * 1024 * 1024)
     if cfg.kernels is None:
         return 0
     # A draft, an EAGLE3 head, an assistant or the checkpoint's own MTP head: each runs a second worker that
@@ -878,14 +884,14 @@ class SglangBackend(BaseBackend):
                                               self.version(hw))
 
     def known_failure(self, cfg: Config) -> Optional[str]:
-        if cfg.dcp > 1:
+        if cfg.dcp > 1 or cfg.attn_dp > 1:
             from rigtune.parallel import config_error
 
             return config_error(cfg)
         return None
 
     def config_refusal(self, cfg: Config, model: PreparedModel) -> Optional[str]:
-        if cfg.dcp > 1:
+        if cfg.dcp > 1 or cfg.attn_dp > 1:
             from rigtune.parallel import validate_parallel
 
             try:
@@ -908,24 +914,27 @@ class SglangBackend(BaseBackend):
             "--served-model-name", model.spec.hf_id,
             "--host", "127.0.0.1",
             "--port", str(port),
-            "--context-length", str(cfg.ctx),
-            "--max-running-requests", str(cfg.batch),
         ]
-        if cfg.gpu_memory_utilization is not None:
-            args += ["--mem-fraction-static", f"{cfg.gpu_memory_utilization:.2f}"]
-        if cfg.prefill_budget is not None:
-            args += ["--chunked-prefill-size", str(cfg.prefill_budget)]
-        if cfg.quant == "fp8":
-            args += ["--quantization", "fp8"]
-        elif cfg.quant in ("bf16", "fp16"):
-            args += ["--dtype", "bfloat16" if cfg.quant == "bf16" else "float16"]
+        from rigtune.parallel import explicit_parallel_flags
+
+        fixed = explicit_parallel_flags(cfg.extra)
+        if not fixed:
+            args += ["--context-length", str(cfg.ctx), "--max-running-requests", str(cfg.batch)]
+            if cfg.gpu_memory_utilization is not None:
+                args += ["--mem-fraction-static", f"{cfg.gpu_memory_utilization:.2f}"]
+            if cfg.prefill_budget is not None:
+                args += ["--chunked-prefill-size", str(cfg.prefill_budget)]
+            if cfg.quant == "fp8":
+                args += ["--quantization", "fp8"]
+            elif cfg.quant in ("bf16", "fp16"):
+                args += ["--dtype", "bfloat16" if cfg.quant == "bf16" else "float16"]
         # awq / gptq, and a checkpoint served as stored (ckpt-*): its quantization_config selects the kernel.
         if cfg.kv_dtype != "auto":
             args += ["--kv-cache-dtype", cfg.kv_dtype]
         if cfg.prefix_cache is False:
             args += ["--disable-radix-cache"]
         revision = model.spec.revision if cfg.quant not in INT4_METHODS else None
-        if cfg.spec_decode:  # the path and revision are read by an MTP head only: the target's own
+        if cfg.spec_decode and not fixed:  # the path and revision are read by an MTP head only: the target's own
             kind, second, _ = speculative.parse(cfg.spec_decode)
             # A second model (a draft, an EAGLE3 head, an assistant) is loaded as its checkpoint stores it, as vLLM
             # loads one (config/speculative.py line 1425 at v0.33.0: the draft's quantization is the speculative
@@ -946,6 +955,10 @@ class SglangBackend(BaseBackend):
             # (layers/attention/triton_backend.py:2422-2470 and flashinfer_mla_backend.py:825-851).
             backend = "flashinfer" if model.arch.mla_head_dim is not None else "triton"
             args += ["--dcp-size", str(cfg.dcp), "--attention-backend", backend]
+        if cfg.attn_dp > 1:
+            # SGLang splits the totals itself (0.5.23 arg_groups/parallel_hook.py:326-335 and
+            # mem_cache/kv_cache_configurator.py:3126-3132). FFN TP still spans all cfg.tp GPUs.
+            args += ["--attn-dp-size", str(cfg.attn_dp)]
         if revision:
             args += ["--revision", revision]
         if remote_code_allowed(cfg, model):
