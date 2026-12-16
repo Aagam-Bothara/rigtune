@@ -627,6 +627,82 @@ def test_first_push_rejects_concurrent_race_and_visibility_flip_during_prompt():
     assert "picks/v2.json" not in hub3.list_repo_files("alice/existing-priv", revision=sha3)
 
 
+def test_search_fairness_defeats_5_hostile_accounts_250_spam_repos_40_other_gpus_and_13_tag_repo():
+    # Group F:
+    # 1. Five hostile accounts with many invalid picks must NOT starve the 6th honest account.
+    hub1 = FakeHub()
+    hub1.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    e_ok = _entry(model_id="Qwen/Qwen3-8B", title="honest")
+    for h_idx in range(5):
+        repo_id = f"hostile{h_idx}/rigtune-qwen"
+        fake_picks = {f"bad-{j:02d}": e_ok for j in range(25)}
+        files = {f"picks/{t}.json": b"{invalid json" for t in fake_picks}
+        files["index.json"] = build_index("Qwen/Qwen3-8B", fake_picks)
+        files["README.md"] = render_card_readme(repo_id, "Qwen/Qwen3-8B", fake_picks)
+        hub1.commit_files(repo_id, files, message="hostile", public=True)
+        hub1.set_stats(repo_id, downloads=50_000 - h_idx)
+
+    push(e_ok, "honest/rigtune-qwen:good", hub1, public=True)
+    hub1.set_stats("honest/rigtune-qwen", downloads=1)
+    pulled1 = pull("Qwen/Qwen3-8B", _hw(), hub1)
+    assert pulled1.repo == "honest/rigtune-qwen" and pulled1.tag == "good"
+
+    # 2. 250 repositories from one author must NOT fill the listing and hide the honest publisher.
+    hub2 = FakeHub()
+    hub2.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    readme_spam = render_card_readme("spam/x", "Qwen/Qwen3-8B", {"p": e_ok})
+    for i in range(250):
+        rid = f"mega-spammer/repo-{i:03d}"
+        hub2.commit_files(rid, {"index.json": b"{bad", "README.md": readme_spam}, message="s", public=True)
+        hub2.set_stats(rid, downloads=100_000 - i)
+    push(e_ok, "honest/rigtune-qwen:found-past-250", hub2, public=True)
+    hub2.set_stats("honest/rigtune-qwen", downloads=1)
+    found2 = search("Qwen/Qwen3-8B", _hw(), hub2, limit=20)
+    assert any(f.repo == "honest/rigtune-qwen" for f in found2)
+
+    # 3. 40 honest publishers for OTHER GPUs (H100) must NOT prevent reading the 1 matching A100 publisher.
+    hub3 = FakeHub()
+    hub3.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    e_h100 = _entry(
+        model_id="Qwen/Qwen3-8B",
+        gpu_name="NVIDIA H100 80GB HBM3",
+        cc=[9, 0],
+        vram_gib=80,
+        title="h100",
+    )
+    for i in range(40):
+        rid = f"h100pub{i:02d}/rigtune-qwen"
+        push(e_h100, f"{rid}:h100", hub3, public=True)
+        hub3.set_stats(rid, downloads=10_000 - i)
+    push(e_ok, "a100pub/rigtune-qwen:a100", hub3, public=True)
+    hub3.set_stats("a100pub/rigtune-qwen", downloads=1)
+    pulled3 = pull("Qwen/Qwen3-8B", _hw(), hub3)
+    assert pulled3.repo == "a100pub/rigtune-qwen" and pulled3.tag == "a100"
+
+    # 4. One honest repository with 13 tags where the alphabetically last tag matches our A100+vLLM
+    # must prioritize the matching tag using index.json metadata instead of cutting off before tag #13!
+    hub4 = FakeHub()
+    hub4.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    picks13 = {f"a-h100-{j:02d}": e_h100 for j in range(12)}
+    picks13["z-a100-match"] = e_ok
+    files13 = {f"picks/{t}.json": e.to_json() for t, e in picks13.items()}
+    files13["index.json"] = build_index("Qwen/Qwen3-8B", picks13)
+    files13["README.md"] = render_card_readme("alice/multi-gpu-repo", "Qwen/Qwen3-8B", picks13)
+    hub4.commit_files("alice/multi-gpu-repo", files13, message="13 tags", public=True)
+    pulled4 = pull("Qwen/Qwen3-8B", _hw(), hub4)
+    assert pulled4.tag == "z-a100-match"
+
+    # 5. When a search IS cut short by caps, SearchResults reports truncated=True and a clear reason!
+    hub5 = FakeHub()
+    for i in range(80):
+        rid = f"pub{i:03d}/rigtune-qwen"
+        push(e_ok, f"{rid}:p", hub5, public=True)
+    res5 = search("Qwen/Qwen3-8B", _hw(), hub5, limit=20)
+    assert res5.truncated is True
+    assert len(res5.truncation_reasons) >= 1
+
+
+
 
 
 

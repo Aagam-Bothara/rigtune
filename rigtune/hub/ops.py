@@ -27,8 +27,10 @@ from rigtune.hub.client import (
     MAX_PICKS_PER_REPO,
     Hub,
     HubNotFoundError,
+    HubRepo,
     build_index,
     default_pick_tag,
+    gpu_tag,
     model_tag,
     parse_index,
     render_card_readme,
@@ -51,10 +53,11 @@ logger = logging.getLogger(__name__)
 
 MAX_REPOS_PER_AUTHOR = 3
 MAX_DOWNLOADS_PER_AUTHOR = 12
-MAX_SEARCH_REPOS = 30
-MAX_SEARCH_DOWNLOADS = 60
+MAX_BAD_PICKS_PER_AUTHOR = 2
+MAX_SEARCH_REPOS = 60
+MAX_SEARCH_DOWNLOADS = 120
 MAX_SEARCH_BYTES = 4 * 1024 * 1024
-MAX_SEARCH_LIST_LIMIT = 500
+MAX_SEARCH_LIST_LIMIT = 1000
 _FIT_RANK = {"same": 0, "close": 1, "no": 2}
 
 
@@ -85,6 +88,29 @@ class Found:
     @property
     def ref(self) -> str:
         return f"{self.repo}:{self.tag}"
+
+
+class SearchResults(List[Found]):
+    """A `list[Found]` carrying search truncation metadata when safety caps cut a search short."""
+
+    def __init__(
+        self,
+        items: List[Found],
+        *,
+        truncated: bool = False,
+        truncation_reasons: Tuple[str, ...] = (),
+        repos_listed: int = 0,
+        repos_scanned: int = 0,
+        downloads_used: int = 0,
+        bytes_downloaded: int = 0,
+    ) -> None:
+        super().__init__(items)
+        self.truncated = truncated
+        self.truncation_reasons = truncation_reasons
+        self.repos_listed = repos_listed
+        self.repos_scanned = repos_scanned
+        self.downloads_used = downloads_used
+        self.bytes_downloaded = bytes_downloaded
 
 
 @dataclass(frozen=True)
@@ -165,6 +191,74 @@ def _rank_key(item: Found) -> Tuple[int, int, int, int, int, str, str, str]:
     )
 
 
+def _engine_installed(engine: str, hw: Optional[HardwareDescriptor], ver_map: Dict[str, str]) -> bool:
+    if hw is None:
+        return True
+    if engine in ver_map:
+        return bool(ver_map[engine])
+    return hw.backend_available(engine)
+
+
+def _index_pick_score(
+    meta: Dict[str, object],
+    hw: Optional[HardwareDescriptor],
+    ver_map: Dict[str, str],
+    tag: str,
+) -> Tuple[int, int, int, int, str]:
+    """Score one `index.json` pick entry before downloading its full JSON (lower is better)."""
+    engine = str(meta.get("engine") or "")
+    engine_bad = 0 if _engine_installed(engine, hw, ver_map) else 1
+
+    gpu_tier = 0
+    vram_diff = 0
+    if hw is not None:
+        raw_tp = meta.get("tp", 1)
+        tp = raw_tp if isinstance(raw_tp, int) and not isinstance(raw_tp, bool) else 1
+        raw_gc = meta.get("gpu_count", 1)
+        gpu_count = raw_gc if isinstance(raw_gc, int) and not isinstance(raw_gc, bool) else 1
+        raw_vram = meta.get("vram_gib", 0)
+        vram_gib = raw_vram if isinstance(raw_vram, int) and not isinstance(raw_vram, bool) else 0
+        gpu_name = str(meta.get("gpu_name") or "").strip().lower()
+
+        if hw.gpus:
+            local_name = hw.gpus[0].name.strip().lower()
+            local_vram = round(min(g.vram_total_bytes for g in hw.gpus) / 2**30)
+            vram_diff = abs(vram_gib - local_vram) if vram_gib > 0 else 10_000
+            if gpu_count == 0 or engine.endswith("-cpu") or tp > len(hw.gpus):
+                gpu_tier = 3
+            elif gpu_name == local_name and vram_diff <= 2:
+                gpu_tier = 0
+            elif vram_diff <= 4:
+                gpu_tier = 1
+            else:
+                gpu_tier = 2
+        else:
+            gpu_tier = 0 if (gpu_count == 0 and engine.endswith("-cpu")) else 3
+
+    acc = meta.get("accuracy_admitted")
+    acc_tier = 0 if acc is True else (2 if acc is False else 1)
+    return (engine_bad, gpu_tier, vram_diff, acc_tier, tag)
+
+
+def _repo_tag_priority(repo: HubRepo, hw: Optional[HardwareDescriptor], ver_map: Dict[str, str]) -> Tuple[int, int, int, str]:
+    """Order candidate repos before reading `index.json`: GPU tag match -> installed engine tag -> downloads."""
+    repo_tags = set(repo.tags)
+    gpu_miss = 0
+    eng_miss = 0
+    if hw is not None:
+        if hw.gpus:
+            want_gpu = gpu_tag(hw.gpus[0].name)
+            gpu_miss = 0 if want_gpu in repo_tags else 1
+        installed_tags = {
+            f"rigtune-engine-{name}"
+            for name in ("vllm", "sglang", "llamacpp-cuda", "llamacpp-cpu", "vllm-cpu")
+            if _engine_installed(name, hw, ver_map)
+        }
+        if installed_tags:
+            eng_miss = 0 if (repo_tags & installed_tags) else 1
+    return (gpu_miss, eng_miss, -repo.downloads, repo.repo_id)
+
+
 def search(
     model: str,
     hw: Optional[HardwareDescriptor],
@@ -173,35 +267,90 @@ def search(
     *,
     versions: Optional[Dict[str, str]] = None,
     allow_third_party_draft: bool = False,
-) -> List[Found]:
-    """Search the Hub for validated picks matching `model`, ranked for `hw` if provided."""
+) -> SearchResults:
+    """Search the Hub for validated picks matching `model`, ranked for `hw` if provided.
+
+    Uses two-phase fair scheduling:
+      1. Interleaves repositories round-robin across publishers (prioritizing local GPU/engine tags)
+         and reads `index.json` first, scoring every tag by its index metadata.
+      2. Downloads full `picks/<tag>.json` files round-robin across publishers in best-match order,
+         bounded by per-author and global download/byte caps, and reports when a search was cut short.
+    """
     try:
         clean_model = _check_hub_repo(model.strip(), "model")
     except ValueError as exc:
         raise HubError(str(exc)) from None
     if limit < 1:
-        return []
+        return SearchResults([])
 
+    ver_map = versions or {}
     tags = ["rigtune", f"rigtune-v{SCHEMA}", model_tag(clean_model)]
-    list_limit = min(MAX_SEARCH_LIST_LIMIT, max(limit * 10, 200))
-    repos = hub.search_repos(tags, limit=list_limit)
+    list_limit = min(MAX_SEARCH_LIST_LIMIT, max(limit * 20, 500))
 
-    author_counts: Dict[str, int] = {}
+    raw_repos: List[HubRepo] = []
+    seen_repo_ids: set[str] = set()
+    if hw is not None and hw.gpus:
+        for repo in hub.search_repos([*tags, gpu_tag(hw.gpus[0].name)], limit=min(list_limit, 200)):
+            key = repo.repo_id.lower()
+            if key not in seen_repo_ids:
+                seen_repo_ids.add(key)
+                raw_repos.append(repo)
+    general_repos = hub.search_repos(tags, limit=list_limit)
+    for repo in general_repos:
+        key = repo.repo_id.lower()
+        if key not in seen_repo_ids:
+            seen_repo_ids.add(key)
+            raw_repos.append(repo)
+
+    truncation_reasons: List[str] = []
+
+    def _note_cut(reason: str) -> None:
+        if reason not in truncation_reasons:
+            truncation_reasons.append(reason)
+
+    if len(general_repos) >= list_limit:
+        _note_cut(f"repository listing cap ({list_limit}) reached")
+
+    # Group repos by author (capped at MAX_REPOS_PER_AUTHOR) and interleave publishers in round-robin order.
+    by_author: Dict[str, List[HubRepo]] = {}
+    for repo in raw_repos:
+        author_key = repo.author.lower()
+        by_author.setdefault(author_key, []).append(repo)
+    for author_key in by_author:
+        by_author[author_key].sort(key=lambda r: _repo_tag_priority(r, hw, ver_map))
+        by_author[author_key] = by_author[author_key][:MAX_REPOS_PER_AUTHOR]
+
+    ordered_authors = sorted(
+        by_author.keys(),
+        key=lambda a: _repo_tag_priority(by_author[a][0], hw, ver_map),
+    )
+    repo_queue: List[HubRepo] = []
+    for round_idx in range(MAX_REPOS_PER_AUTHOR):
+        for author_key in ordered_authors:
+            if round_idx < len(by_author[author_key]):
+                repo_queue.append(by_author[author_key][round_idx])
+
     author_downloads: Dict[str, int] = {}
-    repos_tried = 0
+    author_bad_picks: Dict[str, int] = {}
+    repos_scanned = 0
     total_downloads = 0
     total_bytes = 0
-    results: List[Found] = []
-    ver_map = versions or {}
 
-    def _download_bounded(repo_id: str, filename: str, commit: str, max_bytes: int, author_key: str) -> Optional[bytes]:
+    def _download_bounded(
+        repo_id: str, filename: str, commit: str, max_bytes: int, author_key: str
+    ) -> Optional[bytes]:
         nonlocal total_downloads, total_bytes
-        if total_downloads >= MAX_SEARCH_DOWNLOADS or total_bytes >= MAX_SEARCH_BYTES:
+        if total_downloads >= MAX_SEARCH_DOWNLOADS:
+            _note_cut(f"download cap ({MAX_SEARCH_DOWNLOADS} files) reached")
+            return None
+        if total_bytes >= MAX_SEARCH_BYTES:
+            _note_cut(f"byte cap ({MAX_SEARCH_BYTES // (1024 * 1024)} MiB) reached")
             return None
         if author_downloads.get(author_key, 0) >= MAX_DOWNLOADS_PER_AUTHOR:
             return None
         remaining = MAX_SEARCH_BYTES - total_bytes
         if remaining <= 0:
+            _note_cut(f"byte cap ({MAX_SEARCH_BYTES // (1024 * 1024)} MiB) reached")
             return None
         total_downloads += 1
         author_downloads[author_key] = author_downloads.get(author_key, 0) + 1
@@ -209,17 +358,25 @@ def search(
         total_bytes += len(data)
         return data
 
-    for repo in repos:
-        if repos_tried >= MAX_SEARCH_REPOS or total_downloads >= MAX_SEARCH_DOWNLOADS or total_bytes >= MAX_SEARCH_BYTES:
+    # Phase 1: scan index.json across publishers in round-robin order, reserving budget for pick downloads.
+    index_budget = min(MAX_SEARCH_REPOS, max(1, MAX_SEARCH_DOWNLOADS // 2))
+    Candidate = Tuple[Tuple[int, int, int, int, str], HubRepo, str, str]
+    pick_queues: Dict[str, List[Candidate]] = {}
+
+    for idx_pos, repo in enumerate(repo_queue):
+        if repos_scanned >= index_budget:
+            _note_cut(f"repository scan cap ({index_budget} repos) reached ({len(repo_queue) - idx_pos} remaining)")
+            break
+        if total_downloads >= MAX_SEARCH_DOWNLOADS:
+            _note_cut(f"download cap ({MAX_SEARCH_DOWNLOADS} files) reached")
+            break
+        if total_bytes >= MAX_SEARCH_BYTES:
+            _note_cut(f"byte cap ({MAX_SEARCH_BYTES // (1024 * 1024)} MiB) reached")
             break
         author_key = repo.author.lower()
-        if author_counts.get(author_key, 0) >= MAX_REPOS_PER_AUTHOR:
-            continue
         if author_downloads.get(author_key, 0) >= MAX_DOWNLOADS_PER_AUTHOR:
             continue
-        # Count every repository tried against the author cap so invalid/spoofed repos cannot bypass it.
-        author_counts[author_key] = author_counts.get(author_key, 0) + 1
-        repos_tried += 1
+        repos_scanned += 1
         try:
             commit = repo.sha if repo.sha else hub.resolve_commit(repo.repo_id, "main")
             idx_bytes = _download_bounded(repo.repo_id, "index.json", commit, MAX_INDEX_BYTES, author_key)
@@ -233,11 +390,44 @@ def search(
             logger.debug("skipping tag-spoofed repo %s (index model %s != %s)", repo.repo_id, idx["model"], clean_model)
             continue
 
-        for tag in sorted(idx["picks"]):
-            if total_downloads >= MAX_SEARCH_DOWNLOADS or total_bytes >= MAX_SEARCH_BYTES:
+        for tag, meta in idx["picks"].items():
+            score = _index_pick_score(meta, hw, ver_map, tag)
+            pick_queues.setdefault(author_key, []).append((score, repo, commit, tag))
+
+    # Phase 2: download full pick JSONs round-robin across publishers, best index-scored picks first!
+    for author_key in pick_queues:
+        pick_queues[author_key].sort(key=lambda item: (item[0], -item[1].downloads, item[1].repo_id))
+
+    active_authors = sorted(
+        pick_queues.keys(),
+        key=lambda a: (pick_queues[a][0][0], -pick_queues[a][0][1].downloads, a),
+    )
+    results: List[Found] = []
+
+    while active_authors:
+        if total_downloads >= MAX_SEARCH_DOWNLOADS:
+            _note_cut(f"download cap ({MAX_SEARCH_DOWNLOADS} files) reached")
+            break
+        if total_bytes >= MAX_SEARCH_BYTES:
+            _note_cut(f"byte cap ({MAX_SEARCH_BYTES // (1024 * 1024)} MiB) reached")
+            break
+
+        next_authors: List[str] = []
+        for author_key in active_authors:
+            if total_downloads >= MAX_SEARCH_DOWNLOADS:
+                _note_cut(f"download cap ({MAX_SEARCH_DOWNLOADS} files) reached")
                 break
+            if total_bytes >= MAX_SEARCH_BYTES:
+                _note_cut(f"byte cap ({MAX_SEARCH_BYTES // (1024 * 1024)} MiB) reached")
+                break
+            if author_bad_picks.get(author_key, 0) >= MAX_BAD_PICKS_PER_AUTHOR:
+                continue
             if author_downloads.get(author_key, 0) >= MAX_DOWNLOADS_PER_AUTHOR:
-                break
+                continue
+            queue = pick_queues[author_key]
+            if not queue:
+                continue
+            _score, repo, commit, tag = queue.pop(0)
             try:
                 raw = _download_bounded(repo.repo_id, f"picks/{tag}.json", commit, MAX_ENTRY_BYTES, author_key)
                 if raw is None:
@@ -245,9 +435,15 @@ def search(
                 entry = parse(raw)
             except Exception as exc:
                 logger.debug("skipping invalid pick %s:%s: %s", repo.repo_id, tag, exc)
+                author_bad_picks[author_key] = author_bad_picks.get(author_key, 0) + 1
+                if queue and author_bad_picks[author_key] < MAX_BAD_PICKS_PER_AUTHOR:
+                    next_authors.append(author_key)
                 continue
             if entry.model.id.lower() != clean_model.lower():
                 logger.debug("skipping spoofed pick %s:%s (%s != %s)", repo.repo_id, tag, entry.model.id, clean_model)
+                author_bad_picks[author_key] = author_bad_picks.get(author_key, 0) + 1
+                if queue and author_bad_picks[author_key] < MAX_BAD_PICKS_PER_AUTHOR:
+                    next_authors.append(author_key)
                 continue
             entry_fit = (
                 fit(entry, hw, ver_map, allow_third_party_draft=allow_third_party_draft)
@@ -267,9 +463,20 @@ def search(
                     last_modified=repo.last_modified,
                 )
             )
+            if queue and author_downloads.get(author_key, 0) < MAX_DOWNLOADS_PER_AUTHOR:
+                next_authors.append(author_key)
+        active_authors = next_authors
 
     results.sort(key=_rank_key)
-    return results[:limit]
+    return SearchResults(
+        results[:limit],
+        truncated=bool(truncation_reasons),
+        truncation_reasons=tuple(truncation_reasons),
+        repos_listed=len(raw_repos),
+        repos_scanned=repos_scanned,
+        downloads_used=total_downloads,
+        bytes_downloaded=total_bytes,
+    )
 
 
 def _verify_entry_pins(entry: HubEntry, hub: Hub, ref_label: str) -> None:
@@ -355,14 +562,24 @@ def pull(
             allow_third_party_draft=allow_third_party_draft,
         )
         if not matches:
-            raise HubError(f"no Hub picks found for {parsed.repo}")
+            cut_note = (
+                f" (search was cut short: {'; '.join(matches.truncation_reasons)})"
+                if getattr(matches, "truncated", False)
+                else ""
+            )
+            raise HubError(f"no Hub picks found for {parsed.repo}{cut_note}")
         usable = [m for m in matches if m.fit is not None and m.fit.level in ("same", "close")]
         if not usable:
             best = matches[0]
             reasons = "; ".join(best.fit.reasons) if best.fit else "no compatible pick"
+            cut_note = (
+                f"; search was cut short ({'; '.join(matches.truncation_reasons)})"
+                if getattr(matches, "truncated", False)
+                else ""
+            )
             raise HubError(
                 f"found {len(matches)} pick(s) for {parsed.repo}, but none fits this machine "
-                f"(closest {best.ref}: {reasons})"
+                f"(closest {best.ref}: {reasons}){cut_note}"
             )
         skipped: List[Tuple[str, str]] = []
         for chosen in usable:

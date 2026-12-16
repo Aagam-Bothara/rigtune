@@ -101,6 +101,11 @@ def search_cmd(
 
     if not found:
         out.print(f"No Hub picks found for {escape(model)}.")
+        if getattr(found, "truncated", False):
+            out.print(
+                f"Note: search was cut short ({escape('; '.join(found.truncation_reasons))}); "
+                "pass an explicit owner/repo:tag if your pick was not reached."
+            )
         return
 
     table = Table(title=f"Hub picks for {escape(model)}", show_lines=False)
@@ -133,6 +138,11 @@ def search_cmd(
             escape(acc_str),
         )
     out.print(table)
+    if getattr(found, "truncated", False):
+        out.print(
+            f"Note: search was cut short ({escape('; '.join(found.truncation_reasons))}); "
+            "pass an explicit owner/repo:tag if your pick was not shown."
+        )
     out.print(
         "Metrics above are self-reported by each publisher; rigtune re-measures locally before serving."
     )
