@@ -99,10 +99,72 @@ def vllm_context_length(cfg: Dict[str, Any]) -> int:
     return int(_first(cfg, "n_ctx", default=4096))
 
 
+# Native decoder identities, before a multimodal wrapper's text_config can overwrite them.
+# vLLM 0.33.0 transformers_utils/model_arch_config_convertor.py:294-342 and
+# SGLang 0.5.23 srt/configs/model_config.py:1366-1517. R1 uses V3. A distill may instead be Llama or Qwen.
+_MLA_TYPES = {"deepseek_v2", "deepseek_v3", "kimi_k2"}
+_MLA_DECODERS = {"DeepseekV2ForCausalLM", "DeepseekV3ForCausalLM"}
+_OTHER_MLA_TYPES = {
+    "deepseek_v32", "deepseek_v4", "deepseek_v41", "deepseek_mtp", "deepseek_vl_v2", "deepseek_ocr",
+    "dots3_note", "dots_vlm", "glm5_next", "glm5_next_text", "glm_moe_dsa", "glm4_moe_lite",
+    "kimi_linear", "kimi_k25", "kimi_k3", "kimi_vl", "k3_dspark", "longcat_flash", "pangu_ultra_moe",
+    "bailing_hybrid", "bailing_hybrid_v3", "hy_v4", "axk1", "minicpm3", "mistral_large_3", "sarvam_mla",
+}
+_OTHER_MLA_ARCHS = {
+    "DeepseekV32ForCausalLM", "DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM", "DeepseekVL2ForCausalLM",
+    "DeepseekVLV2ForCausalLM", "DeepseekV4ForConditionalGeneration",
+    "DeepseekOCRForCausalLM", "DeepseekOCR2ForCausalLM", "Glm4MoeLiteForCausalLM", "GlmMoeDsaForCausalLM",
+    "Glm5NextForConditionalGeneration", "HYV4ForCausalLM", "DotsVLMForCausalLM", "Dots3NoteForCausalLM",
+    "MistralLarge3ForCausalLM", "SarvamMLAForCausalLM", "LongcatFlashForCausalLM", "LongcatFlashNgramForCausalLM",
+    "MiniCPM3ForCausalLM", "KimiVLForConditionalGeneration", "KimiK25ForConditionalGeneration",
+    "KimiLinearForCausalLM", "KimiK3LinearForCausalLM", "KimiK3ForConditionalGeneration", "GigaChat35ForCausalLM",
+    "BailingMoeV2_5ForCausalLM", "BailingMoeV3ForCausalLM", "BailingMoeV3VLForConditionalGeneration",
+    "AXK1ForCausalLM", "PanguUltraMoEForCausalLM",
+}
+
+
+def _mla_layout(outer: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Only size ordinary causal MLA. A latent width alone says nothing about index and recurrent pools."""
+    language = outer.get("language_config")
+    configs = (outer, cfg, language) if isinstance(language, dict) else (outer, cfg)
+    types = {c["model_type"] for c in configs if c.get("model_type")}
+    names = {a for c in configs for a in c.get("architectures") or []}
+    if not (types & (_MLA_TYPES | _OTHER_MLA_TYPES) or names & (_MLA_DECODERS | _OTHER_MLA_ARCHS)
+            or any(c.get("kv_lora_rank") is not None for c in configs)):
+        return {}
+    # vLLM deepseek_v2.py:1275-1292 takes MHA when both QK dimensions are zero. SGLang uses
+    # the original DeepSeek decoder for VL2 Tiny and OCR2 (models/deepseek_vl2.py:215-220, deepseek_ocr.py:1502).
+    text = language if isinstance(language, dict) else cfg
+    if text.get("qk_rope_head_dim") == text.get("qk_nope_head_dim") == 0:
+        return {}
+    if text.get("use_mla") is False and ("deepseek_vl_v2" in types or names & {
+            "DeepseekVL2ForCausalLM", "DeepseekVLV2ForCausalLM", "DeepseekOCRForCausalLM"}):
+        return {}
+    if (types - _MLA_TYPES or names - _MLA_DECODERS or not (types or names)
+            or isinstance(language, dict) or cfg.get("use_mla") is False):
+        return {"mla_unknown": "unverified decoder or wrapper"}
+    # vLLM model_executor/models/deepseek_v2.py:1138 tests presence, even if the value is null.
+    if ("index_topk" in cfg or cfg.get("compress_ratios") or cfg.get("is_causal") is False
+            or cfg.get("layer_types") or cfg.get("sliding_window")):
+        return {"mla_unknown": "indexed, hybrid or non-causal attention"}
+    # Some checkpoints override "auto" KV independently of their weights (vLLM utils/torch_utils.py:454-478).
+    quant = cfg.get("quantization_config")
+    if isinstance(quant, dict) and any(
+        isinstance(q, dict) and (q.get("kv_cache_scheme") or q.get("kv_cache_quant_algo"))
+        for q in (quant, quant.get("quantization"))
+    ):
+        return {"mla_unknown": "checkpoint-specific KV format"}
+    rank, rope = cfg.get("kv_lora_rank"), cfg.get("qk_rope_head_dim")
+    if not all(type(n) is int and n > 0 for n in (rank, rope, cfg.get("num_hidden_layers"))):
+        return {"mla_unknown": "missing or invalid latent width, rotary width or layer count"}
+    return {"mla_head_dim": rank + rope}
+
+
 def arch_from_config(cfg: Dict[str, Any]) -> ArchInfo:
     """Build ArchInfo from a raw config.json dict. Handles nested text_config (multimodal)."""
     from rigtune.introspect import mtp_layers, own_block_drafter, own_drafter_fold_bytes, quantization
 
+    outer = cfg
     mm = any(isinstance(cfg.get(k), dict) for k in ("vision_config", "audio_config"))
     mtp = mtp_layers(cfg)
     drafter = own_block_drafter(cfg)
@@ -143,6 +205,7 @@ def arch_from_config(cfg: Dict[str, Any]) -> ArchInfo:
         checkpoint_quant=quant.describe() if quant else None,
         stored_as=quant.label if quant else None,
         loop_extra_layers=loop_extra_layers(cfg, layers),
+        **_mla_layout(outer, cfg),
         **hybrid_layout(cfg, layers, dtype),
     )
 
@@ -475,6 +538,9 @@ def _modelopt_quant(arch: ArchInfo, read: Callable[[], Union[str, Path]]) -> Non
         return
     if quant:
         arch.checkpoint_quant, arch.stored_as = quant.describe(), quant.label
+        if arch.mla_head_dim is not None and quant.kv_scheme:
+            arch.mla_head_dim = None
+            arch.mla_unknown = "checkpoint-specific KV format"
 
 
 def hub_listing(info: Any) -> Dict[str, Optional[int]]:

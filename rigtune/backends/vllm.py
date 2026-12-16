@@ -387,6 +387,9 @@ def vllm_drafter_layers(cfg: Config, model: PreparedModel) -> int:
         elements = sum(n // heads * kv_heads_held(heads, cfg.tp) for heads, n in by_heads.items())
     arch = model.arch
     per_layer = 2 * (arch.full_kv_heads or arch.num_kv_heads) * (arch.full_head_dim or arch.head_dim)
+    if arch.mla_head_dim is not None:
+        # elements counts the draft across ranks. Every rank holds a complete target row.
+        per_layer = arch.mla_head_dim * cfg.tp
     return _cdiv(elements, per_layer) if elements and per_layer else 0
 
 

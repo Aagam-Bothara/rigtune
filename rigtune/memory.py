@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import math
+import os
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -75,6 +76,26 @@ def kv_heads_held(heads: int, tp: int) -> int:
     return -(-max(heads, 1) // tp) * tp
 
 
+def mla_size_note(model: PreparedModel, cfg: Optional[Config] = None) -> Optional[str]:
+    """Explain why the planner cannot establish a fit without guessing the cache format."""
+    arch = model.arch
+    if arch.mla_unknown:
+        return f"{arch.architecture} MLA cache has unknown size ({arch.mla_unknown})"
+    if arch.mla_head_dim is None:
+        return None
+    if model.backend not in ("vllm", "sglang"):
+        return f"MLA cache has unknown size on {model.backend}"
+    if model.backend == "vllm" and os.getenv("VLLM_MLA_DISABLE", "0") != "0":
+        return "MLA cache has unknown size with VLLM_MLA_DISABLE set"
+    if cfg is not None:
+        if model.backend == "vllm" and cfg.extra.get("kv_cache_dtype_skip_layers"):
+            return "MLA cache has unknown size with mixed per-layer KV dtypes"
+        dtype = cfg.kv_dtype if cfg.kv_dtype != "auto" else arch.torch_dtype
+        if dtype.lower() not in ("bf16", "bfloat16", "fp16", "float16", "half", "fp8", "fp8_e4m3", "fp8_e5m2"):
+            return f"MLA cache has unknown size for KV dtype {dtype}"
+    return None
+
+
 def kv_cache_bytes(model: PreparedModel, cfg: Config, kv_tokens: int,
                    hybrid: Optional[HybridKV] = None) -> int:
     """KV cache (plus recurrent state) for `kv_tokens` tokens resident across cfg.batch sequences.
@@ -88,6 +109,8 @@ def kv_cache_bytes(model: PreparedModel, cfg: Config, kv_tokens: int,
     and never less than hybrid.min_bytes.
     """
     arch = model.arch
+    if reason := mla_size_note(model, cfg):
+        raise ValueError(reason)
     kv_dtype = cfg.kv_dtype if cfg.kv_dtype != "auto" else arch.torch_dtype
     elem = kv_element_bytes(kv_dtype)
     if hybrid is None or not arch.is_hybrid:
@@ -181,7 +204,8 @@ def estimate(
     weights = model.weights_for(cfg.quant)
     if mm.extra_weights_fn is not None:
         weights += int(mm.extra_weights_fn(cfg, model))
-    if cfg.tp > 1:  # the KV heads as the engine's GPUs hold them, copies included (kv_heads_held);
+    mla = model.arch.mla_head_dim is not None
+    if cfg.tp > 1 and not mla:  # the KV heads as held across all GPUs, copies included
         # before a drafter's layers are counted in the target's, which hold heads of their own
         arch = model.arch
         held = {"num_kv_heads": kv_heads_held(arch.num_kv_heads, cfg.tp)}
@@ -189,6 +213,11 @@ def estimate(
             held["full_kv_heads"] = kv_heads_held(arch.full_kv_heads, cfg.tp)
         model = model.model_copy(update={"arch": arch.model_copy(update=held)})
     extra_layers = int(mm.extra_layers_fn(cfg, model)) if mm.extra_layers_fn is not None else 0
+    if mla and cfg.spec_decode:
+        from rigtune.speculative import own_head
+
+        if own_head(cfg.spec_decode):
+            extra_layers += model.arch.mtp_layers
     if extra_layers > 0:  # planned as the target's own full-attention layers, which the engine's groups pad alike
         arch = model.arch
         grown = arch.model_copy(update={
@@ -208,7 +237,8 @@ def estimate(
     # to several GPUs counts on each), and recurrent state evenly; workspace and margin stay per GPU.
     if cfg.tp > 1:
         weights //= cfg.tp
-        kv //= cfg.tp
+        if not mla:  # Each TP rank already holds the entire compressed row.
+            kv //= cfg.tp
 
     if available is None:
         available = hw.gpu.vram_free_bytes if (mm.device == "gpu" and hw.gpu) else hw.cpu.ram_free_bytes
@@ -251,6 +281,8 @@ def layout_note(model: PreparedModel, mm: MemoryModel) -> Optional[str]:
     this architecture (MemoryModel.full_kv_fn: SGLang for Gemma 2 and 3). Dense models get None.
     """
     arch = model.arch
+    if reason := mla_size_note(model):
+        return reason
     if arch.layout_note:
         return (f"{arch.architecture}: {arch.layout_note}; KV is planned as if every layer kept a full cache, "
                 "which overstates it for sliding-window layers and leaves out any recurrent state")
@@ -350,8 +382,13 @@ def plan(
     note = layout_note(model, mm)
     if note:
         logger.info("%s: %s", model.backend, note)
+    if mla_size_note(model):
+        return []
     kept: List[Tuple[Config, MemoryEstimate]] = []
     for cfg in configs:
+        if reason := mla_size_note(model, cfg):
+            logger.info("drop %s: %s", cfg.key(), reason)
+            continue
         est = estimate(hw, model, cfg, mm)
         if not est.feasible:
             logger.debug("drop %s: %.2f GiB > budget %.2f GiB", cfg.key(), est.total / 2**30, est.budget / 2**30)

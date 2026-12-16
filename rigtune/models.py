@@ -193,12 +193,30 @@ class ArchInfo(BaseModel):
     checkpoint_quant: Optional[str] = Field(default=None, exclude=True)
     stored_as: Optional[str] = Field(default=None, exclude=True)
 
+    # A native MLA cache holds one latent and a rotary key per layer per rank. Keep unknown layouts
+    # distinct from ordinary attention so they never inherit the dense K + V formula.
+    mla_head_dim: Optional[int] = None
+    mla_unknown: Optional[str] = None
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_mla(self, handler) -> Dict[str, Any]:
+        """Keep old profiles byte-identical and preserve the geometry when a prepared model is reloaded."""
+        data = handler(self)
+        for field in ("mla_head_dim", "mla_unknown"):
+            if data.get(field) is None:
+                data.pop(field, None)
+        return data
+
     @property
     def multimodal_arch(self) -> bool:
         """A model with an image, video or audio encoder beside its language model."""
         return self.has_mm_config or self.architecture.endswith("ForConditionalGeneration")
 
     def kv_bytes_per_token(self, kv_dtype_bytes: int) -> int:
+        if self.mla_head_dim is not None:
+            return self.num_layers * self.mla_head_dim * kv_dtype_bytes
+        if self.mla_unknown:
+            raise ValueError(f"MLA cache has unknown size ({self.mla_unknown})")
         # 2 (K and V) x layers x kv_heads x head_dim x bytes.  For MHA models
         # kv_heads*head_dim == hidden_size, which matches the spec formula; for GQA
         # models this is the correct (smaller) number.  It counts every layer as full
