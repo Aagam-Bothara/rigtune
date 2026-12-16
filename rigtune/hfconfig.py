@@ -130,13 +130,28 @@ def _mla_layout(outer: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[str, Any]:
     types = {c["model_type"] for c in configs if c.get("model_type")}
     names = {a for c in configs for a in c.get("architectures") or []}
     if not (types & (_MLA_TYPES | _OTHER_MLA_TYPES) or names & (_MLA_DECODERS | _OTHER_MLA_ARCHS)
-            or any(c.get("kv_lora_rank") is not None for c in configs)):
+            or any(c.get("kv_lora_rank") not in (None, 0) for c in configs)):
         return {}
     # vLLM deepseek_v2.py:1275-1292 takes MHA when both QK dimensions are zero. SGLang uses
     # the original DeepSeek decoder for VL2 Tiny and OCR2 (models/deepseek_vl2.py:215-220, deepseek_ocr.py:1502).
     text = language if isinstance(language, dict) else cfg
     if text.get("qk_rope_head_dim") == text.get("qk_nope_head_dim") == 0:
         return {}
+    if names == {"DeepseekV2ForCausalLM"} and not isinstance(language, dict):
+        # vLLM's original DeepSeek decoder is ordinary even with a V2 architecture alias.
+        # A typed V2 config can supply nonzero QK and latent defaults when the JSON omits them.
+        if types == {"deepseek"}:
+            return {}
+        no_latent = not types or (types == {"deepseek_v2"} and "kv_lora_rank" in text)
+        if (no_latent and text.get("kv_lora_rank") in (None, 0)
+                and text.get("qk_rope_head_dim", 0) == text.get("qk_nope_head_dim", 0) == 0):
+            return {}
+    if names & {"DeepseekOCR2ForCausalLM", "DeepseekOCRForCausalLM"} and isinstance(language, dict):
+        # SGLang configs/deepseek_ocr.py:271-285 identifies OCR2 by the encoder or projector.
+        vision, projector = outer.get("vision_config"), outer.get("projector_config")
+        if ((isinstance(vision, dict) and str(vision.get("model_name", "")).lower() == "deepencoderv2")
+                or (isinstance(projector, dict) and projector.get("input_dim") == 896)):
+            return {}
     if text.get("use_mla") is False and ("deepseek_vl_v2" in types or names & {
             "DeepseekVL2ForCausalLM", "DeepseekVLV2ForCausalLM", "DeepseekOCRForCausalLM"}):
         return {}

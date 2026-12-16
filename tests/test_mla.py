@@ -174,3 +174,33 @@ def test_mixed_layer_dtypes_are_not_planned_as_uniform_fp8(hw_a100):
     cfg = Config(backend="vllm", quant="bf16", ctx=512, batch=16, tp=8, kv_dtype="fp8",
                  extra={"kv_cache_dtype_skip_layers": "0"})
     assert not plan(hw_a100, prepared("vllm"), [cfg], VllmBackend().memory_model(hw_a100))
+
+
+@pytest.mark.parametrize("raw", [
+    {"architectures": ["DeepseekV2ForCausalLM"]},
+    {"architectures": ["DeepseekV2ForCausalLM"], "model_type": "deepseek_v2", "kv_lora_rank": None},
+    {"architectures": ["DeepseekV2ForCausalLM"], "model_type": "deepseek", "kv_lora_rank": 512},
+    {"architectures": ["DeepseekOCR2ForCausalLM"], "language_config": {},
+     "vision_config": {"model_name": "DeepEncoderV2"}},
+    {"architectures": ["DeepseekOCR2ForCausalLM"], "language_config": {}, "projector_config": {"input_dim": 896}},
+    {"architectures": ["LlamaForCausalLM"], "kv_lora_rank": 0},
+])
+def test_ordinary_decoders_keep_the_pre_mla_plan(hw_a100, raw):
+    be = SglangBackend() if "language_config" in raw else VllmBackend()
+    pm = prepared(be.name, raw)
+    cfg = Config(backend=be.name, quant="bf16", ctx=512, batch=16, tp=8)
+    mm = be.memory_model(hw_a100)
+    assert layout_note(pm, mm) is None
+    [(kept, est)] = plan(hw_a100, pm, [cfg], mm)
+    # 32 layers, 32 heads split eight ways, 128 elements per K and V, 2048 resident tokens.
+    assert kept == cfg and est.kv_cache == 134_217_728
+
+
+@pytest.mark.parametrize("raw", [
+    {"architectures": ["DeepseekV2ForCausalLM"], "model_type": "deepseek_v2"},
+    {"architectures": ["DeepseekV2ForCausalLM"], "kv_lora_rank": 512},
+    {"architectures": ["DeepseekOCR2ForCausalLM"], "language_config": {}},
+    dict(V3, kv_lora_rank=0),
+])
+def test_missing_mla_dimensions_do_not_prove_ordinary_attention(raw):
+    assert arch_from_config(raw).mla_unknown
