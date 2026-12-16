@@ -1199,6 +1199,8 @@ def tune_agents(
         console.print(f"{row.users} agents, {policy}, {row.stage}: {row.on_time}/{row.started} on time ({verdict})")
         if row.misses:
             console.print("  " + ", ".join(f"{cause}={n}" for cause, n in row.misses.items()), soft_wrap=True)
+    if any(r.stage == "repeat" for r in result.runs):
+        console.print("Repeat rows reuse search tasks because too few unused sessions remain.")
     if result.timed_out:
         console.print("Search budget exhausted. Only completed comparisons can qualify.")
     if result.default is not None:

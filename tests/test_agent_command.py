@@ -81,6 +81,7 @@ def test_real_proxy_default_win_and_no_holdout(job, monkeypatch):
     assert run.exit_code == 0, run.output
     judged = [c for c in calls if "-filler-" not in c["cache_salt"]]
     assert len(started) == 1 and len(judged) == 84 and len({c["cache_salt"] for c in judged}) == 5
+    assert "Repeat rows reuse search tasks" in run.output
     assert "unconfirmed" in run.output and "Defaults passed up to 4" in run.output
     cmd = next(line for line in run.output.splitlines() if line.startswith("rigtune serve "))
     assert shlex.split(cmd) == ["rigtune", "serve", "org/m", "--profile", args[3]]

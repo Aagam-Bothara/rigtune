@@ -89,15 +89,22 @@ async def search(sessions: Sequence[Session], ceiling: int, within: float, deadl
             for i in range(top)]
     await trial(warm, top, ServingLimits())
     tested = set()
+    holdout_end = len(sessions)
 
     async def compare(users: int) -> None:
         """Only a completed comparison can establish a passing load or an upper bound."""
+        nonlocal holdout_end
         count = max(MIN_TASKS, users)
-        fresh = len(sessions) >= max(MIN_TASKS, top) + count
-        check = ("holdout", sessions[-count:]) if fresh else ("repeat", sessions[:count])
+        start = holdout_end - count
+        if start >= max(MIN_TASKS, top):
+            check = ("holdout", sessions[start:holdout_end])
+        else:
+            check = ("repeat", sessions[:count])
         policies = [None, users // 2] if users > 1 else [None]
         pair: List[Run] = []
         for stage, tasks in [("search", sessions[:count]), check]:
+            if stage == "holdout":
+                holdout_end = start  # even a failed confirmation spent this panel
             for slots in policies:
                 if monotonic() >= deadline:
                     result.timed_out = True

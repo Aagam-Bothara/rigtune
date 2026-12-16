@@ -34,7 +34,7 @@ async def test_paired_comparison_checks_fresh_tasks_and_measures_defaults_lower(
     assert [c[2].max_in_flight for c in calls[:6]] == [None, 4, 6, 6, 4, None]
     assert calls[1][2].queue == 8 and calls[1][2].order == "priority"
     assert [r.stage for r in answer.runs[:6]] == ["search"] * 3 + ["holdout"] * 3
-    assert min(calls[-1][0]) >= 24
+    assert calls[-1][0] == tuple(range(20)) and answer.runs[-1].stage == "repeat"
 
 
 @pytest.mark.parametrize("misses", [(5, 5, 0, 2), (2, 2, 1, 1), (3, 2, 1, 0)])
@@ -157,3 +157,33 @@ async def test_narrow_challenger_miss_also_tries_three_quarters():
     result = await tuner.search(list(range(80)), 8, 1, float("inf"), trial)
     assert [r.slots for r in result.runs] == [None, 4, 6, 6, 4, None]
     assert result.chosen.slots is None
+
+
+@pytest.mark.parametrize("size,fresh", [(84, True), (83, False)])
+async def test_failed_confirmation_spends_its_tasks_but_search_misses_do_not(size, fresh):
+    panels = {}
+
+    async def trial(tasks, users, limits):
+        if not limits.active and isinstance(tasks[0], int):
+            panels.setdefault(users, []).append(list(tasks))
+        ok = users <= 16 or (users == 32 and tasks[0] == 0)
+        return [0.1 if ok else 2.0] * len(tasks)
+
+    result = await tuner.search(list(range(size)), 32, 1, float("inf"), trial)
+    assert result.chosen.users == 16
+    assert panels[32][1] == list(range(size - 32, size))
+    assert panels[16][1] == (list(range(32, 52)) if fresh else list(range(20)))
+    assert result.chosen.stage == ("holdout" if fresh else "repeat")
+
+
+async def test_no_confirmation_means_the_first_holdout_is_still_available():
+    panels = []
+
+    async def trial(tasks, users, limits):
+        if users in (16, 20) and not limits.active:
+            panels.append(list(tasks))
+        return [0.1 if users <= 20 else 2.0] * len(tasks)
+
+    result = await tuner.search(list(range(52)), 32, 1, float("inf"), trial)
+    assert panels[1] == list(range(32, 52)) and result.chosen.stage == "repeat"
+    assert panels[3] == list(range(20))
