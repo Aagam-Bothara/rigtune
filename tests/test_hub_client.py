@@ -300,3 +300,29 @@ def test_hf_hub_adapter_uses_dataset_repos_commit_pins_private_default_and_size_
     assert hf.commit_url("alice/rigtune-qwen", sha_new) == (
         f"https://huggingface.co/datasets/alice/rigtune-qwen/commit/{SHA_COMMIT_2}"
     )
+
+
+def test_commit_on_main_checks_real_list_repo_commits_signature_and_ancestry():
+    # Item 6: Hub.commit_on_main verifies a model or draft commit lives in main's history.
+    fake = FakeHub()
+    assert fake.commit_on_main("Qwen/Qwen3-8B", SHA_MODEL, repo_type="model") is False
+    fake.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    assert fake.commit_on_main("Qwen/Qwen3-8B", SHA_MODEL, repo_type="model") is True
+    assert fake.commit_on_main("Qwen/Qwen3-8B", "9" * 40, repo_type="model") is False
+
+    # HFHub uses HfApi.list_repo_commits(repo_id=..., repo_type="model", revision="main")
+    class _CommitsApi(_MockHfApi):
+        def list_repo_commits(self, *args: Any, **kwargs: Any):
+            bound = _bind_hf("list_repo_commits", *args, **kwargs)
+            self.calls.append(("list_repo_commits", bound))
+            return [SimpleNamespace(commit_id=SHA_MODEL), SimpleNamespace(commit_id=SHA_COMMIT_1)]
+
+    api = _CommitsApi()
+    hf = HFHub(api=api)
+    assert hf.commit_on_main("Qwen/Qwen3-8B", SHA_MODEL, repo_type="model") is True
+    assert api.calls[-1][0] == "list_repo_commits"
+    assert api.calls[-1][1]["repo_id"] == "Qwen/Qwen3-8B"
+    assert api.calls[-1][1]["repo_type"] == "model"
+    assert api.calls[-1][1]["revision"] == "main"
+    assert hf.commit_on_main("Qwen/Qwen3-8B", "f" * 40, repo_type="model") is False
+

@@ -41,6 +41,7 @@ from rigtune.hub.entry import (
     _check_commit,
     _check_hub_repo,
     parse,
+    pins_of,
 )
 from rigtune.hub.fit import Fit, fit
 from rigtune.models import HardwareDescriptor
@@ -234,6 +235,15 @@ def search(
     return results[:limit]
 
 
+def _verify_entry_pins(entry: HubEntry, hub: Hub, ref_label: str) -> None:
+    """Require every pinned model and draft commit SHA to be in its repository's main branch history."""
+    for repo, sha in pins_of(entry).items():
+        if not hub.commit_on_main(repo, sha, repo_type="model"):
+            raise HubError(
+                f"refused pick {ref_label}: commit {sha} for {repo} is not in its main branch history"
+            )
+
+
 def _pull_exact_tag(
     repo_id: str,
     tag: str,
@@ -251,6 +261,7 @@ def _pull_exact_tag(
     if entry_fit.level == "no":
         reasons = "; ".join(entry_fit.reasons) or "incompatible hardware or engine"
         raise HubError(f"refused pick {repo_id}:{tag}@{commit[:12]}: {reasons}")
+    _verify_entry_pins(entry, hub, f"{repo_id}:{tag}@{commit[:12]}")
     return Pulled(
         entry=entry,
         repo=repo_id,
@@ -345,6 +356,7 @@ def pull(
         raise HubError(f"no pick in {parsed.repo}@{commit[:12]} fits this machine ({best.tag}: {reasons})")
     chosen = usable[0]
     assert chosen.fit is not None
+    _verify_entry_pins(chosen.entry, hub, f"{parsed.repo}:{chosen.tag}@{commit[:12]}")
     return Pulled(
         entry=chosen.entry,
         repo=parsed.repo,

@@ -261,6 +261,7 @@ def test_search_rejects_tag_spoofed_and_corrupted_repos_and_caps_per_author():
 
 def test_pull_by_model_and_direct_ref_and_commit_pin():
     hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
     e = _entry(quant="bf16")
     push(e, "alice/rigtune-qwen:a100", hub, public=True)
     sha = hub.resolve_commit("alice/rigtune-qwen", "main")
@@ -285,6 +286,7 @@ def test_pull_by_model_and_direct_ref_and_commit_pin():
 
 def test_pull_resists_toctou_mutation_on_main():
     hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
     clean = _entry(quant="bf16", tok_s=1100.0)
     push(clean, "alice/rigtune-qwen:a100", hub, public=True)
     sha_before = hub.resolve_commit("alice/rigtune-qwen", "main")
@@ -314,6 +316,8 @@ def test_pull_resists_toctou_mutation_on_main():
 
 def test_pull_refuses_unknown_third_party_draft_until_opted_in():
     hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    hub.register_model_commit("stranger/evil-head", SHA_DRAFT)
     third_party = _entry(
         model_id="Qwen/Qwen3-8B",
         spec_decode="eagle3:stranger/evil-head:3",
@@ -332,3 +336,38 @@ def test_pull_refuses_unknown_third_party_draft_until_opted_in():
     pulled = pull("stranger/rigtune-qwen:draft", _hw(), hub, allow_third_party_draft=True)
     assert pulled.entry.settings.spec_decode == "eagle3:stranger/evil-head:3"
     assert pulled.fit.level == "same"
+
+
+def test_pull_refuses_model_or_draft_commit_not_on_main_branch():
+    # Item 6: a PR commit SHA that is not in the repo's main branch history must be refused at pull.
+    hub = FakeHub()
+    e_pr_model = _entry(model_id="Qwen/Qwen3-8B")
+    push(e_pr_model, "alice/rigtune-qwen:a100", hub, public=True)
+    sha_repo = hub.resolve_commit("alice/rigtune-qwen", "main")
+
+    # Model commit SHA_MODEL is NOT registered on Qwen/Qwen3-8B main -> must refuse on ALL pull forms!
+    with pytest.raises(HubError, match="main|history|commit"):
+        pull("alice/rigtune-qwen:a100", _hw(), hub)
+    with pytest.raises(HubError, match="main|history|commit"):
+        pull(f"alice/rigtune-qwen@{sha_repo}", _hw(), hub)
+
+    # Register model commit on main -> plain pick now succeeds.
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    pulled = pull("alice/rigtune-qwen:a100", _hw(), hub)
+    assert pulled.entry.model.revision == SHA_MODEL
+
+    # Trusted same-owner draft with a PR commit NOT on main -> must STILL be refused!
+    e_pr_draft = _entry(
+        model_id="Qwen/Qwen3-8B",
+        spec_decode="eagle3:Qwen/Qwen3-8B-eagle3:3",
+        spec_revision=SHA_DRAFT,
+    )
+    push(e_pr_draft, "alice/rigtune-qwen:draft", hub, public=True)
+    with pytest.raises(HubError, match="main|history|commit"):
+        pull("alice/rigtune-qwen:draft", _hw(), hub)
+
+    # Register draft commit on main -> now succeeds.
+    hub.register_model_commit("Qwen/Qwen3-8B-eagle3", SHA_DRAFT)
+    pulled_draft = pull("alice/rigtune-qwen:draft", _hw(), hub)
+    assert pulled_draft.entry.settings.spec_revision == SHA_DRAFT
+

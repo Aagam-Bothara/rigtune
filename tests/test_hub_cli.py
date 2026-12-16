@@ -184,6 +184,8 @@ def test_cli_push_previews_exact_json_defaults_private_and_respects_confirmation
 
 def test_cli_pull_prints_pinned_commit_reported_by_and_enforces_third_party_draft(tmp_path: Path, monkeypatch):
     hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    hub.register_model_commit("stranger/evil-head", SHA_DRAFT)
     monkeypatch.setattr("rigtune.hub.cli._default_hub", lambda: hub)
     monkeypatch.setattr("rigtune.hub.cli._probe_hardware", _hw)
 
@@ -217,6 +219,7 @@ def test_cli_pull_prints_pinned_commit_reported_by_and_enforces_third_party_draf
 
 def test_cli_search_escapes_rich_markup_injection(monkeypatch):
     hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
     monkeypatch.setattr("rigtune.hub.cli._default_hub", lambda: hub)
     monkeypatch.setattr("rigtune.hub.cli._probe_hardware", _hw)
 

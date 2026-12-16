@@ -619,6 +619,16 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
         raise HubError("cannot share a profile with no valid measured trial")
 
     cfg = profile.config
+    pm_active = profile.prepared_all.get(profile.backend) or profile.prepared
+    if pm_active is not None:
+        ext_weights = pm_active.hf_paths.get(cfg.quant)
+        if ext_weights and ext_weights.strip().lower() != profile.model_id.strip().lower():
+            raise HubError(
+                f"cannot share a {cfg.quant!r} pick whose weights come from another repository "
+                f"({ext_weights!r} via hf_paths): schema {SCHEMA} cannot pin external pre-quantized "
+                "weight repositories yet"
+            )
+
     spec_revision: Optional[str] = None
     if cfg.spec_decode:
         try:

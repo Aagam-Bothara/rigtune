@@ -18,7 +18,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
-from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple, runtime_checkable
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Set, Tuple, runtime_checkable
 
 from rigtune.hub.entry import (
     SCHEMA,
@@ -296,6 +296,8 @@ class Hub(Protocol):
 
     def repo_private(self, repo_id: str) -> Optional[bool]: ...
 
+    def commit_on_main(self, repo_id: str, commit_sha: str, *, repo_type: str = "model") -> bool: ...
+
     def resolve_commit(self, repo_id: str, revision: str = "main") -> str: ...
 
     def download_bytes(
@@ -318,6 +320,7 @@ class FakeRepoState:
     author: str
     private: bool = True
     commits: Dict[str, Dict[str, bytes]] = field(default_factory=dict)
+    main_history: List[str] = field(default_factory=list)
     refs: Dict[str, str] = field(default_factory=dict)
     tags: Tuple[str, ...] = ()
     downloads: int = 0
@@ -334,8 +337,14 @@ class FakeHub:
 
     def __init__(self) -> None:
         self.repos: Dict[str, FakeRepoState] = {}
+        self.model_commits: Dict[str, Set[str]] = {}
         self._seq = 0
         self.on_after_resolve: Optional[Callable[[str, str], None]] = None
+
+    def register_model_commit(self, repo_id: str, commit_sha: str) -> None:
+        """Record `commit_sha` as belonging to `repo_id`'s main branch history (for tests)."""
+        sha = _require_commit_sha(commit_sha)
+        self.model_commits.setdefault(repo_id.lower(), set()).add(sha)
 
     def set_stats(
         self,
@@ -378,6 +387,13 @@ class FakeHub:
     def repo_private(self, repo_id: str) -> Optional[bool]:
         state = self.repos.get(repo_id)
         return state.private if state is not None else None
+
+    def commit_on_main(self, repo_id: str, commit_sha: str, *, repo_type: str = "model") -> bool:
+        sha = _require_commit_sha(commit_sha)
+        if repo_type == "dataset":
+            state = self.repos.get(repo_id)
+            return state is not None and sha in state.main_history
+        return sha in self.model_commits.get(repo_id.lower(), set())
 
     def resolve_commit(self, repo_id: str, revision: str = "main") -> str:
         state = self.repos.get(repo_id)
@@ -444,6 +460,7 @@ class FakeHub:
         sha = h.hexdigest()
 
         state.commits[sha] = snapshot
+        state.main_history.append(sha)
         state.refs["main"] = sha
         if "README.md" in snapshot:
             card_tags = _extract_card_tags(snapshot["README.md"])
@@ -551,6 +568,19 @@ class HFHub:
         if priv is None:
             raise HubError(f"Hugging Face Hub did not report visibility for {repo_id}")
         return bool(priv)
+
+    def commit_on_main(self, repo_id: str, commit_sha: str, *, repo_type: str = "model") -> bool:
+        sha = _require_commit_sha(commit_sha)
+        try:
+            _check_hub_repo(repo_id, "repo_id")
+        except ValueError as exc:
+            raise HubError(str(exc)) from None
+        api = self._get_api()
+        try:
+            commits = api.list_repo_commits(repo_id=repo_id, repo_type=repo_type, revision="main")
+        except Exception as exc:
+            raise _translate_hf_error(f"checking commit history of {repo_id}", exc) from None
+        return any(getattr(c, "commit_id", None) == sha for c in commits)
 
     def resolve_commit(self, repo_id: str, revision: str = "main") -> str:
         api = self._get_api()

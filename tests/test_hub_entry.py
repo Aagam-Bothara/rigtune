@@ -446,3 +446,19 @@ def test_parse_rejects_arabic_digits_impossible_dates_surrogates_c1_and_escapes_
     assert "\x1b" not in err_text
     assert "\n" not in err_text
 
+
+def test_pack_refuses_external_prequantized_hf_paths_in_schema_1():
+    # Item 6: AWQ/GPTQ/W8A8 picks whose weights come from another repository via hf_paths
+    # cannot be pinned in schema 1, so pack() must refuse them.
+    for quant, ext_repo in (
+        ("awq", "casperhansen/qwen3-8b-awq"),
+        ("gptq", "someone/qwen3-8b-gptq"),
+        ("w8a8", "neuralmagic/qwen3-8b-w8a8"),
+    ):
+        p = _profile(cfg_updates={"quant": quant})
+        pm = p.prepared.model_copy(update={"hf_paths": {quant: ext_repo}})
+        p = p.model_copy(update={"prepared": pm, "prepared_all": {p.backend: pm}})
+        with pytest.raises(HubError, match="hf_paths|another repository|pin|pre-quantized"):
+            pack(p)
+
+
