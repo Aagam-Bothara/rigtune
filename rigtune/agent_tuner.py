@@ -35,16 +35,20 @@ class Run:
     planned: int
     started: int
     on_time: int
+    complete: bool
 
     @property
     def passed(self) -> bool:
-        return self.started == self.planned and self.started >= MIN_TASKS and 20 * self.on_time >= 19 * self.started
+        return self.complete and self.started >= MIN_TASKS and 20 * self.on_time >= 19 * self.started
 
 
 def score(users: int, slots: Optional[int], stage: str, planned: int, durations: Sequence[Optional[float]],
-          within: float) -> Run:
+          within: float, *, expired: bool = False) -> Run:
     """Every started task counts. A refusal, error or unfinished task has no completion time."""
-    return Run(users, slots, stage, planned, len(durations), sum(t is not None and t <= within for t in durations))
+    on_time = sum(t is not None and t <= within for t in durations)
+    # Even a full final wave can be cancelled. Do not credit a rival for beating a shortened trial.
+    complete = len(durations) == planned and not expired
+    return Run(users, slots, stage, planned, len(durations), on_time, complete)
 
 
 @dataclass
@@ -72,9 +76,9 @@ async def search(sessions: Sequence[Session], ceiling: int, within: float, deadl
                     return result
                 limits = ServingLimits(max_in_flight=slots, queue=users if slots else None)
                 durations = await trial(tasks, users, limits)
-                row = score(users, slots, stage, count, durations, within)
+                row = score(users, slots, stage, count, durations, within, expired=monotonic() >= deadline)
                 result.runs.append(row)
-                if row.started != count:
+                if not row.complete:
                     result.timed_out = True
                     return result
                 pair.append(row)

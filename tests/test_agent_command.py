@@ -28,6 +28,13 @@ def job(tmp_path, monkeypatch):
     monkeypatch.setattr(agent_engine, "agent_engine", engine)
     args = ["tune-agents", "org/m", "--profile", str(profile), "--within", "60", "--max-agents", "4",
             "--workload-file", str(tasks)]
+    # Even a broken early validation must never let a test contact a real upstream.
+    import httpx
+
+    async def unexpected_upstream(*args, **kwargs):
+        pytest.fail("unexpected upstream request")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", unexpected_upstream)
     return args, started
 
 
@@ -94,6 +101,29 @@ def test_timeout_before_a_valid_pair_shows_partial_count_but_no_command(job, mon
     assert run.exit_code == 1
     assert "1/4 on time" in run.output and "incomplete" in run.output and "budget" in run.output
     assert "rigtune serve " not in run.output
+
+
+def test_budget_cut_during_last_full_wave_cannot_manufacture_a_win(job, monkeypatch):
+    from rigtune import agent_tuner
+
+    args, _ = job
+    calls = []
+    now = [0.0]
+    monkeypatch.setattr(agent_tuner, "monotonic", lambda: now[0])
+
+    async def trial(url, model, sessions, users, limits, *, deadline, max_tokens):
+        calls.append(limits.active)
+        if len(calls) == 4:
+            now[0] = deadline
+            # Every task started. The budget cancelled the four still running in the final default wave.
+            return [0.1] * 16 + [None] * 4
+        return [0.1 if limits.active else None] * len(sessions)
+
+    monkeypatch.setattr(agent_replay, "replay", trial)
+    run = CliRunner().invoke(app, args)
+    assert calls == [False, True, True, False]
+    assert run.exit_code == 1 and "rigtune serve " not in run.output
+    assert "16/20 on time (incomplete)" in run.output and "budget" in run.output
 
 
 @pytest.mark.parametrize("option,value", [("--within", "nan"), ("--budget", "inf"), ("--within", "0")])

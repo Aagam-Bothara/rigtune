@@ -1179,7 +1179,7 @@ def tune_agents(
     console.print(f"Goal: at least 95% of started tasks finish within {within} seconds. Simultaneous bursts only.")
     for row in result.runs:
         policy = f"priority, {row.slots} slots" if row.slots else "defaults"
-        verdict = "pass" if row.passed else "incomplete" if row.started < row.planned else "miss"
+        verdict = "pass" if row.passed else "incomplete" if not row.complete else "miss"
         console.print(f"{row.users} agents, {policy}, {row.stage}: {row.on_time}/{row.started} on time ({verdict})")
     if result.timed_out:
         console.print("Search budget exhausted. Only completed comparisons can qualify.")
