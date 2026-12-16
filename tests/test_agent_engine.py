@@ -215,3 +215,22 @@ def test_refuse_sharing_and_server_overrides_by_name_only(run, pick, backend, fl
         assert "--" + name.replace("_", "-") in str(err.value)
         assert "NEVER_SHOW" not in str(err.value)
     assert run.events == []
+
+
+@pytest.mark.parametrize("during_trial", [True, False])
+def test_interrupt_while_stopping_retries_cleanup_then_propagates(run, monkeypatch, during_trial):
+    original = engine.Process.stop
+    attempts = []
+
+    def impatient(proc):
+        attempts.append(proc)
+        if len(attempts) == 1:
+            raise KeyboardInterrupt
+        original(proc)
+
+    monkeypatch.setattr(engine.Process, "stop", impatient)
+    with pytest.raises(KeyboardInterrupt), run.launch():
+        if during_trial:
+            raise KeyboardInterrupt
+    assert len(attempts) == 2 and attempts[0] is attempts[1]
+    assert run.events.count("started") == 1 and run.events[-1] == "stopped"

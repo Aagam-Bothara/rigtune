@@ -122,4 +122,13 @@ def agent_engine(model: str, profile_path: Path, deadline: float) -> Iterator[Tu
             raise ValueError(f"{profile.backend} stopped before becoming ready, see {log}")
         yield url, profile
     finally:
-        proc.stop()
+        # A second Ctrl+C can interrupt the wait before the worker group is reaped.
+        interrupted = None
+        for _ in range(5):
+            try:
+                proc.stop()
+                break
+            except KeyboardInterrupt as exc:
+                interrupted = exc
+        if interrupted is not None:
+            raise interrupted
