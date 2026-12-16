@@ -473,6 +473,55 @@ def test_largest_valid_200_pick_index_fits_under_max_index_bytes():
     assert len(parsed["picks"]) == MAX_PICKS_PER_REPO
 
 
+def test_small3_first_push_refused_halfway_reports_empty_repository():
+    # Small 3: if a first push (parent_commit=None) fails after create_repo ran (e.g. create_commit
+    # or repo_info or list_repo_files fails, or visibility mismatches), the error must tell the user
+    # that nothing was uploaded and an empty repository may have been left on the Hub.
+    # Also invalid file paths must be rejected BEFORE create_repo is called!
+    class _HalfwayFailApi(_MockHfApi):
+        def __init__(self, fail_at: str):
+            super().__init__()
+            self._fail_at = fail_at
+
+        def repo_info(self, *args: Any, **kwargs: Any):
+            bound = _bind_hf("repo_info", *args, **kwargs)
+            self.calls.append(("repo_info", bound))
+            if self._fail_at == "repo_info":
+                raise RuntimeError("503 service unavailable")
+            priv = False if self._fail_at == "visibility" else True
+            return SimpleNamespace(id=bound["repo_id"], sha=SHA_COMMIT_1, private=priv)
+
+        def list_repo_files(self, *args: Any, **kwargs: Any):
+            bound = _bind_hf("list_repo_files", *args, **kwargs)
+            self.calls.append(("list_repo_files", bound))
+            if self._fail_at == "list_repo_files":
+                raise RuntimeError("connection reset")
+            return [".gitattributes"]
+
+        def create_commit(self, *args: Any, **kwargs: Any):
+            bound = _bind_hf("create_commit", *args, **kwargs)
+            self.calls.append(("create_commit", bound))
+            if self._fail_at == "create_commit":
+                raise RuntimeError("403 write denied")
+            return SimpleNamespace(oid=SHA_COMMIT_2)
+
+    for where in ("repo_info", "visibility", "list_repo_files", "create_commit"):
+        api = _HalfwayFailApi(fail_at=where)
+        hf = HFHub(api=api)
+        with pytest.raises(HubError) as exc_info:
+            hf.commit_files("alice/halfway-repo", {"picks/v1.json": b"{}"}, message="first", public=False)
+        msg = str(exc_info.value).lower()
+        assert "empty" in msg and "nothing was uploaded" in msg, f"{where}: {exc_info.value}"
+
+    # Invalid file path must fail BEFORE create_repo is called at all
+    api_bad = _HalfwayFailApi(fail_at="none")
+    hf_bad = HFHub(api=api_bad)
+    with pytest.raises(HubError):
+        hf_bad.commit_files("alice/bad-path-repo", {"../escape.json": b"{}"}, message="bad", public=False)
+    assert not any(name == "create_repo" for name, _ in api_bad.calls)
+
+
+
 
 
 
