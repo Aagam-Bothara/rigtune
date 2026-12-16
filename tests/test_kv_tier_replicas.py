@@ -4,7 +4,9 @@ the engines of the machine together. Fakes only: no engine, no GPU."""
 from __future__ import annotations
 
 import json
+import math
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,10 +15,19 @@ import rigtune.backends.vllm as vl
 import rigtune.memory as memmod
 from rigtune import kvtier
 from rigtune.backends import get_backend
+from rigtune.backends.base import LlmtraceHooks
+from rigtune.calibrate import measure
+from rigtune.calibrate.datasets import Session, Step
+from rigtune.calibrate.objectives import Constraints
+from rigtune.calibrate.tokens import TokenCounter
+from rigtune.calibrate.workload import TURN_OVERHEAD, Workload
 from rigtune.layout import _replica_cfg
+from rigtune.memlog import MeasuredMemory
 from rigtune.memory import host_tier_budget
-from rigtune.models import Config, GiB, StartupCost
+from rigtune.models import Config, GiB, MemoryObservation, StartupCost, TrialMetrics, TrialResult
+from rigtune.pipeline import tier_variants_fn
 from tests.test_layout_by_level import _metrics
+from tests.test_session_replay import _Server, gated_engine
 from tests.test_tpxdp import _gpus
 
 
@@ -261,3 +272,155 @@ def test_a_tier_trial_of_replicas_reports_where_cached_tokens_came_from(engines,
     assert hooks.tier_report and hooks.tier_details_field == "return_cached_tokens_details"
     _, plain = _layout_trial(monkeypatch, prepared_vllm, _cfg("sglang"))
     assert not plain.tier_report and plain.tier_details_field is None
+
+
+# --------------------------------------------------------------------------- when a tier is tried, and how large
+
+PER_TOKEN = 2 * 28 * 8 * 128 * 2  # Llama 3.2 3B in bf16: 114,688 B a token
+POOL = 10 * GiB  # each engine's GPU pool, as it logged it
+
+
+def _sessions(system="", n=256, pool=64, users=64, **kw):
+    """A session file's workload: `n` one-question sessions, `pool` of them live at a level of `users`."""
+    sessions = [Session(id=f"s{i}", system=system, steps=(Step(user=f"question {i}"),) * 3) for i in range(n)]
+    return Workload(sessions=True, source="file:unused", session_list=sessions, n_prompts=n, session_pool=pool,
+                    prompts=[s.first_turn for s in sessions], fitted=True, concurrencies=(users,), **kw)
+
+
+def _leader(tokens, replicas=4, cfg=None, pool_mb=POOL / 2**20, users=64, live=64):
+    """A replicas trial of a level whose live sessions held `tokens` between them, recorded as measure.py does: one
+    load-generator process's share (two processes an engine)."""
+    processes = min(2 * replicas, users)
+    m = TrialMetrics(tok_s=1000.0, ttft_ms=100.0, ttft_p95_ms=150.0, tpot_ms=20.0, requests=48, output_tokens=4800,
+                     concurrency=users, working_set_tokens=tokens // processes, effective_pool=live / processes,
+                     prefix_reuse=0.5, reuse_expected=0.8)
+    memory = MemoryObservation(measured=MeasuredMemory(kv_mb=pool_mb)) if pool_mb else None
+    return TrialResult(config=cfg or _cfg(), stage="layout", metrics=m, replicas=replicas, memory=memory)
+
+
+def _tier(hw, pm, leader, workload=None, counter=None):
+    """(the tier tried, the note) for a replicas leader."""
+    c = leader.config
+    fn = tier_variants_fn(hw, {c.backend: get_backend(c.backend)}, SimpleNamespace(prepared={c.backend: pm}),
+                          "throughput", Constraints(), workload or _sessions(), counter)
+    out, note = fn(leader)
+    assert len(out) <= 1 and all(v.model_copy(update={"kv_tier": None}) == c for v in out)
+    return (out[0].kv_tier if out else None), note
+
+
+def test_the_working_set_is_split_over_the_engines_and_set_against_each_ones_pool(engines, prepared_vllm):
+    tier, note = _tier(_machine(400), prepared_vllm, _leader(400_000))  # 10.7 GiB an engine: 1.07x its pool
+    assert tier == "host:13"  # 1.25x, as for one engine
+    assert note == ("KV-cache tier tried on 4 vllm replicas (host:13 on each, 52 GiB in all): working set 100,000 tokens "
+                    "on each engine (10.7 GiB, 16 sessions) is 1.07x its GPU pool (10.0 GiB, measured), reuse 0.50 of "
+                    "0.80 expected")
+    tier, note = _tier(_machine(400), prepared_vllm, _leader(200_000))  # half the load
+    assert tier is None and note.startswith("no KV-cache tier tried on 4 vllm replicas: working set 50,000 tokens on "
+                                            "each engine (5.3 GiB, 16 sessions) is 0.53x its GPU pool")
+    assert _tier(_machine(400), prepared_vllm, _leader(200_000, replicas=2))[0] == "host:13"  # two engines share it
+
+
+def test_a_conversation_is_never_split_between_engines(engines, prepared_vllm):
+    _, note = _tier(_machine(400), prepared_vllm, _leader(5 * 60_000, users=5, live=5), _sessions(pool=5, users=5))
+    assert "working set 120,000 tokens on each engine (12.8 GiB, 2 sessions)" in note  # five over four engines
+
+
+def test_a_shared_system_prompt_is_held_once_by_each_engine(engines, prepared_vllm):
+    preamble = " ".join(["policy"] * 40_000)
+    words = TokenCounter(encode=lambda s: len(s.split()), name="words")
+    once = 40_000 + TURN_OVERHEAD
+    recorded = 64 * once + 400_000  # every live session's last prompt and answer, preamble included
+    tier, note = _tier(_machine(400), prepared_vllm, _leader(recorded), _sessions(preamble), words)
+    assert f"working set {once + 100_000:,} tokens on each engine" in note
+    assert f"a {once:,}-token shared prefix held by each" in note
+    assert tier == f"host:{math.floor(1.25 * (once + 100_000) * PER_TOKEN / GiB)}"
+
+
+def test_a_tier_that_cannot_hold_every_live_conversation_is_not_tried(engines, prepared_vllm, monkeypatch):
+    room = {"gib": 88}
+    monkeypatch.setattr(memmod, "host_tier_budget", lambda hw, reserve=0: room["gib"] * GiB)
+    tier, _ = _tier(_machine(400), prepared_vllm, _leader(800_000))  # 21.4 GiB an engine
+    assert tier == "host:22"  # under 1.25x, and still all of it; a machine with less would hold part of it
+    room["gib"] = 87
+    tier, note = _tier(_machine(400), prepared_vllm, _leader(800_000))
+    assert tier is None and note.endswith(
+        "; holding all of it on 4 engines takes 88 GiB of host RAM and 87 GiB of host RAM is free for it, and a tier that "
+        "holds only part of it gained nothing in simulation")
+    monkeypatch.setattr(vl, "_shm_free", lambda: 20 * GiB)
+    assert "takes 88 GiB of host RAM and 20 GiB of /dev/shm, where vLLM keeps its CPU tier, is free" in _tier(
+        _machine(400), prepared_vllm, _leader(800_000))[1]
+
+
+def test_a_tier_is_never_under_one_and_a_fifth_of_the_pool(engines, prepared_vllm, monkeypatch):
+    monkeypatch.setattr(memmod, "host_tier_budget", lambda hw, reserve=0: 48 * GiB)
+    assert _tier(_machine(400), prepared_vllm, _leader(400_000))[0] == "host:12"  # 11 would hold the 10.7 GiB
+    monkeypatch.setattr(memmod, "host_tier_budget", lambda hw, reserve=0: 47 * GiB)
+    tier, note = _tier(_machine(400), prepared_vllm, _leader(400_000))
+    assert tier is None and "takes 48 GiB of host RAM and 47 GiB" in note
+
+
+def test_sglangs_second_pool_is_counted_in_the_size_and_in_what_it_would_take(engines, prepared_vllm, monkeypatch):
+    pm = prepared_vllm.model_copy(update={"backend": "sglang"})
+    cfg = _cfg("sglang", spec_decode="eagle3:lmsys/sglang-EAGLE3-LLaMA3.1-Instruct-8B:3")
+    monkeypatch.setattr(memmod, "host_tier_budget", lambda hw, reserve=0: 176 * GiB)
+    tier, note = _tier(_machine(400), pm, _leader(800_000, cfg=cfg))
+    assert tier == "host:22" and "(host:22 on each, 176 GiB in all)" in note
+    monkeypatch.setattr(memmod, "host_tier_budget", lambda hw, reserve=0: 175 * GiB)
+    tier, note = _tier(_machine(400), pm, _leader(800_000, cfg=cfg))
+    assert tier is None and "takes 176 GiB of host RAM" in note
+
+
+def test_a_tier_that_only_mirrors_the_pools_is_not_tried_however_much_ram_there_is(engines, prepared_vllm):
+    tier, note = _tier(_machine(1000), prepared_vllm, _leader(340_000))  # 0.91x: 1.25x of it is 1.13x the pool
+    assert tier is None and note.endswith("1.25x the working set (11.3 GiB) is under 1.2x the GPU pool, and a tier that "
+                                          "small only mirrors the pool")
+
+
+def test_a_small_tier_is_rounded_to_hold_the_whole_working_set(engines, prepared_vllm):
+    tier, _ = _tier(_machine(400), prepared_vllm, _leader(4 * 13_000, pool_mb=1024))  # 1.39 GiB; 1.25x is 1.74
+    assert tier == "host:2"  # whole GiB: 1 would not hold it
+
+
+def test_replicas_never_get_a_disk_point(engines, prepared_vllm, monkeypatch):
+    pm = prepared_vllm.model_copy(update={"backend": "sglang"})
+    monkeypatch.setattr(memmod, "host_tier_budget", lambda hw, reserve=0: 30 * GiB)
+    tier, note = _tier(_machine(400), pm, _leader(400_000, cfg=_cfg("sglang")))
+    assert tier is None and "disk" not in note
+
+
+def test_the_whole_levels_sessions_are_counted_from_one_load_generators(tmp_path):
+    """The load generators of a replicas trial each replay sessions of their own, and a level records the largest
+    one's working set (measure._metrics_from). Real processes against a fake server: what was recorded, scaled, is
+    the level's. Should measure.py come to record the whole level, this fails, and the scaling must go."""
+    from rigtune.layout import GENERATORS_PER_REPLICA, all_generators
+
+    wl = _sessions(n=60, pool=13, users=5)
+    with _Server(gated_engine(1, 1)) as s:
+        out, wall = measure._drive_clients(s.url, LlmtraceHooks(model_name="m"), wl, 5, 30.0,
+                                           clients=2 * GENERATORS_PER_REPLICA)
+    sent = [o for o in out if o.skipped is None]
+    m = measure._metrics_from(out, wall, 5)
+    assert m.working_set_tokens == max(o.working_set for o in sent) and m.effective_pool <= 5
+    assert max(o.live for o in sent) == 5  # 13 live sessions dealt to four processes of 2, 1, 1 and 1 users
+    assert 5 * all_generators(wl, 5, replicas=2) == pytest.approx(13)
+
+
+def test_the_share_of_one_load_generator_follows_the_split():
+    from rigtune.layout import all_generators
+
+    assert all_generators(_sessions(pool=64), 64, replicas=4) == 8  # eight processes alike
+    assert all_generators(_sessions(pool=0), 4, replicas=4) == 4  # never more processes than users
+    assert all_generators(_sessions(pool=0), 12, replicas=4) == 6  # 2, 2, 2, 2, 1, 1, 1, 1
+    explicit = _sessions(pool=500, history="explicit")  # at most 8 live sessions a user, in each process
+    assert all_generators(explicit, 3, replicas=1) == pytest.approx(24 / 16)
+
+
+@pytest.mark.parametrize("logged, pool", [([18.0, 17.5, 18.0, 18.1], 17.5), ([18.0, None, 18.0, 18.0], 18.0),
+                                          ([None] * 4, None)])
+def test_a_replicas_trial_reads_its_smallest_engines_pool(engines, prepared_vllm, monkeypatch, logged, pool):
+    logs = [f"INFO Available KV cache memory: {g:.2f} GiB\n" if g else "" for g in logged]
+    res, _ = _layout_trial(monkeypatch, prepared_vllm, _cfg(), logs=logs, read_pools=True)
+    assert (res.memory.measured.kv_mb / 1024 if res.memory else None) == pool
+    assert res.memory is None or res.memory.predicted is None  # not a row of `rigtune memory-report`
+    res, _ = _layout_trial(monkeypatch, prepared_vllm, _cfg(), logs=logs)
+    assert res.memory is None  # read for --kv-tier auto only

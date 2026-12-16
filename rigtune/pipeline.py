@@ -631,7 +631,12 @@ def tier_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: 
     as session replay finds it) is one prefix in the cache, not one per session, so the working set counts it
     once. Sizing: one host point S = min(1.25 W, the host budget), offered only when S >= 1.2 G, and one
     host + disk point (disk 1.25 W) only when the host budget cannot hold W and the engine bounds its disk
-    tier."""
+    tier.
+
+    A leader of the replicas layout (TrialResult.replicas above 1) gets a tier on every engine, sized alike: W and G
+    are then one engine's, W holding the shared system prompt and an even share of the conversations, and the host
+    budget is for all the engines together. One host point that holds all of W, or none: in simulation a tier short
+    of the live conversations gained nothing, as the least recently used one is the next one back. No disk point."""
     import math
 
     from rigtune import kvtier
@@ -654,7 +659,9 @@ def tier_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: 
         be, pm = reg[c.backend], plan.prepared.get(c.backend)
         if c.kv_tier is not None or pm is None:
             return [], None
-        lead = f"no KV-cache tier tried on {c.backend}"
+        engines = max(1, leader.replicas)
+        where = c.backend if engines == 1 else f"{engines} {c.backend} replicas"
+        lead = f"no KV-cache tier tried on {where}"
         reason = be.tier_refusal(c, pm)
         if reason:
             return [], f"{lead}: {reason}"
@@ -662,22 +669,38 @@ def tier_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: 
         if not m.working_set_tokens:
             return [], f"{lead}: its trial recorded no working set"
         mm = be.memory_model(hw)
-        sessions = math.ceil(m.effective_pool or m.concurrency or 1)
+        held, live = float(m.working_set_tokens), m.effective_pool or m.concurrency or 1
+        if engines > 1:  # recorded by one load generator, of its own sessions
+            from rigtune.layout import all_generators
+
+            share = all_generators(workload, m.concurrency, engines)
+            held, live = held * share, live * share
+        sessions = math.ceil(live)
         once = shared_tokens(pm)
-        tokens = max(once, m.working_set_tokens - (sessions - 1) * once)
+        tokens = max(once, int(held) - (sessions - 1) * once)
+        if engines > 1:  # the fullest engine's, as evenly as whole conversations can be shared out
+            most = math.ceil(sessions / engines)
+            tokens, sessions = once + math.ceil((tokens - once) * most / sessions), most
         w = working_set_bytes(pm, c, tokens, sessions, mm)
         g, source = gpu_pool_bytes(leader, hw, pm, mm)
         if g <= 0:
             return [], f"{lead}: the GPU pool's size is not known"
-        seen = (f"working set {tokens:,} tokens ({w / GiB:.1f} GiB, {sessions} sessions"
-                + (f", a {once:,}-token shared prefix counted once" if once else "")
-                + f") is {w / g:.2f}x the GPU pool ({g / GiB:.1f} GiB, {source})"
+        each, counted, the = (("", "counted once", "the") if engines == 1 else
+                              (" on each engine", "held by each", "its"))
+        seen = (f"working set {tokens:,} tokens{each} ({w / GiB:.1f} GiB, {sessions} sessions"
+                + (f", a {once:,}-token shared prefix {counted}" if once else "")
+                + f") is {w / g:.2f}x {the} GPU pool ({g / GiB:.1f} GiB, {source})"
                 + (f", reuse {m.prefix_reuse:.2f} of {m.reuse_expected:.2f} expected"
                    if m.reuse_expected is not None and m.prefix_reuse is not None else ""))
         if w <= TIER_WORKING_SET_GATE * g:
             return [], f"{lead}: {seen}"
-        room, binding = _host_room(hw, be)
-        per_byte = be.tier_host_need(c, GiB) / GiB  # SGLang adds a second model's host pool
+        room, binding = _host_room(hw, be, engines)
+        per_byte = be.tier_host_need(c, GiB) * engines / GiB  # SGLang adds a second model's host pool
+        least = math.ceil(max(w, TIER_OVER_POOL * g) / GiB)  # replicas: all of the working set, in whole GiB
+        if engines > 1 and TIER_HEADROOM * w >= TIER_OVER_POOL * g and least * GiB * per_byte > room:
+            return [], (f"{lead}: {seen}; holding all of it on {engines} engines takes {least * per_byte:.0f} GiB of "
+                        f"host RAM and {room / GiB:.0f} GiB of {binding} is free for it, and a tier that holds only "
+                        "part of it gained nothing in simulation")
         host = min(TIER_HEADROOM * w, room / per_byte)
         if host < TIER_OVER_POOL * g:
             short = (f"{TIER_HEADROOM}x the working set ({TIER_HEADROOM * w / GiB:.1f} GiB)"
@@ -686,6 +709,10 @@ def tier_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: 
             return [], (f"{lead}: {seen}; {short} is under {TIER_OVER_POOL}x the GPU pool, and a tier that "
                         "small only mirrors the pool")
         host_gib = int(host // GiB)
+        if engines > 1:
+            host_gib = max(host_gib, least)
+            return [c.model_copy(update={"kv_tier": format_kv_tier(host_gib)})], (
+                f"KV-cache tier tried on {where} (host:{host_gib} on each, {host_gib * per_byte:.0f} GiB in all): {seen}")
         if host_gib < 1:  # tiers are sized in whole GiB
             return [], f"{lead}: {seen}; a tier of {host / GiB:.2f} GiB is under the 1 GiB step tiers come in"
         out = [c.model_copy(update={"kv_tier": format_kv_tier(host_gib)})]

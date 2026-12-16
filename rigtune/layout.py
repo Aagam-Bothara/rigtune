@@ -36,8 +36,9 @@ from rigtune.calibrate.objectives import (METRICS, Constraints, MixScore, Ranked
                                           ranked_level, resolve_goal, strict_refusal, variant_key)
 from rigtune.calibrate.workload import Workload, with_minimum_requests
 from rigtune.disagg import ProcessServer, _free_ports, nvidia_gpus
-from rigtune.models import (ArchInfo, Config, GPUInfo, HardwareDescriptor, MemoryEstimate, PreparedModel, Profile,
-                            TrialMetrics, TrialResult)
+from rigtune.memlog import MeasuredMemory, parse_log
+from rigtune.models import (ArchInfo, Config, GPUInfo, HardwareDescriptor, MemoryEstimate, MemoryObservation,
+                            PreparedModel, Profile, TrialMetrics, TrialResult)
 from rigtune.quantized import is_stored
 from rigtune.serve.affinity import POLL_S
 from rigtune.serve.hybrid import SpilloverTarget
@@ -138,13 +139,33 @@ def launch_replicas(backend: BaseBackend, cfg: Config, model: PreparedModel, gpu
     return rs, None
 
 
+# One Python client cannot drive several engines: a replicas trial's load comes from this many processes per engine.
+GENERATORS_PER_REPLICA = 2
+
+
+def all_generators(workload: Workload, users: int, replicas: int) -> float:
+    """What to multiply a replicas trial's `working_set_tokens` and `effective_pool` by at a level of `users`, for all
+    the level's sessions. Its load generators each replay sessions of their own (calibrate/measure.py _drive_clients),
+    and the level records the largest working set any one of them saw and the sessions live in one of them: all the
+    sessions live over the most in one. The peaks of the processes need not fall together, so it can overstate."""
+    from rigtune.calibrate.measure import _apportion, _split_level
+
+    dealt = _split_level(list(range(workload.level_requests(users))), GENERATORS_PER_REPLICA * replicas, users,
+                         sessions=True)
+    pools = _apportion(workload.session_pool, [u for _, u in dealt])
+    live = [min(len(sessions), max(u, dataclasses.replace(workload, session_pool=pool).pool_at(u)))
+            for (sessions, u), pool in zip(dealt, pools)]
+    return sum(live) / max(live) if live else 1.0
+
+
 class LayoutTrialRunner:
     """Measure N replicas end to end through the load balancer."""
 
     def __init__(self, backend: BaseBackend, model: PreparedModel, hw: HardwareDescriptor, workload: Workload,
                  log_dir: Optional[Path] = None, startup_timeout: float = 900.0,
                  request_timeout: float = 180.0, answers: bool = False, gate: Optional[Any] = None,
-                 on_level: Optional[Callable[[int, list], None]] = None, remeasure: bool = True):
+                 on_level: Optional[Callable[[int, list], None]] = None, remeasure: bool = True,
+                 read_pools: bool = False):
         self.backend = backend
         self.model = model
         self.hw = hw
@@ -155,10 +176,18 @@ class LayoutTrialRunner:
         self.answers = answers  # record each level's AnswerStats (compare --verdict)
         self.gate = gate  # grades the replicas' answers through the balancer (compare --check-answers)
         self.on_level = on_level  # given each level's requests as measured (compare --verdict)
+        self.read_pools = read_pools  # record the GPU cache pool an engine logged (--kv-tier auto)
         # Levels the doctor may still measure again over the layout stage's trials; None (compare): never.
         self.redos: Optional[doctor.Redos] = doctor.Redos() if remeasure else None
         self.memory_floor = doctor.shared_floor()  # each GPU's lowest memory in use: a launch waits for it
         self.sleep: Callable[[float], None] = time.sleep
+
+    def _pool(self, rs: ReplicaSet) -> Optional[MemoryObservation]:
+        """The GPU cache pool of the engine that logged the smallest; None when none did. Without a prediction, so
+        it is no observation of the memory planner's (memcal.observations_from_trials)."""
+        logged = [parse_log(self.backend.name, p.tail_log(1_000_000)).kv_mb for p in rs.processes]
+        known = [mb for mb in logged if mb]
+        return MemoryObservation(measured=MeasuredMemory(kv_mb=min(known))) if known else None
 
     def run_replicas(self, cfg: Config, gpus: List[int], stage: str) -> TrialResult:
         """Replicas of `cfg` on `gpus`: one per GPU, or one per group of cfg.tp GPUs (TP x DP)."""
@@ -170,6 +199,7 @@ class LayoutTrialRunner:
         if err:
             return TrialResult(config=cfg, stage=stage, metrics=TrialMetrics(), launched=False, error=err,
                                replicas=len(groups))
+        memory = self._pool(rs) if self.read_pools else None  # now, before requests fill the logs
         lb = None
         try:
             lb = ProcessServer("lb", rs.urls, request_timeout=self.request_timeout,
@@ -181,15 +211,14 @@ class LayoutTrialRunner:
             if cfg.kv_tier is not None:  # where its cached tokens came from, as on a one-engine tier trial
                 hooks = dataclasses.replace(hooks, tier_report=True,
                                             tier_details_field=self.backend.tier_details_field())
-            # Two load-generator processes per replica: one Python client cannot drive several engines.
             more: Dict[str, Any] = {"answers": True} if self.answers else {}  # unchanged unless asked
             if self.on_level is not None:
                 more["on_level"] = self.on_level
             m = run_trial(lb.url, hooks, self.workload, pid=None, request_timeout=self.request_timeout, redo=self.redos,
-                          clients=2 * len(groups), **more)
+                          clients=GENERATORS_PER_REPLICA * len(groups), **more)
             if self.gate is not None and m.ok:  # the replicas are up and warm: grade them here
                 self.gate.record(lb.url, hooks.model_name, cfg)
-            return TrialResult(config=cfg, stage=stage, metrics=m, replicas=len(groups),
+            return TrialResult(config=cfg, stage=stage, metrics=m, replicas=len(groups), memory=memory,
                                error=None if m.ok else m.failure_summary())
         except Exception as exc:
             logger.exception("replica trial crashed")
