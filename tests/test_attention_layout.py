@@ -115,7 +115,7 @@ def test_attention_dp_skips_explain_why(eight, case):
     else:
         out = measure(eight, runner)
     assert not any(c.attn_dp > 1 for c in runner.calls)
-    assert any("attention DP" in n and "skipped" in n for n in out.notes)
+    assert any("attention DP" in n and "skipped" in n for n in out.notes) == (case != "one_gpu")
     if case == "no_fit":
         assert any("expert" in n and "estimate" in n for n in out.notes)
     if case == "already_set":
@@ -400,3 +400,29 @@ def test_tuned_ordinary_row_wins_noise_even_against_preferred_cheaper_split(eigh
     split.metrics = _metrics({4: 1000, 32: 1100})
     assert _layout_pick(rows, "throughput", None)[0] is ordinary
     assert choose_for_mix(base, {32: 1}).served.result is split
+
+
+@pytest.mark.parametrize("mode", ["auto", "replicas", "all_failed"])
+def test_only_explain_splits_on_a_tp_search(eight, mode):
+    hw, base = eight
+    if mode == "auto":
+        hw.gpus = hw.gpus[:1]
+
+    class Runner(Busy):
+        def run_replicas(self, cfg, gpus, stage):
+            return self.run(cfg, stage).model_copy(update={"replicas": len(gpus) // cfg.tp})
+
+        def run(self, cfg, stage):
+            r = super().run(cfg, stage)
+            if mode == "all_failed":
+                r.error = "could not start"
+            return r
+
+    runner = Runner()
+    out = calibrate_layout(hw, "throughput", base, {"vllm": get_backend("vllm")},
+                           "auto" if mode == "all_failed" else mode, tp_runner=runner, replica_runner=runner)
+    for name in ("DCP", "attention DP"):
+        if mode == "all_failed":
+            assert any(name in n and "no successful" in n for n in out.notes)
+        else:
+            assert not any(name in n for n in out.notes)

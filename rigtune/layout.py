@@ -1172,7 +1172,8 @@ def calibrate_layout(
     if explicit_parallel(base.config):
         out = base.model_copy(deep=True)
         out.layout, out.options = layout, {**base.options, "layout": layout}
-        out.notes.append("DCP and attention DP skipped: keeping the explicitly requested parallel layout")
+        if layout != "replicas" and len(nvidia_gpus(hw)) >= 2:
+            out.notes.append("DCP and attention DP skipped: keeping the explicitly requested parallel layout")
         return out
     # The single-GPU search's --min-requests holds for the layouts' measurements too.
     workload = with_minimum_requests(workload or get_workload(base.workload),
@@ -1182,11 +1183,11 @@ def calibrate_layout(
     gpus = [g.index for g in nvidia_gpus(hw)]
     if len(gpus) < 2:
         why = f"multi-GPU layouts need two NVIDIA GPUs; {len(gpus)} visible"
-        return _fallback(base, layout, f"DCP and attention DP skipped: {why}")
+        return _fallback(base, layout, why)
     backend = reg[base.backend]
     model = base.prepared_all.get(base.backend) or base.prepared
     if model is None:
-        return _fallback(base, layout, "DCP and attention DP skipped: the single-GPU profile has no prepared model")
+        return _fallback(base, layout, "the single-GPU profile has no prepared model")
     if layout == "tp" and not backend.supports_tp:
         return _fallback(base, layout, f"{backend.name} has no tensor parallelism")
     # Refused only now, when a multi-GPU arrangement will really be measured: each fallback above serves the single-GPU
@@ -1264,6 +1265,8 @@ def calibrate_layout(
     initial = len(results)
 
     def splits(run=None):
+        if layout == "replicas" or not backend.supports_tp:
+            return [], 0
         # Newly measured ordinary controls can open a split or remove its pressure signal.
         controls = results + ([ref] if ref is not None and start > 1 else [])
         return _split_trials(hw, model, backend, base, controls, tune_trials - (len(results) - initial),
