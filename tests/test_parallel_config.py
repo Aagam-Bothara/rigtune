@@ -128,6 +128,11 @@ def test_explicit_parallel_seed_is_the_only_trial(hw_a100, spec, backend, flags)
     assert any("explicit" in note and "parallel" in note for note in p.notes)
     # Earlier releases could save a different winner under exactly this command's key.
     assert _usable(p, opts, None)
+    assert Profile.model_validate_json(p.model_dump_json()).config.fixed_parallel
+    for change in ({"tp": 4}, {"extra": {"dcp_size": "4"}}, {"fixed_parallel": False}):
+        stale = p.model_copy(deep=True)
+        stale.config = stale.calibration_table[0].config = p.config.model_copy(update=change)
+        assert not _usable(stale, opts, None)
     wrong_width = p.config.model_copy(update={"tp": 1})
     assert not _usable(p.model_copy(update={"config": wrong_width}), opts, None)
     other_engine = Config(backend="vllm" if backend == "sglang" else "sglang", quant="bf16")
@@ -356,3 +361,22 @@ def test_parallel_seed_never_silently_drops_an_owned_engine_option():
 
     with pytest.raises(ValueError, match="kv-transfer-config"):
         parse_command("vllm serve m -tp 4 -dcp 2 --kv-transfer-config '{}'")
+
+
+@pytest.mark.parametrize("backend,flags", [
+    ("vllm", ["max-model-len", "max-num-seqs", "gpu-memory-utilization", "max-num-batched-tokens",
+              "decode-context-parallel-size", "speculative-config"]),
+    ("sglang", ["context-length", "max-running-requests", "mem-fraction-static", "chunked-prefill-size",
+                "dcp-size", "speculative-algorithm"]),
+])
+def test_old_profile_keeps_measured_settings_beside_parallel_extra(backend, flags, prepared_vllm):
+    from rigtune.backends import get_backend
+
+    cfg = Config.model_validate_json(json.dumps(dict(
+        backend=backend, quant="fp8", tp=4, ctx=4096, batch=256, gpu_memory_utilization=.90,
+        prefill_budget=8192, spec_decode="mtp:1", extra={flags[4].replace("-", "_"): "2"},
+    )))
+    args = get_backend(backend).launch_spec(cfg, prepared_vllm, 8000).args
+    for flag, value in zip(flags[:5] + ["quantization"], ["4096", "256", "0.90", "8192", "2", "fp8"]):
+        assert args.count("--" + flag) == 1 and args[args.index("--" + flag) + 1] == value
+    assert "--" + flags[5] in args

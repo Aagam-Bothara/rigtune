@@ -1417,7 +1417,7 @@ class VllmBackend(BaseBackend):
 
     def launch_spec(self, cfg: Config, model: PreparedModel, port: int,
                     gpus: Optional[Sequence[int]] = None) -> LaunchSpec:
-        from rigtune.parallel import attention_groups, explicit_parallel_flags, validate_parallel
+        from rigtune.parallel import attention_groups, validate_parallel
 
         if cfg.dcp > 1 or cfg.attn_dp > 1:
             validate_parallel(cfg, model.arch)
@@ -1432,7 +1432,7 @@ class VllmBackend(BaseBackend):
             "--host", "127.0.0.1",
             "--port", str(port),
         ]
-        fixed = explicit_parallel_flags(cfg.extra)
+        fixed = cfg.fixed_parallel
         if not fixed:
             args += ["--max-model-len", str(cfg.ctx), "--max-num-seqs", str(cfg.batch)]
             if cfg.gpu_memory_utilization is not None:

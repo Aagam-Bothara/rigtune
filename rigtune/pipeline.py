@@ -327,6 +327,7 @@ def _usable(cached: Optional[Profile], opts: SearchOptions, force_backend: Optio
                 rows = cached.calibration_table
                 if (cached.replicas != 1 or cached.disagg is not None or len(rows) != 1
                         or rows[0].stage != "seed" or rows[0].config != cached.config
+                        or not cached.config.fixed_parallel
                         or cached.config.tp != seed.fields.get("tp", 1) or cached.config.extra != seed.fixed_args):
                     return False
     if opts.drafts == "verified" or opts.draft:

@@ -552,12 +552,18 @@ def test_config_model_fields_every_field_is_carried_or_refused():
         "gmu_before_spec",
     }
     refused = {
+        "fixed_parallel",  # requires extra, which cannot be packed
         "extra",
         "power_limit_w",
         "sm_clock_mhz",
     }
     assert carried.isdisjoint(refused)
     assert set(Config.model_fields) == carried | refused
+
+    command = _profile(cfg_updates={"fixed_parallel": True, "extra": {"dcp_size": "2"},
+                                     "power_limit_w": None, "sm_clock_mhz": None})
+    with pytest.raises(HubError):
+        pack(command)
 
     # Verify every refused field causes pack() to raise HubError.
     for field_name, bad_val in (

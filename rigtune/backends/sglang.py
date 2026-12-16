@@ -915,9 +915,7 @@ class SglangBackend(BaseBackend):
             "--host", "127.0.0.1",
             "--port", str(port),
         ]
-        from rigtune.parallel import explicit_parallel_flags
-
-        fixed = explicit_parallel_flags(cfg.extra)
+        fixed = cfg.fixed_parallel
         if not fixed:
             args += ["--context-length", str(cfg.ctx), "--max-running-requests", str(cfg.batch)]
             if cfg.gpu_memory_utilization is not None:

@@ -528,6 +528,7 @@ def seed_config(seed: Seed, hw: Any, model: Any, precisions: List[str]) -> Tuple
     if seed.fixed_args is not None:
         # Context, precision and batch remain useful planning estimates. The engine resolves
         # omissions itself. Do not turn these estimates into flags, even on profile replay.
+        f["fixed_parallel"] = True
         f["extra"] = dict(seed.fixed_args)
         if "gpu_memory_utilization" not in seed.fields:
             f.pop("gpu_memory_utilization", None)

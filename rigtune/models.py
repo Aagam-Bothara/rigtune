@@ -331,6 +331,7 @@ class Config(BaseModel):
     # sorted by key, so one setting has one config key. None launches the engine with its own choices, as before.
     kernels: Optional[str] = None
     extra: Dict[str, Any] = Field(default_factory=dict)
+    fixed_parallel: bool = False  # extra includes the complete validated seed, even omitted engine defaults
     # Serve a multimodal model's language model alone (vLLM --language-model-only): set only by the retry after the
     # engine's multimodal profiling failed at start-up. Such an engine accepts no image, video or audio input.
     text_only: bool = False
@@ -392,6 +393,13 @@ class Config(BaseModel):
             parts.append(f"kern={self.kernels}")
         return "/".join(parts)
 
+    @field_validator("fixed_parallel")
+    @classmethod
+    def _require_command(cls, value, info):
+        if value and not info.data.get("extra"):
+            raise ValueError("a fixed parallel command requires engine flags")
+        return value
+
     @field_validator("kernels")
     @classmethod
     def _one_spelling(cls, value: Optional[str]) -> Optional[str]:
@@ -402,6 +410,8 @@ class Config(BaseModel):
     @model_serializer(mode="wrap")
     def _omit_unset_head_quant(self, handler) -> Dict[str, Any]:
         data = handler(self)
+        if not self.fixed_parallel:
+            data.pop("fixed_parallel", None)
         if self.dcp == 1:
             data.pop("dcp", None)
         if self.attn_dp == 1:
