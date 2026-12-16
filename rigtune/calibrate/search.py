@@ -812,7 +812,10 @@ class SubprocessTrialRunner:
                 request_timeout=self.request_timeout, enough=self.enough, close_call=self.close_call,
                 idle_tail_s=self.idle_tail_s, arrival_rate=arrival_rate, answers=self.answers, redo=self.redos,
                 **({"on_level": self.on_level} if self.on_level is not None else {}),
-                **({"watch": [f"http://127.0.0.1:{port}"]} if stage == "layout" else {}),  # one engine over GPUs
+                # one engine over several GPUs: a layout's, or a search's whose model no single GPU holds (compare's
+                # rows, "compare:...", are measured alike, so none is read unless all are, under --overload)
+                **({"watch": [f"http://127.0.0.1:{port}"]}
+                   if stage == "layout" or (cfg.tp > 1 and not stage.startswith("compare")) else {}),
             )
             if spec_window is not None and metrics.ok:
                 metrics.spec_acceptance = _acceptance(cfg.backend, spec_window, port, hooks, proc)

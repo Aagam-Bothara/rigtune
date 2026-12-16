@@ -302,6 +302,8 @@ def test_a_tensor_parallel_layout_trial_watches_its_engine_and_other_trials_do_n
     for stage in ("quant", "confirm", "compare:rigtune"):
         runner.run(VLLM, stage)
         assert "watch" not in seen[-1][1], stage
+        runner.run(VLLM.model_copy(update={"tp": 2}), stage)  # a search on the fewest GPUs that hold the model
+        assert ("watch" in seen[-1][1]) == (stage != "compare:rigtune"), stage
 
 
 def test_a_trial_that_is_not_a_layouts_asks_the_engine_for_nothing_more(monkeypatch):
