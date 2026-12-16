@@ -36,6 +36,32 @@ def startup_summary(backend: str, s: StartupCost) -> str:
 MISSES_TOLERATED = 3
 
 
+
+def tier_warning(backend: BaseBackend, model: PreparedModel, cfg: Config, engines: int = 1) -> Optional[str]:
+    """Why `cfg` is served without its KV-cache tier, or None when it can be launched with it on `engines` engines.
+
+    A tier was sized for this host when it was calibrated. It is checked again before serving, by the same rules
+    calibration used (pipeline.tier_refusal: the engine's own, host RAM and /dev/shm, the disk tier's engine,
+    filesystem and space). When it no longer fits, the same configuration is served without the tier, with a
+    warning, rather than launched into a failure the check already predicts (or swapping the host). That covers a
+    profile with a vLLM disk tier, which is no longer offered, and one whose disk tier would now land on a network
+    filesystem: neither is launched, nor launched host-only."""
+    from rigtune.hardware import probe_cpu
+    from rigtune.models import HardwareDescriptor
+    from rigtune.pipeline import tier_refusal
+
+    try:
+        hw = HardwareDescriptor(os="", python="", cpu=probe_cpu())
+        reason = tier_refusal(hw, backend, model, cfg, engines)
+    except Exception as exc:
+        reason = f"its host memory could not be checked ({exc})"
+    if not reason:
+        return None
+    warning = f"serving without the {cfg.kv_tier} KV-cache tier calibrated: {reason}"
+    logger.warning(warning)
+    return warning
+
+
 class Supervisor:
     def __init__(
         self,
@@ -82,30 +108,22 @@ class Supervisor:
 
     @property
     def _tiered(self) -> bool:
-        return self.cfg.kv_tier is not None and self.gpu_index is None  # replicas launch without a tier
+        return self.cfg.kv_tier is not None
+
+    def drop_tier(self, warning: str) -> None:
+        """Serve this configuration without its KV-cache tier (tier_warning says why)."""
+        self.tier_warning = warning
+        self.cfg = self.cfg.model_copy(update={"kv_tier": None})
 
     def _check_tier(self) -> None:
-        """A KV-cache tier was sized for this host when it was calibrated. Check it again before serving, by
-        the same rules calibration used (pipeline.tier_refusal: the engine's own, host RAM and /dev/shm, the
-        disk tier's engine, filesystem and space). When it no longer fits, serve the same configuration
-        without the tier, with a warning, rather than launch into a failure the check already predicts (or
-        swap the host). That covers a profile with a vLLM disk tier, which is no longer offered, and one whose
-        disk tier would now land on a network filesystem: neither is launched, nor launched host-only."""
-        if not self._tiered:
+        """Check the tier again before serving, once: a restart launches what the first start did. A replica's is
+        checked for all of them together, before any starts (layout.ReplicaSupervisor): here, the RAM its running
+        siblings hold would look missing."""
+        if not self._tiered or self.gpu_index is not None:
             return
-        from rigtune.hardware import probe_cpu
-        from rigtune.models import HardwareDescriptor
-        from rigtune.pipeline import tier_refusal
-
-        try:
-            hw = HardwareDescriptor(os="", python="", cpu=probe_cpu())
-            reason = tier_refusal(hw, self.backend, self.model, self.cfg)
-        except Exception as exc:
-            reason = f"its host memory could not be checked ({exc})"
-        if reason:
-            self.tier_warning = f"serving without the {self.cfg.kv_tier} KV-cache tier calibrated: {reason}"
-            logger.warning(self.tier_warning)
-            self.cfg = self.cfg.model_copy(update={"kv_tier": None})
+        warning = tier_warning(self.backend, self.model, self.cfg)
+        if warning:
+            self.drop_tier(warning)
 
     def start(self) -> None:
         from rigtune import kvtier

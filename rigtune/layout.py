@@ -49,15 +49,19 @@ LAYOUTS = ("single", "replicas", "tp", "auto")
 
 
 def _strip(cfg: Config) -> Config:
-    # No KV-cache tier either: its host RAM was budgeted for one engine on one GPU (pipeline.tier_variants_fn)
+    # No KV-cache tier either: the single-GPU pick's was budgeted for one engine (pipeline.tier_variants_fn)
     return cfg.model_copy(update={"power_limit_w": None, "sm_clock_mhz": None, "tp": 1, "kv_tier": None})
 
 
 def _replica_cfg(cfg: Config) -> Config:
     """What each replica runs: the configuration stripped of what one GPU's budget set, at its own tp (1 for one
-    engine per GPU; more for replicas of tensor-parallel engines, with their memory fraction capped)."""
+    engine per GPU; more for replicas of tensor-parallel engines, with their memory fraction capped). A KV-cache tier
+    stays on one-GPU engines: it was sized for all of them (pipeline.tier_variants_fn), since calibrate_layout starts
+    the replicas from the single-GPU pick without its own. Each engine's is separate: vLLM names its file in /dev/shm
+    by a random engine id (0.33.0 v1/kv_offload/cpu/shared_offload_region.py line 128, config/kv_transfer.py line
+    112), and SGLang's pool is the process's own memory."""
     tp = max(1, cfg.tp or 1)
-    out = _strip(cfg).model_copy(update={"tp": tp})
+    out = _strip(cfg).model_copy(update={"tp": tp, "kv_tier": cfg.kv_tier if tp == 1 else None})
     if tp > 1 and out.gpu_memory_utilization is not None:
         out = out.model_copy(update={"gpu_memory_utilization": min(out.gpu_memory_utilization,
                                                                    TP_MAX_GPU_MEMORY_UTILIZATION)})
@@ -174,6 +178,9 @@ class LayoutTrialRunner:
             hooks = self.backend.workload_hooks(self.hw, self.model)
             if hooks.gpu_ids:
                 hooks = dataclasses.replace(hooks, gpu_ids=used)
+            if cfg.kv_tier is not None:  # where its cached tokens came from, as on a one-engine tier trial
+                hooks = dataclasses.replace(hooks, tier_report=True,
+                                            tier_details_field=self.backend.tier_details_field())
             # Two load-generator processes per replica: one Python client cannot drive several engines.
             more: Dict[str, Any] = {"answers": True} if self.answers else {}  # unchanged unless asked
             if self.on_level is not None:
@@ -217,6 +224,14 @@ class ReplicaSupervisor:
         return [s.base_url for s in self.supervisors]
 
     def start(self) -> None:
+        one = self.supervisors[0]
+        if one.cfg.kv_tier is not None:  # every engine's tier together, before any engine takes its own
+            from rigtune.serve.supervisor import tier_warning
+
+            warning = tier_warning(one.backend, one.model, one.cfg, engines=len(self.supervisors))
+            if warning:
+                for s in self.supervisors:
+                    s.drop_tier(warning)
         started = []
         try:
             for s in self.supervisors:
@@ -956,7 +971,9 @@ def calibrate_layout(
             if progress:
                 progress("layout", base.config, None)
             # One engine per GPU, whatever tp the single-GPU pick carries (a seed command can set one).
-            _record(replica_runner.run_replicas(base.config.model_copy(update={"tp": 1}), gpus, "layout"))
+            # Without that pick's KV-cache tier: it was budgeted for one engine.
+            _record(replica_runner.run_replicas(base.config.model_copy(update={"tp": 1, "kv_tier": None}), gpus,
+                                                "layout"))
         if layout == "auto" and backend.supports_tp:  # replicas of tensor-parallel engines (TP x DP), 4+ GPUs
             mm = backend.memory_model(hw)
             for cfg in (tp_replica_candidates(base.config, len(gpus)) if start == 1
