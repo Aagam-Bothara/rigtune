@@ -11,6 +11,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
@@ -2333,6 +2334,118 @@ def bundle_import(
 
 
 # --------------------------------------------------------------------------- trial ledger
+
+recipes_app = typer.Typer(help="Your own server commands measured on your own jobs: which one wins which.",
+                          no_args_is_help=True)
+app.add_typer(recipes_app, name="recipes")
+
+
+@recipes_app.callback()
+def _recipes() -> None:
+    """Your own server commands measured on your own jobs: which one wins which."""
+
+
+@recipes_app.command("run")
+def recipes_run(
+    file: Path = typer.Argument(..., help="The recipes file: a JSON object of \"jobs\" and \"recipes\""),
+    model: Optional[str] = typer.Argument(None, help="Hugging Face model id, for commands that say MODEL"),
+    repeats: int = typer.Option(3, "--repeats", min=1, help="Runs of every job on each setup, interleaved"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Results file (default recipe-results/FILE-TIME.json)"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Check the file and say what would run, and start nothing"),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Start each setup once, run every job on it, and print which setup wins which job."""
+    _setup_logging(verbose)
+    from rich.markup import escape
+
+    from rigtune import recipes as rc
+
+    try:
+        jobs, setups = rc.read_file(file, model)
+        runs = rc.plan_runs(jobs, repeats)
+    except rc.RecipeError as exc:
+        err.print(f"[red]{escape(str(exc))}[/]")
+        raise typer.Exit(2) from None
+    console.print(f"{len(setups)} setups, each started once for {len(runs) * repeats} runs ({repeats} of every job "
+                  "and load)")
+    for s in setups:
+        console.print(f"  {escape(s.name)}: {escape(s.shown)}", soft_wrap=True)
+    for r in runs:
+        console.print(f"  {escape(r.job.name)} at {r.users} users: {r.workloads[0].n_prompts} "
+                      f"{'conversations' if r.workloads[0].sessions else 'requests'} a run, for "
+                      f"{_RECIPE_GOAL[r.job.goal]}")
+    for line in rc.warnings_for(setups, runs):
+        err.print(f"[yellow]{escape(line)}[/]")
+    if dry_run:
+        return
+    from rigtune import cache as profile_cache
+    from rigtune.hardware import probe as _probe
+
+    hw = _probe()
+    path = out or Path("recipe-results") / f"{file.stem}-{time.strftime('%Y%m%d-%H%M%S')}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    def save(cells) -> None:
+        path.write_text(json.dumps(rc.record(cells, setups, runs, repeats, hw), indent=1), encoding="utf-8")
+
+    cells = rc.measure(setups, runs, [g.index for g in hw.gpus if g.vendor == "nvidia"],
+                       log_dir=profile_cache.logs_dir() / "recipes", say=lambda line: console.print(escape(line)),
+                       save=save)
+    _print_recipes(cells, jobs, repeats)
+    console.print(f"results: {path}", soft_wrap=True)
+    if all(c.error for c in cells):
+        raise typer.Exit(1)
+
+
+_RECIPE_GOAL = {"tok_s": "the most tokens per second", "tpot_ms": "the fastest stream",
+                "ttft_p95_ms": "the quickest first token (p95)", "ttft_p50_ms": "the quickest first token (median)",
+                "request_latency_ms": "the quickest whole answer"}
+
+
+def _print_recipes(cells, jobs, repeats: int) -> None:
+    """The table of setups against jobs, then the answer in words."""
+    from rich.markup import escape
+
+    from rigtune import recipes as rc
+
+    verdicts = rc.judge(cells, jobs)
+    at = {(c.setup, c.job, c.users): c for c in cells}
+    t = Table(title=f"Median of {repeats} runs" if repeats > 1 else "One run each")
+    for col in ("job", "users", "setup", "tok/s", "tok/s per user", "first token p50 ms", "p95 ms", "cache peak",
+                "waiting", "result"):
+        t.add_column(col, justify="left" if col in ("job", "setup", "result") else "right", overflow="fold")
+    for v in verdicts:
+        row = [c for c in cells if (c.job, c.users) == (v.job, v.users)]
+        for i, c in enumerate(row):
+            def read(metric: str) -> Optional[float]:
+                return None if c.error else c.read(metric)
+
+            tpot, cache, waited = read("tpot_ms"), c.pressure("cache_peak"), c.pressure("waiting_peak")
+            said = ("[bold green]best[/]" if c.setup == v.best else "tie" if c.setup in v.ties
+                    else f"[red]{escape(v.why_not[c.setup])}[/]" if c.setup in v.why_not
+                    else f"{rc.behind(c, at[v.best, v.job, v.users], v.metric):.0%} behind")
+            t.add_row(escape(v.job) if i == 0 else "", str(v.users) if i == 0 else "", escape(c.setup),
+                      _fmt(read("tok_s"), 0), _fmt(1000 / tpot if tpot else None, 1), _fmt(read("ttft_p50_ms"), 0),
+                      _fmt(read("ttft_p95_ms"), 0), f"{cache:.0%}" if cache is not None else "",
+                      str(int(waited)) if waited is not None else "", said, end_section=i == len(row) - 1)
+    console.print(t)
+    for v in verdicts:
+        where = escape(f"{v.job} at {v.users} users")
+        if v.best is None:
+            console.print(f"{where}: no setup finished within the job's limits")
+        else:
+            tied = escape(f", tied with {', '.join(v.ties)}") if v.ties else ""
+            console.print(f"{where}: [bold]{escape(v.best)}[/] gives {_RECIPE_GOAL[v.metric]}{tied}")
+    for line in rc.saturation(cells, jobs):
+        console.print(escape(line))
+    single = rc.one_for_all(cells, verdicts)
+    if single is not None and len({c.setup for c in cells}) > 1:
+        name, worst, where = single
+        console.print(f"one setup for everything: [bold]{escape(name)}[/], " + (
+            f"at worst {worst:.0%} behind the best ({escape(where)})" if worst >= 0.005 else "the best at every job"))
+    if repeats == 1 and len({c.setup for c in cells}) > 1:
+        console.print("one run each says nothing of the noise between runs; --repeats 3 does")
+
 
 ledger_app = typer.Typer(help="The trial ledger: every calibration trial, kept under rigtune's home.",
                          no_args_is_help=True)

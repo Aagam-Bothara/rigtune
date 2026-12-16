@@ -252,6 +252,36 @@ Prefill, which processes the prompt, is compute bound. Decode, which generates t
 
 Disaggregation needs vLLM, two NVIDIA GPUs and the connector's package (`pip install nixl`). With `--phases disaggregated`, rigtune checks all three before spending a calibration and refuses with the reason. Each engine's settings, the GPU split and the connector are cached in the profile, shown at `/rigtune/profile`, and restarted together if either engine dies. The disaggregated mode has run on two PCIe-linked A40s with NixlConnector (vLLM 0.11, nixl 1.4.1). On a 3B model and the `rag` workload it lost to a single engine (102 against 105 tok/s, time to first token 3.1 s against 1.3 s), so `--phases auto` served unified, as designed. One of the two pairs tried failed a quarter of its requests because the decode engine never pulled their KV blocks. On 4 or more GPUs, rigtune then measures the best pair's settings as pools over every GPU (1P+3D, 2P+2D and 3P+1D on 4; about a quarter, half and three quarters prefill on more, as 2P+6D, 4P+4D and 6P+2D on 8 or 1P+5D, 3P+3D and 5P+1D on 6): the router sends each prompt to the prefill engine where it costs least, scored as the replicas balancer scores replicas (its prefix cache counts), and each decode to the decode engine with the fewest in flight. An engine whose connection is refused (so it never saw the request) is left out and the request sent to another of its pool, each tried once; a decode engine found gone after the prefill answered costs no second prefill, and while every decode engine has refused lately nothing is prefilled. Every engine's `/metrics` is read every second, each on its own, as replicas' are: an engine's queue steers the choice in its pool, and the poll finds an engine gone or back before a request does. The pools are watched and restart together, and after a restart a pool's engines are balanced afresh. Disaggregated engines are served by the same front end as one engine and replicas, so the serving limits and overflow (below) apply to them too. The unified reference runs on one GPU, so under `--phases auto` on 4+ GPUs pools are compared with one GPU. The decode-GPU power stage runs only when the best has one decode engine. A `kv-transfer-config` that names an `engine_id` measures no pools (every engine would share it). Pools have not been measured on GPUs.
 
+### Recipes: your setups on your jobs
+
+If you serve one model for several jobs and keep a server command for each, `rigtune recipes run` says which command wins which job. Write your jobs and commands in one JSON file:
+
+```json
+{"jobs": {
+   "bulk":   {"prompts": "bulk.jsonl",   "users": [64, 128], "goal": "throughput"},
+   "agents": {"prompts": "agents.jsonl", "users": 16,        "goal": "stream speed", "limits": ["ttft_p95_ms<=2000"]}},
+ "recipes": {
+   "mine-a": "vllm serve MODEL --max-num-seqs 128",
+   "mine-b": "python -m sglang.launch_server --model-path MODEL"}}
+```
+
+```bash
+rigtune recipes run recipes.json Qwen/Qwen3.5-9B --dry-run   # checks the file and starts nothing
+rigtune recipes run recipes.json Qwen/Qwen3.5-9B
+```
+
+Each command is started once and runs every job, because starting an engine is most of the cost. The result is a table of setups against jobs, the winner of each job, where more users stopped adding throughput, and the one setup that comes closest to the best everywhere.
+
+- **A job** has `prompts` (a JSONL file beside the recipes file, as `--workload-file` takes: prompts, conversations or recorded requests) and `users` (requests in flight at once; a list measures each load). Optional: `goal`, `limits`, `max_prompt_tokens` and `session_turns` (as the options of those names).
+- **`goal`** is `throughput` (the default), `stream speed` (time per token), `first token` (p95), or one of `tok_s`, `tpot_ms`, `ttft_p50_ms`, `ttft_p95_ms`, `request_latency_ms`. A setup past one of the job's `limits` cannot win it.
+- **A recipe** is a `vllm serve`, `python -m sglang.launch_server` or `sglang serve` command, launched as written, flags rigtune doesn't know included. `MODEL` stands for the model on the command line. rigtune sets the host and port, leaves out API keys (only it talks to the server), passes a `--hf-token` through the environment, and refuses TLS flags. A bare `python` or `vllm` is the one rigtune starts engines with ([`$SGLANG_PYTHON`](#cli) for SGLang); a full path is run as given.
+- **Fair comparison:** every setup gets the same prompts at the same load. No prompt is sent twice to one engine, so no run is served from a cache an earlier one filled; a file too small for that is refused with the number it needs. Runs are interleaved, 3 of each by default (`--repeats`), and the table shows medians.
+- **Ties:** a setup within 2% of the best, or whose runs overlap the best one's, is a tie.
+- **`cache peak` and `waiting`** are the fullest the KV cache got and the most requests waiting at once, sampled every half second ([`--overload`](#search-options) says what they leave out).
+- Results are saved after every setup to `recipe-results/` (or `--out`), with the commands less their secrets and no prompt text.
+
+Speed only: answers are not compared, so a setup with a different precision or model may win on speed and lose on quality. Not yet run on a GPU.
+
 ### Search options
 
 The [benchmarks](benchmarks.md) show where the GPU gain comes from: fewer bytes per weight, since every decode step reads all of them. The first four options follow that lead, and the fifth adds GPUs. Each one adds a calibration stage on the current leader (and on any engine within 10% of it, or further behind when it offers a strategy the leader's engine lacks: on an RTX 4090 SGLang led in fp8, and only vLLM has speculative decoding), and the objective decides whether the leader changes, so a strategy that loses on your machine is measured and dropped rather than assumed.
@@ -430,6 +460,7 @@ rigtune serve <model> [--objective X | --optimise METRIC] [--limit "METRIC<=N"].
                 [--eval-set gsm8k|FILE] [--max-accuracy-loss POINTS] [--eval-items N] [--eval-attempts N] [--report-reuse] [--kv-tier off|auto]
                 [--sessions] [--session-pool N] [--session-turns N] [--history generated|recorded] [--session-system FILE]
                 [--max-prompt-tokens N] [--overload N]
+rigtune recipes run FILE [MODEL] [--repeats N] [--out FILE] [--dry-run]   # your commands on your jobs, one start each
 rigtune version               # print the rigtune version
 rigtune explain <model|file>  # what a drop-in or --seed calibration changed; each --layout at each load
 rigtune probe                 # print HardwareDescriptor

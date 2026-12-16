@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **`rigtune recipes run FILE MODEL`: which of your setups wins which of your jobs.** One JSON file holds the jobs
+  (prompts, users, a goal) and the server commands you already use. Each command is started once, as written, and runs
+  every job at every load; the table shows the winner of each job, ties within the noise between runs, where more users
+  stopped adding throughput, and the one setup closest to the best everywhere. Every setup gets the same prompts, and
+  no prompt is sent twice to one engine. `--dry-run` checks the file and starts nothing. Not yet run on a GPU.
+
 ## 0.6.1 (2026-12-15)
 
 Long and overloaded jobs are measured as they are. rigtune says what it leaves out of a long workload file, and
