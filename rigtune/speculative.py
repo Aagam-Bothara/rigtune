@@ -276,21 +276,18 @@ def record_block_drafters(prepared: PreparedModel, engine: str, kinds: Iterable[
             continue
         if cand is None:
             continue
-        tokens = drafter_tokens(cand.config, kind)
-        if tokens is None:
+        read = drafter_facts(cand.config, kind)
+        if read is None:
             notes.append(f"{engine}: {kind} drafter {cand.repo} not tried: its config states no block size, so the "
                          "number of tokens it drafts is unknown")
             continue
         prepared.spec_repos[kind] = cand.repo
         if cand.size_bytes:
             prepared.spec_bytes[cand.repo] = int(cand.size_bytes)
-        prepared.spec_facts[cand.repo] = {"k": tokens[0], "lookahead": tokens[1],
-                                          "kv_elements": drafter_kv_elements(cand.config),
-                                          "kv_by_heads": drafter_kv_by_heads(cand.config),
-                                          "needs_v2": drafter_needs_v2(cand.config)}
+        prepared.spec_facts[cand.repo] = read
         if cand.sha:  # launched at the commit whose config was checked
             prepared.spec_revisions[cand.repo] = cand.sha
-        notes.append(f"{engine}: {kind} drafter {cand.repo} found by a Hub search, drafting {tokens[0]} tokens a step "
+        notes.append(f"{engine}: {kind} drafter {cand.repo} found by a Hub search, drafting {read['k']} tokens a step "
                      "(its block size); it has not been run by rigtune before")
     return notes
 
@@ -608,6 +605,16 @@ def drafter_tokens(config: Dict[str, Any], kind: str) -> Optional[Tuple[int, int
         anchor = config.get("sample_from_anchor", not is_speculators(config))
         return (block, block) if anchor else (block - 1, block)
     return block - 1, block
+
+
+def drafter_facts(config: Dict[str, Any], kind: str) -> Optional[Dict[str, Any]]:
+    """What the backends plan and launch a DFlash or DSpark drafter by (PreparedModel.spec_facts), from its config.json;
+    None when it states no block size."""
+    tokens = drafter_tokens(config, kind)
+    if tokens is None:
+        return None
+    return {"k": tokens[0], "lookahead": tokens[1], "kv_elements": drafter_kv_elements(config),
+            "kv_by_heads": drafter_kv_by_heads(config), "needs_v2": drafter_needs_v2(config)}
 
 
 def drafter_kv_elements(config: Dict[str, Any]) -> Optional[int]:
