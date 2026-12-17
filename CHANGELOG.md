@@ -7,6 +7,8 @@
   caches and the RAM can hold all of them for every engine together; otherwise a note says why, and how much RAM it would
   take. It is served only if it measures better, and the total is checked again before serving. Until now every
   multi-GPU layout went without. Not yet run on a GPU.
+- **A garbled size in an engine's log no longer costs the trial:** it is treated as not logged, and no total is made
+  without it.
 - **SGLang's RAM cache with a draft model is budgeted at the draft's own size:** SGLang keeps a second cache in RAM for
   the draft's keys and values, and rigtune counted it as large as the model's. A draft with more attention heads takes
   several times that, and the engine then refuses to start. Where the draft's size cannot be read for certain, no RAM

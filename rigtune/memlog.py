@@ -41,14 +41,24 @@ class MeasuredMemory(BaseModel):
 _SIZE = r"([\d,.]+)\s*(GiB|MiB|GB|MB|KiB|KB)"
 
 
-def _to_mb(num: str, unit: str) -> float:
-    v = float(num.replace(",", ""))
+def _to_mb(num: str, unit: str) -> Optional[float]:
+    """A logged size in MiB; None, as if it was not logged, when it is no number ("1.2.3", from lines written over one
+    another)."""
+    try:
+        v = float(num.replace(",", ""))
+    except ValueError:
+        return None
     unit = unit.lower()
     if unit in ("gib", "gb"):
         return v * 1024
     if unit in ("kib", "kb"):
         return v / 1024
     return v
+
+
+def _plus(total: Optional[float], part: Optional[float]) -> Optional[float]:
+    """A sum with an unknown part is unknown: without it, it would read as a smaller allocation."""
+    return None if total is None or part is None else total + part
 
 
 def parse_vllm(text: str) -> MeasuredMemory:
@@ -62,7 +72,7 @@ def parse_vllm(text: str) -> MeasuredMemory:
       GPU KV cache size: 353,296 tokens
     """
     m = MeasuredMemory(source="none")
-    d: Dict[str, float] = {}
+    d: Dict[str, Optional[float]] = {}
     if r := re.search(r"weights memory:\s*" + _SIZE, text):
         m.weights_mb = _to_mb(*r.groups())
     elif r := re.search(r"Model loading took\s*" + _SIZE, text):
@@ -76,7 +86,8 @@ def parse_vllm(text: str) -> MeasuredMemory:
         # (v1/worker/gpu_worker.py:1066) gives what it requested and the KV cache it kept; the difference is what it
         # reserved outside the KV cache: consumed memory, activation headroom and its CUDA-graph estimate. Not the
         # summary's three terms added up: its "peak activation" already includes that estimate.
-        m.non_kv_mb = _to_mb(*r.groups()[:2]) - _to_mb(*r.groups()[2:])
+        asked, cache = _to_mb(*r.groups()[:2]), _to_mb(*r.groups()[2:])
+        m.non_kv_mb = asked - cache if asked is not None and cache is not None else None
         if c := re.search(r"Actual usage is\s*" + _SIZE + r" for consumed memory.*?,\s*" + _SIZE
                           + r" for peak activation, and\s*" + _SIZE + r" for CUDAGraph memory", text):
             g = c.groups()
@@ -88,7 +99,7 @@ def parse_vllm(text: str) -> MeasuredMemory:
         d["non_torch_increase_mb"] = _to_mb(*r.groups())
     if r := re.search(r"Available KV cache memory:\s*" + _SIZE, text):
         m.kv_mb = _to_mb(*r.groups())
-    if r := re.search(r"GPU KV cache size:\s*([\d,]+)\s*tokens", text):
+    if r := re.search(r"GPU KV cache size:\s*(\d[\d,]*)\s*tokens", text):
         # vLLM 0.29 (v1/core/kv_cache_utils.update_kv_cache_capacity) prints max_concurrency x max_model_len,
         # where max_concurrency counts the blocks one max-length request takes from every KV cache group. For a
         # hybrid model that is max-length-request capacity, not tokens per group; "Available KV cache memory"
@@ -98,7 +109,7 @@ def parse_vllm(text: str) -> MeasuredMemory:
         m.workspace_mb = max(0.0, m.non_kv_mb - m.weights_mb)
     if any(v is not None for v in (m.weights_mb, m.kv_mb, m.non_kv_mb)):
         m.source = "vllm-log"
-    m.details = d
+    m.details = {k: v for k, v in d.items() if v is not None}
     return m
 
 
@@ -113,43 +124,43 @@ def parse_llamacpp(text: str) -> MeasuredMemory:
       llama_context:  CUDA_Host compute buffer size =    16.01 MiB
     """
     m = MeasuredMemory(source="none")
-    d: Dict[str, float] = {}
+    d: Dict[str, Optional[float]] = {}
     dev_w = host_w = dev_kv = host_kv = dev_c = host_c = 0.0
     found = False
     for r in re.finditer(r"(\S+)\s+model buffer size\s*=\s*" + _SIZE, text):
         found = True
         dev, num, unit = r.groups()
         if dev.upper().startswith(("CUDA", "ROCM", "METAL", "VULKAN", "SYCL")) and "HOST" not in dev.upper():
-            dev_w += _to_mb(num, unit)
+            dev_w = _plus(dev_w, _to_mb(num, unit))
         else:
-            host_w += _to_mb(num, unit)
+            host_w = _plus(host_w, _to_mb(num, unit))
     for r in re.finditer(r"(\S+)\s+KV buffer size\s*=\s*" + _SIZE, text):
         found = True
         dev, num, unit = r.groups()
         if dev.upper().startswith(("CUDA", "ROCM", "METAL", "VULKAN", "SYCL")) and "HOST" not in dev.upper():
-            dev_kv += _to_mb(num, unit)
+            dev_kv = _plus(dev_kv, _to_mb(num, unit))
         else:
-            host_kv += _to_mb(num, unit)
+            host_kv = _plus(host_kv, _to_mb(num, unit))
     for r in re.finditer(r"(\S+)\s+compute buffer size\s*=\s*" + _SIZE, text):
         found = True
         dev, num, unit = r.groups()
         if dev.upper().startswith(("CUDA", "ROCM", "METAL", "VULKAN", "SYCL")) and "HOST" not in dev.upper():
-            dev_c += _to_mb(num, unit)
+            dev_c = _plus(dev_c, _to_mb(num, unit))
         else:
-            host_c += _to_mb(num, unit)
+            host_c = _plus(host_c, _to_mb(num, unit))
     if r := re.search(r"n_ctx\s*=\s*(\d+)", text):
         m.kv_tokens = int(r.group(1))
     if not found:
         return m
-    gpu = "CUDA" in text.upper() and dev_w + dev_kv + dev_c > 0
+    gpu = "CUDA" in text.upper() and any(v is None or v > 0 for v in (dev_w, dev_kv, dev_c))
     if gpu:
         m.weights_mb, m.kv_mb, m.workspace_mb = dev_w, dev_kv, dev_c
         d.update(host_weights_mb=host_w, host_kv_mb=host_kv, host_compute_mb=host_c)
     else:
         m.weights_mb, m.kv_mb, m.workspace_mb = host_w, host_kv, host_c
-    m.non_kv_mb = (m.weights_mb or 0) + (m.workspace_mb or 0)
+    m.non_kv_mb = _plus(m.weights_mb, m.workspace_mb)
     m.source = "llamacpp-log"
-    m.details = d
+    m.details = {k: v for k, v in d.items() if v is not None}
     return m
 
 
@@ -168,14 +179,13 @@ def parse_sglang(text: str) -> MeasuredMemory:
         if m.weights_mb is not None or m.kv_mb is not None:
             m.source = "sglang-log"
         return m
-    ks = vs = None
-    if r := re.search(r"K size:\s*" + _SIZE, text):
-        ks = _to_mb(*r.groups())
-    if r := re.search(r"V size:\s*" + _SIZE, text):
-        vs = _to_mb(*r.groups())
-    if ks is not None or vs is not None:
-        m.kv_mb = (ks or 0) + (vs or 0)
-    if r := re.search(r"#tokens:\s*([\d,]+)", text):
+    sizes: List[Optional[float]] = []
+    for r in (re.search(key + r" size:\s*" + _SIZE, text) for key in "KV"):
+        if r is not None:
+            sizes.append(_to_mb(*r.groups()))
+    if sizes and None not in sizes:
+        m.kv_mb = sum(sizes)
+    if r := re.search(r"#tokens:\s*(\d[\d,]*)", text):
         m.kv_tokens = int(r.group(1).replace(",", ""))
     if m.weights_mb is not None or m.kv_mb is not None:
         m.source = "sglang-log"
@@ -218,34 +228,35 @@ def _parse_sglang_pools(text: str, m: MeasuredMemory) -> bool:
     ranks = [r for r in (_sglang_rank(ln) for ln in tagged) if r is not None]
     rank = min(ranks) if ranks else None
     lines = [ln for ln in tagged if _sglang_rank(ln) == rank]
-    attention = state = 0.0
-    backed = None
+    attention: Optional[float] = 0.0
+    state: Optional[float] = 0.0
+    resized = False
     for ln in lines:
         if "Post-capture KV sizing" in ln:
             if r := re.search(r"KV size:\s*" + _SIZE, ln):
-                backed = _to_mb(*r.groups())
-            if r := re.search(r"#tokens:\s*([\d,]+)", ln):
+                backed, resized = _to_mb(*r.groups()), True
+            if r := re.search(r"#tokens:\s*(\d[\d,]*)", ln):
                 m.kv_tokens = int(r.group(1).replace(",", ""))
             continue
         for key in ("K size", "V size", "KV size"):
             if r := re.search(r"(?<![\w_])" + key + r":\s*" + _SIZE, ln):
-                attention += _to_mb(*r.groups())
+                attention = _plus(attention, _to_mb(*r.groups()))
         for key in _STATE_KEYS:
             if r := re.search(r"(?<![\w_])" + key + r":\s*" + _SIZE, ln):
-                state += _to_mb(*r.groups())
+                state = _plus(state, _to_mb(*r.groups()))
         if r := re.search(r"max_mamba_cache_size:\s*(\d+)", ln):
             m.details["mamba_slots"] = float(r.group(1))
-        if r := re.search(r"#tokens:\s*([\d,]+)", ln):
+        if r := re.search(r"#tokens:\s*(\d[\d,]*)", ln):
             tokens = int(r.group(1).replace(",", ""))
             if "SWA KV Cache" in ln:
                 m.details["swa_kv_tokens"] = float(tokens)
             elif m.kv_tokens is None:
                 m.kv_tokens = tokens
-    if backed is not None:
+    if resized:
         attention = backed  # what the resized pool holds, not the virtual upper bound
-    if "Mamba Cache is allocated" in "\n".join(lines):
+    if state is not None and "Mamba Cache is allocated" in "\n".join(lines):
         m.details["mamba_mb"] = state
-    m.kv_mb = attention + state
+    m.kv_mb = _plus(attention, state)
     if rank is not None:  # weights from the same rank as the pools
         for ln in text.splitlines():
             if _sglang_rank(ln) == rank and (r := re.search(r"Load weight end\..*?mem usage=" + _SIZE, ln)):

@@ -183,10 +183,17 @@ class LayoutTrialRunner:
         self.sleep: Callable[[float], None] = time.sleep
 
     def _pool(self, rs: ReplicaSet) -> Optional[MemoryObservation]:
-        """The GPU cache pool of the engine that logged the smallest; None when none did. Without a prediction, so
-        it is no observation of the memory planner's (memcal.observations_from_trials)."""
-        logged = [parse_log(self.backend.name, p.tail_log(1_000_000)).kv_mb for p in rs.processes]
-        known = [mb for mb in logged if mb]
+        """The GPU cache pool of the engine that logged the smallest, over those whose log gives one; None when none
+        does. Without a prediction, so it is no observation of the memory planner's (memcal.observations_from_trials)."""
+        known: List[float] = []
+        for p in rs.processes:
+            try:
+                mb = parse_log(self.backend.name, p.tail_log(1_000_000)).kv_mb
+            except Exception as exc:  # a log that cannot be read costs the figure, never the trial
+                logger.warning("an engine's cache pool was not read from its log: %s", type(exc).__name__)
+                continue
+            if mb:
+                known.append(mb)
         return MemoryObservation(measured=MeasuredMemory(kv_mb=min(known))) if known else None
 
     def run_replicas(self, cfg: Config, gpus: List[int], stage: str) -> TrialResult:
@@ -199,9 +206,9 @@ class LayoutTrialRunner:
         if err:
             return TrialResult(config=cfg, stage=stage, metrics=TrialMetrics(), launched=False, error=err,
                                replicas=len(groups))
-        memory = self._pool(rs) if self.read_pools else None  # now, before requests fill the logs
         lb = None
         try:
+            memory = self._pool(rs) if self.read_pools else None  # now, before requests fill the logs
             lb = ProcessServer("lb", rs.urls, request_timeout=self.request_timeout,
                                log_path=(self.log_dir / f"{int(time.time())}_router.log") if self.log_dir else None
                                ).start()

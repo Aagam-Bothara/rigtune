@@ -3,6 +3,7 @@ the engines of the machine together. Fakes only: no engine, no GPU."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import time
@@ -242,7 +243,7 @@ class _Balancer:
         pass
 
 
-def _layout_trial(monkeypatch, pm, cfg, gpus=(0, 1, 2, 3), logs=(), **kw):
+def _layout_trial(monkeypatch, pm, cfg, gpus=(0, 1, 2, 3), logs=(), tail=None, **kw):
     """One replicas trial whose engines logged `logs`: (its result, the hooks it was measured with)."""
     import rigtune.layout as layout
     from rigtune.calibrate.workload import get_workload
@@ -255,7 +256,7 @@ def _layout_trial(monkeypatch, pm, cfg, gpus=(0, 1, 2, 3), logs=(), **kw):
             self.log = log
 
         def tail_log(self, lines):
-            return self.log
+            return self.log if tail is None else tail(self, lines)
 
     def launch(backend, cfg, model, used, log_dir, timeout):
         return layout.ReplicaSet([Engine(8000 + g, logs[g] if logs else "") for g in used]), None
@@ -666,3 +667,26 @@ def test_bench_asks_the_layout_stage_for_the_tier_too(engines, monkeypatch, four
     else:  # cached under the name `rigtune serve --kv-tier auto` looks it up by
         assert asked == {"single": "off", "layout": "auto"} and not warned and saved[0].options["tier"] == "auto"
         assert "--kv-tier auto was not tried under --layout replicas" in saved[0].notes[-1]  # the stub said nothing
+
+
+@pytest.mark.parametrize("broken", [KeyboardInterrupt, OSError])
+def test_engines_never_outlive_a_pool_that_could_not_be_read(engines, prepared_vllm, monkeypatch, broken):
+    import rigtune.layout as layout
+
+    stopped, read = [], []
+    monkeypatch.setattr(layout.ReplicaSet, "stop", lambda self: stopped.append(len(self.processes)))
+
+    def tail(self, lines):
+        read.append(self.port)
+        raise broken
+
+    with pytest.raises(KeyboardInterrupt) if broken is KeyboardInterrupt else contextlib.nullcontext():
+        res, _ = _layout_trial(monkeypatch, prepared_vllm, _cfg(), read_pools=True, tail=tail)
+        assert res.ok and res.memory is None  # the trial is measured; only the pool is not known
+    assert read and stopped == [4]
+
+
+def test_a_pool_the_log_garbles_is_not_known(engines, prepared_vllm, monkeypatch):
+    logs = ["Available KV cache memory: 1.2.3 GiB", *["Available KV cache memory: 18.0 GiB"] * 3]
+    res, _ = _layout_trial(monkeypatch, prepared_vllm, _cfg(), logs=logs, read_pools=True)
+    assert res.ok and res.memory.measured.kv_mb == 18 * 1024  # the others', as where one engine logged none
