@@ -360,35 +360,53 @@ def _first_line(error: Optional[str]) -> str:
     return _safe_error_text(lines[0]) if lines else "no error recorded"
 
 
+def _judge(pick: ComparisonRow, rival: ComparisonRow, share: float = 1.0) -> vd.RowVerdict:
+    """`rigtune verdict`'s rule at BAR, on speed alone, with the pick's tokens per second counted at `share`."""
+    if share != 1.0:
+        pick = pick.model_copy(deep=True)
+        for r in pick.run_records:
+            r.scored_tok_s = r.scored_tok_s * share if r.scored_tok_s is not None else None
+    return vd.judge(pick, rival, vd.Thresholds(stock=BAR, tuner=BAR, expert=BAR))
+
+
+def _ahead(v: vd.RowVerdict) -> bool:
+    return vd.WIN in (v.outcome, v.lean)
+
+
 def outcome(ready: Ready, result: ComparisonResult, repeats: int) -> Tuple[bool, List[str]]:
     """(whether the pick is recommended, what to tell the user), by `rigtune verdict`'s rule at BAR: runs that met the
     limits, medians, every round and the ranges of the runs. Stricter in one thing: each of the pick's runs must have
-    met the limits. Too few runs for a firm verdict still count, and it is said."""
+    met the limits. Too few runs for a firm verdict still count, and it is said. A pick on more GPUs than its rival
+    must also be faster per GPU, by the same rule."""
     judged = result.model_copy(deep=True)
     pick, rival, name = judged.rigtune_row, _rival_row(judged), ready.rival_name
     assert pick is not None
     # The verdict matches a row's answers with its engine's stock row's. The answers the pick must not change are the
     # rival's, so the rival stands there, whatever it runs.
     rival.kind, rival.label = rival.kind or "stock", vd.stock_label(pick)
-    v = vd.score(judged, vd.Thresholds(stock=BAR, tuner=BAR, expert=BAR)).rows[0]
+    v = _judge(pick, rival)
+    changed, how = vd.workload_answers(judged, pick)
     lines = [_row_line("the pick", pick), _row_line(name, rival)]
     for row, said in ((pick, "the pick"), (_rival_row(result), name)):  # levels rigtune doubts, or paced itself
         lines += [n.replace(f"doctor ({row.label},", f"{said} (", 1).replace("( ", "(", 1) for n in result.notes
                   if n.startswith(f"doctor ({row.label},")]
     met = len(vd.counted(pick))
-    ahead = {v.outcome, v.lean} & {vd.WIN, vd.SPEED_ONLY}
+    mine, theirs = _gpus(pick), _gpus(rival)
+    each = (f"{vd.median(list(vd.counted(pick).values())) / mine:.1f} tok/s a GPU on {mine} GPUs against "
+            f"{v.median_tok_s / theirs:.1f} on {theirs}" if met and v.median_tok_s and mine > theirs else "")
     if not any(r.ok for r in pick.run_records):
         why = f"the pick did not run here: {_first_line(pick.error)}"
     elif met < repeats:
         why = f"the pick met your limits in {met} of {repeats} runs"
-    elif v.outcome == vd.NA and not v.counted_runs:
+    elif changed == vd.CHANGED:
+        why = f"the pick's answers changed on the workload {how}".replace(rival.label, name)
+    elif not v.counted_runs:
         why = f"the pick met your limits and {name} did not ({v.reason}), so there is no speed to compare it with"
-    elif v.outcome == vd.NA:
-        why = v.reason.replace("rigtune's", "the pick's").replace(rival.label, name)
-    elif ahead:
+    elif _ahead(v) and each and not _ahead(_judge(pick, rival, theirs / mine)):
+        why = f"the pick was faster than {name} ({v.gain * 100:+.1f}%) only because it uses more GPUs: {each}"
+    elif _ahead(v):
         few = f"; {repeats} runs each are few, and --repeats 3 is firmer" if v.outcome == vd.PROVISIONAL else ""
-        mine, theirs = _gpus(pick), _gpus(rival)
-        cards = f", on {mine} GPUs against {theirs}" if mine > theirs else ""
+        cards = f", and {each}" if each else ""
         return True, lines + [f"recommended: the pick was faster than {name} ({v.gain * 100:+.1f}%{cards}) by more "
                               f"than the noise between runs, and met your limits in every run{few}. Its answers were "
                               "not graded: rigtune compare --check-answers does that"]

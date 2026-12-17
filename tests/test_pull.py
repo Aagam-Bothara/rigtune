@@ -415,7 +415,20 @@ def test_a_replicas_pick_is_measured_through_its_balancer_and_says_how_many_gpus
     world.hw = _machine(gpus=2)
     got = _measured(world, settings={"replicas": 2}, hardware={"gpu_count": 2})
     assert "on 2 GPU(s)" in got.said.splitlines()[0] and "on 1 GPU(s)" in got.said.splitlines()[1]
-    assert got.won and "(+74.5%, on 2 GPUs against 1) by more than the noise" in got.said
+    assert not got.won  # 568 tok/s a GPU against 651
+
+
+@pytest.mark.parametrize("pick, won, said", [
+    ([2800, 2820], True, "(+330.1%, and 700.0 tok/s a GPU on 4 GPUs against 651.0 on 1)"),
+    ([700, 705], False, "faster than the stock vLLM set-up (+7.5%) only because it uses more GPUs: 175.0 tok/s a GPU "
+                        "on 4 GPUs against 651.0 on 1"),
+    ([2610, 2640], False, "only because it uses more GPUs: 652.5 tok/s a GPU on 4 GPUs against 651.0 on 1"),
+])
+def test_more_gpus_alone_never_win(world, pick, won, said):
+    world.hw = _machine(gpus=4)
+    world.speeds["rigtune"] = pick
+    got = _measured(world, settings={"replicas": 4}, hardware={"gpu_count": 4})
+    assert got.won is won and said in got.said
 
 
 def test_a_level_rigtune_doubts_is_said_with_the_numbers(world):
