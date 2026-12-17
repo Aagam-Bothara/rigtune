@@ -335,6 +335,15 @@ def test_a_prefill_budget_under_the_batch_is_refused(world):
     assert said == "its prefill budget of 32 is under its batch of 64"
 
 
+def test_the_prefill_budget_that_fails_sglang_on_a_small_gpu_is_refused(world):
+    world.hw.gpus = [world.hw.gpus[0].model_copy(update={"vram_total_bytes": 24 * GiB, "vram_free_bytes": 23 * GiB})]
+    settings = {"ctx": 4096, "batch": 16, "prefill_budget": 8192}
+    sglang = {"engine": {"name": "sglang", "version": "0.5.23"}}
+    said = _refused(world, settings=settings, **sglang)
+    assert "runs out of memory at start-up with a prefill budget of 8192" in said
+    assert _check(world, settings={**settings, "prefill_budget": 4096}, **sglang).profile.config.prefill_budget == 4096
+
+
 def test_a_context_too_short_for_the_workload_is_refused(world):
     assert "too short for your workload" in _refused(world, workload="long-context", settings={"ctx": 4096})
 
