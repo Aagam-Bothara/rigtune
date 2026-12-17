@@ -542,7 +542,7 @@ def fit(
                 _append_unique(
                     close_reasons,
                     f"entry used {need_total} GPUs (tp={need_tp}, replicas={entry.settings.replicas}); "
-                    f"this machine has {len(hw.gpus)} GPU(s), so replicas will scale down",
+                    f"this machine has {len(hw.gpus)} GPU(s), too few to run it as published",
                 )
 
             used_gpus = hw.gpus[: min(len(hw.gpus), need_total)]

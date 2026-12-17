@@ -196,11 +196,13 @@ def test_fit_close_on_same_major_cc_more_vram_fewer_replicas_and_interconnect():
     assert res_h200.level == "close"
     assert any("H100" in r or "H200" in r or "GPU" in r for r in res_h200.reasons)
 
-    # Entry has tp=1, replicas=4 on 4 GPUs; local has 2 GPUs -> close (replicas scale down)
+    # Entry has tp=1, replicas=4 on 4 GPUs; local has 2 GPUs -> close; `rigtune pull` runs a pick as it was
+    # published or not at all, so the reason promises no fewer replicas
     rep4 = _entry(hardware={"gpu_count": 4}, settings={"tp": 1, "replicas": 4})
     res_rep = fit(rep4, _hw(gpu_count=2), {})
     assert res_rep.level == "close"
-    assert any("replica" in r.lower() or "gpu" in r.lower() for r in res_rep.reasons)
+    assert ("entry used 4 GPUs (tp=1, replicas=4); this machine has 2 GPU(s), too few to run it as published"
+            in res_rep.reasons)
 
     # tp=2 on nvlink vs local pcie -> close
     tp2_nvlink = _entry(hardware={"gpu_count": 2, "interconnect": "nvlink"}, settings={"tp": 2})
