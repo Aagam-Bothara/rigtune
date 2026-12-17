@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from rigtune import cache, pairing, pipeline, speculative
+from rigtune import cache, hfconfig, pairing, pipeline, speculative
 from rigtune.backends.base import BaseBackend
 from rigtune.bench import verdict as vd
 from rigtune.bench.compare import ComparisonResult, ComparisonRow, RunRecord, compare, workload_provenance
@@ -60,6 +60,7 @@ class Ready:
     profile: Profile  # the pick as this machine would serve it, not measured yet
     rival: Optional[Config] = None  # the user's command; None: the engine's stock set-up
     notes: List[str] = field(default_factory=list)  # what of the user's command rigtune does not keep
+    files: Dict[str, List[str]] = field(default_factory=dict)  # what of each pinned repository is downloaded
 
     @property
     def rival_label(self) -> str:
@@ -171,7 +172,37 @@ def check(pulled: Pulled, hw: HardwareDescriptor, workload: Workload, objective:
     if against:
         ready.rival, ready.notes = _rival(ready, spec, against)
         profile.prepared_all = dict(prepared)
+    ready.files = {repo: _wanted_files(repo, sha, list(prepared)) for repo, sha in pins.items()}
     return ready
+
+
+# What an engine reads of a repository beside its weights. Everything else stays on the Hub: code, pickled weights,
+# copies for other frameworks, and folders, which hold such copies (an engine fetches one its index names).
+READ_WITH_WEIGHTS = (".json", ".jinja", ".txt", ".model", ".tiktoken")
+
+
+def _wanted_files(repo: str, sha: str, engines: List[str]) -> List[str]:
+    """The files of `repo` at `sha` these engines load. Refused without safetensors weights: the older formats are
+    pickles, which can run code as they are read."""
+    spec = ModelSpec(hf_id=repo, revision=sha)
+    listing = list(hfconfig.hub_weights(spec)[2])
+    if not listing and (kept := hfconfig.snapshot_dir(spec)) is not None:  # no network: what is already here
+        listing = [f.name for f in kept.iterdir()]
+    if not listing:
+        raise PullRefused(f"the files of {repo} at commit {sha[:12]} could not be listed")
+    top = [f for f in listing if "/" not in f]
+    weights = [f for f in top if f.endswith(".safetensors")]
+    if not weights:
+        raise PullRefused(f"{repo} has no safetensors weights at commit {sha[:12]}, and a pull does not load the older "
+                          "formats, which can run code as they are read")
+    # Mistral's own format: where a repository has both, vLLM loads it (0.33.0 model_loader/default_loader.py
+    # _prepare_weights) and SGLang the other (0.5.23 model_loader/weight_utils.py line 768).
+    single = [f for f in weights if f.startswith("consolidated")]
+    shards = [f for f in weights if f not in single]
+    if single and shards:
+        on_vllm = [e.startswith("vllm") for e in engines]
+        weights = (single if any(on_vllm) else []) + (shards if not all(on_vllm) else [])
+    return [*(f for f in top if f.endswith(READ_WITH_WEIGHTS)), *weights]
 
 
 def _prepare(be: BaseBackend, spec: ModelSpec, hw: HardwareDescriptor, quant: Optional[str] = None) -> PreparedModel:
@@ -331,12 +362,12 @@ def estimate_line(ready: Ready, repeats: int) -> str:
 
 def download(ready: Ready) -> None:
     """The pinned weights, before the first launch: a slow download would otherwise count as an engine that did not
-    start in time. The engines then load that commit from the cache. No code file is fetched."""
+    start in time. The engines then load that commit from the cache. Only the files in Ready.files are fetched."""
     from huggingface_hub import snapshot_download
 
     for repo, sha in pins_of(ready.pulled.entry).items():
         try:
-            snapshot_download(repo, revision=sha, ignore_patterns=["*.py", "*.pth", "*.pt", "*.gguf", "original/*"])
+            snapshot_download(repo, revision=sha, allow_patterns=ready.files[repo])
         except Exception as exc:
             raise PullRefused(f"{repo} could not be downloaded at commit {sha[:12]}: "
                               f"{_safe_error_text(str(exc))}") from None

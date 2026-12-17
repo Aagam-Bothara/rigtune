@@ -7,13 +7,14 @@ import dataclasses
 import importlib
 import json
 import re
+from fnmatch import fnmatchcase
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
 
-from rigtune import cache, cli, hardware, pairing, pulled
+from rigtune import cache, cli, hardware, hfconfig, pairing, pulled
 from rigtune.calibrate.workload import get_workload
 from rigtune.hub import FakeHub, config_of, pull, push
 from rigtune.hub.cli import hub_app
@@ -60,6 +61,9 @@ class World:
         self.speeds = {"rigtune": [1136.0, 1140.0], "other": [651.0, 655.0]}
         self.more: dict = {}  # row -> fields of its levels
         self.stages, self.launched, self.built, self.downloads = [], [], [], []
+        self.files = {MODEL: ["config.json", "tokenizer.json", "model.safetensors"],
+                      DRAFT: ["config.json", "model.safetensors"]}
+        self.fetched: dict = {}  # repository -> the files its download was held to
 
     def publish(self, ref: str = f"{REPO}:a100", **overrides):
         entry = _entry(**overrides)
@@ -113,8 +117,14 @@ def world(monkeypatch, no_network, tmp_home):
     monkeypatch.setattr(bc, "ollama_tag_for", lambda hf_id: None)
     monkeypatch.setattr("rigtune.hub.cli._default_hub", lambda: w.hub)
     monkeypatch.setattr(hardware, "probe", lambda *a, **k: w.hw)
-    monkeypatch.setattr("huggingface_hub.snapshot_download",
-                        lambda repo, **kw: w.downloads.append((repo, kw["revision"])))
+
+    def snapshot_download(repo, *, revision, allow_patterns):
+        w.downloads.append((repo, revision))
+        w.fetched[repo] = sorted(f for f in w.files[repo] if any(fnmatchcase(f, p) for p in allow_patterns))
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", snapshot_download)
+    monkeypatch.setattr(hfconfig, "hub_weights", lambda spec, token=None: (
+        (None, None, dict.fromkeys(w.files[spec.hf_id], 1)) if spec.revision in (SHA_MODEL, SHA_DRAFT) else None))
     return w
 
 
@@ -215,6 +225,35 @@ def test_a_draft_the_hub_will_not_give_is_refused(world, monkeypatch):
     monkeypatch.setattr(pairing, "read_files", gated)
     assert "could not be read at commit bbbbbbbbbbbb (gated)" in _refused(
         world, settings={"spec_decode": f"draft:{DRAFT}:4", "spec_revision": SHA_DRAFT})
+
+
+JUNK = ["tf_model.h5", "flax_model.msgpack", "model.onnx", "onnx/model.safetensors", "original/config.json", "all.zip",
+        "pytorch_model.bin", "training_args.bin", "modeling_x.py", "model.gguf", "consolidated.00.pth", "README.md"]
+NEEDED = ["chat_template.jinja", "config.json", "merges.txt", "model-00001-of-00002.safetensors",
+          "model-00002-of-00002.safetensors", "model.safetensors.index.json", "tokenizer.model"]
+
+
+@pytest.mark.parametrize("extra, against, got", [
+    ([], None, NEEDED),
+    # vLLM 0.33.0 loads a checkpoint's consolidated file where it has one (default_loader.py _prepare_weights)
+    (["consolidated.safetensors"], None, ["consolidated.safetensors", *(f for f in NEEDED if "-of-" not in f)]),
+    (["consolidated.safetensors"], f"sglang serve --model-path {MODEL}", ["consolidated.safetensors", *NEEDED]),
+])
+def test_only_what_the_engines_load_is_downloaded(world, extra, against, got):
+    world.files[MODEL] = [*JUNK, *NEEDED, *extra]
+    pulled.download(_check(world, against))
+    assert world.fetched == {MODEL: sorted(got)} and world.downloads == [(MODEL, SHA_MODEL)]
+
+
+def test_weights_that_can_run_code_are_refused(world, monkeypatch):
+    world.files[MODEL] = ["config.json", "pytorch_model.bin", "onnx/model.safetensors"]
+    assert f"{MODEL} has no safetensors weights at commit aaaaaaaaaaaa" in _refused(world)
+    world.files = {MODEL: NEEDED, DRAFT: ["config.json", "pytorch_model.bin"]}
+    _draft_files(monkeypatch)
+    said = _refused(world, settings={"spec_decode": f"draft:{DRAFT}:4", "spec_revision": SHA_DRAFT})
+    assert f"{DRAFT} has no safetensors weights at commit bbbbbbbbbbbb" in said
+    world.files[MODEL] = []
+    assert f"the files of {MODEL} at commit aaaaaaaaaaaa could not be listed" in _refused(world)
 
 
 def test_a_local_folder_of_the_models_name_is_never_loaded_in_its_place(world, tmp_path, monkeypatch):
