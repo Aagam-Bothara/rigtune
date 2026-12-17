@@ -204,6 +204,9 @@ class Supervisor:
             except Exception as exc:
                 reason = f"its host memory could not be checked ({exc})"
         if not reason and disk_gib:
+            # The engine that stopped may have filled its directory. A restart empties it (_launch_and_wait): before
+            # the space is looked at, or the tier's own old files would count against it.
+            kvtier.clear(self.port)
             root = kvtier.tier_root()
             reason = self.backend.tier_disk_refusal() or kvtier.refusal(root)
             if not reason and disk_gib * GiB > disk_tier_budget(root):
