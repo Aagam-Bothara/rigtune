@@ -881,3 +881,12 @@ def test_rigtune_starts_without_loading_the_hub():
     out = subprocess.run([sys.executable, "-c", "import sys, rigtune.cli; print('rigtune.hub' in sys.modules)"],
                          capture_output=True, text=True, check=True).stdout
     assert out.strip() == "False"
+
+
+def test_the_pick_is_measured_with_the_memory_fraction_it_is_served_with(world, monkeypatch):
+    import rigtune.layout as L
+
+    seen = []
+    monkeypatch.setattr(L, "apply_replay_fraction", lambda profile, hw=None: seen.append(profile.config.key()))
+    got = _measured(world)
+    assert seen == [got.ready.profile.config.key()]

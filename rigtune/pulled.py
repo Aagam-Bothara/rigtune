@@ -378,6 +378,10 @@ def download(ready: Ready) -> None:
 def measure(ready: Ready, constraints: Constraints, repeats: int,
             progress: Optional[Callable[[str, Optional[ComparisonRow]], None]] = None) -> ComparisonResult:
     """The pick beside its rival through `rigtune compare`: the same prompts, the runs interleaved, every run kept."""
+    from rigtune.layout import apply_replay_fraction
+
+    # As serving the saved pick will: an SGLang split's memory fraction fitted to this machine's free memory now.
+    apply_replay_fraction(ready.profile, ready.hw)
     label = ready.rival_label
     extra = {label: ExtraRow(config=ready.rival, source="--against")} if ready.rival is not None else None
     return compare(ready.hw, ready.profile.prepared.spec, ready.profile, ready.prepared, ready.reg,

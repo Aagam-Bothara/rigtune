@@ -532,9 +532,10 @@ def test_losing_split_never_takes_the_second_layouts_budget_trial(job, pressure,
     runner = Four()
     out = calibrate_layout(hw, "throughput", base, {"vllm": get_backend("vllm")}, "auto",
                            tp_runner=runner, replica_runner=runner)
-    # Five initial layouts. Finish the lead before the other layout. Both get the budget step.
+    # Five initial layouts, then the ordinary tuning in the order it has without any split: a split that is possible
+    # must not change which layouts get which turns. Both get the budget step.
     assert [(n, bool(c.prefill_budget)) for n, c in calls[5:-1]] == [
-        (4, False), (4, True), (1, False), (1, True)]
+        (4, False), (1, False), (4, True), (1, True)]
     assert len(calls) == 10 and out.calibration_trials == base.calibration_trials + 10
     assert [(c.dcp, c.attn_dp) for _, c in calls if c.dcp > 1 or c.attn_dp > 1] == [
         (2, 1) if pressure else (1, 2)]

@@ -891,7 +891,7 @@ def _beats(new: TrialResult, old: TrialResult, start: TrialResult, home: Optiona
 def _tune_layouts(results: List[TrialResult], ref: Optional[TrialResult], objective: str,
                   cons: Optional[Constraints], backend: BaseBackend, hw: HardwareDescriptor, model: PreparedModel,
                   run: Callable[[Config, int], TrialResult], trials: int,
-                  auto: bool, split_ready: Callable[[], bool]) -> Tuple[List[str], Dict[_Shape, TrialResult]]:
+                  auto: bool) -> Tuple[List[str], Dict[_Shape, TrialResult]]:
     """Tune layouts for themselves, from each one's best trial, one setting at a time: the layout the pick would
     serve (else, when one GPU would be served, the best layout) judged as the pick is, and each other layout best
     at some level of users judged at those levels. `run(cfg, replicas)` measures and records one trial; at most
@@ -930,10 +930,6 @@ def _tune_layouts(results: List[TrialResult], ref: Optional[TrialResult], object
     left = trials
     while left > 0 and any(steps.values()):
         for shape in order:
-            # Finish the lead first when a split is viable. Keep all remaining turns
-            # for the other ordinary layouts, including their token-budget step.
-            if shape != order[0] and steps[order[0]] and split_ready():
-                break
             while left > 0 and steps[shape]:
                 what, change = steps[shape].pop(0)
                 cfg = change(current[shape].config)
@@ -1338,7 +1334,7 @@ def calibrate_layout(
         return _split_trials(hw, model, backend, base, controls, run, objective, constraints, ends)
 
     tuning, tuned = _tune_layouts(list(results), ref, objective, constraints, backend, hw, model, _run_tuned,
-                                  tune_trials, auto=against, split_ready=lambda: splits()[1])
+                                  tune_trials, auto=against)
     split_notes, _ = splits(_run_tuned, tuned)
     tier_note.extend(split_notes)
     if start > 1 and not results:  # it takes every GPU here, and no other split of them holds it
