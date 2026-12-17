@@ -190,7 +190,52 @@ def test_an_engine_without_the_readings_gives_none(path):
     assert gone.summary() == {}
 
 
-def test_a_reading_that_breaks_off_keeps_what_was_seen(monkeypatch):
+def _scrapes(*readings, **always):
+    """A vLLM whose /metrics serves `readings` in turn and then repeats the last: {series: value, or the text of one}."""
+    app, left = FastAPI(), [{**always, **r} for r in readings]
+
+    @app.get("/metrics")
+    def metrics():
+        now = left.pop(0) if len(left) > 1 else left[0]
+        named = {k if "{" in k else k + '{engine="0"}': v for k, v in now.items()}
+        return PlainTextResponse("\n".join(f"vllm:{k} {v}" for k, v in named.items()))
+
+    return app
+
+
+RUN, WAIT, KV, PRE = "num_requests_running", "num_requests_waiting", "kv_cache_usage_perc", "num_preemptions_total"
+
+
+@pytest.mark.parametrize("readings, known", [
+    ([{RUN: 1, KV: 0.5, PRE: 1}], {"cache_peak": 0.5, "preempted": 0}),  # never says what waits
+    ([{RUN: 1, WAIT: 2, KV: 0}, {RUN: 1, WAIT: 2}, {RUN: 1, WAIT: 2, KV: 0}], {"waiting_peak": 2}),  # not under load
+    ([{WAIT: 2, KV: 0.5}, {WAIT: 2, KV: 0.5, PRE: 1}], {"cache_peak": 0.5, "waiting_peak": 2}),  # no count to start from
+    ([{WAIT: 2, KV: 0.5, PRE: 1}, {WAIT: 2, KV: "NaN", PRE: 1}, {WAIT: 2, KV: 0.5, PRE: 1}],
+     {"waiting_peak": 2, "preempted": 0}),
+    ([{KV: 0.5}], {"cache_peak": 0.5}),  # one figure alone is still a figure
+    ([{"num_requests_waiting_by_reason": 7, KV: 0.5}], {"cache_peak": 0.5}),  # another series
+    # a second engine of one server whose count only appears later was not at 0 before
+    ([{PRE: 1, KV: 0.5}, {PRE: 1, 'num_preemptions_total{engine="1"}': 40, KV: 0.5}], {"cache_peak": 0.5}),
+    ([{PRE: 5, KV: 0.5}, {PRE: 0, KV: 0.5}, {PRE: 9, KV: 0.5}], {"cache_peak": 0.5}),  # restarted, then past its start
+])
+def test_a_figure_missing_from_a_vllm_reading_is_unknown_not_zero(monkeypatch, readings, known):
+    monkeypatch.setattr(P, "POLL_S", 0.02)
+    assert _watch(_scrapes(*readings), "/metrics") == known
+
+
+@pytest.mark.parametrize("ranks, known", [
+    ([{"token_usage": 0.4}], {"cache_peak": 0.4}),
+    ([{"token_usage": 0.4, "num_waiting_reqs": 1}, {"token_usage": 0.2}], {"cache_peak": 0.4}),  # one rank's is not all
+    ([{"token_usage": None, "num_waiting_reqs": 1}], {"waiting_peak": 1}),
+])
+def test_a_figure_missing_from_an_sglang_reading_is_unknown_not_zero(monkeypatch, ranks, known):
+    monkeypatch.setattr(P, "POLL_S", 0.02)
+    app = FastAPI()
+    app.get("/v1/loads")(lambda: {"loads": ranks})
+    assert _watch(app, None) == known
+
+
+def test_a_reading_that_breaks_off_leaves_the_peaks_unknown(monkeypatch):
     monkeypatch.setattr(P, "POLL_S", 0.02)
     app, n = FastAPI(), []
 
@@ -199,7 +244,7 @@ def test_a_reading_that_breaks_off_keeps_what_was_seen(monkeypatch):
         n.append(1)
         return {"loads": [{"token_usage": 0.5, "num_waiting_reqs": 3}]} if len(n) == 1 else {"loads": [{}]}
 
-    assert _watch(app, None) == {"cache_peak": 0.5, "waiting_peak": 3} and len(n) > 2
+    assert _watch(app, None) == {} and len(n) > 2
 
 
 def test_a_trial_records_it_per_level_only_under_overload(monkeypatch):
@@ -251,6 +296,12 @@ def test_the_note_says_what_each_level_did_to_the_cache():
         "overload: at 8 users the KV cache reached 31%, up to 0 requests waited; at 64 users the KV cache reached 99%, "
         "up to 40 requests waited, 12 were pushed out and restarted")
     assert P.pressure_note(TrialMetrics(by_concurrency={"1": level()})) is None
+    # what an engine did not report is not said, and what is left reads as a sentence
+    alone = TrialMetrics(by_concurrency={"8": level(preempted=3), "16": level(waiting_peak=4),
+                                         "32": level(cache_peak=0.5)})
+    assert P.pressure_note(alone) == (
+        "overload: at 8 users 3 requests were pushed out and restarted; at 16 users up to 4 requests waited; "
+        "at 32 users the KV cache reached 50%")
 
 
 @pytest.mark.usefixtures("no_network")

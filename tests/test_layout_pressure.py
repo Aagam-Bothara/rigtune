@@ -21,7 +21,7 @@ from rigtune.calibrate.workload import Workload, get_workload
 from rigtune.models import Config, Profile, TrialMetrics, TrialResult
 from tests.conftest import make_hw
 from tests.test_measure_and_proxy import _Server
-from tests.test_overload import _vllm
+from tests.test_overload import KV, PRE, _scrapes, _vllm
 
 CFG = Config(backend="fake", quant="none", ctx=128, batch=1)
 
@@ -118,6 +118,12 @@ def test_an_engine_that_cannot_be_read_leaves_everything_unknown(monkeypatch, ot
     good = _vllm([(0.9, 5, 5)])
     assert _level(monkeypatch, [good, other], "/metrics")[0] == {}
     assert _level(monkeypatch, [other], "/metrics")[0] == {}
+
+
+def test_replicas_give_a_figure_only_when_every_reading_of_every_engine_had_it(monkeypatch):
+    """The second engine never says what waits, and its count of preemptions appears only after the first reading."""
+    b = _scrapes({KV: 0.2}, {KV: 0.9, PRE: 1})
+    assert _level(monkeypatch, [_vllm([(0.5, 4, 5)]), b], "/metrics")[0] == {"cache_peak": 0.9}
 
 
 def test_an_engine_that_misses_readings_under_load_is_unknown_not_idle(monkeypatch):
@@ -331,8 +337,7 @@ def test_a_real_replicas_trial_reads_the_engines_behind_the_balancer(tmp_path, m
 
     def loads(self):
         bases.add(self.base)
-        self._seen(0.5, 3)
-        return True
+        return {"cache_peak": {"0": 0.5}, "waiting_peak": {"0": 3.0}}
 
     monkeypatch.setattr(P, "POLL_S", 0.001)
     monkeypatch.setattr(P.CacheWatch, "_read_sglang", loads)

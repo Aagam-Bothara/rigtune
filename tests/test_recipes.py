@@ -528,6 +528,20 @@ def test_the_table_says_speed_per_user_and_how_far_behind(monkeypatch):
     assert "100.0" in rows[1] and "25% behind" in rows[1] and "failed: boom" in rows[2]
 
 
+def test_a_peak_one_repeat_did_not_read_is_left_blank_not_taken_from_the_others(monkeypatch):
+    from rich.console import Console
+
+    from rigtune import cli
+
+    cell = R.Cell(setup="a", job="x", users=8, runs=[_level(cache_peak=0.25, waiting_peak=1), _level(waiting_peak=3)])
+    assert cell.pressure("cache_peak") is None and cell.pressure("waiting_peak") == 3
+    assert R.Cell(setup="a", job="x", users=8).pressure("cache_peak") is None
+    shown = Console(width=260, record=True, quiet=False)
+    monkeypatch.setattr(cli, "console", shown)
+    cli._print_recipes([cell], [_job()], 2)
+    assert "25%" not in shown.export_text()
+
+
 # ---- the same work for every setup, at the load it says
 
 def _replay(tmp_path, jobs, setups, delay=lambda name, body: 0.0, answer="x y", repeats=1, counter=None, monkeypatch=None,
