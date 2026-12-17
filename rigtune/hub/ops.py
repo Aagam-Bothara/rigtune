@@ -28,6 +28,7 @@ from rigtune.hub.client import (
     Hub,
     HubNotFoundError,
     HubRepo,
+    HubSizeError,
     build_index,
     default_pick_tag,
     gpu_tag,
@@ -41,6 +42,7 @@ from rigtune.hub.entry import (
     SCHEMA,
     HubEntry,
     HubError,
+    HubSchemaVersionError,
     _check_commit,
     _check_hub_repo,
     parse,
@@ -864,6 +866,7 @@ class PreparedPush:
     files: Dict[str, bytes]
     message: str
     dropped_tags: Tuple[str, ...] = ()
+    dropped_reasons: Tuple[Tuple[str, str], ...] = ()
     overwrites_existing_tag: bool = False
 
 
@@ -903,6 +906,7 @@ def prepare_push(
 
     existing_picks: Dict[str, HubEntry] = {}
     dropped_tags: List[str] = []
+    dropped_reasons: List[Tuple[str, str]] = []
     overwrites_existing_tag = False
     try:
         prev_sha = hub.resolve_commit(repo_id, "main")
@@ -940,6 +944,8 @@ def prepare_push(
                     f"not listed in {repo_id} index.json"
                 )
             unreadable: List[Tuple[str, str]] = []
+            network_errors: List[Tuple[str, str]] = []
+            newer_schema: List[Tuple[str, str]] = []
             for old_tag in sorted(idx["picks"]):
                 if old_tag == tag:
                     continue
@@ -947,36 +953,75 @@ def prepare_push(
                     old_raw = hub.download_bytes(
                         repo_id, f"picks/{old_tag}.json", revision=prev_sha, max_bytes=MAX_ENTRY_BYTES
                     )
-                    parsed_old = parse(old_raw)
-                except HubError as exc:
+                except HubNotFoundError:
+                    reason = "missing on Hub"
                     if old_tag in drop_set:
                         dropped_tags.append(old_tag)
+                        dropped_reasons.append((old_tag, reason))
                     else:
-                        unreadable.append((old_tag, str(exc)))
+                        unreadable.append((old_tag, reason))
+                    continue
+                except HubSizeError as exc:
+                    reason = f"invalid ({exc})"
+                    if old_tag in drop_set:
+                        dropped_tags.append(old_tag)
+                        dropped_reasons.append((old_tag, reason))
+                    else:
+                        unreadable.append((old_tag, reason))
+                    continue
+                except HubError as exc:
+                    # Transient network/Hub errors must NEVER be droppable via --drop-unreadable.
+                    network_errors.append((old_tag, str(exc)))
+                    continue
+                try:
+                    parsed_old = parse(old_raw)
+                except HubSchemaVersionError as exc:
+                    # Newer-schema picks written by a newer rigtune must NEVER be droppable.
+                    newer_schema.append((old_tag, str(exc)))
+                    continue
+                except HubError as exc:
+                    reason = f"invalid ({exc})"
+                    if old_tag in drop_set:
+                        dropped_tags.append(old_tag)
+                        dropped_reasons.append((old_tag, reason))
+                    else:
+                        unreadable.append((old_tag, reason))
                     continue
                 if old_tag in drop_set:
                     raise HubError(
                         f"refusing to drop readable pick {old_tag!r} in {repo_id}: "
-                        "only unreadable picks can be removed with --drop-unreadable"
+                        "only missing or invalid picks can be removed with --drop-unreadable"
                     )
                 existing_picks[old_tag] = parsed_old
 
+            if network_errors:
+                details = "; ".join(f"{t!r} (picks/{t}.json: {why})" for t, why in network_errors)
+                raise HubError(
+                    f"cannot update {repo_id}: could not download {len(network_errors)} existing pick(s) "
+                    f"({details}); try again when the Hugging Face Hub is reachable"
+                )
+            if newer_schema:
+                details = "; ".join(f"{t!r} (picks/{t}.json: {why})" for t, why in newer_schema)
+                raise HubError(
+                    f"cannot update {repo_id}: {len(newer_schema)} existing pick(s) use a newer schema "
+                    f"({details}); update rigtune before pushing to this repository"
+                )
             if unreadable:
                 details = "; ".join(f"{t!r} (picks/{t}.json: {why})" for t, why in unreadable)
                 drop_flags = " ".join(f"--drop-unreadable {t}" for t, _ in unreadable)
                 if len(unreadable) == 1:
                     only_tag = unreadable[0][0]
                     hint = (
-                        f"retry if transient, overwrite {repo_id}:{only_tag} to repair it, "
+                        f"overwrite {repo_id}:{only_tag} to repair it, "
                         f"pass `{drop_flags}` to drop it from index.json, or push to a new repository"
                     )
                 else:
                     hint = (
-                        f"retry if transient, pass `{drop_flags}` to drop them from index.json, "
+                        f"pass `{drop_flags}` to drop them from index.json, "
                         "or push to a new repository"
                     )
                 raise HubError(
-                    f"cannot update {repo_id}: {len(unreadable)} existing pick(s) could not be read "
+                    f"cannot update {repo_id}: {len(unreadable)} existing pick(s) are missing or invalid "
                     f"({details}); {hint}"
                 )
     elif drop_set:
@@ -1004,6 +1049,7 @@ def prepare_push(
         files=files,
         message=f"Add rigtune pick {tag} for {entry.model.id}",
         dropped_tags=tuple(dropped_tags),
+        dropped_reasons=tuple(dropped_reasons),
         overwrites_existing_tag=overwrites_existing_tag,
     )
 

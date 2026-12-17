@@ -49,6 +49,10 @@ class HubConflictError(HubError):
     """A Hub push conflicted with a newer commit on the remote branch (412)."""
 
 
+class HubSizeError(HubError):
+    """A Hub file exceeded the allowed byte limit."""
+
+
 # --------------------------------------------------------------------------- tags, slugs, index, card
 
 
@@ -453,7 +457,7 @@ class FakeHub:
             raise HubNotFoundError(f"file {clean_path!r} was not found in {repo_id}@{sha[:12]}")
         data = tree[clean_path]
         if len(data) > max_bytes:
-            raise HubError(
+            raise HubSizeError(
                 f"refused {repo_id}:{clean_path}: size {len(data)} bytes exceeds {max_bytes}-byte limit"
             )
         return data
@@ -695,7 +699,7 @@ class HFHub:
                 raise HubNotFoundError(f"file {clean_path!r} was not found in {repo_id}@{sha[:12]}")
             size = getattr(infos[0], "size", None)
             if isinstance(size, int) and size > max_bytes:
-                raise HubError(
+                raise HubSizeError(
                     f"refused {repo_id}:{clean_path}: size {size} bytes exceeds {max_bytes}-byte limit"
                 )
         dl = self._get_download_fn()
@@ -715,7 +719,7 @@ class HFHub:
         except OSError as exc:
             raise HubError(f"could not read downloaded file for {repo_id}:{clean_path}: {exc}") from None
         if len(data) > max_bytes:
-            raise HubError(
+            raise HubSizeError(
                 f"refused {repo_id}:{clean_path}: size exceeds {max_bytes}-byte limit"
             )
         return data

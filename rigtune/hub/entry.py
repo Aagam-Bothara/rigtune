@@ -50,6 +50,10 @@ class HubError(RuntimeError):
     """A Hub operation failed for a reason the user can act on."""
 
 
+class HubSchemaVersionError(HubError):
+    """A Hub entry uses a schema version newer than this rigtune release supports."""
+
+
 def _safe_error_text(text: str, *, max_chars: int = 240) -> str:
     """Make an untrusted error fragment safe and bounded to print in any terminal."""
     out: List[str] = []
@@ -596,9 +600,14 @@ def parse(data: bytes) -> HubEntry:
     if not isinstance(raw, dict):
         raise HubError("refused Hub entry: top-level JSON must be an object")
     _check_depth(raw)
-    if raw.get("schema") != SCHEMA:
+    raw_schema = raw.get("schema")
+    if isinstance(raw_schema, int) and not isinstance(raw_schema, bool) and raw_schema > SCHEMA:
+        raise HubSchemaVersionError(
+            f"refused Hub entry: schema {raw_schema} is newer than supported schema {SCHEMA}; update rigtune"
+        )
+    if raw_schema != SCHEMA:
         raise HubError(
-            f"refused Hub entry: schema {_short_repr(raw.get('schema'))} is not supported "
+            f"refused Hub entry: schema {_short_repr(raw_schema)} is not supported "
             f"(this rigtune reads schema {SCHEMA})"
         )
     try:

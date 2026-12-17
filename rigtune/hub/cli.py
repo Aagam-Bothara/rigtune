@@ -284,10 +284,14 @@ def push_cmd(
         out.print(
             f"[yellow]action[/]:     OVERWRITING existing tag {escape(prepared.tag)} in {escape(prepared.repo_id)}"
         )
-    if prepared.dropped_tags:
+    if prepared.dropped_reasons:
+        out.print("[yellow]dropping[/]:   missing/invalid picks removed from index.json and README.md:")
+        for d_tag, d_reason in prepared.dropped_reasons:
+            out.print(f"             - {escape(d_tag)}: {escape(d_reason)}", soft_wrap=True)
+    elif prepared.dropped_tags:
         out.print(
             f"[yellow]dropping[/]:   {escape(', '.join(prepared.dropped_tags))} "
-            "(unreadable picks removed from index.json and README.md)"
+            "(missing/invalid picks removed from index.json and README.md)"
         )
     out.print(f"[bold]files[/]:      {len(prepared.files)} file(s) to upload (exact bytes):")
     for path in sorted(prepared.files):

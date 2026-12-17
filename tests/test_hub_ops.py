@@ -988,7 +988,7 @@ def test_s4_two_unreadable_picks_do_not_lock_repo_and_never_drop_silently():
         "alice/rigtune-qwen",
         {
             "picks/a.json": b"{not valid json",
-            "picks/b.json": b'{"schema": 99}',
+            "picks/b.json": b'{"schema": 1, "bad": true}',
             "picks/c.json": e_ok.to_json(),
             "index.json": build_index("Qwen/Qwen3-8B", picks),
             "README.md": render_card_readme("alice/rigtune-qwen", "Qwen/Qwen3-8B", picks),
@@ -1045,6 +1045,90 @@ def test_small1_plain_pull_lists_dataset_history_once():
     pulled = pull("alice/rigtune-qwen:a100", _hw(), hub)
     assert pulled.tag == "a100"
     assert len(dataset_checks) == 1
+
+
+def test_f1_drop_unreadable_refuses_timeout_and_newer_schema_allows_missing_and_invalid():
+    # F1: a network timeout or a newer-schema entry MUST NOT be droppable via --drop-unreadable;
+    # network errors must say "try again" and newer schema must say "update rigtune" without
+    # suggesting --drop-unreadable. Missing or invalid schema-1 picks ARE droppable with reasons.
+    from rigtune.hub.ops import prepare_push
+
+    e_ok = _entry(model_id="Qwen/Qwen3-8B", title="healthy")
+
+    # 1. Timeout on a healthy pick: MUST refuse even when listed in drop_unreadable, say "try again",
+    # and NOT suggest --drop-unreadable.
+    hub_net = FakeHub()
+    push(e_ok, "alice/rigtune-qwen:good-a", hub_net, public=False)
+    orig_dl = hub_net.download_bytes
+
+    def timeout_a(repo_id: str, filename: str, *, revision: str, max_bytes: int) -> bytes:
+        if filename == "picks/good-a.json":
+            raise HubError("timed out connecting to huggingface.co")
+        return orig_dl(repo_id, filename, revision=revision, max_bytes=max_bytes)
+
+    hub_net.download_bytes = timeout_a  # type: ignore[method-assign]
+    with pytest.raises(HubError) as exc_net:
+        prepare_push(e_ok, "alice/rigtune-qwen:new-b", hub_net, public=False)
+    msg_net = str(exc_net.value).lower()
+    assert "try again" in msg_net
+    assert "drop-unreadable" not in msg_net
+
+    with pytest.raises(HubError) as exc_net_drop:
+        prepare_push(e_ok, "alice/rigtune-qwen:new-b", hub_net, public=False, drop_unreadable=("good-a",))
+    assert "try again" in str(exc_net_drop.value).lower()
+
+    # 2. Newer schema entry (schema=2): MUST refuse even when listed in drop_unreadable, say "update rigtune",
+    # and NOT suggest --drop-unreadable.
+    hub_ver = FakeHub()
+    picks_ver = {"future": e_ok, "stay": e_ok}
+    hub_ver.commit_files(
+        "alice/rigtune-qwen",
+        {
+            "picks/future.json": b'{"schema": 2, "note": "future format"}',
+            "picks/stay.json": e_ok.to_json(),
+            "index.json": build_index("Qwen/Qwen3-8B", picks_ver),
+            "README.md": render_card_readme("alice/rigtune-qwen", "Qwen/Qwen3-8B", picks_ver),
+        },
+        message="future schema",
+        public=False,
+    )
+    with pytest.raises(HubError) as exc_ver:
+        prepare_push(e_ok, "alice/rigtune-qwen:new-b", hub_ver, public=False)
+    msg_ver = str(exc_ver.value).lower()
+    assert "update rigtune" in msg_ver
+    assert "drop-unreadable" not in msg_ver
+
+    with pytest.raises(HubError) as exc_ver_drop:
+        prepare_push(e_ok, "alice/rigtune-qwen:new-b", hub_ver, public=False, drop_unreadable=("future",))
+    assert "update rigtune" in str(exc_ver_drop.value).lower()
+
+    # 3. Missing pick + invalid schema-1 pick: BOTH are droppable and carry explicit reasons!
+    hub_bad = FakeHub()
+    picks_bad = {"missing-tag": e_ok, "bad-json": e_ok, "healthy": e_ok}
+    hub_bad.commit_files(
+        "alice/rigtune-qwen",
+        {
+            # picks/missing-tag.json intentionally omitted!
+            "picks/bad-json.json": b"{not json",
+            "picks/healthy.json": e_ok.to_json(),
+            "index.json": build_index("Qwen/Qwen3-8B", picks_bad),
+            "README.md": render_card_readme("alice/rigtune-qwen", "Qwen/Qwen3-8B", picks_bad),
+        },
+        message="missing and bad",
+        public=False,
+    )
+    prepared = prepare_push(
+        e_ok,
+        "alice/rigtune-qwen:added",
+        hub_bad,
+        public=False,
+        drop_unreadable=("missing-tag", "bad-json"),
+    )
+    assert prepared.dropped_tags == ("bad-json", "missing-tag")
+    reasons = dict(prepared.dropped_reasons)
+    assert "missing" in reasons["missing-tag"].lower()
+    assert "invalid" in reasons["bad-json"].lower()
+
 
 
 

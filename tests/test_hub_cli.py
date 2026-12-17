@@ -429,7 +429,8 @@ def test_cli_push_drop_unreadable_shows_dropped_tags_before_confirmation(tmp_pat
     )
     assert res_ok.exit_code == 0, res_ok.output
     assert "dropping" in res_ok.output.lower()
-    assert "a, b" in res_ok.output
+    assert "a" in res_ok.output and "b" in res_ok.output
+    assert "invalid" in res_ok.output.lower()
 
 
 def test_small2_cli_push_mentions_overwriting_existing_tag_before_confirmation(tmp_path: Path, monkeypatch):
