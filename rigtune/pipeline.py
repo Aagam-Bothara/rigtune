@@ -1565,7 +1565,7 @@ def calibrate(
         notes.append(TEXT_ONLY_NOTE)
     trials =sum(1 for r in search.results if not r.metrics.open_loop)  # the rate check is a check, not a trial
     notes += doctor.findings([r.metrics for r in search.results])
-    if pressed := pressure_note(winner.metrics):
+    if workload.overload and (pressed := pressure_note(winner.metrics)):
         notes.append(pressed)
     notes.append(f"calibration took {elapsed:.0f}s over {trials} trials")
     notes.append(f"workload: {workload.describe()}")

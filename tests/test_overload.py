@@ -379,6 +379,11 @@ def test_the_profile_carries_the_note_and_the_option(hw_a100, spec, monkeypatch)
     trials = [r.metrics.tok_s for r in p.calibration_table]
     assert noted == [max(trials)] and trials[0] != max(trials)  # the pick's, not the first trial's
     assert "overload: noted" in p.notes and p.options["overload"] == "2" and p.workload_spec["overload"] == 2
+    # A model that no single GPU holds is searched on several, whose trials record their cache without the option too:
+    # that is for the search to read, and no overload to tell of.
+    plain = pipeline.calibrate(hw_a100, spec, "throughput", planned, reg, runner=FakeRunner(),
+                               workload=get_workload("chat"))
+    assert "overload: noted" not in plain.notes
 
 
 def test_every_command_that_measures_or_plans_takes_the_option(tmp_path, monkeypatch, hw_a100):
