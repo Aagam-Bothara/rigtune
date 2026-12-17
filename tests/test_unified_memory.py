@@ -101,7 +101,7 @@ def test_no_cpu_kv_tier_on_a_gpu_that_shares_the_system_s_memory():
         def tier_refusal(self, c, pm):
             return None
 
-        def tier_host_need(self, c, host_bytes):
+        def tier_host_need(self, c, pm, host_bytes):
             return host_bytes
 
     hw = make_hw("a100").model_copy(update={"cpu": make_hw("a100").cpu.model_copy(update={"ram_free_bytes": 200 * GiB})})

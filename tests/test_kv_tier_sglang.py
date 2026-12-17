@@ -3,6 +3,7 @@ from the source of the SGLang that would run."""
 
 from __future__ import annotations
 
+import json
 import os
 
 import pytest
@@ -119,11 +120,138 @@ def test_what_refuses_a_tier(prepared_vllm, monkeypatch):
     assert "hierarchical-cache" in be.tier_refusal(cfg, prepared_vllm)
 
 
-def test_host_ram_sglang_needs_beyond_the_pool():
-    be = get_backend("sglang")
+HEAD = {"model_type": "llama", "architectures": ["LlamaForCausalLMEagle3"], "num_hidden_layers": 1,
+        "num_attention_heads": 24, "num_key_value_heads": 8, "hidden_size": 3072}  # 8 x 128: 4,096 B a token in bf16
+
+
+def _tiered(spec_decode, **kw):
+    return Config(backend="sglang", **{"quant": "bf16", "batch": 64, "kv_tier": "host:16", "spec_decode": spec_decode,
+                                       **kw})
+
+
+def test_host_ram_sglang_needs_beyond_the_pool(prepared_vllm, monkeypatch):
+    be, pm = get_backend("sglang"), prepared_vllm
     assert be.tier_host_reserve() == max(HOST_TIER_RESERVE, 10 * GiB)  # SGLang itself keeps 10 GiB free
     cfg = Config(backend="sglang", quant="bf16", batch=64)
-    assert be.tier_host_need(cfg, 40 * GiB) == 40 * GiB
-    assert be.tier_host_need(cfg.model_copy(update={"spec_decode": "ngram:12"}), 40 * GiB) == 40 * GiB
+    assert be.tier_host_need(cfg, pm, 40 * GiB) == 40 * GiB
+    assert be.tier_host_need(cfg.model_copy(update={"spec_decode": "ngram:12"}), pm, 40 * GiB) == 40 * GiB
+    monkeypatch.setattr(sg, "second_model_config", lambda repo, model: HEAD)
     eagle = cfg.model_copy(update={"spec_decode": "eagle3:lmsys/sglang-EAGLE3-LLaMA3.1-Instruct-8B:3"})
-    assert be.tier_host_need(eagle, 40 * GiB) == 80 * GiB  # the head's own host pool, at the target's size
+    # One layer of 8 heads beside Llama 3.2 3B's 28 of the same: as many tokens as the target's pool holds.
+    assert be.tier_host_need(eagle, pm, 28 * GiB) == 29 * GiB
+
+
+def test_a_draft_wider_than_the_target_is_budgeted_at_its_own_width(monkeypatch):
+    """The review's case: 32 layers of 2 heads draft with 16 layers of 16, 32,768 B a token against 131,072, so SGLang
+    asked for 316.65 GiB on four engines where 128 were planned. What SGLang allocates, from its own arithmetic
+    (pool_host/base.py lines 214-235: tokens from --hicache-size and the target's row; mha.py 290-296: the row)."""
+    from rigtune.models import ArchInfo, ModelSpec, PreparedModel
+
+    arch = ArchInfo(architecture="LlamaForCausalLM", num_layers=32, hidden_size=4096, num_attention_heads=32,
+                    num_kv_heads=2, head_dim=128)
+    pm = PreparedModel(spec=ModelSpec(hf_id="synthetic/target"), backend="sglang", arch=arch)
+    draft = {"model_type": "llama", "num_hidden_layers": 16, "num_attention_heads": 16, "num_key_value_heads": 16,
+             "head_dim": 128, "hidden_size": 2048}
+    monkeypatch.setattr(sg, "second_model_config", lambda repo, model: draft)
+    be, cfg = get_backend("sglang"), _tiered("draft:synthetic/draft:3")
+    need = be.tier_host_need(cfg, pm, 16 * GiB)
+    size_gb = int(sg.sglang_tier_launch(cfg, 8000)[0][-1])
+    target_row, draft_row = 32 * 2 * 256 * 2, 16 * 16 * 256 * 2
+    tokens = int(size_gb * 1e9 // target_row) + 1  # its padding page, of one token here
+    assert tokens == 518_799 and abs(4 * tokens * (target_row + draft_row) / GiB - 316.65) < 0.01
+    assert tokens * (target_row + draft_row) <= need == 5 * 16 * GiB
+
+
+@pytest.mark.parametrize("kind, kv_dtype, row", [
+    ("eagle3", "auto", 2), ("draft", "auto", 2), ("draft", "fp8_e4m3", 1),  # --kv-cache-dtype is the draft's too
+    ("dflash", "fp8_e4m3", 2), ("dspark", "fp8_e4m3", 2)])  # a block drafter's fa4 attention keeps its own dtype
+def test_the_drafts_kv_type_is_the_one_sglang_gives_it(prepared_vllm, monkeypatch, kind, kv_dtype, row):
+    monkeypatch.setattr(sg, "second_model_config", lambda repo, model: HEAD)
+    cfg = _tiered(f"{kind}:org/second:3", kv_dtype=kv_dtype)
+    target = 28 * (2 if kv_dtype == "auto" else 1)
+    assert get_backend("sglang").tier_host_need(cfg, prepared_vllm, 56 * GiB) == (56 + 56 * row // target) * GiB
+
+
+def test_a_checkpoint_served_as_stored_may_keep_its_cache_in_fp8(prepared_vllm, monkeypatch):
+    # Its own config can ask for an fp8 cache under "auto" (kv_cache_dtype.py lines 52-63): half the target's row is
+    # twice the tokens, in the draft's pool too. The profile does not say, so the larger is budgeted.
+    monkeypatch.setattr(sg, "second_model_config", lambda repo, model: HEAD)
+    cfg = _tiered("eagle3:org/second:3", quant="ckpt-fp8")
+    assert get_backend("sglang").tier_host_need(cfg, prepared_vllm, 28 * GiB) == 30 * GiB
+
+
+def test_an_mtp_head_is_counted_by_its_own_layers(monkeypatch):
+    from tests.test_hybrid_memory import qwen35
+
+    monkeypatch.setattr(sg, "_hicache_features", lambda: ALL)
+    pm = qwen35("sglang")
+    pm.arch.mtp_layers = 1  # beside 8 full layers of the same heads
+    be = get_backend("sglang")
+    assert be.tier_host_need(_tiered("mtp:3"), pm, 8 * GiB) == 9 * GiB
+    pm.arch.mtp_layers = 0
+    assert "MTP head" in be.tier_refusal(_tiered("mtp:3"), pm)
+
+
+def test_a_gemma_4_assistant_reads_the_targets_cache_and_has_no_pool(prepared_vllm, monkeypatch):
+    monkeypatch.setattr(sg, "second_model_config", lambda repo, model: pytest.fail("no pool: nothing to read"))
+    assert get_backend("sglang").tier_host_need(_tiered("assist:google/gemma-4-assistant:3"), prepared_vllm,
+                                                GiB) == GiB
+
+
+@pytest.mark.parametrize("config, why", [
+    (None, "could not be read"),
+    ({**HEAD, "num_key_value_heads": None}, "does not say"),
+    ({"model_type": "qwen3", "num_hidden_layers": 1, "num_attention_heads": 16, "num_key_value_heads": 8,
+      "hidden_size": 1024}, "does not say"),  # transformers' default head size for qwen3 is not hidden / heads
+    ({**HEAD, "layer_types": ["sliding_attention"], "sliding_window": 4096}, "not all full attention"),
+    ({**HEAD, "kv_lora_rank": 512, "qk_rope_head_dim": 64}, "not all full attention"),
+    ({**HEAD, "model_type": "nemotron_h"}, "not all full attention")])
+def test_a_second_model_whose_cache_is_not_known_for_certain_gets_no_tier(prepared_vllm, monkeypatch, config, why):
+    monkeypatch.setattr(sg, "_hicache_features", lambda: ALL)
+    monkeypatch.setattr(sg, "second_model_config", lambda repo, model: config)
+    be = get_backend("sglang")
+    said = be.tier_refusal(_tiered("draft:org/second:3"), prepared_vllm)
+    assert said.startswith("SGLang gives org/second a host pool of its own beside the tier") and why in said
+    assert be.tier_refusal(_tiered("ngram:12"), prepared_vllm) is None
+    with pytest.raises(ValueError):
+        be.tier_host_need(_tiered("draft:org/second:3"), prepared_vllm, GiB)
+
+
+def test_a_target_whose_rows_are_not_known_gets_no_tier_with_a_draft(prepared_vllm, monkeypatch):
+    monkeypatch.setattr(sg, "_hicache_features", lambda: ALL)
+    monkeypatch.setattr(sg, "second_model_config", lambda repo, model: HEAD)
+    for unknown in ({"layout_note": "unrecognised layer types mamba"}, {"mla_unknown": "indexed"}):
+        pm = prepared_vllm.model_copy(update={"arch": prepared_vllm.arch.model_copy(update=unknown)})
+        assert "this model's own" in get_backend("sglang").tier_refusal(_tiered("eagle3:org/head:3"), pm)
+
+
+def test_the_second_models_config_is_read_from_the_commit_the_launch_names(prepared_vllm, monkeypatch, tmp_path):
+    import rigtune.hfconfig as hc
+
+    asked, read = [], hc.fetch_config
+
+    def fetch(spec, token=None):
+        if os.path.isdir(spec.hf_id):
+            return read(spec)
+        asked.append((spec.hf_id, spec.revision))
+        return HEAD
+
+    monkeypatch.setattr(hc, "snapshot_dir", lambda spec, cache_dir=None: None)
+    monkeypatch.setattr(hc, "fetch_config", fetch)
+    pm = prepared_vllm.model_copy(update={"spec_revisions": {"org/head": "c" * 40}})
+    assert sg.second_model_config("org/head", pm) == HEAD and asked == [("org/head", "c" * 40)]
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "kept"}), encoding="utf-8")
+    monkeypatch.setattr(hc, "snapshot_dir", lambda spec, cache_dir=None: tmp_path)  # kept already: the Hub is not asked
+    assert sg.second_model_config("org/head", pm) == {"model_type": "kept"} and len(asked) == 1
+    monkeypatch.setattr(hc, "snapshot_dir", lambda spec, cache_dir=None: None)
+    assert sg.second_model_config("org/head", pm.model_copy(update={"hub_off": True})) is None and len(asked) == 1
+    assert sg.second_model_config("local/head-1234", pm) is None and len(asked) == 1  # its folder is not known here
+    here = pm.model_copy(update={"spec_paths": {"local/head-1234": str(tmp_path)}, "hub_off": True})
+    assert sg.second_model_config("local/head-1234", here) == {"model_type": "kept"} and len(asked) == 1
+    monkeypatch.setattr(hc, "fetch_config", lambda spec, token=None: 1 / 0)
+    assert sg.second_model_config("org/head", pm) is None
+
+
+def test_no_second_pool_is_planned_for_a_vllm_tier(prepared_vllm):
+    cfg = Config(backend="vllm", quant="bf16", batch=64, kv_tier="host:16", spec_decode="eagle3:org/head:3")
+    assert get_backend("vllm").tier_host_need(cfg, prepared_vllm, GiB) == GiB  # cpu_bytes_to_use is the whole tier

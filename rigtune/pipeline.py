@@ -511,7 +511,7 @@ def tier_refusal(hw: HardwareDescriptor, be: BaseBackend, pm: PreparedModel, c: 
                 "the memory the GPU's KV cache is already in")
     if engines > 1 and disk_gib:
         return "replicas get a tier in host RAM only"
-    need = be.tier_host_need(c, host_gib * GiB) * engines
+    need = be.tier_host_need(c, pm, host_gib * GiB) * engines
     room, binding = _host_room(hw, be, engines)
     if need > room:
         if engines > 1:
@@ -696,7 +696,7 @@ def tier_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: 
         if w <= TIER_WORKING_SET_GATE * g:
             return [], f"{lead}: {seen}"
         room, binding = _host_room(hw, be, engines)
-        per_byte = be.tier_host_need(c, GiB) * engines / GiB  # SGLang adds a second model's host pool
+        per_byte = be.tier_host_need(c, pm, GiB) * engines / GiB  # SGLang adds a second model's host pool
         least = math.ceil(max(w, TIER_OVER_POOL * g) / GiB)  # replicas: all of the working set, in whole GiB
         if engines > 1 and TIER_HEADROOM * w >= TIER_OVER_POOL * g and least * GiB * per_byte > room:
             return [], (f"{lead}: {seen}; holding all of it on {engines} engines takes {least * per_byte:.0f} GiB of "

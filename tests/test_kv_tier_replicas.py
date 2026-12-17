@@ -27,6 +27,7 @@ from rigtune.memlog import MeasuredMemory
 from rigtune.memory import host_tier_budget
 from rigtune.models import Config, GiB, MemoryObservation, StartupCost, TrialMetrics, TrialResult
 from rigtune.pipeline import tier_variants_fn
+from tests.test_kv_tier_gate import SAME_WIDTH
 from tests.test_layout_by_level import _LevelRunner, _metrics, _with_reference
 from tests.test_session_replay import _Server, gated_engine
 from tests.test_tpxdp import _gpus
@@ -88,7 +89,8 @@ def test_dev_shm_holds_every_vllm_engines_tier(engines, prepared_vllm, monkeypat
                    "its CPU tier, is free")
 
 
-def test_sglangs_second_pool_is_counted_on_every_engine(engines, prepared_vllm):
+def test_sglangs_second_pool_is_counted_on_every_engine(engines, prepared_vllm, monkeypatch):
+    monkeypatch.setattr(sg, "second_model_config", lambda repo, model: SAME_WIDTH)
     hw = _machine(400)
     eagle = {"spec_decode": "eagle3:lmsys/sglang-EAGLE3-LLaMA3.1-Instruct-8B:3"}
     room = host_tier_budget(hw, 4 * 10 * GiB)
@@ -366,6 +368,7 @@ def test_a_tier_is_never_under_one_and_a_fifth_of_the_pool(engines, prepared_vll
 def test_sglangs_second_pool_is_counted_in_the_size_and_in_what_it_would_take(engines, prepared_vllm, monkeypatch):
     pm = prepared_vllm.model_copy(update={"backend": "sglang"})
     cfg = _cfg("sglang", spec_decode="eagle3:lmsys/sglang-EAGLE3-LLaMA3.1-Instruct-8B:3")
+    monkeypatch.setattr(sg, "second_model_config", lambda repo, model: SAME_WIDTH)
     monkeypatch.setattr(memmod, "host_tier_budget", lambda hw, reserve=0: 176 * GiB)
     tier, note = _tier(_machine(400), pm, _leader(800_000, cfg=cfg))
     assert tier == "host:22" and "(host:22 on each, 176 GiB in all)" in note

@@ -368,7 +368,7 @@ With `--kv-tier auto` and `--layout replicas` or `auto`, the single-GPU search t
 
 - **When:** the rule for one engine, applied to each replica. The conversations live in the replicas' own trial are shared out evenly, a system prompt they share is held once by every engine, and the result must be above 0.8× the GPU pool an engine logged (the smallest one's).
 - **How large:** 1.25× that, at least 1.2× the pool. `kv_tier` in the profile (`host:26`) is the RAM of **each** engine, so four replicas take 104 GiB.
-- **The RAM is checked for all the engines together:** the tiers, the 8 GiB (10 GiB on SGLang) left free for every engine, `/dev/shm` on vLLM, and SGLang's second pool with a drafter.
+- **The RAM is checked for all the engines together:** the tiers, the 8 GiB (10 GiB on SGLang) left free for every engine, `/dev/shm` on vLLM, and the second pool SGLang keeps for a draft model, at the draft's own width. A draft whose width rigtune cannot read for certain gets no tier, on one engine too.
 - **All or nothing:** if the RAM cannot hold every live conversation, nothing is tried, and the note says how much it would take. In simulation a smaller cache gained nothing: the conversation that comes back next is the one just thrown out.
 - It is served only if it measures better by more than the tie margin, like any other layout trial. Host RAM only: replicas get no disk tier.
 
