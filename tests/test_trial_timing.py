@@ -109,3 +109,48 @@ def test_failures_keep_partial_stamps_and_cannot_reuse_success(monkeypatch):
                 assert t.healthy is False and t.health_end_s == 12 and t.exception_s is None
             else:
                 assert t.healthy is True and t.measure_start_s == 12 and t.exception_s == 23
+
+
+@pytest.mark.parametrize("success", [False, True])
+def test_first_workload_success_does_not_count_short_warmup_or_wait_for_drain(monkeypatch, success):
+    from contextlib import nullcontext
+
+    from rigtune.backends.base import LlmtraceHooks
+    from rigtune.calibrate import measure
+    from rigtune.calibrate.tokens import TokenCounter
+    from rigtune.models import TrialTiming
+
+    seen = []
+    now = [9]
+    monkeypatch.setattr(TrialTiming, "elapsed", lambda self: now[0])
+    monkeypatch.setattr(measure, "_client", lambda *args, **kwargs: nullcontext(object()))
+
+    async def respond(client, url, body, timeout, counter):
+        count = body["max_tokens"]
+        seen.append((count, body["prompt"]))
+        now[0] += 2
+        ok = count == 16 or (success and sum(n == 32 for n, _ in seen) > 1)
+        return measure.RequestOutcome(ok=ok, tokens=count if ok else 0, duration_s=2, ttft_s=1,
+                                      token_source="usage", error=None if ok else "fail")
+
+    monkeypatch.setattr(measure, "_one_request", respond)
+    levels = []
+
+    def run(**kwargs):
+        workload = Workload(n_prompts=4, prefill_tokens=64, decode_tokens=32, concurrencies=(1,))
+        measure.run_trial("http://unused", LlmtraceHooks(), workload,
+                          counter=TokenCounter(encode=lambda s: len(s.split()), name="words"),
+                          on_level=lambda c, rows: levels.append((c, len(rows))), **kwargs)
+
+    trace = TrialTiming()
+    run(timing=trace)
+    assert [n for n, _ in seen] == [16, 16, 32, 32, 32, 32]
+    assert (trace.warmup_start_s, trace.warmup_end_s) == (9, 13)
+    if success:
+        assert (trace.first_request_start_s, trace.first_request_end_s) == (15, 17)
+    else:
+        assert trace.first_request_start_s is trace.first_request_end_s is None
+    sent = seen.copy()
+    seen.clear()
+    run()
+    assert sent == seen and levels == [(1, 4), (1, 4)]

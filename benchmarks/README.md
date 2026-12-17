@@ -45,6 +45,24 @@ rigtune report                   # writes benchmarks/RESULTS.md + benchmarks/thr
 - **SLO**: whether the row's TTFT at its scored concurrency is under the workload's ceiling. `rigtune report` compares rigtune against the *best default that meets the SLO*; defaults that miss it are shown but do not count as the baseline.
 
 
+## Opt-in launch timing
+
+Set `RIGTUNE_TRIAL_TIMING=1` for a single-GPU calibration to add a `timing` sibling to individual runner
+attempts in the local ledger. Off by default. There are no extra requests. Leave it off for ordinary comparisons
+since observing time may affect a close cutoff.
+
+Values ending in `_s` are monotonic offsets in seconds from the start of that attempt. Subtract the start of a
+call from its end for elapsed time. Memory is the pre-launch memory-floor check including any wait. Launch is
+the backend launch call. Health follows its return, with `healthy` recording the answer. A raised exception
+has its own offset. Stop is the process stop call. None of these proves that GPU memory was released.
+The older `startup` engine timers, including process-to-ready and stop duration, overlap these observations.
+
+Measurement includes prompt preparation, the short warm-up drive, normal traffic and any retries or idle tail.
+The first request pair belongs to the first successful workload completion, even on a level later remeasured.
+Its start follows client admission. Its end is client-observed completion, including parsing. Only single-process
+closed-loop non-session measurements have that pair. The quality and gate offsets cover calls that can do no
+work. Absent markers are unknown. Never add nested intervals to runner time. Profiles and scores omit this data.
+
 ## Explain a budget cutoff without launching an engine
 
 Run `python -m benchmarks.decision_replay` from the checkout. The defaults are the December drop-in ledgers

@@ -708,6 +708,7 @@ async def _drive(
     counter: Optional[TokenCounter] = None,
     keep_text: bool = False,
     shared_open: Any = None,
+    timing: Optional[TrialTiming] = None,
 ) -> List[RequestOutcome]:
     counter = counter or TokenCounter()
     if workload.sessions:
@@ -733,7 +734,14 @@ async def _drive(
                 body["stream_options"] = {"include_usage": True}
             async with sem:
                 texts = {"keep_text": True} if keep_text else {}  # the call is unchanged unless text is kept
-                results.append(await _one_request(client, url, body, timeout, counter, **texts))
+                # Only measured, single-client-process closed-loop traffic receives a clock.
+                # Several calls can be in flight. The first success to return owns both offsets.
+                start = timing.elapsed() if timing is not None and timing.first_request_end_s is None else None
+                outcome = await _one_request(client, url, body, timeout, counter, **texts)
+                if timing is not None and timing.first_request_end_s is None and outcome.ok:
+                    timing.first_request_end_s = timing.elapsed()
+                    timing.first_request_start_s = start
+                results.append(outcome)
 
         await asyncio.gather(*(worker(p) for p in workload.prompts))
     return results
@@ -1697,7 +1705,7 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
                    clients: int, request_timeout: float, answers: bool,
                    close_call: Optional[Callable[[TrialMetrics], bool]], tail: Callable[[TrialMetrics], bool],
                    idle_tail_s: float, sleep: Callable[[float], None], pid: Optional[int],
-                   prompt_tokens: int, engines: Sequence[str] = ()) -> _Level:
+                   prompt_tokens: int, engines: Sequence[str] = (), timing: Optional[TrialTiming] = None) -> _Level:
     """Measure concurrency level `c` on prompt set k (its close call on k + the workload's number of levels)."""
     level = _level_workload(workload, k, counter)
     n = level.level_requests(c)
@@ -1721,7 +1729,9 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
                                   load=load)
         started()
         t0 = time.perf_counter()
-        got, late, busy = asyncio.run(_watched(_drive(base_url, hooks, lw, c, request_timeout, counter, **texts)))
+        stamps = {"timing": timing} if timing is not None else {}
+        got, late, busy = asyncio.run(_watched(
+            _drive(base_url, hooks, lw, c, request_timeout, counter, **texts, **stamps)))
         load.lags_ms.extend(late)
         load.busy_shares.append(busy)
         return got, time.perf_counter() - t0
@@ -1955,10 +1965,14 @@ def run_trial(
         )
         if workload.sessions:
             small = _session_warmup(workload, small)
+        if timing is not None:
+            timing.warmup_start_s = timing.elapsed()
         try:
             asyncio.run(_drive(base_url, hooks, small, top, request_timeout, counter))
         except Exception as exc:
             logger.debug("warmup failed: %s", exc)
+        if timing is not None:
+            timing.warmup_end_s = timing.elapsed()
 
     if arrival_rate is not None:
         return _open_loop(base_url, hooks, workload, arrival_rate, seed, pid, request_timeout, counter, prompt_tokens)
@@ -1979,7 +1993,8 @@ def run_trial(
         levels.sort(key=lambda kc: -kc[1])
     def measure(k: int, c: int, tail: Callable[[TrialMetrics], bool]) -> _Level:
         return _measure_level(base_url, hooks, workload, k, c, counter, clients, request_timeout, answers, close_call,
-                              tail, idle_tail_s, sleep, pid, prompt_tokens, watch)
+                              tail, idle_tail_s, sleep, pid, prompt_tokens, watch,
+                              **({"timing": timing} if timing is not None else {}))
 
     rounds = len(workload.concurrencies)  # a level's prompts: k, its close call's k + rounds; again: + 2 rounds
     for i, (k, c) in enumerate(levels):

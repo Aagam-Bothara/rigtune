@@ -836,6 +836,10 @@ class TrialTiming(BaseModel):
     healthy: Optional[bool] = None
     measure_start_s: Optional[float] = None
     measure_end_s: Optional[float] = None
+    warmup_start_s: Optional[float] = None
+    warmup_end_s: Optional[float] = None
+    first_request_start_s: Optional[float] = None
+    first_request_end_s: Optional[float] = None
     quality_start_s: Optional[float] = None
     quality_end_s: Optional[float] = None
     gate_start_s: Optional[float] = None
