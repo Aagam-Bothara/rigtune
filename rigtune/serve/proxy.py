@@ -688,8 +688,9 @@ def create_app(
                     return await local.send(built if built is not None else build_engine(), stream=True)
                 headers = local_headers()
                 if request.method == "POST":  # a large body (images) is digested off the event loop
-                    prompt = (read_prompt(body) if len(body) < BIG_BODY
-                              else await anyio.to_thread.run_sync(read_prompt, body))
+                    ends = bal.routing == "sticky"
+                    prompt = (read_prompt(body, ends) if len(body) < BIG_BODY
+                              else await anyio.to_thread.run_sync(read_prompt, body, ends))
                 while True:
                     replica = bal.choose(prompt, exclude=tried)
                     replica_epoch = bal.epoch(replica)

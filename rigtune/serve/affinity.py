@@ -107,10 +107,12 @@ def read_engine_metrics(text: str) -> Optional[EngineReading]:
 
 @dataclass(frozen=True)
 class Prompt:
-    """A request's prompt as the balancer sees it: cumulative block digests and a token estimate."""
+    """A request's prompt as the balancer sees it: cumulative block digests and a token estimate, and for sticky routing
+    a digest of everything up to the end of each message."""
 
     blocks: Tuple[bytes, ...] = ()
     tokens: int = 0
+    ends: Tuple[bytes, ...] = ()
 
 
 def _text(body: Mapping[str, Any], limit: int = MAX_BLOCKS * BLOCK_CHARS) -> str:
@@ -136,13 +138,30 @@ def _text(body: Mapping[str, Any], limit: int = MAX_BLOCKS * BLOCK_CHARS) -> str
     return "\n".join(parts)[:limit]
 
 
-def read_prompt(raw: bytes) -> Prompt:
-    """Digest a request body's prompt. Anything that is not a JSON object with a prompt gives an empty Prompt."""
+def _ends(body: Mapping[str, Any]) -> Tuple[bytes, ...]:
+    """Per message, a digest of the prompt up to and with it, however long: a conversation's next request holds the last
+    one's messages and more. Blocks cannot tell that apart from a shared system prompt: a short question ends inside
+    one, and they stop at MAX_BLOCKS. None for a prompt that is not a list of messages."""
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return ()
+    h = hashlib.blake2b(key=_KEY, digest_size=8)
+    out: List[bytes] = []
+    for item in [{k: body[k] for k in ("model", "tools", "system", "instructions") if k in body}, *messages]:
+        h.update(json.dumps(item, sort_keys=True).encode() + b"\n")  # ASCII, so any text encodes
+        out.append(h.digest())
+    return tuple(out[1:])
+
+
+def read_prompt(raw: bytes, ends: bool = False) -> Prompt:
+    """Digest a request body's prompt, with each message's end if asked. Anything that is not a JSON object with a
+    prompt gives an empty Prompt."""
     if not raw:
         return Prompt()
     try:
         body = json.loads(raw)
         text = _text(body) if isinstance(body, dict) else ""
+        marks = _ends(body) if ends and text else ()
     except (ValueError, UnicodeDecodeError, RecursionError):
         return Prompt()
     if not text:
@@ -152,7 +171,7 @@ def read_prompt(raw: bytes) -> Prompt:
     for i in range(len(text) // BLOCK_CHARS):
         h.update(text[i * BLOCK_CHARS:(i + 1) * BLOCK_CHARS].encode("utf-8", "surrogatepass"))
         blocks.append(h.digest())  # cumulative: block i's digest covers blocks 0..i
-    return Prompt(tuple(blocks), -(-len(text) // CHARS_PER_TOKEN))
+    return Prompt(tuple(blocks), -(-len(text) // CHARS_PER_TOKEN), marks)
 
 
 class PrefixDirectory:
@@ -161,7 +180,7 @@ class PrefixDirectory:
     def __init__(self, n: int, ttl_s: float = TTL_S, max_entries: int = MAX_ENTRIES,
                  clock: Callable[[], float] = time.monotonic):
         self._seen: List[OrderedDict[bytes, float]] = [OrderedDict() for _ in range(n)]
-        self._ends: List[OrderedDict[bytes, float]] = [OrderedDict() for _ in range(n)]  # each prompt's last block
+        self._ends: List[OrderedDict[bytes, float]] = [OrderedDict() for _ in range(n)]  # where each prompt ended
         self.ttl_s = ttl_s
         self.max_entries = max_entries
         self._clock = clock
@@ -194,19 +213,20 @@ class PrefixDirectory:
                 seen.move_to_end(b)
             while len(seen) > self.max_entries:
                 seen.popitem(last=False)
+            if not prompt.ends:
+                return
             ends = self._ends[i]
-            ends[prompt.blocks[-1]] = now
-            ends.move_to_end(prompt.blocks[-1])
+            ends[prompt.ends[-1]] = now
+            ends.move_to_end(prompt.ends[-1])
             while len(ends) > self.max_entries:
                 ends.popitem(last=False)
 
     def continued(self, prompt: Prompt) -> List[Optional[bytes]]:
-        """Per replica, the end of the longest prompt it answered that this one goes on from, or None. A prompt that
-        only shares a system prompt with others goes past where they part, so it finds none (but for a question
-        shorter than a block, and spend() lets only one request have each)."""
+        """Per replica, the end of the longest prompt it answered that this one goes on from with more messages, or None.
+        The same prompt again, or one that shares only a system prompt, is not a conversation coming back."""
         cutoff = self._clock() - self.ttl_s
         with self._lock:
-            return [next((b for b in reversed(prompt.blocks) if ends.get(b, cutoff - 1.0) >= cutoff), None)
+            return [next((b for b in reversed(prompt.ends[:-1]) if ends.get(b, cutoff - 1.0) >= cutoff), None)
                     for ends in self._ends]
 
     def spend(self, i: int, end: bytes) -> None:
