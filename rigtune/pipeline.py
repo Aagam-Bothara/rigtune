@@ -525,20 +525,38 @@ def tier_refusal(hw: HardwareDescriptor, be: BaseBackend, pm: PreparedModel, c: 
     """Why `c`, which carries a KV-cache tier, cannot run here, or None when it can: the engine's own rules,
     the host RAM it would take, and for a disk tier the engine's file tier, the directory rule and disk. With
     `engines` above 1 (the replicas layout) each of them gets a tier of that size, and all are budgeted together."""
+    reason, need = tier_fixed_refusal(be, pm, c, replicas=engines > 1)
+    return reason or tier_room_refusal(hw, be, c, need, engines)
+
+
+def tier_fixed_refusal(be: BaseBackend, pm: PreparedModel, c: Config,
+                       replicas: bool = False) -> Tuple[Optional[str], int]:
+    """The part of tier_refusal that what is free on the host does not change, and so no wait either: (why `c`'s tier
+    cannot run, the host RAM one engine's tier takes where it can). It may read a model's config, from the Hub too."""
+    from rigtune import kvtier
+
+    host_gib, disk_gib = c.tier_gib
+    reason, need = be.tier_check(c, pm, host_gib * GiB)
+    if not reason and replicas and disk_gib:
+        reason = "replicas get a tier in host RAM only"
+    if not reason and disk_gib:
+        reason = be.tier_disk_refusal() or kvtier.refusal(kvtier.tier_root())
+    return reason, (0 if reason else need)
+
+
+def tier_room_refusal(hw: HardwareDescriptor, be: BaseBackend, c: Config, need: int,
+                      engines: int = 1) -> Optional[str]:
+    """The part of tier_refusal that depends on the host as it is now: its kind of memory, the host RAM and /dev/shm
+    free for `engines` tiers of `need` bytes each, and the disk free for a disk tier."""
     from rigtune import kvtier
     from rigtune.memory import disk_tier_budget
 
-    reason = be.tier_refusal(c, pm)
-    if reason:
-        return reason
     host_gib, disk_gib = c.tier_gib
     if host_gib and hw.gpu is not None and hw.gpu.unified_memory:
         # The GPU's KV cache is already in system memory: a host tier would take from the same pool it relieves.
         return (f"{hw.gpu.name} has no memory of its own (it shares the system's), so a CPU tier would take from "
                 "the memory the GPU's KV cache is already in")
-    if engines > 1 and disk_gib:
-        return "replicas get a tier in host RAM only"
-    need = be.tier_host_need(c, pm, host_gib * GiB) * engines
+    need = need * engines
     room, binding = _host_room(hw, be, engines)
     if need > room:
         if engines > 1:
@@ -547,13 +565,7 @@ def tier_refusal(hw: HardwareDescriptor, be: BaseBackend, pm: PreparedModel, c: 
         return (f"the tier takes {need / GiB:.0f} GiB of host RAM and {room / GiB:.0f} GiB of {binding} is "
                 "free")
     if disk_gib:
-        reason = be.tier_disk_refusal()
-        if reason:
-            return reason
         root = kvtier.tier_root()
-        reason = kvtier.refusal(root)
-        if reason:
-            return reason
         if disk_gib * GiB > disk_tier_budget(root):
             return f"{disk_gib} GiB of disk is not free under {root}"
     return None

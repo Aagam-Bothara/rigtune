@@ -171,6 +171,7 @@ def served(engines, monkeypatch):
     monkeypatch.setattr(vl, "_shm_free", lambda: int(max(0, ram["shm"] - held()) * GiB))
     monkeypatch.setattr(sup, "TIER_RELEASE_WAIT_S", 0.3, raising=False)
     monkeypatch.setattr(sup, "TIER_RELEASE_POLL_S", 0.01, raising=False)
+    monkeypatch.setattr(sup, "TIER_SETTLE_S", 0.03, raising=False)
 
     class Process(_Proc):
         def __init__(self, spec, port, url, log_path=None):
@@ -184,6 +185,9 @@ def served(engines, monkeypatch):
 
         def start(self):
             return self
+
+        def gone(self):
+            return not self.alive() and not holds(self)
 
     monkeypatch.setattr(hwmod, "probe_cpu", probe)
     monkeypatch.setattr(sup, "Process", Process)
@@ -569,32 +573,127 @@ def test_replica_supervisor_stops_started_engines_on_keyboard_interrupt(served, 
     monkeypatch.setattr(sup.supervisors[1], "start", real_start)
 
 
-def test_claim_tier_fails_fast_on_static_shm_or_probe_errors_and_avoids_repeated_draft_lookups(
-        unwatched, prepared_vllm, monkeypatch):
-    import rigtune.hardware as hwmod
+@pytest.fixture
+def patient(unwatched, monkeypatch):
+    """A long wait for a dead engine's memory (5 s), so a test can tell whether it was sat through."""
     import rigtune.serve.supervisor as supmod
 
-    ram, launched = unwatched
+    monkeypatch.setattr(supmod, "TIER_RELEASE_WAIT_S", 5.0)
+    return unwatched
+
+
+def _claims(replica):
+    began = time.monotonic()
+    replica._claim_tier()
+    return time.monotonic() - began
+
+
+@pytest.mark.parametrize("short_of", ["free", "shm"])
+def test_a_shortage_that_is_not_the_old_processs_memory_is_not_waited_out(patient, prepared_vllm, short_of):
+    """Once the engine that died and its children are gone, their memory is back: what is still missing then is
+    someone else's, and no wait brings it."""
+    ram, launched = patient
     sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"))
     sup.start()
-    monkeypatch.setattr(supmod, "TIER_RELEASE_WAIT_S", 5.0)
-    monkeypatch.setattr(supmod, "TIER_RELEASE_POLL_S", 0.05)
-
-    # /dev/shm exhausted with engines=1: fails immediately (no 5 s wait).
-    ram["shm"] = 95
-    [r1] = _dead(sup, launched, 1)
-    t0 = time.monotonic()
-    r1._claim_tier()
-    assert r1.cfg.kv_tier is None and time.monotonic() - t0 < 1.0
-
-    # probe_cpu failure: fails immediately (no 5 s wait).
-    ram["shm"] = 2000
-    monkeypatch.setattr(hwmod, "probe_cpu", lambda: (_ for _ in ()).throw(RuntimeError("no /proc/meminfo")))
-    [r2] = _dead(sup, launched, 2)
-    t0 = time.monotonic()
-    r2._claim_tier()
-    assert r2.cfg.kv_tier is None and time.monotonic() - t0 < 1.0
+    ram[short_of] = 100  # 10 GiB beside the three that run
+    [one] = _dead(sup, launched, 1)
+    assert _claims(one) < 1 and one.cfg.kv_tier is None and "the tier takes 30 GiB" in one.tier_warning
     sup.stop()
+
+
+@pytest.mark.parametrize("short_of, free", [("free", 150), ("shm", 125)])
+def test_memory_the_old_process_still_holds_is_waited_for_in_dev_shm_too(patient, prepared_vllm, short_of, free):
+    """vLLM pins its /dev/shm region for the GPU (0.33.0 v1/kv_offload/cpu/gpu_worker.py lines 203-262, 816), as
+    SGLang pins its pool, and a killed process's pinned pages come back late."""
+    ram, launched = patient
+    sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"))
+    sup.start()
+    ram.update({short_of: free, "late": 5})  # 30 GiB too little until the old engine's 30 are back, five looks on
+    [one] = _dead(sup, launched, 1)
+    assert _claims(one) < 2 and one.cfg.kv_tier == "host:30" and one.tier_warning is None
+    sup.stop()
+
+
+def test_what_no_wait_can_change_is_not_waited_for(patient, prepared_vllm, monkeypatch):
+    import rigtune.hardware as hwmod
+
+    ram, launched = patient
+    sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"))
+    sup.start()
+    ram["late"] = 10**9  # the old engines' memory never comes back: any wait would be the whole 5 s
+    one, two, three = _dead(sup, launched, 1, 2, 3)
+    be = one.backend
+    with monkeypatch.context() as m:
+        m.setattr(be, "tier_refusal", lambda cfg, model: "this engine build has no tier")
+        assert _claims(one) < 1 and one.tier_warning.endswith("this engine build has no tier")  # the engine's own
+    with monkeypatch.context() as m:
+        m.setattr(be, "tier_host_need", lambda cfg, model, host: 1 / 0)  # a second model's config, unreadable
+        assert _claims(two) < 1 and "could not be checked (division by zero)" in two.tier_warning
+    monkeypatch.setattr(hwmod, "probe_cpu", lambda: (_ for _ in ()).throw(RuntimeError("no /proc/meminfo")))
+    assert _claims(three) < 1 and "could not be checked (no /proc/meminfo)" in three.tier_warning
+    assert not sup.tier_room.lock.locked()
+
+
+def test_a_restart_reads_each_config_once_and_not_with_the_room_locked(patient, prepared_vllm, monkeypatch):
+    ram, launched = patient
+    read = []
+    pm = prepared_vllm.model_copy(update={"backend": "sglang", "hf_paths": {"w8a8": "org/model-quantized.w8a8"}})
+    cfg = _cfg("sglang", kv_tier="host:30", spec_decode="draft:org/second:3").model_copy(update={"quant": "w8a8"})
+    sup = _supervisor(pm, cfg)
+
+    def config(repo, revision, hub_off, path=None):
+        read.append((repo, sup.tier_room.lock.locked()))
+        return SAME_WIDTH if repo == "org/second" else {"quantization_config": {"quant_method": "compressed-tensors"}}
+
+    monkeypatch.setattr(sg, "checkpoint_config", config)
+    ram["free"] = 400
+    sup.start()
+    del read[:]
+    # A tier of 30 and as much again for the draft, 60 GiB: 58 are free beside the four pools of 28 the stand-ins
+    # hold, and 86 once the dead one's is back, three looks on.
+    ram.update(free=170, late=3)
+    [one] = _dead(sup, launched, 1)
+    one._claim_tier()
+    assert one.cfg.kv_tier == "host:30" and ram["probed"] >= 4
+    assert sorted(read) == [("org/model-quantized.w8a8", False), ("org/second", False)]  # the Hub may be asked here
+    sup.stop()
+
+
+def test_the_old_engine_is_gone_when_nothing_of_its_process_group_is_left(monkeypatch):
+    """A killed engine's children hold its pool: vLLM's engine core, SGLang's scheduler. They are signalled with the
+    server (Process.stop) and may outlive it."""
+    import rigtune.backends.base as base
+
+    class Server:
+        pid, code = 4242, None
+
+        def poll(self):
+            return self.code
+
+    left = {4242: True}
+
+    def killpg(pgid, sig):
+        assert sig == 0
+        if not left[pgid]:
+            raise ProcessLookupError
+        if left[pgid] == "another user's":
+            raise PermissionError
+
+    monkeypatch.setattr(base.sys, "platform", "linux")
+    monkeypatch.setattr(base.os, "killpg", killpg, raising=False)
+    p = base.Process(base.LaunchSpec(args=["engine"]), 8000, "http://127.0.0.1:8000/health")
+    assert p.gone()  # never started
+    p._proc = Server()
+    assert not p.gone()  # running
+    Server.code = -9
+    assert not p.gone()  # the server is dead, a child is not
+    left[4242] = "another user's"
+    assert not p.gone()  # something is there
+    left[4242] = False
+    assert p.gone()
+    monkeypatch.setattr(base.sys, "platform", "win32")  # no process groups: the server itself
+    left[4242] = True
+    assert p.gone()
 
 
 def test_replicas_without_a_tier_never_look_at_the_host(served, prepared_vllm):

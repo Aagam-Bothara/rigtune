@@ -1125,7 +1125,7 @@ class SglangBackend(BaseBackend):
 
     # ---- KV-cache tier
 
-    def tier_refusal(self, cfg: Config, model: PreparedModel) -> Optional[str]:
+    def _tier_flags_refusal(self, cfg: Config) -> Optional[str]:
         features, origin = feature_answer("hicache")
         if "hicache" not in features:
             return f"the SGLang that would run has no --enable-hierarchical-cache with --hicache-size {origin}"
@@ -1133,11 +1133,28 @@ class SglangBackend(BaseBackend):
             return "SGLang's hierarchical cache refuses --disable-radix-cache"
         if cfg.tp > 1:
             return "not offered with tensor parallelism (--hicache-size is per rank; never run)"
-        _, unknown = sglang_draft_share(cfg, model)
-        if unknown:
-            second = speculative.parse(cfg.spec_decode)[1] or "the checkpoint's own head"
-            return f"SGLang gives {second} a host pool of its own beside the tier, and {unknown}"
         return None
+
+    @staticmethod
+    def _second_pool_refusal(cfg: Config, unknown: str) -> str:
+        second = speculative.parse(cfg.spec_decode)[1] or "the checkpoint's own head"
+        return f"SGLang gives {second} a host pool of its own beside the tier, and {unknown}"
+
+    def tier_refusal(self, cfg: Config, model: PreparedModel) -> Optional[str]:
+        reason = self._tier_flags_refusal(cfg)
+        if reason:
+            return reason
+        _, unknown = sglang_draft_share(cfg, model)
+        return self._second_pool_refusal(cfg, unknown) if unknown else None
+
+    def tier_check(self, cfg: Config, model: PreparedModel, host_bytes: int) -> Tuple[Optional[str], int]:
+        reason = self._tier_flags_refusal(cfg)
+        if reason:
+            return reason, 0
+        share, unknown = sglang_draft_share(cfg, model)  # reads the second model's config, and the target's: once
+        if unknown:
+            return self._second_pool_refusal(cfg, unknown), 0
+        return None, host_bytes + math.ceil(host_bytes * share)
 
     def tier_disk_refusal(self) -> Optional[str]:
         features = feature("hicache")
