@@ -112,7 +112,16 @@ def test_replicas_get_no_disk_tier(engines, prepared_vllm):
 
 class _Proc:
     def __init__(self, port):
-        self.port, self.pid, self.stopped, self.ready = port, 4242, False, True
+        self.port, self.pid, self.stopped, self.ready, self._taken = port, 4242, False, True, False
+
+    @property
+    def taken(self):
+        """Whether it has allocated its pool: when a test says so, and no later than when it is ready."""
+        return self._taken or self.ready
+
+    @taken.setter
+    def taken(self, value):
+        self._taken = value
 
     def wait_ready(self, timeout=0):
         while not self.ready and not self.stopped:
@@ -131,10 +140,10 @@ class _Proc:
 
 @pytest.fixture
 def served(engines, monkeypatch):
-    """Engines launched as stand-ins that take their tier's RAM (and /dev/shm) once ready and until they have stopped
-    and the kernel let go of it (`ram["late"]` more looks at the host), on a machine with `ram["free"]` GiB free, and
-    `ram["shm"]` of /dev/shm, to begin with. `ram["probed"]` counts the looks at it; engines start at once unless
-    `ram["slow"]`."""
+    """Engines launched as stand-ins that take their tier's RAM (and /dev/shm) from when they allocate it (`taken`:
+    part way through a start, as the engines do, and at the latest when ready) until they have stopped and the kernel
+    let go of it (`ram["late"]` more looks at the host), on a machine with `ram["free"]` GiB free, and `ram["shm"]` of
+    /dev/shm, to begin with. `ram["probed"]` counts the looks at it; engines start at once unless `ram["slow"]`."""
     import rigtune.hardware as hwmod
     import rigtune.serve.supervisor as sup
     from rigtune.models import CPUInfo
@@ -146,9 +155,11 @@ def served(engines, monkeypatch):
 
     def holds(p):
         if p.alive():
-            return p.ready
-        p.gone = getattr(p, "gone", None) or ram["probed"]  # the look that first found it stopped
-        return ram["probed"] < p.gone + ram["late"]
+            return p.taken
+        if not p.taken:
+            return False  # it died before it took anything
+        p.gone_at = getattr(p, "gone_at", None) or ram["probed"]  # the look that first found it stopped
+        return ram["probed"] < p.gone_at + ram["late"]
 
     def held():
         return sum(gib for gib, p in launched if holds(p))
@@ -404,35 +415,124 @@ def test_one_engine_restart_rechecks_host_memory(served, prepared_vllm):
     assert s.cfg.kv_tier is None and "takes 30 GiB of host RAM" in s.tier_warning
 
 
-def test_launching_sibling_that_already_allocated_is_not_double_counted(unwatched, prepared_vllm, monkeypatch):
-    """A sibling already launching (past allocation, still in CUDA graphs) must not cause another restarting replica
-    to time out at TIER_RELEASE_WAIT_S and drop its tier when room exists after it settles."""
-    import rigtune.serve.supervisor as supmod
+def _restarting(replica, launched):
+    """A dead replica restarting in a thread, as its watch would: (the thread, its new process once it has one)."""
+    before = len(launched)
 
+    def restart():
+        replica._claim_tier()
+        with contextlib.suppress(RuntimeError):  # a launch the test lets die
+            replica._launch()
+
+    thread = threading.Thread(daemon=True, target=restart)
+    thread.start()
+    return thread, lambda: launched[before][1] if len(launched) > before else None
+
+
+@pytest.mark.parametrize("backend, tier, free, shm", [
+    # The review's cases. RAM: 105 GiB beside the two that run; the first to restart takes 40 and leaves 65, room for
+    # one more tier and its reserve (0.9 x 65 - 8 = 50.5) and not for two (0.9 x 65 - 16 = 42.5 < 80).
+    ("vllm", 40, 185, 2000),
+    # /dev/shm: 84 GiB beside the two that run; the first takes 38 and leaves 46: one more, not two.
+    ("vllm", 38, 400, 160),
+    ("sglang", 40, 185, 2000)])
+def test_a_sibling_that_holds_its_pool_while_it_finishes_starting_is_not_counted_twice(
+        unwatched, prepared_vllm, backend, tier, free, shm):
+    """vLLM 0.33.0 makes and fills its /dev/shm region when it sets up the KV cache (v1/engine/core.py line 372;
+    v1/worker/gpu_model_runner.py lines 7052-7054), before it captures CUDA graphs and warms up (core.py line 389), so
+    it holds its tier for the rest of a start that can outlast any wait for memory. SGLang 0.5.23 builds its host pool
+    after the graphs (srt/managers/scheduler.py lines 568 and 575), a shorter while before it is ready."""
     ram, launched = unwatched
-    ram["free"] = 250  # enough for all 4 x 40 GiB at initial start
-    sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:40"))
+    ram.update(free=4 * (tier + 10) + 60)
+    sup = _supervisor(prepared_vllm, _cfg(backend, kv_tier=f"host:{tier}"))
     sup.start()
-    ram.update(free=185, slow=True)  # 105 GiB free beside R0, R1 (80 GiB)
-    r2, r3 = _dead(sup, launched, 2, 3)
-    r2._claim_tier()
-    assert r2.cfg.kv_tier == "host:40"
-    monkeypatch.setattr(supmod, "TIER_RELEASE_WAIT_S", 0.05)
-    t2 = threading.Thread(daemon=True, target=r2._launch)
-    t2.start()
-    _until(lambda: r2 in sup.tier_room.launching)
-    # R2 has allocated its 40 GiB in RAM (65 GiB free left for R3) before finishing CUDA graphs.
-    ram["free"] = 145
-    t3 = threading.Thread(daemon=True, target=r3._claim_tier)
-    t3.start()
-    time.sleep(0.08)  # longer than TIER_RELEASE_WAIT_S (0.05s) while R2 is still launching
-    assert t3.is_alive() and r3.cfg.kv_tier == "host:40"
-    ram["free"] = 185  # restore fixture total now that held() will count R2's 40 GiB once ready=True
-    launched[-1][1].ready = True  # R2 settles; R3 wakes and sees 65 GiB free with engines=1
-    t2.join(5)
-    t3.join(5)
-    assert r3.cfg.kv_tier == "host:40"
+    ram.update(free=free, shm=shm, slow=True)
+    two, three = _dead(sup, launched, 2, 3)
+    starting_two, process_two = _restarting(two, launched)
+    _until(lambda: process_two() is not None)
+    process_two().taken = True  # its pool is allocated; graph capture and warm-up go on
+    starting_three, process_three = _restarting(three, launched)
+    time.sleep(0.6)  # twice the wait for a dead engine's memory
+    assert starting_three.is_alive() and process_three() is None and three.cfg.kv_tier == f"host:{tier}"
+    process_two().ready = True
+    _until(lambda: process_three() is not None)
+    process_three().ready = True
+    starting_two.join(5), starting_three.join(5)
+    assert [gib > tier - 3 for gib, p in launched if p.alive()] == [True] * 4  # all four with their tiers
     sup.stop()
+
+
+def test_a_sibling_that_has_not_taken_its_pool_yet_keeps_the_ram_it_claimed(unwatched, prepared_vllm):
+    """Both engines load their weights first, and SGLang captures its graphs too, before the pool: for that long what
+    is free still holds the sibling's tier, and a second restart must not take it as its own."""
+    ram, launched = unwatched
+    sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"))
+    sup.start()
+    ram.update(free=130, slow=True)  # 70 GiB beside the two that run: one tier of 30 and its 8 GiB, not two
+    two, three = _dead(sup, launched, 1, 2)
+    starting_two, process_two = _restarting(two, launched)
+    _until(lambda: process_two() is not None)  # loading: nothing taken yet, and 70 GiB look free
+    starting_three, process_three = _restarting(three, launched)
+    time.sleep(0.6)
+    assert starting_three.is_alive() and process_three() is None  # neither claimed nor given up: it cannot tell yet
+    process_two().ready = True  # pool and all: 40 GiB are left
+    _until(lambda: process_three() is not None)
+    process_three().ready = True
+    starting_two.join(5), starting_three.join(5)
+    assert two.cfg.kv_tier == "host:30" and three.cfg.kv_tier is None
+    assert "the tier takes 30 GiB of host RAM and 28 GiB of host RAM is free" in three.tier_warning
+    sup.stop()
+
+
+def test_a_sibling_whose_start_fails_gives_its_claim_back(unwatched, prepared_vllm):
+    ram, launched = unwatched
+    sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"))
+    sup.start()
+    ram.update(free=130, slow=True)
+    two, three = _dead(sup, launched, 1, 2)
+    starting_two, process_two = _restarting(two, launched)
+    _until(lambda: process_two() is not None)
+    starting_three, process_three = _restarting(three, launched)
+    time.sleep(0.4)
+    process_two().stopped = True  # it dies while loading
+    _until(lambda: process_three() is not None)
+    process_three().ready = True
+    starting_two.join(5), starting_three.join(5)
+    assert three.cfg.kv_tier == "host:30" and not sup.tier_room.starting and not sup.tier_room.launching
+    sup.stop()
+
+
+def test_the_wait_for_a_starting_sibling_ends_with_its_start_at_the_latest(unwatched, prepared_vllm):
+    ram, launched = unwatched
+    sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"))
+    sup.start()
+    ram.update(free=130, slow=True)
+    two, three = _dead(sup, launched, 1, 2)
+    starting_two, process_two = _restarting(two, launched)
+    _until(lambda: process_two() is not None)
+    three.startup_timeout = 0.5  # as long as any engine is given to start
+    began = time.monotonic()
+    three._claim_tier()
+    assert 0.5 <= time.monotonic() - began < 5 and three.cfg.kv_tier is None
+    assert "the tiers of 2 engines take 60 GiB" in three.tier_warning
+    sup.stop()
+    starting_two.join(5)
+
+
+def test_stopping_the_server_ends_the_wait_for_a_starting_sibling(unwatched, prepared_vllm):
+    ram, launched = unwatched
+    sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"))
+    sup.start()
+    ram.update(free=130, slow=True)
+    two, three = _dead(sup, launched, 1, 2)
+    starting_two, process_two = _restarting(two, launched)
+    _until(lambda: process_two() is not None)
+    starting_three, process_three = _restarting(three, launched)
+    time.sleep(0.2)
+    sup.stop()
+    starting_two.join(5), starting_three.join(5)
+    assert not starting_three.is_alive() and three.tier_warning is None
+    assert not any(p.alive() for _, p in launched)  # whatever it still launched on the way down was stopped with it
 
 
 @pytest.mark.parametrize("stopped_by", [KeyboardInterrupt, RuntimeError])
