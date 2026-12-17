@@ -802,7 +802,7 @@ def _one(cell: Cell, run: Run, k: int, url: str, hooks: LlmtraceHooks, proc: Any
         got = trial(url, hooks, dataclasses.replace(wl, prompts=list(wl.prompts), session_list=list(wl.session_list),
                                                     left_out=[]), pid=proc.pid, warmup=k == 0,
                     request_timeout=REQUEST_TIMEOUT_S, on_level=lambda c, outcomes: kept.extend(outcomes),
-                    counter=counter)
+                    counter=counter, answers=True)
     except Exception as exc:
         cell.fail(f"{type(exc).__name__}: {exc}", type(exc).__name__)
         say(f"  {cell.job} at {cell.users} users: {cell.error}")
@@ -1043,6 +1043,19 @@ def saturation(cells: Sequence[Cell], jobs: Sequence[Job]) -> List[str]:
                     out.append(f"{job.name}: {name} gained nothing past {a} users ({got[a]:,.0f} tok/s, then at most "
                                f"{got[later]:,.0f}, at {later})")
                     break
+    return out
+
+
+def repeating(cells: Sequence[Cell]) -> List[str]:
+    """Where most answers were loops. Every setup is sent the same prompts, so none of them looks odd beside the
+    others, and the one that drafts from text it has seen looks far faster than it would on real answers."""
+    out = []
+    for (job, users) in dict.fromkeys((c.job, c.users) for c in cells):
+        bad = [c.setup for c in cells if (c.job, c.users) == (job, users) and not c.error
+               and any(m.answers is not None and m.answers.mostly_loops for m in c.runs)]
+        if bad:
+            out.append(f"{job} at {users} users: most answers of {', '.join(bad)} only repeat themselves, which makes "
+                       "drafting from earlier text (n-gram, suffix) look faster than it is. Are these real prompts?")
     return out
 
 

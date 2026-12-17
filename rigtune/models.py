@@ -494,6 +494,11 @@ class AnswerStats(BaseModel):
     looping_answers: int = 0
     judged_for_repetition: int = 0
 
+    @property
+    def mostly_loops(self) -> bool:
+        """Whether at least half the answers judged are loops, as a model gives to prompts of made-up words."""
+        return self.judged_for_repetition > 0 and 2 * self.looping_answers >= self.judged_for_repetition
+
 
 class SpecAcceptance(BaseModel):
     """How much of what speculative decoding drafted the model kept, over a trial's measured requests, as the

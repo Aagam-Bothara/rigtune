@@ -2722,6 +2722,8 @@ def _print_recipes(cells, jobs, repeats: int, answers=None) -> None:
                           + ("" if holds else " [red](cannot win)[/]"), soft_wrap=True)
     for line in rc.saturation(cells, jobs):
         console.print(escape(line))
+    for line in rc.repeating(cells):
+        console.print(f"[yellow]{escape(line)}[/]")
     single = rc.one_for_all(cells, verdicts)
     if single is not None and len({c.setup for c in cells}) > 1:
         name, worst, where = single

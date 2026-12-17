@@ -368,7 +368,8 @@ def test_each_setup_starts_once_and_runs_every_job_interleaved(tmp_path):
         engines.append((setup.name, Engine()))
         return engines[-1][1]
 
-    def trial(url, hooks, wl, pid, warmup, request_timeout, on_level, counter):
+    def trial(url, hooks, wl, pid, warmup, request_timeout, on_level, counter, answers):
+        assert answers  # kept, to see a loop
         order.append((engines[-1][0], wl.concurrencies[0], tuple(wl.prompts), warmup, hooks.metrics_path))
         return TrialMetrics(by_concurrency={str(wl.concurrencies[0]): _level()})
 
@@ -1343,3 +1344,16 @@ def test_improve_does_not_rewrite_an_explicit_parallel_layout(tmp_path, hw_a100,
     monkeypatch.setattr(pipeline, "resolve_profile", lambda *a, **kw: pytest.fail("must not tune this command"))
     with pytest.raises(R.RecipeError, match="cannot be improved"):
         _improve(tmp_path, hw_a100, f"vllm serve org/m {flags}")
+
+
+def test_answers_that_only_repeat_themselves_are_said():
+    from rigtune.models import AnswerStats
+
+    def cell(setup, *loops, judged=100, error=None):
+        runs = [_level().model_copy(update={"answers": AnswerStats(
+            answers=judged, looping_answers=n, judged_for_repetition=judged)}) for n in loops]
+        return R.Cell(setup, "bulk", 8, runs=runs, error=error)
+
+    [line] = R.repeating([cell("a", 0, 50), cell("b", 49, 49), cell("c", 100, 100), cell("d", 100, error="died")])
+    assert line.startswith("bulk at 8 users: most answers of a, c only repeat themselves") and "real prompts" in line
+    assert R.repeating([cell("a", 0, judged=0), R.Cell("b", "bulk", 8, runs=[_level()])]) == []  # no text was kept

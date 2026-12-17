@@ -409,3 +409,13 @@ def test_missing_answer_data_reads_unchecked_never_unchanged():
     v = score(_res(_row("rigtune", "vllm", 100, runs=(130.0, 131.0, 132.0), cut=5, judged=0),
                    _row("vllm-default", "vllm", 100, judged=0)))
     assert v.rigtune["workload_answers"].startswith("changed: ") and v.rows[0].outcome == NA
+
+
+@pytest.mark.parametrize("loops, said", [(10, False), (50, True), (98, True)])
+def test_a_verdict_says_when_the_answers_only_repeat_themselves_though_the_stock_rows_do_too(loops, said):
+    """The Gemma 4 run of 16 December 2026: 248 of 248 of rigtune's answers were loops, and 250 of 254 of the stock
+    row's, so they counted as the same, and n-gram drafting looked 23% faster."""
+    v = score(_res(_row("rigtune", "vllm", 100, looping=loops, runs=(130.0, 131.0, 132.0), n=100),
+                   _row("vllm-default", "vllm", 100, looping=loops, n=100)))
+    assert v.rigtune["workload_answers"] == "same"
+    assert any("only repeat themselves" in n for n in v.notes) == said
