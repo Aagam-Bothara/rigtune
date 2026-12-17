@@ -972,7 +972,7 @@ class SglangBackend(BaseBackend):
         if cfg.attn_dp > 1:
             # SGLang splits the totals itself (0.5.23 arg_groups/parallel_hook.py:326-335 and
             # mem_cache/kv_cache_configurator.py:3126-3132). FFN TP still spans all cfg.tp GPUs.
-            args += ["--attn-dp-size", str(cfg.attn_dp)]
+            args += ["--attn-dp-size", str(cfg.attn_dp), "--load-balance-method", "total_requests"]
         if revision:
             args += ["--revision", revision]
         if remote_code_allowed(cfg, model):

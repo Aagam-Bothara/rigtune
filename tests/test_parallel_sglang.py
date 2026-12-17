@@ -119,3 +119,13 @@ def test_attention_dp_decode_graph_reserve(vram, batch, reserve_mib):
 def test_unknown_graph_cap_budgets_the_largest_graph(vram, version):
     cfg = Config(backend="sglang", quant="bf16", tp=8, batch=512, attn_dp=8)
     assert sglang.sglang_graph_bytes(cfg, vram * 2**30, version) == 18 * 2**30
+
+
+def test_only_automatic_attention_dp_balances_by_total_requests(launch):
+    args = launch(True, attn_dp=2).args
+    flag = "--load-balance-method"
+    assert args.count(flag) == 1 and args[args.index(flag) + 1] == "total_requests"
+    assert flag not in launch(True, dcp=2).args
+    assert flag not in launch(True, extra={"attn_dp_size": 2}).args
+    fixed = launch(True, extra={"attn_dp_size": 2, "load_balance_method": "round_robin"}).args
+    assert fixed.count(flag) == 1 and fixed[fixed.index(flag) + 1] == "round_robin"
