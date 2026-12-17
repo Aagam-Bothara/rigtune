@@ -999,6 +999,38 @@ def _split_fraction(hw: HardwareDescriptor, model: PreparedModel, cfg: Config) -
     return cfg.model_copy(update={"gpu_memory_utilization": cap})
 
 
+def apply_replay_fraction(profile: Profile, hw: Optional[HardwareDescriptor] = None) -> None:
+    """Cap the active launch after traffic selection. Historical rows keep their measured settings."""
+    cfg, model = profile.config, profile.prepared
+    if (cfg.backend != "sglang" or cfg.fixed_parallel or cfg.dcp == cfg.attn_dp == 1
+            or not model or not model.arch.mla_head_dim):
+        return
+    from rigtune.cache import parallel_error
+    from rigtune.hardware import probe
+
+    hw = hw or probe()
+    if why := parallel_error(profile, hw):
+        raise ValueError(why)
+    adjusted = _split_fraction(hw, model, cfg)
+    cap = adjusted.gpu_memory_utilization
+    if not cap or cap < .01:
+        raise ValueError("no space for the SGLang static pool after graph and activation reserves")
+    if cap == cfg.gpu_memory_utilization:
+        return
+    # Preserve the redacted command. Do not edit a config shared with a calibration row.
+    args = list(profile.launch_args)
+    flag = "--mem-fraction-static"
+    if flag in args:
+        i = args.index(flag) + 1
+        args[i:i + 1] = [f"{cap:.2f}"]
+    else:
+        args.extend([flag, f"{cap:.2f}"])
+    profile.config, profile.launch_args = adjusted, args
+    old = f"{cfg.gpu_memory_utilization:.2f}" if cfg.gpu_memory_utilization is not None else "engine default"
+    profile.notes = [*profile.notes, f"SGLang replay changed {flag} from {old} to {cap:.2f} "
+                     "to leave room for graphs and activations on every visible rank."]
+
+
 def _split_fit(hw: HardwareDescriptor, model: PreparedModel, backend: BaseBackend, cfg: Config) -> Optional[str]:
     """A smaller KV pool alone does not prove every shard fits its actual GPU."""
     from rigtune.memory import estimate

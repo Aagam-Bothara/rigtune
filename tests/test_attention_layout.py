@@ -537,17 +537,21 @@ def test_losing_split_never_takes_the_second_layouts_budget_trial(job, pressure,
     assert {k: v.tok_s for k, v in winner.metrics.by_concurrency.items()} == {"8": 1092, "64": 2543}
 
 
-@pytest.mark.parametrize("change", [{"quant": "fp16"}, {"ctx": 2048}])
+@pytest.mark.parametrize("change", [{"quant": "fp8"}, {"ctx": 2048}])
 def test_fallback_control_must_match_context_and_precision(eight, change):
-    _, base = eight
+    hw, base = eight
+    for gpu in hw.gpus:  # both candidate precisions must be legal
+        gpu.compute_capability = (9, 0)
     base.config.tp, base.config.kv_dtype = 8, "fp8_e5m2"
-    base.prepared.weights_bytes.update(bf16=100 * 2**30, fp16=100 * 2**30)
+    base.prepared.weights_bytes.update(bf16=100 * 2**30, fp8=50 * 2**30)
     runner = Busy()
     sibling = base.config.model_copy(update={"kv_dtype": "auto", **change})
     base.calibration_table = [runner.run(c, "grid") for c in (base.config, sibling)]
     runner.calls.clear()
-    measure(eight, runner)
+    cached = Profile.model_validate_json(base.model_dump_json())
+    out = measure((hw, cached), runner)
     assert not runner.calls
+    assert not any("using the best eligible TP control" in n for n in out.notes)
 
 
 def test_group_width_is_checked_even_if_the_entire_width_is_legal(eight):
@@ -692,3 +696,75 @@ def test_older_profiles_without_expert_facts_still_explain_the_skip(eight):
     result = measure((hw, cached), Busy(pressure=False))
     assert result.config.attn_dp == 1
     assert any("routed experts" in n and "profile" in n for n in result.notes)
+
+
+@pytest.fixture
+def moved_split(eight, monkeypatch):
+    from tests.test_parallel import mla
+
+    hw, base = eight
+    hw.backends["sglang"] = hw.backends["vllm"].model_copy(update={"version": "0.5.23"})
+    hw.gpus = _gpus(16).gpus
+    for g in hw.gpus:
+        g.vram_total_bytes = g.vram_free_bytes = (141 if g.index < 8 else 180) * 2**30
+    base.config.backend = base.backend = base.prepared.backend = "sglang"
+    base.prepared.arch = mla(routed_experts=64)
+    base.backend_version = "0.5.23"
+    base.config.tp, base.config.batch, base.config.dcp = 8, 64, 2
+    base.config.gpu_memory_utilization = .90
+    base.split_vram_bytes = [g.vram_total_bytes for g in hw.gpus]
+    base.launch_args = get_backend("sglang").launch_spec(base.config, base.prepared, 0).args
+    base.calibration_table = [Busy().run(base.config, "layout")]
+    # Same inventory, different first eight GPUs. SGLang now defaults to a 16K chunk.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "8,9,10,11,12,13,14,15,0,1,2,3,4,5,6,7")
+    assert not portable_problems(base, hw)[0]
+    return hw, base
+
+
+@pytest.mark.parametrize("portable", [False, True])
+def test_replay_rechecks_sglang_chunk_on_visible_cards(moved_split, monkeypatch, tmp_path, portable):
+    from tests.test_traffic_mix import _Engine, _serve
+
+    hw, saved = moved_split
+    file = tmp_path / "profile.json"
+    original = saved.model_dump_json()
+    file.write_text(original, encoding="utf8")
+    args = ("--profile", str(file)) if portable else ("--layout", "auto")
+    seen = []
+    monkeypatch.setattr(cli, "_print_profile", seen.append)
+    code, out, _, _ = _serve(monkeypatch, saved, *args, model=saved.model_id, hw=hw)
+    assert code == 0, out
+    assert [cfg.gpu_memory_utilization for cfg in _Engine.configs] == [.85]
+    active, = seen
+    assert active.launch_args[active.launch_args.index("--mem-fraction-static") + 1] == "0.85"
+    assert active.calibration_table[0].config.gpu_memory_utilization == .90
+    assert any("replay" in n and "0.85" in n and "0.90" in n for n in active.notes)
+    assert file.read_text(encoding="utf8") == original
+
+
+@pytest.mark.parametrize("dcp,groups,saved,expected", [(2, 1, .90, .82), (1, 2, .88, .81), (2, 1, .73, .73)])
+def test_agent_replay_uses_lower_of_saved_and_worst_live_rank(moved_split, monkeypatch, dcp, groups, saved, expected):
+    from rigtune import agent_engine
+
+    hw, profile = moved_split
+    hw.gpus[15].vram_free_bytes = 145 * 2**30
+    profile.config = profile.config.model_copy(update={"attn_dp": groups, "dcp": dcp, "gpu_memory_utilization": saved})
+    profile.launch_args = get_backend("sglang").launch_spec(profile.config, profile.prepared, 0).args
+    monkeypatch.setattr(agent_engine, "probe", lambda: hw)
+    agent_engine._checked_model(profile, profile.model_id)
+    assert profile.config.gpu_memory_utilization == expected
+    assert profile.launch_args[profile.launch_args.index("--mem-fraction-static") + 1] == str(expected)
+
+
+def test_replay_refuses_an_empty_pool_but_never_edits_a_user_command(moved_split):
+    from rigtune.layout import apply_replay_fraction
+
+    hw, profile = moved_split
+    hw.gpus[15].vram_free_bytes = 1
+    with pytest.raises(ValueError, match="static pool"):
+        apply_replay_fraction(profile, hw)
+    profile.config = profile.config.model_copy(update={"fixed_parallel": True, "dcp": 1,
+                                                       "extra": {"dcp_size": "2", "mem_fraction_static": "0.90"}})
+    original = profile.model_dump_json()
+    apply_replay_fraction(profile, hw)
+    assert original == profile.model_dump_json()

@@ -407,6 +407,15 @@ def _for_traffic_mix(profile: Profile, mix: Dict[int, float]) -> Profile:
     return out
 
 
+def _prepare_replay(profile: Profile, hw=None) -> None:
+    from rigtune.layout import apply_replay_fraction
+
+    try:
+        apply_replay_fraction(profile, hw)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from None
+
+
 def _power_controller(profile: Profile):
     """A controller for serving/comparing a profile that carries a power setting, else None."""
     if profile.config.power_limit_w is None and profile.config.sm_clock_mhz is None:
@@ -1666,6 +1675,7 @@ def compare(
                  confirm_rounds=confirm_rounds, min_requests=min_requests, drafts=drafts, draft=draft, hub=hub,
                  kernel=kernel), layout=layout)
     view.stop()
+    _prepare_replay(profile, hw)
     _print_profile(profile)
     # Compare the checked target commit, including stock rows prepared on another backend.
     if profile.prepared is not None and profile.prepared.spec.revision:
@@ -2262,6 +2272,7 @@ def serve(
         profile = _for_traffic_mix(profile, mix)
         if profile_file is not None:  # what this machine must hold is the layout served, not calibration's pick
             _check_portable(profile, own_trusting)
+    _prepare_replay(profile)
     _print_profile(profile)
     if profile.prepared is None:
         err.print("[red]profile has no prepared model; run `rigtune recalibrate`[/]")
