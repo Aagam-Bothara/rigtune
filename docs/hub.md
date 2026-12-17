@@ -161,18 +161,25 @@ rigtune push alice/rigtune-qwen3-8b:a100-vllm --profile ./profile.json   # shows
 1. resolves, downloads and checks the pick, and prints what it is, with the publisher's numbers marked as theirs;
 2. reads the model and any draft at the pinned commits, and refuses, before any launch, what a launch here would meet:
    the engine's own refusals, the memory plan on each GPU, the RAM caches of all its engines together, DCP and
-   attention DP, and the GPUs present. A llama.cpp pick is refused, since its GGUF file has no pinned commit, and so is
-   a model the engine cannot run without the repository's own code. `--check-only` stops here;
-3. downloads the weights and measures the pick beside one rival: the command given with `--against`, or the engine's
+   attention DP, and the GPUs present. vLLM and SGLang queue what their cache cannot hold, so for them the plan asks for
+   the weights and one request of the pick's full context. A llama.cpp pick is refused, since its GGUF file has no pinned
+   commit, and so is a model the engine cannot run without the repository's own code, or one without safetensors
+   weights. `--check-only` stops here;
+3. downloads the weights (only the files the engines load) and measures the pick beside one rival: the command given with `--against`, or the engine's
    stock set-up. Both run on the same commit of the model and get the same prompts (`--workload`, `--workload-file`,
    and the limits `rigtune serve` takes), in turn, twice each (`--repeats`), through `rigtune compare`;
 4. recommends the pick only if each of its runs met the limits and it was faster by more than the noise: the rule of
-   `rigtune verdict`, with a bar of 2%. Its answers must not have changed in length or begun to loop against the
-   rival's, but they are not graded: `rigtune compare --check-answers` does that. Otherwise it says which was better
-   and saves nothing, with exit status 1;
+   `rigtune verdict`, with a bar of 2%. On more GPUs than the rival, it must be faster per GPU too. It is also
+   recommended when the rival did not run here at all, or ran and met the limits in no run, and the reason is said; a
+   rival that failed only some of its runs settles nothing. The pick's answers must not have changed in length or begun
+   to loop against the rival's, but they are not graded: `rigtune compare --check-answers` does that, and a weight or
+   KV-cache precision lower than the rival's is named. Otherwise it says which was better and saves nothing, with exit
+   status 1;
 5. saves a pick that won as a profile of this machine, with what was measured here and the repository, commit and
    sha256 it came from, and prints the `rigtune serve MODEL --profile FILE` that serves it. It has a file name of its
    own in the profile cache, so it never replaces a calibrated profile, and `rigtune serve MODEL` alone never picks it.
+   Commands that take a model's name (`explain`, `tradeoffs`, `bundle export`, `profiles --trace`, `ledger verify`)
+   leave it out too: give its file. `bundle export` then says whose set-up it is.
 
 The goal must be tokens per second (`throughput`, `balanced`, or `--optimise tok_s`), with any latency you need as a
 limit.

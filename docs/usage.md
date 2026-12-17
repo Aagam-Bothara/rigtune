@@ -297,7 +297,7 @@ rigtune pull Qwen/Qwen3-8B --check-only        # could the best match run here? 
 rigtune pull Qwen/Qwen3-8B --against "vllm serve Qwen/Qwen3-8B --max-model-len 32768" --workload chat
 ```
 
-It runs beside your command (without `--against`, the engine's stock set-up) on the same prompts. If it wins by more than the noise and meets your limits, rigtune saves it as a profile and prints the command that serves it; otherwise it says which was better and you keep your command. Nothing is served or uploaded. [Details](hub.md#commands). Not yet run on a GPU or against the real Hub.
+It runs beside your command (without `--against`, the engine's stock set-up) on the same prompts. If it wins by more than the noise (per GPU too, where it uses more of them) and meets your limits, rigtune saves it as a profile and prints the command that serves it; otherwise it says which was better and you keep your command. Nothing is served or uploaded. [Details](hub.md#commands). Not yet run on a GPU or against the real Hub.
 
 ### How many agent tasks finish on time?
 

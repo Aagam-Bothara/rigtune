@@ -4,8 +4,9 @@
 
 - **`rigtune search`, `rigtune pull` and `rigtune push`: set-ups shared on the Hugging Face Hub.** `pull` takes a
   published set-up and measures it on your machine beside the command you serve with now (`--against`, or the engine's
-  stock set-up). It is recommended only if it meets your limits and is faster by more than the noise; then it is saved as
-  a profile, never over a calibrated one, with the command that serves it. Before anything starts, the model and any
+  stock set-up). It is recommended only if it meets your limits and is faster by more than the noise, per GPU too where it
+  uses more of them, or if your set-up does not run here or misses the limits; then it is saved as a profile, never over
+  or in place of a calibrated one, with the command that serves it. Before anything starts, the model and any
   draft are pinned to the published commits, and a set-up this machine cannot run is refused with the reason
   (`--check-only` stops there). Nothing is served or uploaded, and no setting of a published file becomes a flag, a
   path or remote code. Not yet run on a GPU or against the real Hub.
