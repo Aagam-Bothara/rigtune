@@ -221,12 +221,28 @@ def test_a_w8a8_checkpoint_keeps_an_fp8_cache_only_where_it_declares_one_sglang_
     # checkpoint_quantization.py lines 53-72: the top level's first, then the text model's, then compression_config
     ({"quantization_config": W8A8, "text_config": {"quantization_config": {**W8A8, "kv_cache_scheme": STATIC_FP8}}}, 29),
     ({"compression_config": {**W8A8, "kv_cache_scheme": STATIC_FP8}}, 30),
+    ({"text_config": {"quantization_config": W8A8}}, 29), ({"compression_config": W8A8}, 29),  # read, and say none
     ({"quantization_config": {"quant_method": "modelopt", "quant_algo": "FP8"}}, 30),  # a method not read here
     ({}, 30),  # declared in another file (ModelOpt's hf_quant_config.json): not known
     (None, 30)])  # could not be read
 def test_a_checkpoint_served_as_stored_keeps_the_cache_its_config_declares(prepared_vllm, monkeypatch, config, gib):
     pm = prepared_vllm.model_copy(update={"spec": prepared_vllm.spec.model_copy(update={"revision": "a" * 40})})
     assert _served_as(monkeypatch, pm, "ckpt-fp8", config) == (gib, [(pm.spec.hf_id, "a" * 40)])
+
+
+@pytest.mark.parametrize("update, config", [
+    ({}, HEAD), ({"spec_decode": "ngram:12"}, HEAD), ({"spec_decode": "draft:org/second:3"}, HEAD),
+    ({"spec_decode": "draft:org/second:3"}, None),  # the second model's config cannot be read
+    ({"prefix_cache": False}, HEAD), ({"tp": 2}, HEAD)])  # the engine's own rules, before any config is read
+def test_one_look_answers_as_the_two_questions_do(prepared_vllm, monkeypatch, update, config):
+    monkeypatch.setattr(sg, "_hicache_features", lambda: ALL)
+    monkeypatch.setattr(sg, "second_model_config", lambda repo, model: config)
+    be, cfg = get_backend("sglang"), _tiered(None).model_copy(update=update)
+    refusal = be.tier_refusal(cfg, prepared_vllm)
+    need = 0 if refusal else be.tier_host_need(cfg, prepared_vllm, 28 * GiB)
+    assert be.tier_check(cfg, prepared_vllm, 28 * GiB) == (refusal, need)
+    assert (refusal is None) == (update in ({}, {"spec_decode": "ngram:12"}) or (config is HEAD and len(update) == 1
+                                                                             and "spec_decode" in update))
 
 
 def test_a_cache_type_asked_for_is_the_one_counted_whatever_the_checkpoint_declares(prepared_vllm, monkeypatch):

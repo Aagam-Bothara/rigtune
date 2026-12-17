@@ -186,8 +186,8 @@ def served(engines, monkeypatch):
         def start(self):
             return self
 
-        def gone(self):  # a look before its memory is back: the kernel's own tidying up follows the last process
-            return not self.alive() and (not holds(self) or ram["probed"] >= self.gone_at + ram["late"] - 1)
+        def gone(self):  # two looks before its memory is back: the kernel's tidying up follows the last process
+            return not self.alive() and (not holds(self) or ram["probed"] >= self.gone_at + ram["late"] - 2)
 
     monkeypatch.setattr(hwmod, "probe_cpu", probe)
     monkeypatch.setattr(sup, "Process", Process)
@@ -526,6 +526,43 @@ def test_the_wait_for_a_starting_sibling_ends_with_its_start_at_the_latest(unwat
     starting_two.join(5)
 
 
+@pytest.mark.parametrize("ended_by", ["a stop", "the siblings"])
+def test_a_wait_for_a_sibling_ends_when_it_is_ready_or_this_replica_is_stopped_not_at_the_next_look(
+        unwatched, prepared_vllm, monkeypatch, ended_by):
+    import rigtune.serve.supervisor as supmod
+
+    ram, launched = unwatched
+    sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"))
+    sup.start()
+    ram.update(free=130, slow=True)  # 100 GiB beside the one that runs: two tiers and their reserves, not three
+    one, two, three = _dead(sup, launched, 1, 2, 3)
+    starting_one, process_one = _restarting(one, launched)
+    _until(lambda: process_one() is not None)
+    starting_two, process_two = _restarting(two, launched)
+    _until(lambda: process_two() is not None)
+    monkeypatch.setattr(supmod, "TIER_RELEASE_POLL_S", 30.0)  # the next look is far off
+    waiting = threading.Thread(daemon=True, target=three._claim_tier)
+    waiting.start()
+    time.sleep(0.3)
+    assert waiting.is_alive()
+    process_one().ready = True  # a sibling is ready: the others are told
+    time.sleep(0.5)
+    assert waiting.is_alive() and three.cfg.kv_tier == "host:30"  # it looked again, and still cannot tell
+    began = time.monotonic()
+    if ended_by == "a stop":
+        three.stop()  # this replica alone: its siblings go on starting
+        waiting.join(5)
+        assert not waiting.is_alive() and time.monotonic() - began < 2 and three.tier_warning is None
+        assert process_two().alive() and three not in sup.tier_room.starting
+    process_two().ready = True
+    starting_one.join(5), starting_two.join(5)
+    if ended_by == "the siblings":  # both up, 40 GiB left: it can tell now, and need not wait for the next look
+        waiting.join(5)
+        assert not waiting.is_alive() and time.monotonic() - began < 2
+        assert three.cfg.kv_tier is None and "the tier takes 30 GiB" in three.tier_warning
+    sup.stop()
+
+
 def test_stopping_the_server_ends_the_wait_for_a_starting_sibling(unwatched, prepared_vllm):
     ram, launched = unwatched
     sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"))
@@ -629,9 +666,9 @@ def test_what_no_wait_can_change_is_not_waited_for(patient, prepared_vllm, monke
     with monkeypatch.context() as m:
         m.setattr(be, "tier_refusal", lambda cfg, model: "this engine build has no tier")
         assert _claims(one) < 1 and one.tier_warning.endswith("this engine build has no tier")  # the engine's own
-    with monkeypatch.context() as m:
-        m.setattr(be, "tier_host_need", lambda cfg, model, host: 1 / 0)  # a second model's config, unreadable
-        assert _claims(two) < 1 and "could not be checked (division by zero)" in two.tier_warning
+    with monkeypatch.context() as m:  # a second model's size: not known
+        m.setattr(be, "tier_host_need", lambda cfg, model, host: (_ for _ in ()).throw(ValueError("draft: unknown")))
+        assert _claims(two) < 1 and "could not be checked (draft: unknown)" in two.tier_warning
     monkeypatch.setattr(hwmod, "probe_cpu", lambda: (_ for _ in ()).throw(RuntimeError("no /proc/meminfo")))
     assert _claims(three) < 1 and "could not be checked (no /proc/meminfo)" in three.tier_warning
     assert not sup.tier_room.lock.locked()
@@ -697,6 +734,8 @@ def test_the_old_engine_is_gone_when_nothing_of_its_process_group_is_left(monkey
     monkeypatch.setattr(base.sys, "platform", "win32")  # no process groups: the server itself
     left[4242] = True
     assert p.gone()
+    Server.code = None
+    assert not p.gone()
 
 
 def test_a_replica_that_restarts_gets_no_disk_tier_either(unwatched, prepared_vllm):
