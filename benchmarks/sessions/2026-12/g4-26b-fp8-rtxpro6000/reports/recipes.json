@@ -1,0 +1,14 @@
+{
+ "jobs": {
+  "reports": {
+   "prompts": "reports.jsonl",
+   "users": 64,
+   "goal": "throughput"
+  }
+ },
+ "recipes": {
+  "stock": "vllm serve MODEL",
+  "8-bit cache": "vllm serve MODEL --max-model-len 32768 --max-num-seqs 256 --gpu-memory-utilization 0.95 --kv-cache-dtype fp8",
+  "8-bit cache + ngram": "vllm serve MODEL --max-model-len 32768 --max-num-seqs 256 --gpu-memory-utilization 0.95 --kv-cache-dtype fp8 --speculative-config '{\"method\": \"ngram_gpu\", \"num_speculative_tokens\": 4, \"prompt_lookup_max\": 4, \"prompt_lookup_min\": 2}'"
+ }
+}
