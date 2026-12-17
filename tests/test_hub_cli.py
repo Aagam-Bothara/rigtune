@@ -458,8 +458,9 @@ def test_small2_cli_push_mentions_overwriting_existing_tag_before_confirmation(t
         env={"COLUMNS": "160"},
     )
     assert res_overwrite.exit_code == 0, res_overwrite.output
-    assert "overwrit" in res_overwrite.output.lower()
-    assert "a100" in res_overwrite.output
+    assert "OVERWRITING existing tag a100" in res_overwrite.output
+    assert res_overwrite.output.index("OVERWRITING existing tag a100") < res_overwrite.output.index("files:")
+    assert "Overwrite existing tag 'a100'" in res_overwrite.output
 
 
 def test_small4_cli_pull_escapes_rich_markup_in_skipped_reasons(monkeypatch):
