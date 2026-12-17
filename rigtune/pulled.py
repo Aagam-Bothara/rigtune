@@ -11,19 +11,34 @@ are the commits it pins: no flag, path, environment variable or repository code 
 
 from __future__ import annotations
 
+import dataclasses
+import shlex
+import sys
+import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
 
 from rigtune import cache, pairing, pipeline, speculative
 from rigtune.backends.base import BaseBackend
+from rigtune.bench import verdict as vd
+from rigtune.bench.compare import ComparisonResult, ComparisonRow, RunRecord, compare, workload_provenance
+from rigtune.bench.rows import ExtraRow
+from rigtune.calibrate.objectives import CUSTOM, Constraints, capacity_level, resolve_goal
 from rigtune.calibrate.workload import Workload
 from rigtune.disagg import nvidia_gpus
 from rigtune.hub.entry import _safe_error_text, config_of, pins_of
 from rigtune.hub.ops import Pulled
-from rigtune.models import Config, GiB, HardwareDescriptor, ModelSpec, PreparedModel, Profile
+from rigtune.models import Config, GiB, HardwareDescriptor, ModelSpec, PreparedModel, Profile, TrialResult
 from rigtune.quantized import PREQUANTIZED
 
 YOURS = "yours"  # the row of the command given with --against
+# What counts as ahead: `rigtune verdict`'s rule, with calibration's own tie band for its bar. Its default bars (+20%
+# over a stock row, +10% over another's pick) are for claims made in public; here the question is which to run.
+BAR = Constraints().noise_tolerance
+# One run is an engine start and its requests. Starts took a median of 92 s on an A100 and 132 s on an A40, 55 to 96%
+# of each trial (docs/benchmarks.md, benchmarks/sessions/2026-11/startup-breakdown).
+RUN_MINUTES = (1.5, 4.0)
 
 
 class PullRefused(ValueError):
@@ -91,8 +106,8 @@ def check(pulled: Pulled, hw: HardwareDescriptor, workload: Workload, objective:
     _, reg = pipeline.select(hw, spec, force=name, workload=workload)
     be = reg[name]
     if not be.supports(hw, spec):
-        raise PullRefused(f"{_engine(name)} here does not run {spec.hf_id} by itself, and a pull never turns on a model "
-                          "repository's own code")
+        raise PullRefused(f"{_engine(name)} here does not run {spec.hf_id} by itself, and a pull never turns on a "
+                          "model repository's own code")
     prepared = {name: _prepare(be, spec, hw, cfg.quant)}
     pm = prepared[name]
     if cfg.spec_decode:
@@ -210,8 +225,9 @@ def _does_not_fit(hw: HardwareDescriptor, be: BaseBackend, pm: PreparedModel, cf
         place = f"GPU {gpu.index} ({gpu.name})" if gpu is not None else "this machine's RAM"
         if plan.total <= plan.budget:
             return f"it reserves more of {place} than is free now"
-        return (f"it does not fit {place}: the plan needs {plan.total / GiB:.1f} GiB (weights {plan.weights / GiB:.1f}, "
-                f"KV cache {plan.kv_cache / GiB:.1f}) and {plan.budget / GiB:.1f} GiB can be used")
+        return (f"it does not fit {place}: the plan needs {plan.total / GiB:.1f} GiB (weights "
+                f"{plan.weights / GiB:.1f}, KV cache {plan.kv_cache / GiB:.1f}) and {plan.budget / GiB:.1f} GiB can be "
+                "used")
     return None
 
 
@@ -223,8 +239,8 @@ def _rival(ready: Ready, spec: ModelSpec, command: str) -> Tuple[Config, List[st
     if seed.model != spec.hf_id:
         raise PullRefused(f"--against serves {seed.model}, and this pick serves {spec.hf_id}")
     if seed.revision not in (None, spec.revision):
-        raise PullRefused(f"--against pins another commit of the model than the pick ({str(spec.revision)[:12]}): leave "
-                          "--revision out to compare both on the pick's")
+        raise PullRefused(f"--against pins another commit of the model than the pick ({str(spec.revision)[:12]}): "
+                          "leave --revision out to compare both on the pick's")
     if seed.engine not in ready.prepared:
         if not ready.hw.backend_available(seed.engine):
             raise PullRefused(f"--against runs {_engine(seed.engine)}, which is not installed here")
@@ -236,3 +252,149 @@ def _rival(ready: Ready, spec: ModelSpec, command: str) -> Tuple[Config, List[st
         raise PullRefused(str(exc).replace("--seed", "--against")) from None
     assert cfg is not None
     return cfg, [n.removeprefix("seed: ") for n in notes if not n.startswith("seed measured as ")]
+
+
+# --------------------------------------------------------------------------- measuring
+
+
+def estimate_line(ready: Ready, repeats: int) -> str:
+    """How long measuring takes, roughly, said before it starts."""
+    runs = 2 * repeats
+    low, high = (f"{runs * m:.0f}" for m in RUN_MINUTES)
+    size = ready.profile.prepared.arch.checkpoint_bytes if ready.profile.prepared is not None else None
+    weights = f"the weights ({size / 1e9:.0f} GB)" if size else "the weights"
+    return (f"{runs} runs, each an engine start and its requests: roughly {low} to {high} minutes, more for long "
+            f"prompts, and the download of {weights} if they are not here yet")
+
+
+def download(ready: Ready) -> None:
+    """The pinned weights, before the first launch: a slow download would otherwise count as an engine that did not
+    start in time. The engines then load that commit from the cache. No code file is fetched."""
+    from huggingface_hub import snapshot_download
+
+    for repo, sha in pins_of(ready.pulled.entry).items():
+        try:
+            snapshot_download(repo, revision=sha, ignore_patterns=["*.py", "*.pth", "*.pt", "*.gguf", "original/*"])
+        except Exception as exc:
+            raise PullRefused(f"{repo} could not be downloaded at commit {sha[:12]}: "
+                              f"{_safe_error_text(str(exc))}") from None
+
+
+def measure(ready: Ready, constraints: Constraints, repeats: int,
+            progress: Optional[Callable[[str, Optional[ComparisonRow]], None]] = None) -> ComparisonResult:
+    """The pick beside its rival through `rigtune compare`: the same prompts, the runs interleaved, every run kept."""
+    label = ready.rival_label
+    extra = {label: ExtraRow(config=ready.rival, source="--against")} if ready.rival is not None else None
+    return compare(ready.hw, ready.profile.prepared.spec, ready.profile, ready.prepared, ready.reg,
+                         workload=ready.workload, constraints=constraints, include=[label], extra=extra,
+                         progress=progress, repeats=repeats, record_runs=True, answers=True, rotate=True,
+                         origin={"workload": workload_provenance(ready.workload)},
+                         log_dir=cache.logs_dir() / ready.profile.prepared.spec.safe_id / "pull")
+
+
+def _rival_row(result: ComparisonResult) -> ComparisonRow:
+    return result.other_rows()[0]
+
+
+def _run_text(r: RunRecord) -> str:
+    if not r.ok or r.scored_tok_s is None:
+        return "failed"
+    return f"{r.scored_tok_s:.1f}" + ("" if r.meets_slo else " (over the limits)")
+
+
+def _gpus(row: ComparisonRow) -> int:
+    return max(row.gpus, row.config.tp)
+
+
+def _row_line(name: str, row: ComparisonRow) -> str:
+    if not any(r.ok for r in row.run_records):
+        return f"{name}: failed: {_first_line(row.error)}"
+
+    def ms(x: Optional[float], nd: int = 0) -> str:
+        return "-" if x is None else f"{x:.{nd}f}"
+
+    return (f"{name}: {ms(row.scored_tok_s, 1)} tok/s at {row.scored_concurrency} users, first token p95 "
+            f"{ms(row.scored_ttft_p95_ms)} ms, {ms(row.scored_tpot_ms, 1)} ms a token, on {_gpus(row)} GPU(s); tok/s of "
+            f"each run: {', '.join(map(_run_text, row.run_records))}")
+
+
+def _first_line(error: Optional[str]) -> str:
+    lines = (error or "").strip().splitlines()
+    return _safe_error_text(lines[0]) if lines else "no error recorded"
+
+
+def outcome(ready: Ready, result: ComparisonResult, repeats: int) -> Tuple[bool, List[str]]:
+    """(whether the pick is recommended, what to tell the user), by `rigtune verdict`'s rule at BAR: runs that met the
+    limits, medians, every round and the ranges of the runs. Stricter in one thing: each of the pick's runs must have
+    met the limits. Too few runs for a firm verdict still count, and it is said."""
+    judged = result.model_copy(deep=True)
+    pick, rival, name = judged.rigtune_row, _rival_row(judged), ready.rival_name
+    assert pick is not None
+    # The verdict matches a row's answers with its engine's stock row's. The answers the pick must not change are the
+    # rival's, so the rival stands there, whatever it runs.
+    rival.kind, rival.label = rival.kind or "stock", vd.stock_label(pick)
+    v = vd.score(judged, vd.Thresholds(stock=BAR, tuner=BAR, expert=BAR)).rows[0]
+    lines = [_row_line("the pick", pick), _row_line(name, rival)]
+    for row, said in ((pick, "the pick"), (_rival_row(result), name)):  # levels rigtune doubts, or paced itself
+        lines += [n.replace(f"doctor ({row.label},", f"{said} (", 1).replace("( ", "(", 1) for n in result.notes
+                  if n.startswith(f"doctor ({row.label},")]
+    met = len(vd.counted(pick))
+    ahead = {v.outcome, v.lean} & {vd.WIN, vd.SPEED_ONLY}
+    if not any(r.ok for r in pick.run_records):
+        why = f"the pick did not run here: {_first_line(pick.error)}"
+    elif met < repeats:
+        why = f"the pick met your limits in {met} of {repeats} runs"
+    elif v.outcome == vd.NA and not v.counted_runs:
+        why = f"the pick met your limits and {name} did not ({v.reason}), so there is no speed to compare it with"
+    elif v.outcome == vd.NA:
+        why = v.reason.replace("rigtune's", "the pick's").replace(rival.label, name)
+    elif ahead:
+        few = f"; {repeats} runs each are few, and --repeats 3 is firmer" if v.outcome == vd.PROVISIONAL else ""
+        mine, theirs = _gpus(pick), _gpus(rival)
+        cards = f", on {mine} GPUs against {theirs}" if mine > theirs else ""
+        return True, lines + [f"recommended: the pick was faster than {name} ({v.gain * 100:+.1f}%{cards}) by more "
+                              f"than the noise between runs, and met your limits in every run{few}. Its answers were not "
+                              "graded: rigtune compare --check-answers does that"]
+    elif v.gain is not None and v.gain < 0:
+        why = f"{name} was faster: the pick gave {v.gain * 100:+.1f}% tok/s" + (", within the noise" if v.overlap
+                                                                                     else "")
+    else:
+        why = f"the pick was no faster than {name} by more than the noise between runs ({(v.gain or 0) * 100:+.1f}%)"
+    keep = "keep your command" if ready.rival is not None else "keep what you serve with now"
+    return False, lines + [f"not recommended: {why}. Nothing was saved; {keep}"]
+
+
+# --------------------------------------------------------------------------- keeping a pick that won
+
+
+def save(ready: Ready, result: ComparisonResult, constraints: Constraints, repeats: int,
+         seconds: float) -> Path:
+    """The winning pick as this machine's own profile, holding what was measured here and where it came from. It is
+    filed in the profile cache under a name of its own (option `pulled`), so it never takes the place of a calibrated
+    profile and `rigtune serve MODEL` alone never serves it."""
+    profile, pulled = ready.profile.model_copy(deep=True), ready.pulled
+    pick, rival = result.rigtune_row, _rival_row(result)
+    assert pick is not None
+    won = TrialResult(config=profile.config, stage="pull", metrics=pick.metrics, replicas=profile.replicas)
+    profile.calibration_table = [won, TrialResult(config=rival.config, stage="baseline", metrics=rival.metrics)]
+    profile.calibration_trials, profile.calibration_seconds = 2 * repeats, seconds
+    profile.served_concurrency = (capacity_level(won, profile.objective, constraints) or pick.scored_concurrency)
+    profile.created_at = time.time()
+    profile.workload_spec = ready.workload.spec(pick.metrics)
+    ttft: Optional[float] = constraints.ttft_ceiling_ms
+    if profile.objective == CUSTOM:  # as pipeline.calibrate records it: the goal's own limit, or none
+        limit = resolve_goal(CUSTOM, constraints).ttft_limit
+        ttft = limit.bound if limit is not None else None
+    profile.workload_spec.update(ttft_ceiling_ms=ttft, tpot_ceiling_ms=constraints.tpot_ceiling_ms)
+    profile.calibration_constraints = dataclasses.asdict(constraints)
+    profile.options = {**pipeline.SearchOptions(ttft_percentile=constraints.ttft_percentile).key(
+        profile.objective, constraints, ready.workload), "pulled": pulled.sha256[:16]}
+    profile.notes = [f"pulled from {pulled.pinned_ref}, sha256 {pulled.sha256}",
+                     f"measured on this machine beside {ready.rival_name} ({rival.config_key}), {repeats} runs each: "
+                     f"{pick.scored_tok_s:.1f} tok/s against {rival.scored_tok_s:.1f}"]
+    return cache.save(profile)
+
+
+def serve_command(profile: Profile, path: Path) -> str:
+    quoted = f'"{path}"' if sys.platform == "win32" else shlex.quote(str(path))
+    return f"rigtune serve {profile.model_id} --profile {quoted}"

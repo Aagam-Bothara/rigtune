@@ -1,18 +1,19 @@
-"""`rigtune pull`: a published set-up checked, then measured beside the user's own command, on fakes: no network, no GPU,
-no Hugging Face account."""
+"""`rigtune pull`: a published set-up checked, then measured beside the user's own command, on fakes: no network, no
+GPU, no Hugging Face account."""
 
 from __future__ import annotations
 
 import importlib
 import json
+from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
 
-from rigtune import cli, hardware, pairing, pulled
+from rigtune import cache, cli, hardware, pairing, pulled
 from rigtune.calibrate.workload import get_workload
 from rigtune.hub import FakeHub, config_of, pull, push
-from rigtune.models import AnswerStats, TrialMetrics, TrialResult
+from rigtune.models import AnswerStats, Profile, TrialMetrics, TrialResult
 from tests.test_hub_cli import SHA_DRAFT, SHA_MODEL, _entry, _hw
 
 runner = CliRunner()
@@ -108,7 +109,8 @@ def world(monkeypatch, no_network, tmp_home):
     monkeypatch.setattr(bc, "ollama_tag_for", lambda hf_id: None)
     monkeypatch.setattr("rigtune.hub.cli._default_hub", lambda: w.hub)
     monkeypatch.setattr(hardware, "probe", lambda *a, **k: w.hw)
-    monkeypatch.setattr("huggingface_hub.snapshot_download", lambda repo, **kw: w.downloads.append((repo, kw["revision"])))
+    monkeypatch.setattr("huggingface_hub.snapshot_download",
+                        lambda repo, **kw: w.downloads.append((repo, kw["revision"])))
     return w
 
 
@@ -156,14 +158,15 @@ def test_a_draft_is_read_planned_and_launched_at_the_commit_the_pick_pins(world,
     from rigtune.memory import estimate
 
     def weights(r):
-        return estimate(world.hw, r.profile.prepared, r.profile.config, get_backend("vllm").memory_model(world.hw)).weights
+        mm = get_backend("vllm").memory_model(world.hw)
+        return estimate(world.hw, r.profile.prepared, r.profile.config, mm).weights
 
     assert weights(ready) - weights(_check(world)) == 2 * GiB  # its 1 Gi parameters in bf16
 
 
 def test_a_block_drafter_is_planned_by_its_own_config_at_that_commit(world, monkeypatch):
-    config = {"block_size": 8, "num_key_value_heads": 8, "num_attention_heads": 32, "hidden_size": 4096, "head_dim": 128,
-              "num_hidden_layers": 5}
+    config = {"block_size": 8, "num_key_value_heads": 8, "num_attention_heads": 32, "hidden_size": 4096,
+              "head_dim": 128, "num_hidden_layers": 5}
     _draft_files(monkeypatch, config=config)
     settings = {"spec_decode": f"dflash:{DRAFT}:7", "spec_revision": SHA_DRAFT, "ctx": 8192}
     ready = _check(world, settings=settings)
@@ -288,5 +291,140 @@ def test_a_command_for_an_engine_not_installed_is_refused(world):
 
 def test_a_command_is_read_before_the_hub_is_asked():
     assert pulled.against_problem(f"vllm serve {MODEL}") is None
-    assert "never runs a model repository's own code" in pulled.against_problem(f"vllm serve {MODEL} --trust-remote-code")
+    trusting = pulled.against_problem(f"vllm serve {MODEL} --trust-remote-code")
+    assert "never runs a model repository's own code" in trusting
     assert pulled.against_problem("recipe") and "hunter2" not in pulled.against_problem("ollama run hunter2")
+
+
+# --------------------------------------------------------------------------- measuring, and who won
+
+
+def _measured(world, against=None, repeats=2, **overrides):
+    from rigtune.calibrate.objectives import Constraints
+
+    ready = _check(world, against, **overrides)
+    cons = Constraints(ttft_ceiling_ms=500, tpot_ceiling_ms=100)
+    result = pulled.measure(ready, cons, repeats)
+    won, said = pulled.outcome(ready, result, repeats)
+    return SimpleNamespace(ready=ready, cons=cons, result=result, won=won, said="\n".join(said))
+
+
+def test_the_pick_and_the_stock_set_up_are_measured_in_turn_on_the_same_workload(world):
+    got = _measured(world)
+    assert world.stages == ["compare:rigtune", "compare:vllm-default", "compare:vllm-default", "compare:rigtune"]
+    assert [r.label for r in got.result.rows] == ["rigtune", "vllm-default"]
+    assert len(world.built) == 1 and world.built[0]["workload"] is got.ready.workload and world.built[0]["answers"]
+    assert got.won and "recommended: the pick was faster than the stock vLLM set-up (+74.5%)" in got.said
+    assert "the pick: 1136.0 tok/s at 8 users, first token p95 142 ms, 7.0 ms a token" in got.said
+    assert "2 runs each are few" in got.said and "not graded" in got.said
+
+
+def test_only_the_users_own_command_is_measured_beside_the_pick(world):
+    got = _measured(world, f"vllm serve {MODEL} --max-model-len 16384 --max-num-seqs 32")
+    assert set(world.stages) == {"compare:rigtune", "compare:yours"}
+    assert {c.ctx for c in world.launched} == {32768, 16384}
+    assert got.won and "faster than your command" in got.said
+
+
+@pytest.mark.parametrize("pick, other, said", [
+    ([651, 655], [1136, 1140], "the stock vLLM set-up was faster: the pick gave -42.7% tok/s. "),
+    ([651, 660], [655, 659], "the stock vLLM set-up was faster: the pick gave -0.6% tok/s, within the noise"),
+    ([700, 900], [651, 750], "no faster than the stock vLLM set-up by more than the noise between runs (+7.5%)"),
+    ([660, 661], [651, 652], "no faster than the stock vLLM set-up by more than the noise between runs (+1.4%)"),
+    ("CUDA out of memory\nmore", [651, 655], "the pick did not run here: CUDA out of memory. "),
+    ([1136, 1140], "could not bind", "the stock vLLM set-up did not (could not start or failed: could not bind)"),
+])
+def test_a_pick_that_does_not_clearly_win_is_not_recommended(world, pick, other, said):
+    world.speeds = {"rigtune": pick, "other": other}
+    got = _measured(world)
+    assert not got.won and said in got.said and "Nothing was saved; keep what you serve with now" in got.said
+
+
+def test_a_pick_over_the_limits_is_not_recommended_however_fast(world):
+    world.more["rigtune"] = {"ttft_p95_ms": 900, "ttft_ms": 800}
+    got = _measured(world)
+    assert not got.won and "the pick met your limits in 0 of 2 runs" in got.said and "(over the limits)" in got.said
+
+
+def test_one_failed_run_of_the_pick_is_enough_not_to_recommend_it(world, monkeypatch):
+    real = world.trial
+
+    def flaky(cfg, stage, replicas=1):
+        res = real(cfg, stage, replicas)
+        if stage == "compare:rigtune" and world.stages.count(stage) == 2:
+            return TrialResult(config=cfg, stage=stage, metrics=TrialMetrics(), launched=False, error="died")
+        return res
+
+    monkeypatch.setattr(world, "trial", flaky)
+    got = _measured(world)
+    assert not got.won and "the pick met your limits in 1 of 2 runs" in got.said and "1136.0, failed" in got.said
+
+
+@pytest.mark.parametrize("against", [None, f"sglang serve --model-path {MODEL} --context-length 16384"])
+def test_a_pick_that_answers_differently_is_not_recommended(world, against):
+    looping = AnswerStats(answers=16, mean_tokens=128, finish_reasons={"length": 16}, judged_for_repetition=16,
+                          looping_answers=12, repeated_4gram_share=0.9)
+    world.more["rigtune"] = {"answers": looping}
+    got = _measured(world, against)
+    name = "your command" if against else "the stock vLLM set-up"
+    assert not got.won and "look like loops" in got.said and f"on the same prompts as {name}" in got.said
+    assert "vllm-default" not in got.said
+
+
+def test_a_replicas_pick_is_measured_through_its_balancer_and_says_how_many_gpus(world):
+    world.hw = _machine(gpus=2)
+    got = _measured(world, settings={"replicas": 2}, hardware={"gpu_count": 2})
+    assert "on 2 GPU(s)" in got.said.splitlines()[0] and "on 1 GPU(s)" in got.said.splitlines()[1]
+    assert got.won and "(+74.5%, on 2 GPUs against 1) by more than the noise" in got.said
+
+
+def test_a_level_rigtune_doubts_is_said_with_the_numbers(world):
+    world.more["other"] = {"client_bound": True}
+    said = _measured(world).said
+    assert "the stock vLLM set-up (over 2 run(s)): 6 level(s) paced by the load generator" in said
+
+
+def test_the_estimate_is_said_for_the_runs_asked_for(world):
+    ready = _check(world)
+    said = pulled.estimate_line(ready, 2)
+    assert said.startswith("4 runs, each an engine start and its requests: roughly 6 to 16 minutes")
+    assert pulled.estimate_line(ready, 3).startswith("6 runs")
+
+
+# --------------------------------------------------------------------------- keeping one that won
+
+
+def test_a_winner_is_saved_with_what_was_measured_here_and_where_it_came_from(world):
+    got = _measured(world)
+    path = pulled.save(got.ready, got.result, got.cons, 2, 60.0)
+    p, source = Profile.model_validate_json(path.read_text(encoding="utf-8")), got.ready.pulled
+    assert p.hardware == world.hw and p.model_revision == SHA_MODEL and p.prepared.spec.revision == SHA_MODEL
+    assert [(t.stage, t.metrics.tok_s) for t in p.calibration_table] == [("pull", 1136.0), ("baseline", 651.0)]
+    assert p.served_concurrency == 8 and p.calibration_trials == 4
+    assert p.notes[0] == f"pulled from {REPO}:a100@{source.commit}, sha256 {source.sha256}"
+    assert "1136.0 tok/s against 651.0" in p.notes[1]
+    assert p.workload_spec["ttft_ceiling_ms"] == 500 and p.calibration_constraints["ttft_ceiling_ms"] == 500
+    assert cache.portable_problems(p, world.hw) == ([], [])
+    assert pulled.serve_command(p, path).startswith(f"rigtune serve {MODEL} --profile ") and str(path) in (
+        pulled.serve_command(p, path))
+
+
+def test_a_saved_pull_never_takes_a_calibrated_profiles_place(world):
+    from rigtune.calibrate.objectives import Constraints
+    from rigtune.models import ModelSpec
+    from rigtune.pipeline import SearchOptions
+
+    got = _measured(world)
+    options = SearchOptions().key("balanced", got.cons, got.ready.workload)
+    for revision in (None, SHA_MODEL):
+        calibrated = got.ready.profile.model_copy(deep=True)
+        calibrated.options, calibrated.notes = options, ["calibrated"]
+        calibrated.prepared.spec = ModelSpec(hf_id=MODEL, revision=revision)
+        kept = cache.save(calibrated)
+        before = kept.read_bytes()
+        path = pulled.save(got.ready, got.result, Constraints(ttft_ceiling_ms=500, tpot_ceiling_ms=100), 2, 60.0)
+        assert path != kept and kept.read_bytes() == before
+        found = cache.load(world.hw, ModelSpec(hf_id=MODEL, revision=revision), "balanced", options=options)
+        assert found is not None and found.notes == ["calibrated"]
+        kept.unlink()
+        assert cache.load(world.hw, ModelSpec(hf_id=MODEL, revision=revision), "balanced", options=options) is None
