@@ -217,6 +217,13 @@ def test_early_pool_leaves_graph_and_activation_room_on_every_rank(eight, pressu
     assert [c.gpu_memory_utilization for c in runner.calls if c.dcp > 1 or c.attn_dp > 1] == [cap]
     assert out.config.gpu_memory_utilization == cap and base.config.gpu_memory_utilization == .90
     assert out.launch_args[out.launch_args.index("--mem-fraction-static") + 1] == str(cap)
+    name = "DCP" if pressure else "attention DP"
+    note, = [n for n in out.notes if n.startswith(name + " tried")]
+    assert f"--mem-fraction-static from 0.90 to {cap:.2f}" in note
+    base.config.gpu_memory_utilization = .49
+    unchanged = measure(eight, Busy(pressure=pressure))
+    note, = [n for n in unchanged.notes if n.startswith(name + " tried")]
+    assert "--mem-fraction-static from" not in note
 
 
 def test_only_fitting_width_uses_an_eligible_measured_sibling(eight):

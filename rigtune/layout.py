@@ -1129,6 +1129,12 @@ def _split_trials(hw: HardwareDescriptor, model: PreparedModel, backend: BaseBac
         spent = True  # a failed launch also consumes the only split trial
         if run is None:
             return
+        before, after = row.config.gpu_memory_utilization, cfg.gpu_memory_utilization
+        if cfg.backend == "sglang" and after is not None and after != before:
+            if before is None:
+                why += f", set --mem-fraction-static to {after:.2f}"
+            else:
+                why += f", lowered --mem-fraction-static from {before:.2f} to {after:.2f}"
         result = run(cfg, 1)
         notes.append(f"{name} tried on {_shape(result)}: {why}" + ("" if result.ok else " (trial failed)"))
 
