@@ -218,7 +218,8 @@ class ArchInfo(BaseModel):
             if not data.get(field):
                 data.pop(field, None)
         for field in ("tp_intermediate_sizes", "tp_linear_heads", "tp_fp8_block", "tp_mla_dims"):
-            if not (self.routed_experts or self.routed_params) or getattr(self, field) == type(self).model_fields[field].default:
+            if (not (self.routed_experts or self.routed_params)
+                    or getattr(self, field) == type(self).model_fields[field].default):
                 data.pop(field, None)
         for field in ("mla_head_dim", "mla_unknown", "native_fp8"):
             if data.get(field) is None:
