@@ -521,6 +521,49 @@ def test_small3_first_push_refused_halfway_reports_empty_repository():
     assert not any(name == "create_repo" for name, _ in api_bad.calls)
 
 
+def test_f5_hf_hub_caps_commit_history_pages():
+    # F5: a repository with 500 pages of commit history MUST NOT cause 500 HTTP requests!
+    from rigtune.hub.client import MAX_COMMIT_HISTORY_PAGES
+
+    class _FakeResponse:
+        def __init__(self, page: int, total_pages: int):
+            self.status_code = 200
+            self._page = page
+            self._total_pages = total_pages
+            self.links = (
+                {"next": {"url": f"https://huggingface.co/api/models/org/huge/commits/main?p={page + 1}"}}
+                if page < total_pages
+                else {}
+            )
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self):
+            return [{"id": f"{self._page:04x}{i:04x}" + "a" * 32} for i in range(50)]
+
+    pages_fetched = {"n": 0}
+
+    class _FakeSession:
+        def get(self, url: str, *, headers: Dict[str, str] | None = None, **kwargs: Any):
+            pages_fetched["n"] += 1
+            return _FakeResponse(pages_fetched["n"], total_pages=500)
+
+    from huggingface_hub import HfApi
+
+    api = HfApi(token="hf_test_unused")
+    hf = HFHub(api=api, session_fn=lambda: _FakeSession())
+    found = hf.commit_on_main("org/huge", "00010000" + "a" * 32, repo_type="model")
+    assert found is True
+    assert pages_fetched["n"] <= MAX_COMMIT_HISTORY_PAGES
+
+    pages_fetched["n"] = 0
+    missing = hf.commit_on_main("org/huge", "f" * 40, repo_type="model")
+    assert missing is False
+    assert pages_fetched["n"] == MAX_COMMIT_HISTORY_PAGES
+
+
+
 
 
 

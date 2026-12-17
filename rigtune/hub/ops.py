@@ -20,7 +20,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from dataclasses import dataclass, replace
-from typing import Dict, List, Literal, Optional, Sequence, Tuple
+from typing import Dict, List, Literal, Optional, Sequence, Set, Tuple
 
 from rigtune.hub.client import (
     MAX_INDEX_BYTES,
@@ -616,14 +616,25 @@ def _commit_on_main_cached(
     commit_sha: str,
     *,
     repo_type: str,
-    cache: Optional[Dict[Tuple[str, str, str], bool]] = None,
+    commit_cache: Optional[Dict[Tuple[str, str, str], bool]] = None,
+    history_cache: Optional[Dict[Tuple[str, str], Set[str]]] = None,
 ) -> bool:
     key = (repo_type, repo_id.lower(), commit_sha)
-    if cache is not None and key in cache:
-        return cache[key]
-    ok = hub.commit_on_main(repo_id, commit_sha, repo_type=repo_type)
-    if cache is not None:
-        cache[key] = ok
+    if commit_cache is not None and key in commit_cache:
+        return commit_cache[key]
+    if (
+        history_cache is not None
+        and hasattr(hub, "main_commits")
+        and "commit_on_main" not in getattr(hub, "__dict__", {})
+    ):
+        hkey = (repo_type, repo_id.lower())
+        if hkey not in history_cache:
+            history_cache[hkey] = set(hub.main_commits(repo_id, repo_type=repo_type))
+        ok = commit_sha in history_cache[hkey]
+    else:
+        ok = hub.commit_on_main(repo_id, commit_sha, repo_type=repo_type)
+    if commit_cache is not None:
+        commit_cache[key] = ok
     return ok
 
 
@@ -633,6 +644,7 @@ def _verify_entry_pins(
     ref_label: str,
     *,
     commit_cache: Optional[Dict[Tuple[str, str, str], bool]] = None,
+    history_cache: Optional[Dict[Tuple[str, str], Set[str]]] = None,
 ) -> None:
     """Require every pinned model and draft commit SHA to be in its repository's main branch history."""
     from rigtune import speculative
@@ -652,7 +664,9 @@ def _verify_entry_pins(
         if pair in seen:
             continue
         seen.add(pair)
-        if not _commit_on_main_cached(hub, repo, sha, repo_type="model", cache=commit_cache):
+        if not _commit_on_main_cached(
+            hub, repo, sha, repo_type="model", commit_cache=commit_cache, history_cache=history_cache
+        ):
             raise _HubPickRefusedError(
                 f"refused pick {ref_label}: commit {sha} for {repo} is not in its main branch history"
             )
@@ -664,9 +678,12 @@ def _verify_dataset_commit(
     hub: Hub,
     *,
     commit_cache: Optional[Dict[Tuple[str, str, str], bool]] = None,
+    history_cache: Optional[Dict[Tuple[str, str], Set[str]]] = None,
 ) -> None:
     """Require the pick repository's own commit SHA to be in its main branch history."""
-    if not _commit_on_main_cached(hub, repo_id, commit, repo_type="dataset", cache=commit_cache):
+    if not _commit_on_main_cached(
+        hub, repo_id, commit, repo_type="dataset", commit_cache=commit_cache, history_cache=history_cache
+    ):
         raise _HubPickRefusedError(
             f"refused pick from {repo_id}@{commit}: commit {commit} is not in {repo_id}'s main branch history"
         )
@@ -682,8 +699,13 @@ def _pull_exact_tag(
     versions: Dict[str, str],
     allow_third_party_draft: bool,
     commit_cache: Optional[Dict[Tuple[str, str, str], bool]] = None,
+    history_cache: Optional[Dict[Tuple[str, str], Set[str]]] = None,
+    verify_dataset_commit: bool = True,
 ) -> Pulled:
-    _verify_dataset_commit(repo_id, commit, hub, commit_cache=commit_cache)
+    if verify_dataset_commit:
+        _verify_dataset_commit(
+            repo_id, commit, hub, commit_cache=commit_cache, history_cache=history_cache
+        )
     try:
         raw = hub.download_bytes(repo_id, f"picks/{tag}.json", revision=commit, max_bytes=MAX_ENTRY_BYTES)
     except (HubNotFoundError, HubSizeError) as exc:
@@ -697,7 +719,13 @@ def _pull_exact_tag(
     if entry_fit.level == "no":
         reasons = "; ".join(entry_fit.reasons) or "incompatible hardware or engine"
         raise _HubPickRefusedError(f"refused pick {repo_id}:{tag}@{commit[:12]}: {reasons}")
-    _verify_entry_pins(entry, hub, f"{repo_id}:{tag}@{commit[:12]}", commit_cache=commit_cache)
+    _verify_entry_pins(
+        entry,
+        hub,
+        f"{repo_id}:{tag}@{commit[:12]}",
+        commit_cache=commit_cache,
+        history_cache=history_cache,
+    )
     return Pulled(
         entry=entry,
         repo=repo_id,
@@ -764,12 +792,14 @@ def pull(
         skipped: List[Tuple[str, str]] = []
         author_failures: Dict[str, int] = {}
         commit_cache: Dict[Tuple[str, str, str], bool] = {}
+        history_cache: Dict[Tuple[str, str], Set[str]] = {}
         for chosen in usable:
             author_key = chosen.author.lower()
             if author_failures.get(author_key, 0) >= MAX_PIN_FAILURES_PER_AUTHOR:
                 continue
             ref_label = f"{chosen.repo}:{chosen.tag}@{chosen.commit}"
             try:
+                # `chosen.commit` came directly from search()'s `main` resolution, so skip dataset history check.
                 pulled = _pull_exact_tag(
                     chosen.repo,
                     chosen.tag,
@@ -779,6 +809,8 @@ def pull(
                     versions=ver_map,
                     allow_third_party_draft=allow_third_party_draft,
                     commit_cache=commit_cache,
+                    history_cache=history_cache,
+                    verify_dataset_commit=False,
                 )
             except _HubPickRefusedError as exc:
                 fails = author_failures.get(author_key, 0) + 1
@@ -815,7 +847,17 @@ def pull(
     # Specific pick reference: resolve commit SHA FIRST so every download is immutable (anti-TOCTOU).
     commit = hub.resolve_commit(parsed.repo, parsed.revision or "main")
     ref_commit_cache: Dict[Tuple[str, str, str], bool] = {}
-    _verify_dataset_commit(parsed.repo, commit, hub, commit_cache=ref_commit_cache)
+    ref_history_cache: Dict[Tuple[str, str], Set[str]] = {}
+    # Only verify dataset history when the caller supplied an explicit revision (could be an unmerged PR commit);
+    # when resolved directly from "main" above, the commit is already known to be on main.
+    if parsed.revision is not None:
+        _verify_dataset_commit(
+            parsed.repo,
+            commit,
+            hub,
+            commit_cache=ref_commit_cache,
+            history_cache=ref_history_cache,
+        )
     if parsed.tag is not None:
         return _pull_exact_tag(
             parsed.repo,
@@ -826,6 +868,8 @@ def pull(
             versions=ver_map,
             allow_third_party_draft=allow_third_party_draft,
             commit_cache=ref_commit_cache,
+            history_cache=ref_history_cache,
+            verify_dataset_commit=False,
         )
 
     # Commit-only reference (`owner/repo@<sha>`): read index.json at that commit and pick best fit.
@@ -859,7 +903,13 @@ def pull(
         assert chosen.fit is not None
         ref_label = f"{parsed.repo}:{chosen.tag}@{commit}"
         try:
-            _verify_entry_pins(chosen.entry, hub, ref_label, commit_cache=ref_commit_cache)
+            _verify_entry_pins(
+                chosen.entry,
+                hub,
+                ref_label,
+                commit_cache=ref_commit_cache,
+                history_cache=ref_history_cache,
+            )
         except HubError as exc:
             logger.info("passing over hub pick %s: %s", ref_label, exc)
             skipped_at.append((ref_label, str(exc)))

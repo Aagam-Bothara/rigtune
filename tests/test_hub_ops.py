@@ -1043,8 +1043,14 @@ def test_small1_plain_pull_lists_dataset_history_once():
         return orig_check(repo_id, commit_sha, repo_type=repo_type)
 
     hub.commit_on_main = counting_check  # type: ignore[method-assign]
+    # Plain pull resolved from main skips dataset history check altogether (0 calls).
     pulled = pull("alice/rigtune-qwen:a100", _hw(), hub)
     assert pulled.tag == "a100"
+    assert len(dataset_checks) == 0
+    # Explicit @<sha> pull checks dataset history exactly ONCE (not twice!).
+    sha = hub.resolve_commit("alice/rigtune-qwen", "main")
+    pulled_at = pull(f"alice/rigtune-qwen:a100@{sha}", _hw(), hub)
+    assert pulled_at.tag == "a100"
     assert len(dataset_checks) == 1
 
 
@@ -1275,6 +1281,62 @@ def test_f4_pull_all_passed_over_reports_cut_short_and_junk_600kb_index_not_unre
     msg_junk = str(exc_junk.value).lower()
     assert "no hub picks found" in msg_junk
     assert "could not reach" not in msg_junk
+
+
+def test_f5_hostile_pull_caches_repo_history_and_skips_dataset_check_when_resolved_from_main():
+    # F5: (1) 59 hostile accounts with distinct false commits for Qwen/Qwen3-8B must fetch
+    # Qwen/Qwen3-8B's history ONCE for the whole pull (and 0 dataset histories since search resolved main);
+    # (2) a plain pull("owner/repo:tag") resolved from main makes 0 dataset history calls, while
+    # pull("owner/repo:tag@<sha>") makes 1 dataset history call!
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+
+    for a in range(59):
+        rid = f"hostile{a:02d}/rigtune-qwen"
+        picks = {}
+        for j in range(2):
+            d = json.loads(_entry(model_id="Qwen/Qwen3-8B", admitted=True, title=f"h{a}-{j}").to_json().decode("utf-8"))
+            d["model"]["revision"] = f"{a:02x}{j:02x}" + "e" * 36
+            picks[f"p{j}"] = parse(json.dumps(d).encode("utf-8"))
+        hub.commit_files(
+            rid,
+            {
+                **{f"picks/{t}.json": e.to_json() for t, e in picks.items()},
+                "index.json": build_index("Qwen/Qwen3-8B", picks),
+                "README.md": render_card_readme(rid, "Qwen/Qwen3-8B", picks),
+            },
+            message="hostile",
+            public=True,
+        )
+        hub.set_stats(rid, downloads=10_000 - a)
+
+    push(_entry(model_id="Qwen/Qwen3-8B", admitted=None, title="honest"), "honest/rigtune-qwen:good", hub, public=True)
+    hub.set_stats("honest/rigtune-qwen", downloads=1)
+
+    history_calls: list[tuple[str, str]] = []
+    orig_main_commits = hub.main_commits
+
+    def counting_main_commits(repo_id: str, *, repo_type: str = "model"):
+        history_calls.append((repo_type, repo_id))
+        return orig_main_commits(repo_id, repo_type=repo_type)
+
+    hub.main_commits = counting_main_commits  # type: ignore[method-assign]
+    pulled = pull("Qwen/Qwen3-8B", _hw(), hub)
+    assert pulled.repo == "honest/rigtune-qwen"
+    # Exactly ONE history fetch total (for model Qwen/Qwen3-8B), ZERO dataset history fetches!
+    assert history_calls == [("model", "Qwen/Qwen3-8B")]
+
+    # Plain owner/repo:tag resolved from main -> 0 dataset history calls!
+    history_calls.clear()
+    pull("honest/rigtune-qwen:good", _hw(), hub)
+    assert [c for c in history_calls if c[0] == "dataset"] == []
+
+    # Explicit @<sha> -> 1 dataset history call!
+    history_calls.clear()
+    sha = hub.resolve_commit("honest/rigtune-qwen", "main")
+    pull(f"honest/rigtune-qwen:good@{sha}", _hw(), hub)
+    assert [c for c in history_calls if c[0] == "dataset"] == [("dataset", "honest/rigtune-qwen")]
+
 
 
 
