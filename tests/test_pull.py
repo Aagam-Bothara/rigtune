@@ -323,6 +323,18 @@ def test_a_cache_smaller_than_every_slot_full_is_not_refused(world, engine):
     assert "one request of 131,072 tokens" in _refused(world, settings={"ctx": 131072, "batch": 256}, **engine)
 
 
+def test_sglang_on_a_partly_used_gpu_is_not_refused_for_its_reservation(world):
+    """It sizes its pool from what is free, where vLLM refuses to start (the case above)."""
+    world.hw = _machine(free=40)
+    settings = {"gpu_memory_utilization": 0.9, "ctx": 4096, "batch": 16}
+    assert _check(world, settings=settings, engine={"name": "sglang", "version": "0.5.23"}).profile.backend == "sglang"
+
+
+def test_a_prefill_budget_under_the_batch_is_refused(world):
+    said = _refused(world, settings={"prefill_budget": 32}, engine={"name": "sglang", "version": "0.5.23"})
+    assert said == "its prefill budget of 32 is under its batch of 64"
+
+
 def test_a_context_too_short_for_the_workload_is_refused(world):
     assert "too short for your workload" in _refused(world, workload="long-context", settings={"ctx": 4096})
 

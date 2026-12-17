@@ -314,7 +314,9 @@ def _does_not_fit(hw: HardwareDescriptor, be: BaseBackend, pm: PreparedModel, cf
         place = f"GPU {gpu.index} ({gpu.name})" if gpu is not None else "this machine's RAM"
         if plan.total <= plan.budget:
             if cfg.backend == "sglang":
-                continue  # it sizes its pool from what is free; vLLM refuses to start (v1/worker/utils.request_memory)
+                # It sizes its pool from what is free (0.5.23 mem_cache/kv_cache_configurator.py line 3007), where vLLM
+                # refuses to start (0.33.0 v1/worker/utils.py request_memory).
+                continue
             return f"it reserves more of {place} than is free now"
         held = f"one request of {cfg.ctx:,} tokens" if paged else "its KV cache"
         return (f"it does not fit {place}: its weights take {plan.weights / GiB:.1f} GiB, {held} "
