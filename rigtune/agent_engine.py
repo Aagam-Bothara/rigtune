@@ -72,11 +72,15 @@ def _checked_model(profile: Profile, model: str) -> PreparedModel:
     method = (cfg.spec_decode or "").partition(":")[0]
     if (profile.backend, method) in (("vllm", "suffix"), ("sglang", "ngram")):
         raise ValueError(f"choose a profile without {method} speculation, which reuses text from earlier trials")
-    refuse, warn = cache.portable_problems(profile, probe())
+    from rigtune.layout import apply_replay_fraction
+
+    hw = probe()
+    refuse, warn = cache.portable_problems(profile, hw)
     for message in warn:
         logger.warning("--profile: %s", message)
     if refuse:
         raise ValueError("cannot serve this profile because " + " and ".join(refuse))
+    apply_replay_fraction(profile, hw)
     return prepared
 
 

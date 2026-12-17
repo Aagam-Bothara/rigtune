@@ -108,3 +108,32 @@ def test_only_routed_experts_share_the_full_width(hw_a100, prepared_vllm, engine
     for variant in [cfg, cfg.model_copy(update={"attn_dp": 1, "extra": extra})]:
         assert estimate(hw_a100, model, variant, mm).weights == routed // 8 + remainder // 4
     assert estimate(hw_a100, model, cfg.model_copy(update={"attn_dp": 1}), mm).weights == (routed + remainder) // 8
+
+
+@pytest.mark.parametrize("family,total,unpadded,padded", [
+    ("DeepseekV2", 472_000_000_000, 62_320_614_400, 80_880_409_600),
+    ("Qwen3Moe", 470_000_000_000, 60_725_901_056, 79_650_600_704),
+])
+@pytest.mark.parametrize("quant,scale", [("bf16", 1), ("fp8", 2)])
+def test_sglang_pads_each_local_expert_shard_only(hw_a100, prepared_vllm, family, total, unpadded, padded,
+                                                 quant, scale):
+    from rigtune.hfconfig import arch_from_config
+    from rigtune.memory import MemoryModel, estimate
+
+    raw = dict(architectures=[family + "ForCausalLM"], num_attention_heads=128, moe_intermediate_size=1536)
+    if family == "DeepseekV2":
+        raw.update(num_hidden_layers=60, hidden_size=5120, n_routed_experts=160, first_k_dense_replace=1,
+                   kv_lora_rank=512, qk_rope_head_dim=64)
+    else:
+        raw.update(num_hidden_layers=94, hidden_size=4096, num_experts=128)
+    prepared_vllm.arch = arch_from_config(raw, for_tp=True)
+    prepared_vllm.weights_bytes = {quant: total // scale}
+    mm = MemoryModel(0, lambda cfg: 0)
+    # 1536 / 8 = 192 columns, rounded to 256 only on SGLang. The remainder is sharded four ways.
+    for backend, expected in [("vllm", unpadded), ("sglang", padded)]:
+        model = prepared_vllm.model_copy(deep=True, update={"backend": backend})
+        cfg = Config(backend=backend, quant=quant, tp=8, attn_dp=2)
+        assert estimate(hw_a100, model, cfg, mm).weights == expected // scale
+        assert estimate(hw_a100, model, cfg.model_copy(update={"attn_dp": 1}), mm).weights == total // scale // 8
+        model.arch.routed_width = 1537  # non-divisible geometry cannot be credited
+        assert estimate(hw_a100, model, cfg, mm).weights == total // scale // 4

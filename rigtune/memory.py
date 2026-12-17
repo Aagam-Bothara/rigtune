@@ -218,8 +218,6 @@ def routed_bytes(model: PreparedModel, cfg: Config) -> int:
     size = {"bf16": 2, "fp16": 2, "fp8": 1, "ckpt-fp8": 1}.get(cfg.quant, 0)
     if not a.routed_width or a.routed_width % cfg.tp or (cfg.quant == "ckpt-fp8" and not a.native_fp8):
         return 0
-    if cfg.backend == "sglang" and (a.routed_width // cfg.tp) % 128:
-        return 0  # some kernels pad expert shards to 128
     routed = a.routed_params * size
     return routed if 0 < routed <= model.weights_for(cfg.quant) else 0
 
@@ -248,6 +246,11 @@ def estimate(
         if width < cfg.tp:
             routed = routed_bytes(model, cfg)
             weights = (weights - routed) // width + routed // cfg.tp
+            if routed and cfg.backend == "sglang":
+                # 0.5.23 fused_moe_triton/layer.py:427-428,513-525. Allow for FlashInfer TRTLLM
+                # rounding each local shard to 128. Padding is absent from the checkpoint.
+                shard = arch.routed_width // cfg.tp
+                weights += (routed // arch.routed_width) * (-shard % 128)
     if width > 1 and not mla:  # the KV heads as held across the attention group, copies included
         # before a drafter's layers are counted in the target's, which hold heads of their own
         arch = model.arch

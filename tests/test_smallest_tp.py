@@ -343,3 +343,15 @@ def test_unknown_mla_rows_cannot_select_a_gpu_count(hw_a100, caplog):
         kept = layout.smallest_tp_plan(hw, pm, [mixed, plain], be)
     assert "unknown size" in caplog.text and "mixed per-layer" in caplog.text
     assert [(c.tp, c.extra) for c, _ in kept] == [(2, {})]
+
+
+def test_qwen3_cached_expert_count_limits_sglang_tp(prepared_vllm):
+    raw = dict(architectures=["Qwen3MoeForCausalLM"], num_attention_heads=32, num_key_value_heads=8,
+               num_hidden_layers=8, num_experts=4, moe_intermediate_size=1024, hidden_size=4096)
+    prepared_vllm.arch = arch_from_config(raw, for_tp=True)
+    prepared_vllm.backend = "sglang"
+    saved = PreparedModel.model_validate_json(prepared_vllm.model_dump_json())
+    for model in (prepared_vllm, saved):
+        assert layout._tp_width_reason(model, 4) is None
+        assert layout._tp_width_reason(model, 8) == "more ranks than routed experts"
+        assert model.arch.routed_experts == 4

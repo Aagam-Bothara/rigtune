@@ -176,7 +176,7 @@ def _mla_layout(outer: Dict[str, Any], cfg: Dict[str, Any], has_mm_config: bool)
 
 
 def _tp_constraints(cfg: Dict[str, Any]) -> Dict[str, Any]:
-    """Keep checkpoint split dimensions separate from cache sizing and saved profile fields."""
+    """Read checkpoint split dimensions independently of KV cache sizing."""
     def positive(key: str) -> int:
         n = cfg.get(key)
         return n if type(n) is int and n > 0 else 0
@@ -213,6 +213,8 @@ def _tp_constraints(cfg: Dict[str, Any]) -> Dict[str, Any]:
         if (type(step) is int and step > 0 and isinstance(dense, list)
                 and all(type(i) is int and 0 <= i < layers for i in dense)):
             count = layers // step - sum((i + 1) % step == 0 for i in set(dense))
+            if count:
+                out["routed_experts"] = experts or None
     if count and experts and width and positive("hidden_size"):
         out["routed_params"] = count * experts * 3 * width * positive("hidden_size")
         out["routed_width"] = width

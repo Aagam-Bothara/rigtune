@@ -301,6 +301,7 @@ def read_command(name: str, command: Any, model: Optional[str] = None) -> Setup:
     hidden: List[str] = []
     found: Dict[str, List[str]] = {}  # the last of each, as both engines' parsers have it
     trust = False
+    dcp_size = None
     loose: List[str] = []  # words that belong to no flag: the model, where the command gives it on its own
     i = 0
     while i < len(rest):
@@ -340,6 +341,8 @@ def read_command(name: str, command: Any, model: Optional[str] = None) -> Setup:
             loose += values[1:]
         if full in ("trust-remote-code", "no-trust-remote-code"):  # the last one counts
             trust = full == "trust-remote-code"
+        if full in ("dcp-size", "decode-context-parallel-size") and values:
+            dcp_size = values[0]  # aliases share one destination, last occurrence wins
         found[full] = values
         args += group
         secret = full in SECRET[engine] or full == "watermark-config"
@@ -349,6 +352,11 @@ def read_command(name: str, command: Any, model: Optional[str] = None) -> Setup:
         else:
             safe = [_hide(inner or full, v, hidden) for v in values]
             shown += [flag + "=" + safe[0], *safe[1:]] if eq else [flag, *safe]
+    if engine == "sglang" and dcp_size is not None:
+        from rigtune.parallel import sglang_dcp_warning
+
+        if warning := sglang_dcp_warning({"dcp_size": dcp_size}):
+            notes.append(warning)
     if engine == "vllm" and (env.pop("VLLM_API_KEY", None) or os.environ.get("VLLM_API_KEY")):
         env["VLLM_API_KEY"] = ""  # the server would ask every request for it
         notes.append("VLLM_API_KEY is left out: only rigtune talks to this server, on this machine")

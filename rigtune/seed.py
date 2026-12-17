@@ -535,6 +535,11 @@ def seed_config(seed: Seed, hw: Any, model: Any, precisions: List[str]) -> Tuple
             f.pop("gpu_memory_utilization", None)
         notes = ["seed: unstated settings are left to the engine. Context, batch and precision in the key "
                  "are planning values where omitted."]
+        if seed.engine == "sglang":
+            from rigtune.parallel import sglang_dcp_warning
+
+            if warning := sglang_dcp_warning(seed.fixed_args, model.arch):
+                notes.append(warning)
     elif seed.extra:
         f["extra"] = dict(seed.extra)
     return Config(backend=seed.engine, **f), notes

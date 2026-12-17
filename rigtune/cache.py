@@ -170,8 +170,8 @@ def parallel_error(profile: Profile, hw: HardwareDescriptor) -> Optional[str]:
         # An old profile has only the probe's order. Require capacity for any
         # possible original group, including the largest cards in the probe.
         recorded = sorted((g.vram_total_bytes for g in profile.hardware.gpus if g.vendor == "nvidia"), reverse=True)
-    before = sorted(recorded[:cfg.tp])
-    now = sorted(g.vram_total_bytes for g in devices)
+    before = sorted(_vram_step(size) for size in recorded[:cfg.tp])
+    now = sorted(_vram_step(g.vram_total_bytes) for g in devices)
     if len(before) != cfg.tp or not before[0] or any(n < b for n, b in zip(now, before)):
         return f"{label} needs at least the GPU memory of the calibrated group. Check CUDA_VISIBLE_DEVICES."
     if (profile.backend not in VERSIONS or hw.backend_version(profile.backend) != VERSIONS[profile.backend]
@@ -206,9 +206,14 @@ def invalid_reason(profile: Profile, hw: HardwareDescriptor) -> Optional[str]:
     return None
 
 
+def _vram_step(size: int) -> int:
+    """Compare capacities at the same resolution as hardware_hash, including reordered GPUs."""
+    return size // (256 * 1024 * 1024)
+
+
 def _gpu_shape(g) -> Tuple[str, str, Optional[Tuple[int, int]], int]:
     """What hardware_hash keys a GPU by: vendor, name, compute capability, and VRAM in 256 MiB steps."""
-    return g.vendor, g.name, g.compute_capability, g.vram_total_bytes // (256 * 1024 * 1024)
+    return g.vendor, g.name, g.compute_capability, _vram_step(g.vram_total_bytes)
 
 
 def _gpu_text(g) -> str:
