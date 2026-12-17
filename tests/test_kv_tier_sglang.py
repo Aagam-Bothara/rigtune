@@ -192,6 +192,14 @@ def test_an_mtp_head_is_counted_by_its_own_layers(monkeypatch):
     assert "MTP head" in be.tier_refusal(_tiered("mtp:3"), pm)
 
 
+def test_a_hybrid_targets_tokens_are_its_full_attention_layers(monkeypatch):
+    from tests.test_hybrid_memory import qwen35
+
+    monkeypatch.setattr(sg, "second_model_config", lambda repo, model: {**HEAD, "head_dim": 256, "num_key_value_heads": 4})
+    # 8 of Qwen3.5-9B's 32 layers hold K and V, at 4 x 256: one draft layer of the same is an eighth, not a 32nd.
+    assert get_backend("sglang").tier_host_need(_tiered("draft:org/second:3"), qwen35("sglang"), 8 * GiB) == 9 * GiB
+
+
 def test_a_gemma_4_assistant_reads_the_targets_cache_and_has_no_pool(prepared_vllm, monkeypatch):
     monkeypatch.setattr(sg, "second_model_config", lambda repo, model: pytest.fail("no pool: nothing to read"))
     assert get_backend("sglang").tier_host_need(_tiered("assist:google/gemma-4-assistant:3"), prepared_vllm,
@@ -201,6 +209,7 @@ def test_a_gemma_4_assistant_reads_the_targets_cache_and_has_no_pool(prepared_vl
 @pytest.mark.parametrize("config, why", [
     (None, "could not be read"),
     ({**HEAD, "num_key_value_heads": None}, "does not say"),
+    ({**HEAD, "head_dim": 128, "v_head_dim": 64}, "does not say"),
     ({"model_type": "qwen3", "num_hidden_layers": 1, "num_attention_heads": 16, "num_key_value_heads": 8,
       "hidden_size": 1024}, "does not say"),  # transformers' default head size for qwen3 is not hidden / heads
     ({**HEAD, "layer_types": ["sliding_attention"], "sliding_window": 4096}, "not all full attention"),

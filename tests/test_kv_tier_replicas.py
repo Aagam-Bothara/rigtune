@@ -284,12 +284,23 @@ def test_the_old_processs_memory_is_waited_for_and_not_for_ever(unwatched, prepa
     sup.stop()
 
 
-def test_engines_that_restart_together_do_not_both_count_the_same_ram(unwatched, prepared_vllm):
+def test_engines_that_restart_together_do_not_both_count_the_same_ram(unwatched, prepared_vllm, monkeypatch):
+    import rigtune.hardware as hwmod
+
     ram, launched = unwatched
     sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"))
     sup.start()
     ram.update(free=130, slow=True)  # 70 GiB beside the two that run: one tier of 30 with its 8 GiB, not two
     two, three = _dead(sup, launched, 1, 2)
+    both, probe = threading.Barrier(2), hwmod.probe_cpu
+
+    def look():  # held until both look at once, which the lock never lets them
+        cpu = probe()
+        with contextlib.suppress(threading.BrokenBarrierError):
+            both.wait(0.2)
+        return cpu
+
+    monkeypatch.setattr(hwmod, "probe_cpu", look)
     claims = [threading.Thread(daemon=True, target=s._claim_tier) for s in (two, three)]
     for c in claims:
         c.start()
@@ -575,7 +586,8 @@ def test_the_whole_levels_sessions_are_counted_from_one_load_generators(tmp_path
                                            clients=2 * GENERATORS_PER_REPLICA)
     sent = [o for o in out if o.skipped is None]
     m = measure._metrics_from(out, wall, 5)
-    assert m.working_set_tokens == max(o.working_set for o in sent) and m.effective_pool <= 5
+    assert m.working_set_tokens == max(o.working_set for o in sent) > 0 and m.effective_pool <= 5
+    assert m.working_set_sessions == max((o.working_set, o.holding) for o in sent)[1] > 0  # from the processes too
     assert max(o.live for o in sent) == 5  # 13 live sessions dealt to four processes of 2, 1, 1 and 1 users
     assert 5 * all_generators(wl, 5, replicas=2) == pytest.approx(13)
 

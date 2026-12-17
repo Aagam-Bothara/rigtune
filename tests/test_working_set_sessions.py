@@ -43,10 +43,15 @@ def test_the_sessions_behind_the_peak_are_recorded_with_it():
     level = dataclasses.replace(_workload(), level_turns=12)
     m = M._metrics_from(_replay(dataclasses.replace(level, session_pool=2), 2, (20_000, 33_999, 33_999)), 1.0, 2)
     assert (m.working_set_tokens, m.working_set_sessions) == (68_000, 2)
-    # One session live whose first answer has not come holds nothing yet: it is not one of the two behind the peak.
-    wide = M._metrics_from(_replay(dataclasses.replace(level, session_pool=3), 2, (10, 99, 99)), 1.0, 2)
-    assert wide.effective_pool > 2 and wide.working_set_tokens in (200, 300)
-    assert wide.working_set_tokens == 100 * wide.working_set_sessions
+
+
+def test_a_session_whose_first_answer_has_not_come_is_not_behind_the_peak():
+    sched = M._SessionScheduler(_workload().session_list, 2, 2, 12, lambda state, messages: True)
+    first, messages, meta = sched.next()
+    assert sched.next() is not None  # live too, and still waiting for its first answer
+    sched.done(first, messages, dataclasses.replace(meta, ok=True, prompt_tokens=99, tokens=1, text="a"))
+    _, _, again = sched.next()
+    assert (again.working_set, again.holding, again.live) == (100, 1, 2)
 
 
 def test_a_count_of_the_peak_not_of_the_level():

@@ -166,7 +166,7 @@ class Supervisor:
         deadline = time.monotonic() + TIER_RELEASE_WAIT_S
         while True:
             with room.lock:
-                reason = _tier_refused(self.backend, self.model, self.cfg, 1 + len(room.starting - {self}))
+                reason = _tier_refused(self.backend, self.model, self.cfg, 1 + len(room.starting))
                 if reason is None:
                     room.starting.add(self)
                     return
