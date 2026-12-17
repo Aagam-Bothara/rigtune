@@ -19,16 +19,18 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from dataclasses import dataclass
-from typing import Dict, List, Literal, Optional, Tuple
+from dataclasses import dataclass, replace
+from typing import Dict, List, Literal, Optional, Sequence, Tuple
 
 from rigtune.hub.client import (
     MAX_INDEX_BYTES,
     MAX_PICKS_PER_REPO,
     Hub,
     HubNotFoundError,
+    HubRepo,
     build_index,
     default_pick_tag,
+    gpu_tag,
     model_tag,
     parse_index,
     render_card_readme,
@@ -51,10 +53,13 @@ logger = logging.getLogger(__name__)
 
 MAX_REPOS_PER_AUTHOR = 3
 MAX_DOWNLOADS_PER_AUTHOR = 12
-MAX_SEARCH_REPOS = 30
-MAX_SEARCH_DOWNLOADS = 60
+MAX_BAD_PICKS_PER_AUTHOR = 2
+MAX_SEARCH_REPOS = 60
+MAX_SEARCH_DOWNLOADS = 120
 MAX_SEARCH_BYTES = 4 * 1024 * 1024
-MAX_SEARCH_LIST_LIMIT = 500
+MAX_INDEX_BYTES_PER_AUTHOR = 512 * 1024
+MAX_PICK_BYTES_PER_AUTHOR = 256 * 1024
+MAX_SEARCH_LIST_LIMIT = 1000
 _FIT_RANK = {"same": 0, "close": 1, "no": 2}
 
 
@@ -87,6 +92,31 @@ class Found:
         return f"{self.repo}:{self.tag}"
 
 
+class SearchResults(List[Found]):
+    """A `list[Found]` carrying search truncation metadata when safety caps cut a search short."""
+
+    def __init__(
+        self,
+        items: List[Found],
+        *,
+        truncated: bool = False,
+        truncation_reasons: Tuple[str, ...] = (),
+        repos_listed: int = 0,
+        repos_scanned: int = 0,
+        downloads_used: int = 0,
+        bytes_downloaded: int = 0,
+        download_errors: int = 0,
+    ) -> None:
+        super().__init__(items)
+        self.truncated = truncated
+        self.truncation_reasons = truncation_reasons
+        self.repos_listed = repos_listed
+        self.repos_scanned = repos_scanned
+        self.downloads_used = downloads_used
+        self.bytes_downloaded = bytes_downloaded
+        self.download_errors = download_errors
+
+
 @dataclass(frozen=True)
 class Pulled:
     """One commit-pinned, fit-checked pick returned by `pull()`."""
@@ -99,6 +129,7 @@ class Pulled:
     fit: Fit
     sha256: str
     raw_bytes: bytes = b""
+    skipped: Tuple[Tuple[str, str], ...] = ()
 
     @property
     def pinned_ref(self) -> str:
@@ -141,12 +172,32 @@ def parse_ref(ref: str) -> ParsedRef:
     return ParsedRef(kind=kind, repo=repo, tag=tag, revision=revision)
 
 
-def _rank_key(item: Found) -> Tuple[int, int, int, int, int, str, str, str]:
-    """Deterministic search ranking: fit -> accuracy -> sanity -> downloads -> recency.
+def _hw_match_key(entry: HubEntry, hw: Optional[HardwareDescriptor]) -> Tuple[int, int]:
+    """How closely `entry.hardware` matches local `hw`: exact GPU+VRAM (0) -> close VRAM (1) -> other (2)."""
+    if hw is None:
+        return (0, 0)
+    if not hw.gpus:
+        return (0 if entry.hardware.gpu_count == 0 else 2, 0)
+    used = hw.gpus[: max(1, min(len(hw.gpus), entry.settings.tp))]
+    local_vram = round(min(g.vram_total_bytes for g in used) / 2**30)
+    vram_diff = abs(entry.hardware.vram_gib - local_vram) if entry.hardware.vram_gib > 0 else 10_000
+    same_name = all(g.name.strip().lower() == entry.hardware.gpu_name.strip().lower() for g in used)
+    if same_name and vram_diff <= 1:
+        return (0, vram_diff)
+    if vram_diff <= 2:
+        return (1, vram_diff)
+    return (2, vram_diff)
+
+
+def _rank_key(
+    item: Found, hw: Optional[HardwareDescriptor] = None
+) -> Tuple[int, Tuple[int, int], int, int, int, int, str, str, str]:
+    """Deterministic search ranking: fit -> GPU/VRAM match -> accuracy -> sanity -> downloads -> recency.
 
     Self-reported `tok_s` is intentionally excluded so inflated numbers cannot game ranking.
     """
     fit_order = _FIT_RANK[item.fit.level] if item.fit is not None else 0
+    hw_match = _hw_match_key(item.entry, hw)
     acc = item.entry.accuracy
     acc_order = 0 if (acc is not None and acc.admitted is True) else (2 if (acc is not None and acc.admitted is False) else 1)
     bad_signal = 1 if (item.entry.metrics.suspect or bool(item.entry.metrics.looping_answers)) else 0
@@ -154,6 +205,7 @@ def _rank_key(item: Found) -> Tuple[int, int, int, int, int, str, str, str]:
     inv_time = "".join(chr(max(0, 0x7F - ord(ch))) for ch in item.entry.created_at if ord(ch) < 0x80)
     return (
         fit_order,
+        hw_match,
         acc_order,
         bad_signal,
         -item.downloads,
@@ -164,6 +216,87 @@ def _rank_key(item: Found) -> Tuple[int, int, int, int, int, str, str, str]:
     )
 
 
+def _engine_installed(engine: str, hw: Optional[HardwareDescriptor], ver_map: Dict[str, str]) -> bool:
+    if hw is None:
+        return True
+    if engine in ver_map:
+        return bool(ver_map[engine])
+    return hw.backend_available(engine)
+
+
+def _local_engine_version(
+    engine: str, hw: Optional[HardwareDescriptor], ver_map: Dict[str, str]
+) -> Optional[str]:
+    if engine in ver_map:
+        return ver_map[engine] or None
+    if hw is not None:
+        return hw.backend_version(engine)
+    return None
+
+
+def _index_pick_score(
+    meta: Dict[str, object],
+    hw: Optional[HardwareDescriptor],
+    ver_map: Dict[str, str],
+    tag: str,
+) -> Tuple[int, int, int, int, int, str]:
+    """Score one `index.json` pick entry before downloading its full JSON (lower is better)."""
+    engine = str(meta.get("engine") or "")
+    engine_bad = 0 if _engine_installed(engine, hw, ver_map) else 1
+    local_ver = _local_engine_version(engine, hw, ver_map)
+    meta_ver = meta.get("engine_version")
+    ver_miss = 0 if (local_ver and isinstance(meta_ver, str) and meta_ver == local_ver) else 1
+
+    gpu_tier = 0
+    vram_diff = 0
+    if hw is not None:
+        raw_tp = meta.get("tp", 1)
+        tp = raw_tp if isinstance(raw_tp, int) and not isinstance(raw_tp, bool) else 1
+        raw_gc = meta.get("gpu_count", 1)
+        gpu_count = raw_gc if isinstance(raw_gc, int) and not isinstance(raw_gc, bool) else 1
+        raw_vram = meta.get("vram_gib", 0)
+        vram_gib = raw_vram if isinstance(raw_vram, int) and not isinstance(raw_vram, bool) else 0
+        gpu_name = str(meta.get("gpu_name") or "").strip().lower()
+
+        if hw.gpus:
+            local_name = hw.gpus[0].name.strip().lower()
+            local_vram = round(min(g.vram_total_bytes for g in hw.gpus) / 2**30)
+            vram_diff = abs(vram_gib - local_vram) if vram_gib > 0 else 10_000
+            if gpu_count == 0 or engine.endswith("-cpu") or tp > len(hw.gpus):
+                gpu_tier = 3
+            elif gpu_name == local_name and vram_diff <= 2:
+                gpu_tier = 0
+            elif vram_diff <= 4:
+                gpu_tier = 1
+            else:
+                gpu_tier = 2
+        else:
+            gpu_tier = 0 if (gpu_count == 0 and engine.endswith("-cpu")) else 3
+
+    acc = meta.get("accuracy_admitted")
+    acc_tier = 0 if acc is True else (2 if acc is False else 1)
+    return (engine_bad, gpu_tier, vram_diff, ver_miss, acc_tier, tag)
+
+
+def _repo_tag_priority(repo: HubRepo, hw: Optional[HardwareDescriptor], ver_map: Dict[str, str]) -> Tuple[int, int, int, str]:
+    """Order candidate repos before reading `index.json`: GPU tag match -> installed engine tag -> downloads."""
+    repo_tags = set(repo.tags)
+    gpu_miss = 0
+    eng_miss = 0
+    if hw is not None:
+        if hw.gpus:
+            want_gpu = gpu_tag(hw.gpus[0].name)
+            gpu_miss = 0 if want_gpu in repo_tags else 1
+        installed_tags = {
+            f"rigtune-engine-{name}"
+            for name in ("vllm", "sglang", "llamacpp-cuda", "llamacpp-cpu", "vllm-cpu")
+            if _engine_installed(name, hw, ver_map)
+        }
+        if installed_tags:
+            eng_miss = 0 if (repo_tags & installed_tags) else 1
+    return (gpu_miss, eng_miss, -repo.downloads, repo.repo_id)
+
+
 def search(
     model: str,
     hw: Optional[HardwareDescriptor],
@@ -172,81 +305,255 @@ def search(
     *,
     versions: Optional[Dict[str, str]] = None,
     allow_third_party_draft: bool = False,
-) -> List[Found]:
-    """Search the Hub for validated picks matching `model`, ranked for `hw` if provided."""
+) -> SearchResults:
+    """Search the Hub for validated picks matching `model`, ranked for `hw` if provided.
+
+    Uses two-phase fair scheduling:
+      1. Interleaves repositories round-robin across publishers (prioritizing local GPU/engine tags)
+         and reads `index.json` first, scoring every tag by its index metadata.
+      2. Downloads full `picks/<tag>.json` files round-robin across publishers in best-match order,
+         bounded by per-author and global download/byte caps, and reports when a search was cut short.
+    """
     try:
         clean_model = _check_hub_repo(model.strip(), "model")
     except ValueError as exc:
         raise HubError(str(exc)) from None
     if limit < 1:
-        return []
+        return SearchResults([])
 
-    tags = ["rigtune", f"rigtune-v{SCHEMA}", model_tag(clean_model)]
-    list_limit = min(MAX_SEARCH_LIST_LIMIT, max(limit * 10, 200))
-    repos = hub.search_repos(tags, limit=list_limit)
-
-    author_counts: Dict[str, int] = {}
-    author_downloads: Dict[str, int] = {}
-    repos_tried = 0
-    total_downloads = 0
-    total_bytes = 0
-    results: List[Found] = []
     ver_map = versions or {}
+    tags = ["rigtune", f"rigtune-v{SCHEMA}", model_tag(clean_model)]
+    list_limit = min(MAX_SEARCH_LIST_LIMIT, max(limit * 20, 500))
 
-    def _download_bounded(repo_id: str, filename: str, commit: str, max_bytes: int, author_key: str) -> Optional[bytes]:
-        nonlocal total_downloads, total_bytes
-        if total_downloads >= MAX_SEARCH_DOWNLOADS or total_bytes >= MAX_SEARCH_BYTES:
+    raw_repos: List[HubRepo] = []
+    seen_repo_ids: set[str] = set()
+    if hw is not None and hw.gpus:
+        for repo in hub.search_repos([*tags, gpu_tag(hw.gpus[0].name)], limit=min(list_limit, 200)):
+            key = repo.repo_id.lower()
+            if key not in seen_repo_ids:
+                seen_repo_ids.add(key)
+                raw_repos.append(repo)
+    general_repos = hub.search_repos(tags, limit=list_limit)
+    for repo in general_repos:
+        key = repo.repo_id.lower()
+        if key not in seen_repo_ids:
+            seen_repo_ids.add(key)
+            raw_repos.append(repo)
+
+    truncation_reasons: List[str] = []
+
+    def _note_cut(reason: str) -> None:
+        if reason not in truncation_reasons:
+            truncation_reasons.append(reason)
+
+    if len(general_repos) >= list_limit:
+        _note_cut(f"repository listing cap ({list_limit}) reached")
+
+    # Group repos by author (capped at MAX_REPOS_PER_AUTHOR) and interleave publishers in round-robin order.
+    by_author: Dict[str, List[HubRepo]] = {}
+    for repo in raw_repos:
+        author_key = repo.author.lower()
+        by_author.setdefault(author_key, []).append(repo)
+    for author_key in by_author:
+        by_author[author_key].sort(key=lambda r: _repo_tag_priority(r, hw, ver_map))
+        if len(by_author[author_key]) > MAX_REPOS_PER_AUTHOR:
+            _note_cut(f"per-publisher repository cap ({MAX_REPOS_PER_AUTHOR}) reached")
+            by_author[author_key] = by_author[author_key][:MAX_REPOS_PER_AUTHOR]
+
+    ordered_authors = sorted(
+        by_author.keys(),
+        key=lambda a: _repo_tag_priority(by_author[a][0], hw, ver_map),
+    )
+    repo_queue: List[HubRepo] = []
+    for round_idx in range(MAX_REPOS_PER_AUTHOR):
+        for author_key in ordered_authors:
+            if round_idx < len(by_author[author_key]):
+                repo_queue.append(by_author[author_key][round_idx])
+
+    author_downloads: Dict[str, int] = {}
+    author_index_bytes: Dict[str, int] = {}
+    author_pick_bytes: Dict[str, int] = {}
+    author_bad_picks: Dict[str, int] = {}
+    repos_scanned = 0
+    total_downloads = 0
+    download_errors = 0
+    index_bytes_used = 0
+    pick_bytes_used = 0
+    index_byte_budget = max(1, MAX_SEARCH_BYTES // 2)
+    pick_byte_budget = max(1, MAX_SEARCH_BYTES - index_byte_budget)
+
+    def _download_bounded(
+        repo_id: str,
+        filename: str,
+        commit: str,
+        max_bytes: int,
+        author_key: str,
+        *,
+        phase: Literal["index", "pick"],
+    ) -> Optional[bytes]:
+        nonlocal total_downloads, index_bytes_used, pick_bytes_used
+        if total_downloads >= MAX_SEARCH_DOWNLOADS:
+            _note_cut(f"download cap ({MAX_SEARCH_DOWNLOADS} files) reached")
             return None
         if author_downloads.get(author_key, 0) >= MAX_DOWNLOADS_PER_AUTHOR:
+            _note_cut(f"per-publisher download cap ({MAX_DOWNLOADS_PER_AUTHOR}) reached")
             return None
-        remaining = MAX_SEARCH_BYTES - total_bytes
-        if remaining <= 0:
+        if phase == "index":
+            phase_budget = index_byte_budget
+            remaining_phase = index_byte_budget - index_bytes_used
+            remaining_author = MAX_INDEX_BYTES_PER_AUTHOR - author_index_bytes.get(author_key, 0)
+        else:
+            phase_budget = pick_byte_budget
+            remaining_phase = pick_byte_budget - pick_bytes_used
+            remaining_author = MAX_PICK_BYTES_PER_AUTHOR - author_pick_bytes.get(author_key, 0)
+        if remaining_phase <= 0:
+            _note_cut(f"{phase} byte cap ({phase_budget} bytes) reached")
+            return None
+        if remaining_author <= 0:
+            _note_cut(f"per-publisher {phase} byte cap reached")
             return None
         total_downloads += 1
         author_downloads[author_key] = author_downloads.get(author_key, 0) + 1
-        data = hub.download_bytes(repo_id, filename, revision=commit, max_bytes=min(max_bytes, remaining))
-        total_bytes += len(data)
+        cap = min(max_bytes, remaining_phase, remaining_author)
+        try:
+            data = hub.download_bytes(repo_id, filename, revision=commit, max_bytes=cap)
+        except HubError:
+            if cap < max_bytes:
+                if remaining_phase <= remaining_author:
+                    _note_cut(f"{phase} byte cap ({phase_budget} bytes) reached")
+                else:
+                    _note_cut(f"per-publisher {phase} byte cap reached")
+                return None
+            raise
+        if phase == "index":
+            index_bytes_used += len(data)
+            author_index_bytes[author_key] = author_index_bytes.get(author_key, 0) + len(data)
+        else:
+            pick_bytes_used += len(data)
+            author_pick_bytes[author_key] = author_pick_bytes.get(author_key, 0) + len(data)
         return data
 
-    for repo in repos:
-        if repos_tried >= MAX_SEARCH_REPOS or total_downloads >= MAX_SEARCH_DOWNLOADS or total_bytes >= MAX_SEARCH_BYTES:
+    # Phase 1: scan index.json across publishers in round-robin order with dedicated download & byte budgets.
+    index_budget = min(MAX_SEARCH_REPOS, max(1, MAX_SEARCH_DOWNLOADS // 2))
+    Candidate = Tuple[Tuple[int, int, int, int, int, str], HubRepo, str, str]
+    pick_queues: Dict[str, List[Candidate]] = {}
+
+    for idx_pos, repo in enumerate(repo_queue):
+        if repos_scanned >= index_budget:
+            _note_cut(f"repository scan cap ({index_budget} repos) reached ({len(repo_queue) - idx_pos} remaining)")
+            break
+        if total_downloads >= MAX_SEARCH_DOWNLOADS:
+            _note_cut(f"download cap ({MAX_SEARCH_DOWNLOADS} files) reached")
+            break
+        if index_bytes_used >= index_byte_budget:
+            _note_cut(f"index byte cap ({index_byte_budget} bytes) reached")
             break
         author_key = repo.author.lower()
-        if author_counts.get(author_key, 0) >= MAX_REPOS_PER_AUTHOR:
-            continue
         if author_downloads.get(author_key, 0) >= MAX_DOWNLOADS_PER_AUTHOR:
+            _note_cut(f"per-publisher download cap ({MAX_DOWNLOADS_PER_AUTHOR}) reached")
             continue
-        # Count every repository tried against the author cap so invalid/spoofed repos cannot bypass it.
-        author_counts[author_key] = author_counts.get(author_key, 0) + 1
-        repos_tried += 1
+        if author_index_bytes.get(author_key, 0) >= MAX_INDEX_BYTES_PER_AUTHOR:
+            _note_cut("per-publisher index byte cap reached")
+            continue
+        repos_scanned += 1
         try:
             commit = repo.sha if repo.sha else hub.resolve_commit(repo.repo_id, "main")
-            idx_bytes = _download_bounded(repo.repo_id, "index.json", commit, MAX_INDEX_BYTES, author_key)
+            idx_bytes = _download_bounded(
+                repo.repo_id, "index.json", commit, MAX_INDEX_BYTES, author_key, phase="index"
+            )
             if idx_bytes is None:
                 continue
+        except HubNotFoundError as exc:
+            logger.debug("skipping hub repo %s without index.json: %s", repo.repo_id, exc)
+            continue
+        except Exception as exc:
+            download_errors += 1
+            logger.debug("download error reading index for %s: %s", repo.repo_id, exc)
+            continue
+        try:
             idx = parse_index(idx_bytes)
         except Exception as exc:
-            logger.debug("skipping hub repo %s: %s", repo.repo_id, exc)
+            logger.debug("skipping invalid hub index %s: %s", repo.repo_id, exc)
             continue
         if idx["model"].lower() != clean_model.lower():
             logger.debug("skipping tag-spoofed repo %s (index model %s != %s)", repo.repo_id, idx["model"], clean_model)
             continue
 
-        for tag in sorted(idx["picks"]):
-            if total_downloads >= MAX_SEARCH_DOWNLOADS or total_bytes >= MAX_SEARCH_BYTES:
+        for tag, meta in idx["picks"].items():
+            score = _index_pick_score(meta, hw, ver_map, tag)
+            pick_queues.setdefault(author_key, []).append((score, repo, commit, tag))
+
+    # Phase 2: download full pick JSONs round-robin across publishers with a separate pick byte budget.
+    for author_key in pick_queues:
+        pick_queues[author_key].sort(key=lambda item: (item[0], -item[1].downloads, item[1].repo_id))
+
+    active_authors = sorted(
+        pick_queues.keys(),
+        key=lambda a: (pick_queues[a][0][0], -pick_queues[a][0][1].downloads, a),
+    )
+    results: List[Found] = []
+
+    while active_authors:
+        if total_downloads >= MAX_SEARCH_DOWNLOADS:
+            _note_cut(f"download cap ({MAX_SEARCH_DOWNLOADS} files) reached")
+            break
+        if pick_bytes_used >= pick_byte_budget:
+            _note_cut(f"pick byte cap ({pick_byte_budget} bytes) reached")
+            break
+
+        next_authors: List[str] = []
+        for author_key in active_authors:
+            if total_downloads >= MAX_SEARCH_DOWNLOADS:
+                _note_cut(f"download cap ({MAX_SEARCH_DOWNLOADS} files) reached")
                 break
+            if pick_bytes_used >= pick_byte_budget:
+                _note_cut(f"pick byte cap ({pick_byte_budget} bytes) reached")
+                break
+            if author_bad_picks.get(author_key, 0) >= MAX_BAD_PICKS_PER_AUTHOR:
+                continue
             if author_downloads.get(author_key, 0) >= MAX_DOWNLOADS_PER_AUTHOR:
-                break
+                continue
+            if author_pick_bytes.get(author_key, 0) >= MAX_PICK_BYTES_PER_AUTHOR:
+                continue
+            queue = pick_queues[author_key]
+            if not queue:
+                continue
+            _score, repo, commit, tag = queue.pop(0)
             try:
-                raw = _download_bounded(repo.repo_id, f"picks/{tag}.json", commit, MAX_ENTRY_BYTES, author_key)
+                raw = _download_bounded(
+                    repo.repo_id, f"picks/{tag}.json", commit, MAX_ENTRY_BYTES, author_key, phase="pick"
+                )
                 if raw is None:
-                    break
+                    continue
+            except HubNotFoundError as exc:
+                logger.debug("skipping missing pick %s:%s: %s", repo.repo_id, tag, exc)
+                author_bad_picks[author_key] = author_bad_picks.get(author_key, 0) + 1
+                if queue and author_bad_picks[author_key] < MAX_BAD_PICKS_PER_AUTHOR:
+                    next_authors.append(author_key)
+                continue
+            except Exception as exc:
+                # Transient network/Hub errors do NOT mark an honest publisher as serving invalid picks.
+                download_errors += 1
+                logger.debug("download error reading pick %s:%s: %s", repo.repo_id, tag, exc)
+                if queue:
+                    if author_downloads.get(author_key, 0) < MAX_DOWNLOADS_PER_AUTHOR:
+                        next_authors.append(author_key)
+                    else:
+                        _note_cut(f"per-publisher download cap ({MAX_DOWNLOADS_PER_AUTHOR}) reached")
+                continue
+            try:
                 entry = parse(raw)
             except Exception as exc:
                 logger.debug("skipping invalid pick %s:%s: %s", repo.repo_id, tag, exc)
+                author_bad_picks[author_key] = author_bad_picks.get(author_key, 0) + 1
+                if queue and author_bad_picks[author_key] < MAX_BAD_PICKS_PER_AUTHOR:
+                    next_authors.append(author_key)
                 continue
             if entry.model.id.lower() != clean_model.lower():
                 logger.debug("skipping spoofed pick %s:%s (%s != %s)", repo.repo_id, tag, entry.model.id, clean_model)
+                author_bad_picks[author_key] = author_bad_picks.get(author_key, 0) + 1
+                if queue and author_bad_picks[author_key] < MAX_BAD_PICKS_PER_AUTHOR:
+                    next_authors.append(author_key)
                 continue
             entry_fit = (
                 fit(entry, hw, ver_map, allow_third_party_draft=allow_third_party_draft)
@@ -266,18 +573,83 @@ def search(
                     last_modified=repo.last_modified,
                 )
             )
+            if queue:
+                if author_downloads.get(author_key, 0) < MAX_DOWNLOADS_PER_AUTHOR:
+                    next_authors.append(author_key)
+                else:
+                    _note_cut(f"per-publisher download cap ({MAX_DOWNLOADS_PER_AUTHOR}) reached")
+        active_authors = next_authors
 
-    results.sort(key=_rank_key)
-    return results[:limit]
+    results.sort(key=lambda item: _rank_key(item, hw))
+    return SearchResults(
+        results[:limit],
+        truncated=bool(truncation_reasons),
+        truncation_reasons=tuple(truncation_reasons),
+        repos_listed=len(raw_repos),
+        repos_scanned=repos_scanned,
+        downloads_used=total_downloads,
+        bytes_downloaded=index_bytes_used + pick_bytes_used,
+        download_errors=download_errors,
+    )
 
 
-def _verify_entry_pins(entry: HubEntry, hub: Hub, ref_label: str) -> None:
+def _commit_on_main_cached(
+    hub: Hub,
+    repo_id: str,
+    commit_sha: str,
+    *,
+    repo_type: str,
+    cache: Optional[Dict[Tuple[str, str, str], bool]] = None,
+) -> bool:
+    key = (repo_type, repo_id.lower(), commit_sha)
+    if cache is not None and key in cache:
+        return cache[key]
+    ok = hub.commit_on_main(repo_id, commit_sha, repo_type=repo_type)
+    if cache is not None:
+        cache[key] = ok
+    return ok
+
+
+def _verify_entry_pins(
+    entry: HubEntry,
+    hub: Hub,
+    ref_label: str,
+    *,
+    commit_cache: Optional[Dict[Tuple[str, str, str], bool]] = None,
+) -> None:
     """Require every pinned model and draft commit SHA to be in its repository's main branch history."""
-    for repo, sha in pins_of(entry).items():
-        if not hub.commit_on_main(repo, sha, repo_type="model"):
+    from rigtune import speculative
+
+    pins_of(entry)  # enforces no conflicting commits for the same repo
+    checks: List[Tuple[str, str]] = [(entry.model.id, entry.model.revision)]
+    if entry.settings.spec_decode and entry.settings.spec_revision:
+        _, second, _ = speculative.parse(entry.settings.spec_decode)
+        if second:
+            checks.append((second, entry.settings.spec_revision))
+    seen: set[Tuple[str, str]] = set()
+    for repo, sha in checks:
+        pair = (repo.lower(), sha)
+        if pair in seen:
+            continue
+        seen.add(pair)
+        if not _commit_on_main_cached(hub, repo, sha, repo_type="model", cache=commit_cache):
             raise HubError(
                 f"refused pick {ref_label}: commit {sha} for {repo} is not in its main branch history"
             )
+
+
+def _verify_dataset_commit(
+    repo_id: str,
+    commit: str,
+    hub: Hub,
+    *,
+    commit_cache: Optional[Dict[Tuple[str, str, str], bool]] = None,
+) -> None:
+    """Require the pick repository's own commit SHA to be in its main branch history."""
+    if not _commit_on_main_cached(hub, repo_id, commit, repo_type="dataset", cache=commit_cache):
+        raise HubError(
+            f"refused pick from {repo_id}@{commit}: commit {commit} is not in {repo_id}'s main branch history"
+        )
 
 
 def _pull_exact_tag(
@@ -289,7 +661,9 @@ def _pull_exact_tag(
     *,
     versions: Dict[str, str],
     allow_third_party_draft: bool,
+    commit_cache: Optional[Dict[Tuple[str, str, str], bool]] = None,
 ) -> Pulled:
+    _verify_dataset_commit(repo_id, commit, hub, commit_cache=commit_cache)
     raw = hub.download_bytes(repo_id, f"picks/{tag}.json", revision=commit, max_bytes=MAX_ENTRY_BYTES)
     entry = parse(raw)
     digest = hashlib.sha256(raw).hexdigest()
@@ -297,7 +671,7 @@ def _pull_exact_tag(
     if entry_fit.level == "no":
         reasons = "; ".join(entry_fit.reasons) or "incompatible hardware or engine"
         raise HubError(f"refused pick {repo_id}:{tag}@{commit[:12]}: {reasons}")
-    _verify_entry_pins(entry, hub, f"{repo_id}:{tag}@{commit[:12]}")
+    _verify_entry_pins(entry, hub, f"{repo_id}:{tag}@{commit[:12]}", commit_cache=commit_cache)
     return Pulled(
         entry=entry,
         repo=repo_id,
@@ -323,37 +697,76 @@ def pull(
     ver_map = versions or {}
 
     if parsed.kind == "model":
+        # Do not cap pull's candidate pool at search's 20-row display limit: pull may try every
+        # pick collected by search so hostile accounts cannot fill the first 20 slots and hide good picks.
         matches = search(
             parsed.repo,
             hw,
             hub,
-            limit=20,
+            limit=MAX_SEARCH_DOWNLOADS,
             versions=ver_map,
             allow_third_party_draft=allow_third_party_draft,
         )
         if not matches:
-            raise HubError(f"no Hub picks found for {parsed.repo}")
+            dl_errs = getattr(matches, "download_errors", 0)
+            if dl_errs > 0:
+                raise HubError(
+                    f"could not reach the Hugging Face Hub while searching for {parsed.repo} "
+                    f"({dl_errs} download error(s))"
+                )
+            cut_note = (
+                f" (search was cut short: {'; '.join(matches.truncation_reasons)})"
+                if getattr(matches, "truncated", False)
+                else ""
+            )
+            raise HubError(f"no Hub picks found for {parsed.repo}{cut_note}")
         usable = [m for m in matches if m.fit is not None and m.fit.level in ("same", "close")]
         if not usable:
             best = matches[0]
             reasons = "; ".join(best.fit.reasons) if best.fit else "no compatible pick"
+            cut_note = (
+                f"; search was cut short ({'; '.join(matches.truncation_reasons)})"
+                if getattr(matches, "truncated", False)
+                else ""
+            )
             raise HubError(
                 f"found {len(matches)} pick(s) for {parsed.repo}, but none fits this machine "
-                f"(closest {best.ref}: {reasons})"
+                f"(closest {best.ref}: {reasons}){cut_note}"
             )
-        chosen = usable[0]
-        return _pull_exact_tag(
-            chosen.repo,
-            chosen.tag,
-            chosen.commit,
-            hw,
-            hub,
-            versions=ver_map,
-            allow_third_party_draft=allow_third_party_draft,
+        skipped: List[Tuple[str, str]] = []
+        failed_authors: set[str] = set()
+        commit_cache: Dict[Tuple[str, str, str], bool] = {}
+        for chosen in usable:
+            author_key = chosen.author.lower()
+            if author_key in failed_authors:
+                continue
+            ref_label = f"{chosen.repo}:{chosen.tag}@{chosen.commit}"
+            try:
+                pulled = _pull_exact_tag(
+                    chosen.repo,
+                    chosen.tag,
+                    chosen.commit,
+                    hw,
+                    hub,
+                    versions=ver_map,
+                    allow_third_party_draft=allow_third_party_draft,
+                    commit_cache=commit_cache,
+                )
+            except HubError as exc:
+                logger.info("passing over hub pick %s (dropping remaining picks from %s): %s", ref_label, chosen.author, exc)
+                skipped.append((ref_label, str(exc)))
+                failed_authors.add(author_key)
+                continue
+            return replace(pulled, skipped=tuple(skipped))
+        summary = "; ".join(f"{r}: {why}" for r, why in skipped)
+        raise HubError(
+            f"found {len(usable)} compatible pick(s) for {parsed.repo}, but all were passed over ({summary})"
         )
 
     # Specific pick reference: resolve commit SHA FIRST so every download is immutable (anti-TOCTOU).
     commit = hub.resolve_commit(parsed.repo, parsed.revision or "main")
+    ref_commit_cache: Dict[Tuple[str, str, str], bool] = {}
+    _verify_dataset_commit(parsed.repo, commit, hub, commit_cache=ref_commit_cache)
     if parsed.tag is not None:
         return _pull_exact_tag(
             parsed.repo,
@@ -363,6 +776,7 @@ def pull(
             hub,
             versions=ver_map,
             allow_third_party_draft=allow_third_party_draft,
+            commit_cache=ref_commit_cache,
         )
 
     # Commit-only reference (`owner/repo@<sha>`): read index.json at that commit and pick best fit.
@@ -385,24 +799,36 @@ def pull(
         candidates.append(Found(repo=parsed.repo, author=author, commit=commit, tag=tag, entry=entry, fit=entry_fit))
     if not candidates:
         raise HubError(f"repository {parsed.repo}@{commit[:12]} has no valid picks")
-    candidates.sort(key=_rank_key)
+    candidates.sort(key=lambda item: _rank_key(item, hw))
     usable = [c for c in candidates if c.fit is not None and c.fit.level in ("same", "close")]
     if not usable:
         best = candidates[0]
         reasons = "; ".join(best.fit.reasons) if best.fit else "incompatible"
         raise HubError(f"no pick in {parsed.repo}@{commit[:12]} fits this machine ({best.tag}: {reasons})")
-    chosen = usable[0]
-    assert chosen.fit is not None
-    _verify_entry_pins(chosen.entry, hub, f"{parsed.repo}:{chosen.tag}@{commit[:12]}")
-    return Pulled(
-        entry=chosen.entry,
-        repo=parsed.repo,
-        author=author,
-        commit=commit,
-        tag=chosen.tag,
-        fit=chosen.fit,
-        sha256=hashlib.sha256(raw_by_tag[chosen.tag]).hexdigest(),
-        raw_bytes=raw_by_tag[chosen.tag],
+    skipped_at: List[Tuple[str, str]] = []
+    for chosen in usable:
+        assert chosen.fit is not None
+        ref_label = f"{parsed.repo}:{chosen.tag}@{commit}"
+        try:
+            _verify_entry_pins(chosen.entry, hub, ref_label, commit_cache=ref_commit_cache)
+        except HubError as exc:
+            logger.info("passing over hub pick %s: %s", ref_label, exc)
+            skipped_at.append((ref_label, str(exc)))
+            continue
+        return Pulled(
+            entry=chosen.entry,
+            repo=parsed.repo,
+            author=author,
+            commit=commit,
+            tag=chosen.tag,
+            fit=chosen.fit,
+            sha256=hashlib.sha256(raw_by_tag[chosen.tag]).hexdigest(),
+            raw_bytes=raw_by_tag[chosen.tag],
+            skipped=tuple(skipped_at),
+        )
+    summary = "; ".join(f"{r}: {why}" for r, why in skipped_at)
+    raise HubError(
+        f"all {len(usable)} compatible pick(s) in {parsed.repo}@{commit} were passed over ({summary})"
     )
 
 
@@ -437,19 +863,38 @@ class PreparedPush:
     parent_commit: Optional[str]
     files: Dict[str, bytes]
     message: str
+    dropped_tags: Tuple[str, ...] = ()
+    overwrites_existing_tag: bool = False
 
 
-def prepare_push(entry: HubEntry, ref: str, hub: Hub, public: bool = False) -> PreparedPush:
+def prepare_push(
+    entry: HubEntry,
+    ref: str,
+    hub: Hub,
+    public: bool = False,
+    *,
+    drop_unreadable: Sequence[str] = (),
+) -> PreparedPush:
     """Build and verify the exact bytes for `picks/<tag>.json`, `index.json`, and `README.md`.
 
     Checks visibility, refuses unrelated repositories without `index.json`, aborts if any existing
-    pick cannot be read, and enforces `MAX_PICKS_PER_REPO` before anything is uploaded.
+    pick cannot be read (unless explicitly listed in `drop_unreadable`), and enforces
+    `MAX_PICKS_PER_REPO` before anything is uploaded.
     """
     parsed = parse_ref(ref)
     if parsed.revision is not None:
         raise HubError(f"cannot push to a pinned commit ({ref!r}); omit '@<sha>'")
     repo_id = parsed.repo
     tag = validate_tag(parsed.tag or default_pick_tag(entry))
+    drop_set: set[str] = set()
+    for raw_drop in drop_unreadable:
+        clean_drop = validate_tag(raw_drop)
+        if clean_drop == tag:
+            raise HubError(
+                f"tag {clean_drop!r} is being overwritten by this push; omit it from --drop-unreadable"
+            )
+        drop_set.add(clean_drop)
+
     existing_private = check_push_visibility(repo_id, public, hub)
 
     # Defense in depth: verify canonical JSON round-trips cleanly through the strict parser.
@@ -457,6 +902,8 @@ def prepare_push(entry: HubEntry, ref: str, hub: Hub, public: bool = False) -> P
     parse(entry_bytes)
 
     existing_picks: Dict[str, HubEntry] = {}
+    dropped_tags: List[str] = []
+    overwrites_existing_tag = False
     try:
         prev_sha = hub.resolve_commit(repo_id, "main")
     except HubNotFoundError:
@@ -468,6 +915,9 @@ def prepare_push(entry: HubEntry, ref: str, hub: Hub, public: bool = False) -> P
         except HubNotFoundError:
             idx_bytes = None
         if idx_bytes is None:
+            if drop_set:
+                unknown = ", ".join(repr(t) for t in sorted(drop_set))
+                raise HubError(f"cannot drop unknown tag(s) {unknown}: {repo_id} has no index.json")
             existing_files = [f for f in hub.list_repo_files(repo_id, revision=prev_sha) if f != ".gitattributes"]
             if existing_files:
                 sample = ", ".join(existing_files[:3])
@@ -482,13 +932,56 @@ def prepare_push(entry: HubEntry, ref: str, hub: Hub, public: bool = False) -> P
                     f"repository {repo_id} holds picks for model {idx['model']!r}, not {entry.model.id!r}: "
                     "use one dataset repository per model"
                 )
+            overwrites_existing_tag = tag in idx["picks"]
+            unknown_drops = sorted(t for t in drop_set if t not in idx["picks"])
+            if unknown_drops:
+                raise HubError(
+                    f"cannot drop unknown tag(s) {', '.join(repr(t) for t in unknown_drops)}: "
+                    f"not listed in {repo_id} index.json"
+                )
+            unreadable: List[Tuple[str, str]] = []
             for old_tag in sorted(idx["picks"]):
                 if old_tag == tag:
                     continue
-                old_raw = hub.download_bytes(
-                    repo_id, f"picks/{old_tag}.json", revision=prev_sha, max_bytes=MAX_ENTRY_BYTES
+                try:
+                    old_raw = hub.download_bytes(
+                        repo_id, f"picks/{old_tag}.json", revision=prev_sha, max_bytes=MAX_ENTRY_BYTES
+                    )
+                    parsed_old = parse(old_raw)
+                except HubError as exc:
+                    if old_tag in drop_set:
+                        dropped_tags.append(old_tag)
+                    else:
+                        unreadable.append((old_tag, str(exc)))
+                    continue
+                if old_tag in drop_set:
+                    raise HubError(
+                        f"refusing to drop readable pick {old_tag!r} in {repo_id}: "
+                        "only unreadable picks can be removed with --drop-unreadable"
+                    )
+                existing_picks[old_tag] = parsed_old
+
+            if unreadable:
+                details = "; ".join(f"{t!r} (picks/{t}.json: {why})" for t, why in unreadable)
+                drop_flags = " ".join(f"--drop-unreadable {t}" for t, _ in unreadable)
+                if len(unreadable) == 1:
+                    only_tag = unreadable[0][0]
+                    hint = (
+                        f"retry if transient, overwrite {repo_id}:{only_tag} to repair it, "
+                        f"pass `{drop_flags}` to drop it from index.json, or push to a new repository"
+                    )
+                else:
+                    hint = (
+                        f"retry if transient, pass `{drop_flags}` to drop them from index.json, "
+                        "or push to a new repository"
+                    )
+                raise HubError(
+                    f"cannot update {repo_id}: {len(unreadable)} existing pick(s) could not be read "
+                    f"({details}); {hint}"
                 )
-                existing_picks[old_tag] = parse(old_raw)
+    elif drop_set:
+        unknown = ", ".join(repr(t) for t in sorted(drop_set))
+        raise HubError(f"cannot drop unknown tag(s) {unknown}: repository {repo_id} does not exist yet")
 
     picks = {**existing_picks, tag: entry}
     if len(picks) > MAX_PICKS_PER_REPO:
@@ -510,6 +1003,8 @@ def prepare_push(entry: HubEntry, ref: str, hub: Hub, public: bool = False) -> P
         parent_commit=prev_sha,
         files=files,
         message=f"Add rigtune pick {tag} for {entry.model.id}",
+        dropped_tags=tuple(dropped_tags),
+        overwrites_existing_tag=overwrites_existing_tag,
     )
 
 
@@ -525,9 +1020,16 @@ def commit_push(prepared: PreparedPush, hub: Hub) -> str:
     return hub.commit_url(prepared.repo_id, commit_sha)
 
 
-def push(entry: HubEntry, ref: str, hub: Hub, public: bool = False) -> str:
+def push(
+    entry: HubEntry,
+    ref: str,
+    hub: Hub,
+    public: bool = False,
+    *,
+    drop_unreadable: Sequence[str] = (),
+) -> str:
     """Publish `entry` to `ref` (`owner/repo` or `owner/repo:tag`) in one atomic commit.
 
     Repositories are created private by default (`public=False`). Returns the Hub commit URL.
     """
-    return commit_push(prepare_push(entry, ref, hub, public=public), hub)
+    return commit_push(prepare_push(entry, ref, hub, public=public, drop_unreadable=drop_unreadable), hub)

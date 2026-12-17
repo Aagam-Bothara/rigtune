@@ -24,6 +24,7 @@ from rigtune.calibrate.workload import WORKLOAD_NAMES
 from rigtune.evalset import BUNDLED as BUNDLED_EVAL_SETS
 from rigtune.models import Config, Profile, TrialMetrics, TrialResult, parse_kv_tier
 from rigtune.pairing import is_local
+from rigtune.quantized import PREQUANTIZED
 
 SCHEMA = 1
 MAX_ENTRY_BYTES = 64 * 1024  # 64 KiB hard ceiling before JSON parsing
@@ -49,15 +50,25 @@ class HubError(RuntimeError):
     """A Hub operation failed for a reason the user can act on."""
 
 
-def _safe_error_text(text: str) -> str:
-    """Make an untrusted error fragment safe to print in any terminal (no control/BiDi/surrogates)."""
+def _safe_error_text(text: str, *, max_chars: int = 240) -> str:
+    """Make an untrusted error fragment safe and bounded to print in any terminal."""
     out: List[str] = []
     for ch in text:
         if unicodedata.category(ch) in _FORBIDDEN_CATEGORIES:
             out.append(ascii(ch)[1:-1])
         else:
             out.append(ch)
+        if len(out) >= max_chars:
+            return "".join(out) + f"... ({len(text)} chars)"
     return "".join(out)
+
+
+def _short_repr(value: Any, *, max_chars: int = 80) -> str:
+    """ASCII-escaped repr capped to `max_chars` so giant hostile keys never flood the terminal."""
+    raw = ascii(value)
+    if len(raw) <= max_chars:
+        return raw
+    return f"{raw[:max_chars]}... ({len(str(value))} chars)"
 
 
 def _check_clean_text(value: str, label: str, *, max_len: int = 160) -> str:
@@ -110,7 +121,7 @@ class _StrictModel(BaseModel):
 
 class EntryModel(_StrictModel):
     id: str
-    revision: Optional[str] = None
+    revision: str
 
     @field_validator("id")
     @classmethod
@@ -119,8 +130,11 @@ class EntryModel(_StrictModel):
 
     @field_validator("revision")
     @classmethod
-    def _v_rev(cls, v: Optional[str]) -> Optional[str]:
-        return _check_commit(v, "model.revision")
+    def _v_rev(cls, v: str) -> str:
+        sha = _check_commit(v, "model.revision")
+        if not sha:
+            raise ValueError("model.revision must be a 40-character lowercase hex commit SHA")
+        return sha
 
 
 class EntryHardware(_StrictModel):
@@ -223,12 +237,25 @@ class EntrySettings(_StrictModel):
     n_gpu_layers: Optional[int] = Field(default=None, ge=0, le=1024)
     n_batch: Optional[int] = Field(default=None, ge=1, le=65536)
 
-    @field_validator("quant", "kv_dtype")
+    @field_validator("quant")
     @classmethod
     def _v_quant(cls, v: str) -> str:
-        _check_clean_text(v, "quant/kv_dtype", max_len=32)
+        _check_clean_text(v, "quant", max_len=32)
         if not _QUANT_RE.fullmatch(v):
-            raise ValueError(f"invalid precision or kv_dtype {v!r}")
+            raise ValueError(f"invalid precision {v!r}")
+        if v.lower() in PREQUANTIZED:
+            raise ValueError(
+                f"pre-quantized precision {v!r} loads weights from another repository and is not "
+                f"supported in schema {SCHEMA} (external weight repositories cannot be pinned yet)"
+            )
+        return v
+
+    @field_validator("kv_dtype")
+    @classmethod
+    def _v_kv_dtype(cls, v: str) -> str:
+        _check_clean_text(v, "kv_dtype", max_len=32)
+        if not _QUANT_RE.fullmatch(v):
+            raise ValueError(f"invalid kv_dtype {v!r}")
         return v
 
     @field_validator("spec_head_quant")
@@ -272,6 +299,18 @@ class EntrySettings(_StrictModel):
         for key, val in parsed.items():
             if val.startswith("-"):
                 raise ValueError(f"kernel setting {key!r} value must not start with '-' ({val!r})")
+            if key in ("cgmax", "cgpmax", "tcmax"):
+                n = int(val)
+                if not (1 <= n <= 65_536):
+                    raise ValueError(f"kernel setting {key!r} must be 1..65536, not {n}")
+            elif key == "O":
+                n = int(val)
+                if not (0 <= n <= 3):
+                    raise ValueError(f"kernel setting 'O' must be 0..3, not {n}")
+            elif key == "cgsizes":
+                parts = [int(p) for p in val.split("+")]
+                if len(parts) > 64 or any(not (1 <= p <= 65_536) for p in parts):
+                    raise ValueError(f"kernel setting 'cgsizes' exceeds allowed bounds ({val!r})")
         return kernels.format_settings(parsed)
 
     @model_validator(mode="after")
@@ -490,6 +529,13 @@ class HubEntry(_StrictModel):
                 raise ValueError(
                     f"hardware.gpu_count ({self.hardware.gpu_count}) must equal tp * replicas ({expected_gpus})"
                 )
+        if self.settings.spec_decode and self.settings.spec_revision:
+            _, second, _ = speculative.parse(self.settings.spec_decode)
+            if second and second.lower() == self.model.id.lower() and self.settings.spec_revision != self.model.revision:
+                raise ValueError(
+                    f"conflicting commits for the same repository {self.model.id!r}: "
+                    f"model.revision={self.model.revision} vs spec_revision={self.settings.spec_revision}"
+                )
         return self
 
     def to_json(self) -> bytes:
@@ -502,14 +548,14 @@ class HubEntry(_StrictModel):
 
 
 def _reject_constant(token: str) -> Any:
-    raise HubError(f"refused Hub entry: non-standard JSON constant {ascii(token)}")
+    raise HubError(f"refused Hub entry: non-standard JSON constant {_short_repr(token)}")
 
 
 def _no_duplicate_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     for k, v in pairs:
         if k in out:
-            raise HubError(f"refused Hub entry: duplicate JSON key {ascii(k)}")
+            raise HubError(f"refused Hub entry: duplicate JSON key {_short_repr(k)}")
         out[k] = v
     return out
 
@@ -546,19 +592,20 @@ def parse(data: bytes) -> HubEntry:
     except HubError:
         raise
     except (ValueError, RecursionError) as exc:
-        raise HubError(f"refused Hub entry: invalid JSON ({exc})") from None
+        raise HubError(f"refused Hub entry: invalid JSON ({_safe_error_text(str(exc))})") from None
     if not isinstance(raw, dict):
         raise HubError("refused Hub entry: top-level JSON must be an object")
     _check_depth(raw)
     if raw.get("schema") != SCHEMA:
         raise HubError(
-            f"refused Hub entry: schema {raw.get('schema')!r} is not supported (this rigtune reads schema {SCHEMA})"
+            f"refused Hub entry: schema {_short_repr(raw.get('schema'))} is not supported "
+            f"(this rigtune reads schema {SCHEMA})"
         )
     try:
         return HubEntry.model_validate(raw)
     except ValidationError as exc:
         first = exc.errors()[0]
-        loc_parts = [ascii(p) if isinstance(p, str) else repr(p) for p in first.get("loc", ())]
+        loc_parts = [_short_repr(p) if isinstance(p, str) else repr(p) for p in first.get("loc", ())]
         loc = ".".join(loc_parts)
         msg = _safe_error_text(str(first.get("msg", "validation failed")))
         raise HubError(f"refused Hub entry at {loc or 'root'}: {msg}") from None
@@ -692,12 +739,28 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
         _check_hub_repo(profile.model_id, "model_id")
     except ValueError as exc:
         raise HubError(f"cannot share this profile: {exc}") from None
+    if not profile.model_revision or not _HEX40_RE.fullmatch(profile.model_revision):
+        raise HubError(
+            f"cannot share {profile.model_id!r} without a pinned 40-character model_revision commit SHA "
+            "(local models and unpinned checkpoints cannot be shared on the Hub)"
+        )
+    for pm in models:
+        if pm is not None and pm.spec.revision and pm.spec.revision != profile.model_revision:
+            raise HubError(
+                f"cannot share {profile.model_id!r}: prepared model revision ({pm.spec.revision!r}) "
+                f"does not match profile.model_revision ({profile.model_revision!r})"
+            )
 
     winner = _winning_trial(profile)
     if winner is None:
         raise HubError("cannot share a profile with no valid measured trial")
 
     cfg = profile.config
+    if cfg.quant.lower() in PREQUANTIZED:
+        raise HubError(
+            f"cannot share a pre-quantized {cfg.quant!r} pick in schema {SCHEMA}: "
+            "external pre-quantized weight repositories cannot be pinned yet"
+        )
     pm_active = profile.prepared_all.get(profile.backend) or profile.prepared
     if pm_active is not None:
         ext_weights = pm_active.hf_paths.get(cfg.quant)
@@ -707,6 +770,25 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
                 f"({ext_weights!r} via hf_paths): schema {SCHEMA} cannot pin external pre-quantized "
                 "weight repositories yet"
             )
+        if (
+            pm_active.hf_path
+            and _HUB_REPO_RE.fullmatch(pm_active.hf_path.strip())
+            and pm_active.hf_path.strip().lower() != profile.model_id.strip().lower()
+        ):
+            raise HubError(
+                f"cannot share a pick whose prepared hf_path ({pm_active.hf_path!r}) differs from "
+                f"model_id ({profile.model_id!r}): external weight repositories cannot be pinned yet"
+            )
+        gguf_ref = pm_active.gguf_paths.get(cfg.quant)
+        if gguf_ref:
+            norm_gguf = gguf_ref.replace("\\", "/")
+            converted_suffix = f"/converted/{pm_active.spec.safe_id}/{pm_active.spec.safe_id}-{cfg.quant}.gguf"
+            if not (gguf_ref.startswith("convert://") or norm_gguf.endswith(converted_suffix)):
+                raise HubError(
+                    f"cannot share a {cfg.quant!r} llama.cpp pick whose GGUF weights come from an "
+                    f"external or unpinned source ({gguf_ref!r} via gguf_paths): schema {SCHEMA} "
+                    "cannot pin external GGUF repositories yet"
+                )
 
     spec_revision: Optional[str] = None
     if cfg.spec_decode:
@@ -714,7 +796,13 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
             kind, second, _ = speculative.parse(cfg.spec_decode)
         except ValueError as exc:
             raise HubError(f"cannot share profile with invalid spec_decode: {exc}") from None
-        if kind in speculative.SECOND_MODEL and second:
+        if second is not None:
+            if pm_active is not None and pm_active.draft_paths.get(second):
+                raise HubError(
+                    f"cannot share a pick whose draft model {second!r} loads an external or unpinned "
+                    f"GGUF via draft_paths ({pm_active.draft_paths[second]!r}): schema {SCHEMA} "
+                    "cannot pin external GGUF repositories yet"
+                )
             pm = profile.prepared_all.get(profile.backend) or profile.prepared
             spec_revision = pm.spec_revisions.get(second) if pm is not None else None
             if not spec_revision or not _HEX40_RE.fullmatch(spec_revision):
@@ -726,13 +814,33 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
     need_gpus = max(1, cfg.tp) * max(1, profile.replicas)
     gpus = profile.hardware.gpus
     if gpus and not profile.backend.endswith("-cpu"):
-        g0 = gpus[0]
+        if len(gpus) < need_gpus:
+            raise HubError(
+                f"cannot share a {need_gpus}-GPU pick (tp={cfg.tp}, replicas={profile.replicas}) "
+                f"recorded with only {len(gpus)} GPU(s)"
+            )
+        used = gpus[:need_gpus]
+        g0 = used[0]
+        g0_vram_gib = max(0, round(g0.vram_total_bytes / 2**30))
+        for gx in used[1:]:
+            gx_vram_gib = max(0, round(gx.vram_total_bytes / 2**30))
+            if (
+                gx.vendor != g0.vendor
+                or gx.name.strip().lower() != g0.name.strip().lower()
+                or gx.compute_capability != g0.compute_capability
+                or abs(gx_vram_gib - g0_vram_gib) > 1
+            ):
+                names = ", ".join(x.name for x in used)
+                raise HubError(
+                    f"cannot share a multi-GPU pick measured on mixed GPUs ({names}): "
+                    f"schema {SCHEMA} describes homogeneous GPU groups only"
+                )
         hw_entry = EntryHardware(
             gpu_vendor=g0.vendor if g0.vendor in KNOWN_VENDORS else "unknown",
             gpu_name=g0.name,
             compute_capability=g0.compute_capability,
-            vram_gib=max(0, round(g0.vram_total_bytes / 2**30)),
-            gpu_count=min(len(gpus), need_gpus),
+            vram_gib=g0_vram_gib,
+            gpu_count=need_gpus,
             unified_memory=bool(g0.unified_memory),
             interconnect="single" if need_gpus == 1 else "unknown",
         )
@@ -764,6 +872,8 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
     overload = float(overload_val) if isinstance(overload_val, (int, float)) and not isinstance(overload_val, bool) else None
     cons = profile.calibration_constraints or {}
     base_tok = _baseline_tok_s(profile, in_flight)
+    spec_acc = m.spec_acceptance if m.spec_acceptance is not None else winner.metrics.spec_acceptance
+    ans = m.answers if m.answers is not None else winner.metrics.answers
 
     try:
         entry = HubEntry(
@@ -819,11 +929,11 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
                 failed=m.failed,
                 duration_s=round(m.duration_s, 3),
                 prefix_reuse=round(m.prefix_reuse, 4) if m.prefix_reuse is not None else None,
-                spec_accept_rate=round(m.spec_acceptance.rate, 4) if m.spec_acceptance is not None else None,
+                spec_accept_rate=round(spec_acc.rate, 4) if spec_acc is not None else None,
                 baseline_tok_s=round(base_tok, 3) if base_tok is not None else None,
                 suspect=bool(m.suspect),
                 client_bound=bool(m.client_bound),
-                looping_answers=m.answers.looping_answers if m.answers is not None else None,
+                looping_answers=ans.looping_answers if ans is not None else None,
             ),
             accuracy=_pick_accuracy(profile),
             artifacts={},
@@ -839,14 +949,24 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
 
 
 def pins_of(entry: HubEntry) -> Dict[str, str]:
-    """Pinned Hub commits (`repo_id -> 40-char SHA`) for the target model and any draft model."""
-    out: Dict[str, str] = {}
-    if entry.model.revision:
-        out[entry.model.id] = entry.model.revision
+    """Pinned Hub commits (`repo_id -> 40-char SHA`) for the target model and any draft model.
+
+    Refuses entries that pin the same repository (case-insensitively) to two different commits.
+    """
+    out: Dict[str, str] = {entry.model.id: entry.model.revision}
+    by_lower: Dict[str, str] = {entry.model.id.lower(): entry.model.revision}
     if entry.settings.spec_decode and entry.settings.spec_revision:
         _, second, _ = speculative.parse(entry.settings.spec_decode)
         if second:
-            out[second] = entry.settings.spec_revision
+            key = second.lower()
+            if key in by_lower and by_lower[key] != entry.settings.spec_revision:
+                raise HubError(
+                    f"conflicting commits for the same repository {second!r}: "
+                    f"{by_lower[key]} vs {entry.settings.spec_revision}"
+                )
+            if key not in by_lower:
+                out[second] = entry.settings.spec_revision
+                by_lower[key] = entry.settings.spec_revision
     return out
 
 

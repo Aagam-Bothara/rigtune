@@ -132,13 +132,17 @@ def test_fake_hub_commits_immutably_resolves_and_searches_by_tags():
     assert hub.repos["alice/rigtune-qwen"].private is False
 
     # Mutate main in a second commit; sha1 MUST keep serving v1's original bytes,
-    # and FakeHub MUST NOT silently flip an existing repo's visibility (parity with HfApi).
+    # and FakeHub MUST refuse a mismatched visibility flag on an existing repo!
     files2 = {
         "picks/v1.json": entry2.to_json(),
         "index.json": build_index(entry2.model.id, {"v1": entry2}),
         "README.md": render_card_readme("alice/rigtune-qwen", entry2.model.id, {"v1": entry2}),
     }
-    sha2 = hub.commit_files("alice/rigtune-qwen", files2, message="update v1", public=False)
+    with pytest.raises(HubError, match="PUBLIC|visibility"):
+        hub.commit_files("alice/rigtune-qwen", files2, message="mismatch", public=False, parent_commit=sha1)
+    assert hub.repos["alice/rigtune-qwen"].private is False
+
+    sha2 = hub.commit_files("alice/rigtune-qwen", files2, message="update v1", public=True, parent_commit=sha1)
     assert sha2 != sha1
     assert hub.repos["alice/rigtune-qwen"].private is False
     assert hub.repo_private("alice/rigtune-qwen") is False
@@ -396,6 +400,128 @@ def test_hf_hub_enforces_post_download_size_limit_when_metadata_lies(tmp_path: P
         hf = HFHub(api=_LyingApi(), download_fn=fake_dl)
         with pytest.raises(HubError, match="size|limit"):
             hf.download_bytes("alice/rigtune-qwen", "picks/v1.json", revision=SHA_COMMIT_1, max_bytes=1024)
+
+
+def test_hf_hub_first_push_rechecks_visibility_files_and_sends_parent_commit():
+    # Group E: HFHub.commit_files with parent_commit=None must call create_repo, then re-read
+    # repo_info (visibility + initial SHA) and list_repo_files, then pass parent_commit=initial_sha.
+    entry = _sample_entry()
+
+    class _FirstPushApi(_MockHfApi):
+        def __init__(self, *, private: bool = True, files: List[str] | None = None):
+            super().__init__()
+            self._private = private
+            self._files = [".gitattributes"] if files is None else files
+
+        def repo_info(self, *args: Any, **kwargs: Any):
+            bound = _bind_hf("repo_info", *args, **kwargs)
+            self.calls.append(("repo_info", bound))
+            return SimpleNamespace(id=bound["repo_id"], sha=SHA_COMMIT_1, private=self._private)
+
+        def list_repo_files(self, *args: Any, **kwargs: Any):
+            bound = _bind_hf("list_repo_files", *args, **kwargs)
+            self.calls.append(("list_repo_files", bound))
+            return list(self._files)
+
+    # Fresh private repo -> succeeds and sends parent_commit=SHA_COMMIT_1!
+    api_ok = _FirstPushApi(private=True, files=[".gitattributes"])
+    hf_ok = HFHub(api=api_ok)
+    sha = hf_ok.commit_files(
+        "alice/new-repo",
+        {"picks/v1.json": entry.to_json(), "index.json": b"{}", "README.md": b"hi"},
+        message="first",
+        public=False,
+        parent_commit=None,
+    )
+    assert sha == SHA_COMMIT_2
+    commit_call = [kw for name, kw in api_ok.calls if name == "create_commit"][-1]
+    assert commit_call["parent_commit"] == SHA_COMMIT_1
+
+    # Repo turned PUBLIC during prompt -> refused BEFORE create_commit!
+    api_pub = _FirstPushApi(private=False, files=[".gitattributes"])
+    hf_pub = HFHub(api=api_pub)
+    with pytest.raises(HubError, match="PUBLIC|visibility"):
+        hf_pub.commit_files("alice/new-repo", {"picks/v1.json": b"{}"}, message="first", public=False)
+    assert not any(name == "create_commit" for name, _ in api_pub.calls)
+
+    # Concurrent first push already landed files -> refused with HubConflictError BEFORE create_commit!
+    api_raced = _FirstPushApi(private=True, files=[".gitattributes", "index.json", "picks/other.json"])
+    hf_raced = HFHub(api=api_raced)
+    with pytest.raises(HubError, match="someone else pushed|try again"):
+        hf_raced.commit_files("alice/new-repo", {"picks/v1.json": b"{}"}, message="first", public=False)
+    assert not any(name == "create_commit" for name, _ in api_raced.calls)
+
+
+def test_largest_valid_200_pick_index_fits_under_max_index_bytes():
+    # Group H #4: 200 valid worst-case picks (max-length tags, gpu_name, engine_version, quant, workload)
+    # must produce an index.json that parse_index() accepts without hitting MAX_INDEX_BYTES!
+    from rigtune.hub.client import MAX_PICKS_PER_REPO
+
+    d = json.loads(_sample_entry().to_json().decode("utf-8"))
+    # Include non-ASCII chars that JSON ensure_ascii=True expands to \uXXXX (worst-case valid index size).
+    d["hardware"]["gpu_name"] = "é" * 120
+    d["engine"]["version"] = "1." + "0" * 62
+    d["settings"]["quant"] = "Q" * 32
+    d["workload"]["name"] = "W" * 64
+    worst_entry = parse(json.dumps(d).encode("utf-8"))
+
+    picks = {f"t{i:03d}-{'x' * 59}": worst_entry for i in range(MAX_PICKS_PER_REPO)}
+    raw_idx = build_index(worst_entry.model.id, picks)
+    assert len(raw_idx) > 256 * 1024
+    assert len(raw_idx) <= MAX_INDEX_BYTES
+    parsed = parse_index(raw_idx)
+    assert len(parsed["picks"]) == MAX_PICKS_PER_REPO
+
+
+def test_small3_first_push_refused_halfway_reports_empty_repository():
+    # Small 3: if a first push (parent_commit=None) fails after create_repo ran (e.g. create_commit
+    # or repo_info or list_repo_files fails, or visibility mismatches), the error must tell the user
+    # that nothing was uploaded and an empty repository may have been left on the Hub.
+    # Also invalid file paths must be rejected BEFORE create_repo is called!
+    class _HalfwayFailApi(_MockHfApi):
+        def __init__(self, fail_at: str):
+            super().__init__()
+            self._fail_at = fail_at
+
+        def repo_info(self, *args: Any, **kwargs: Any):
+            bound = _bind_hf("repo_info", *args, **kwargs)
+            self.calls.append(("repo_info", bound))
+            if self._fail_at == "repo_info":
+                raise RuntimeError("503 service unavailable")
+            priv = False if self._fail_at == "visibility" else True
+            return SimpleNamespace(id=bound["repo_id"], sha=SHA_COMMIT_1, private=priv)
+
+        def list_repo_files(self, *args: Any, **kwargs: Any):
+            bound = _bind_hf("list_repo_files", *args, **kwargs)
+            self.calls.append(("list_repo_files", bound))
+            if self._fail_at == "list_repo_files":
+                raise RuntimeError("connection reset")
+            return [".gitattributes"]
+
+        def create_commit(self, *args: Any, **kwargs: Any):
+            bound = _bind_hf("create_commit", *args, **kwargs)
+            self.calls.append(("create_commit", bound))
+            if self._fail_at == "create_commit":
+                raise RuntimeError("403 write denied")
+            return SimpleNamespace(oid=SHA_COMMIT_2)
+
+    for where in ("repo_info", "visibility", "list_repo_files", "create_commit"):
+        api = _HalfwayFailApi(fail_at=where)
+        hf = HFHub(api=api)
+        with pytest.raises(HubError) as exc_info:
+            hf.commit_files("alice/halfway-repo", {"picks/v1.json": b"{}"}, message="first", public=False)
+        msg = str(exc_info.value).lower()
+        assert "empty" in msg and "nothing was uploaded" in msg, f"{where}: {exc_info.value}"
+
+    # Invalid file path must fail BEFORE create_repo is called at all
+    api_bad = _HalfwayFailApi(fail_at="none")
+    hf_bad = HFHub(api=api_bad)
+    with pytest.raises(HubError):
+        hf_bad.commit_files("alice/bad-path-repo", {"../escape.json": b"{}"}, message="bad", public=False)
+    assert not any(name == "create_repo" for name, _ in api_bad.calls)
+
+
+
 
 
 

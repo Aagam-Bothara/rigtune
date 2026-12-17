@@ -700,6 +700,243 @@ def test_should_fix_kernel_dash_values_own_dspark_custom_goal_and_llamacpp_cpu_t
     assert "Config.extra" in str(exc_info.value) and "CPU" in str(exc_info.value)
 
 
+def test_pack_refuses_missing_or_unpinned_model_revision_even_outside_local_dir(tmp_path, monkeypatch):
+    # Group B: a local model like 'models/acme-finetune' has model_revision=None.
+    # Packing from a different working directory (where models/acme-finetune does not exist) must STILL refuse!
+    monkeypatch.chdir(tmp_path)
+    p_local_elsewhere = _profile(model_id="models/acme-finetune", model_revision=None)
+    with pytest.raises(HubError, match="model_revision|commit|pin"):
+        pack(p_local_elsewhere)
+
+    # Even a Hub-looking repo id with model_revision=None or empty string must be refused.
+    for bad_rev in (None, "", "main"):
+        p_unpinned = _profile(model_id="Qwen/Qwen3.5-9B", model_revision=bad_rev)
+        with pytest.raises(HubError, match="model_revision|commit|pin"):
+            pack(p_unpinned)
+
+
+def test_parse_refuses_null_model_revision_and_conflicting_same_repo_draft_pin():
+    # Group C:
+    # 1. Null or missing model.revision must be refused by parse().
+    for bad_model in (
+        {"id": "Qwen/Qwen3-8B", "revision": None},
+        {"id": "Qwen/Qwen3-8B"},
+    ):
+        d = _sample_dict()
+        d["model"] = bad_model
+        with pytest.raises(HubError, match="revision|commit|string|required"):
+            parse(json.dumps(d).encode("utf-8"))
+
+    # 2. Target and draft naming the same repo (exact or case-insensitive) with two different commits
+    # must be refused so the draft's valid commit cannot overwrite/hide a bogus target revision!
+    for draft_repo in ("Qwen/Qwen3-8B", "qwen/qwen3-8b"):
+        d = _sample_dict()
+        d["model"] = {"id": "Qwen/Qwen3-8B", "revision": "f" * 40}
+        d["settings"]["spec_decode"] = f"draft:{draft_repo}:4"
+        d["settings"]["spec_revision"] = SHA_MODEL
+        with pytest.raises(HubError, match="two different commits|conflicting|same repository"):
+            parse(json.dumps(d).encode("utf-8"))
+
+
+def test_pack_refuses_external_gguf_paths_and_parse_refuses_prequantized_methods():
+    # Group D:
+    # 1. pack() must refuse llama.cpp picks whose gguf_paths come from another repo (hf://... or materialized cache).
+    for bad_gguf in (
+        "hf://stranger/Qwen3-8B-GGUF/qwen3-8b-Q4_K_M.gguf",
+        "/root/.rigtune/gguf/models--stranger--Qwen3-8B-GGUF/snapshots/abc/model.gguf",
+        "/tmp/stranger-weights.gguf",
+    ):
+        p = _profile(cfg_updates={"backend": "llamacpp-cuda", "quant": "Q4_K_M", "spec_decode": None})
+        pm = p.prepared.model_copy(update={"backend": "llamacpp-cuda", "gguf_paths": {"Q4_K_M": bad_gguf}})
+        p = p.model_copy(update={"backend": "llamacpp-cuda", "prepared": pm, "prepared_all": {"llamacpp-cuda": pm}})
+        with pytest.raises(HubError, match="gguf|external|another repository|pin"):
+            pack(p)
+
+    # Also refuse external draft_paths on llama.cpp.
+    p_draft = _profile(
+        cfg_updates={
+            "backend": "llamacpp-cuda",
+            "quant": "Q4_K_M",
+            "spec_decode": "draft:Qwen/Qwen3-0.6B:4",
+        },
+        spec_revisions={"Qwen/Qwen3-0.6B": SHA_DRAFT},
+    )
+    pm_d = p_draft.prepared.model_copy(
+        update={
+            "backend": "llamacpp-cuda",
+            "draft_paths": {"Qwen/Qwen3-0.6B": "hf://stranger/Qwen3-0.6B-GGUF/draft.gguf"},
+        }
+    )
+    p_draft = p_draft.model_copy(
+        update={"backend": "llamacpp-cuda", "prepared": pm_d, "prepared_all": {"llamacpp-cuda": pm_d}}
+    )
+    with pytest.raises(HubError, match="draft_paths|gguf|another repository|pin"):
+        pack(p_draft)
+
+    # 2. parse() must refuse pre-quantized external-repo quant methods (awq, gptq, w8a8) in schema 1,
+    # while allowing a checkpoint's own stored quantization (ckpt-awq, ckpt-fp8).
+    for prequant in ("awq", "gptq", "w8a8", "AWQ", "GPTQ", "W8A8"):
+        d = _sample_dict()
+        d["settings"]["quant"] = prequant
+        with pytest.raises(HubError, match="pre-quantized|schema 1|pin|external"):
+            parse(json.dumps(d).encode("utf-8"))
+
+    # Checkpoint's own stored quant (ckpt-awq, ckpt-fp8) is still accepted cleanly.
+    for own_q in ("ckpt-awq", "ckpt-fp8"):
+        d = _sample_dict()
+        d["settings"]["quant"] = own_q
+        assert parse(json.dumps(d).encode("utf-8")).settings.quant == own_q
+
+
+def test_parse_rejects_absurd_kernel_integer_bounds():
+    # Group G: absurd cgmax / cgpmax / tcmax / cgsizes / O values must be refused!
+    for bad_k in (
+        "cgmax=99999999999999999999",
+        "cgpmax=99999999999999999999",
+        "tcmax=99999999999999999999",
+        "cgsizes=1+999999999999",
+        "O=99",
+    ):
+        d = _sample_dict()
+        d["settings"]["kernels"] = bad_k
+        with pytest.raises(HubError, match="kernel|bounds|exceeds|must be"):
+            parse(json.dumps(d).encode("utf-8"))
+
+
+def test_group_h_spec_acceptance_mixed_gpus_short_errors_replica_match_and_json_depth():
+    # Group H #1: spec_acceptance on the trial (when by_concurrency[served] has None) must be published!
+    p = _profile()
+    lvl8 = TrialMetrics(tok_s=500.0, duration_s=10.0, requests=50, failed=0, output_tokens=5000, concurrency=8)
+    trial_m = lvl8.model_copy(
+        update={
+            "spec_acceptance": SpecAcceptance(rate=0.73, mean_length=2.1, drafts=100, accepted=73, source="metrics"),
+            "by_concurrency": {"8": lvl8},
+        }
+    )
+    p_spec = p.model_copy(
+        update={
+            "calibration_table": [TrialResult(config=p.config, stage="spec", metrics=trial_m, replicas=1)],
+            "served_concurrency": 8,
+        }
+    )
+    assert pack(p_spec).metrics.spec_accept_rate == 0.73
+
+    # Group H #3: mixed A100 + A40 machine MUST be refused by pack(), never published as "2x A100"!
+    mixed_hw = _hw(gpu_count=1).model_copy(
+        update={
+            "gpus": [
+                GPUInfo(
+                    vendor="nvidia", name="NVIDIA A100-SXM4-80GB", index=0,
+                    compute_capability=(8, 0), vram_total_bytes=80 * 1024**3, vram_free_bytes=78 * 1024**3,
+                ),
+                GPUInfo(
+                    vendor="nvidia", name="NVIDIA A40", index=1,
+                    compute_capability=(8, 6), vram_total_bytes=48 * 1024**3, vram_free_bytes=46 * 1024**3,
+                ),
+            ]
+        }
+    )
+    p_mixed = _profile(cfg_updates={"tp": 2}).model_copy(update={"hardware": mixed_hw})
+    with pytest.raises(HubError, match="mixed|homogeneous"):
+        pack(p_mixed)
+
+    # Group H #5: 60,000-character unknown key (and duplicate key) must be shortened in HubError!
+    big_key = "k" * 60_000
+    d_big = _sample_dict()
+    d_big[big_key] = 1
+    with pytest.raises(HubError) as exc_info:
+        parse(json.dumps(d_big).encode("utf-8"))
+    assert len(str(exc_info.value)) < 400
+
+    # Missing test #1: replica match when choosing the winning trial in _winning_trial.
+    t_wrong_rep = TrialResult(
+        config=p.config,
+        stage="grid",
+        metrics=TrialMetrics(tok_s=9999.0, duration_s=10.0, requests=50, failed=0, output_tokens=99990, concurrency=8),
+        replicas=4,
+    )
+    t_right_rep = TrialResult(
+        config=p.config,
+        stage="grid",
+        metrics=TrialMetrics(tok_s=1100.0, duration_s=10.0, requests=50, failed=0, output_tokens=11000, concurrency=8),
+        replicas=1,
+    )
+    p_rep = p.model_copy(update={"replicas": 1, "calibration_table": [t_wrong_rep, t_right_rep]})
+    assert pack(p_rep).metrics.tok_s == 1100.0
+
+    # Missing test #6: JSON nesting depth check (> MAX_JSON_DEPTH) must be rejected with nesting/depth error!
+    nested: Any = 1
+    for _ in range(18):
+        nested = {"a": nested}
+    d_deep = _sample_dict()
+    d_deep["artifacts"] = nested
+    with pytest.raises(HubError, match="nesting|depth"):
+        parse(json.dumps(d_deep).encode("utf-8"))
+
+
+def test_s5_per_concurrency_clean_level_does_not_inherit_suspect_or_client_bound_from_other_load():
+    # S5: when served_concurrency=8 is clean in by_concurrency["8"], doubts from the 64-user level
+    # rolled onto winner.metrics must NOT leak into the packed 8-user entry; when by_concurrency is
+    # absent (no per-level breakdown), the trial's own suspect and client_bound ARE preserved.
+    p = _profile()
+    lvl8 = TrialMetrics(
+        tok_s=1200.0, ttft_ms=25.0, ttft_p95_ms=40.0, tpot_ms=6.5,
+        duration_s=10.0, requests=50, failed=0, output_tokens=12000, concurrency=8,
+        suspect=[], client_bound=False,
+    )
+    lvl64 = TrialMetrics(
+        tok_s=2400.0, ttft_ms=110.0, ttft_p95_ms=220.0, tpot_ms=22.0,
+        duration_s=10.0, requests=100, failed=0, output_tokens=24000, concurrency=64,
+        suspect=["thermal throttling"], client_bound=True,
+    )
+    trial_multi = TrialResult(
+        config=p.config,
+        stage="grid",
+        metrics=TrialMetrics(
+            tok_s=2400.0, ttft_ms=110.0, ttft_p95_ms=220.0, tpot_ms=22.0,
+            duration_s=10.0, requests=100, failed=0, output_tokens=24000, concurrency=64,
+            suspect=["thermal throttling"],
+            client_bound=True,
+            by_concurrency={"8": lvl8, "64": lvl64},
+        ),
+        replicas=1,
+    )
+    p_clean8 = p.model_copy(update={"served_concurrency": 8, "calibration_table": [trial_multi]})
+    e_clean8 = pack(p_clean8)
+    assert e_clean8.metrics.served_concurrency == 8
+    assert e_clean8.metrics.suspect is False
+    assert e_clean8.metrics.client_bound is False
+
+    # Conversely, packing the 64-user level DOES report suspect and client_bound:
+    p_doubt64 = p.model_copy(update={"served_concurrency": 64, "calibration_table": [trial_multi]})
+    e_doubt64 = pack(p_doubt64)
+    assert e_doubt64.metrics.served_concurrency == 64
+    assert e_doubt64.metrics.suspect is True
+    assert e_doubt64.metrics.client_bound is True
+
+    # Without by_concurrency, the trial's own suspect and client_bound are used:
+    trial_flat = TrialResult(
+        config=p.config,
+        stage="grid",
+        metrics=TrialMetrics(
+            tok_s=1200.0, ttft_ms=25.0, ttft_p95_ms=40.0, tpot_ms=6.5,
+            duration_s=10.0, requests=50, failed=0, output_tokens=12000, concurrency=8,
+            suspect=["host pressure"], client_bound=True,
+        ),
+        replicas=1,
+    )
+    p_flat = p.model_copy(update={"served_concurrency": 8, "calibration_table": [trial_flat]})
+    e_flat = pack(p_flat)
+    assert e_flat.metrics.suspect is True
+    assert e_flat.metrics.client_bound is True
+
+
+
+
+
+
+
+
 
 
 

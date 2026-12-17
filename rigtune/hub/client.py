@@ -28,9 +28,10 @@ from rigtune.hub.entry import (
     _check_hub_repo,
     _no_duplicate_keys,
     _reject_constant,
+    _short_repr,
 )
 
-MAX_INDEX_BYTES = 256 * 1024  # 256 KiB cap before parsing index.json
+MAX_INDEX_BYTES = 512 * 1024  # 512 KiB cap before parsing index.json (comfortably fits 200 max-length picks)
 MAX_PICKS_PER_REPO = 200
 MAX_CARD_TAGS = 15
 
@@ -62,7 +63,7 @@ def validate_tag(tag: str) -> str:
     """Validate a pick tag name (`picks/<tag>.json`), rejecting traversal and unsafe chars."""
     if not isinstance(tag, str) or ".." in tag or not TAG_RE.fullmatch(tag):
         raise HubError(
-            f"invalid pick tag {ascii(tag)}: use 1-64 lowercase letters, digits, '.', '_', or '-' "
+            f"invalid pick tag {_short_repr(tag)}: use 1-64 lowercase letters, digits, '.', '_', or '-' "
             "(starting with a letter or digit, no '..')"
         )
     return tag
@@ -470,26 +471,52 @@ class FakeHub:
             _check_hub_repo(repo_id, "repo_id")
         except ValueError as exc:
             raise HubError(str(exc)) from None
+        clean_files = {_validate_rel_path(path): bytes(data) for path, data in files.items()}
         author = repo_id.split("/", 1)[0]
         state = self.repos.get(repo_id)
         if state is None:
             if parent_commit is not None:
                 raise HubConflictError(f"someone else modified {repo_id}; try again")
             state = FakeRepoState(repo_id=repo_id, author=author, private=not public)
+            # Like Hugging Face Hub create_repo, a new repo starts with an initial empty commit on main.
+            init_sha = hashlib.sha1(f"{repo_id}\0init\0{self._seq}".encode("utf-8")).hexdigest()
+            state.commits[init_sha] = {".gitattributes": b""}
+            state.main_history.append(init_sha)
+            state.refs["main"] = init_sha
             self.repos[repo_id] = state
-        # Like HfApi.create_repo(exist_ok=True), committing never mutates an existing repo's visibility.
+        # Like HfApi.create_repo(exist_ok=True), committing never mutates an existing repo's visibility;
+        # re-verify real visibility right before committing to catch races during confirmation.
+        if state.private != (not public):
+            actual = "PRIVATE" if state.private else "PUBLIC"
+            wanted = "PUBLIC" if public else "PRIVATE"
+            note = (
+                f" (nothing was uploaded; an empty dataset repository {repo_id} may have been left on the Hub)"
+                if parent_commit is None
+                else ""
+            )
+            raise HubError(
+                f"repository {repo_id} is {actual} on the Hub, which does not match expected "
+                f"visibility ({wanted}); aborting upload{note}"
+            )
         parent_sha = state.refs.get("main")
         if parent_commit is not None:
             want = _require_commit_sha(parent_commit)
             if parent_sha != want:
                 raise HubConflictError(f"someone else pushed to {repo_id}; try again")
-        snapshot = dict(state.commits[parent_sha]) if parent_sha else {}
-        for path, data in files.items():
-            snapshot[_validate_rel_path(path)] = bytes(data)
+            effective_parent = want
+        else:
+            existing_tree = state.commits.get(parent_sha or "", {})
+            meaningful = [f for f in existing_tree if f != ".gitattributes"]
+            if meaningful:
+                raise HubConflictError(f"someone else pushed to {repo_id}; try again")
+            effective_parent = parent_sha
+        snapshot = dict(state.commits[effective_parent]) if effective_parent else {}
+        for path, data in clean_files.items():
+            snapshot[path] = data
 
         self._seq += 1
         h = hashlib.sha1()
-        h.update(f"{repo_id}\0{parent_sha or ''}\0{message}\0{self._seq}\0".encode("utf-8"))
+        h.update(f"{repo_id}\0{effective_parent or ''}\0{message}\0{self._seq}\0".encode("utf-8"))
         for path in sorted(snapshot):
             h.update(path.encode("utf-8"))
             h.update(b"\0")
@@ -710,28 +737,70 @@ class HFHub:
             raise HubError(str(exc)) from None
         if parent_commit is not None:
             parent_commit = _require_commit_sha(parent_commit)
+        operations = [
+            CommitOperationAdd(path_in_repo=_validate_rel_path(path), path_or_fileobj=bytes(data))
+            for path, data in sorted(files.items())
+        ]
         api = self._get_api()
         try:
             api.create_repo(repo_id=repo_id, repo_type="dataset", private=not public, exist_ok=True)
         except Exception as exc:
             raise _translate_hf_error(f"preparing repository {repo_id}", exc) from None
 
-        operations = [
-            CommitOperationAdd(path_in_repo=_validate_rel_path(path), path_or_fileobj=bytes(data))
-            for path, data in sorted(files.items())
-        ]
+        empty_note = (
+            f" (nothing was uploaded; an empty dataset repository {repo_id} may have been left on the Hub)"
+            if parent_commit is None
+            else ""
+        )
+
+        # Re-read real visibility and current main SHA after create_repo so a race or visibility flip
+        # during user confirmation cannot silently publish privately-labelled data or clobber another first push.
+        try:
+            info = api.repo_info(repo_id=repo_id, repo_type="dataset", revision="main")
+        except Exception as exc:
+            err = _translate_hf_error(f"verifying repository {repo_id}", exc)
+            raise type(err)(f"{err}{empty_note}") from None
+        priv = getattr(info, "private", None)
+        if priv is None:
+            raise HubError(f"Hugging Face Hub did not report visibility for {repo_id}{empty_note}")
+        if bool(priv) != (not public):
+            actual = "PRIVATE" if bool(priv) else "PUBLIC"
+            wanted = "PUBLIC" if public else "PRIVATE"
+            raise HubError(
+                f"repository {repo_id} is {actual} on the Hub, which does not match expected "
+                f"visibility ({wanted}); aborting upload{empty_note}"
+            )
+        current_sha = getattr(info, "sha", None)
+        if not isinstance(current_sha, str) or not _HEX40_RE.fullmatch(current_sha):
+            raise HubError(f"Hub did not return a 40-character commit SHA for {repo_id}@main{empty_note}")
+
+        if parent_commit is None:
+            try:
+                existing_files = api.list_repo_files(repo_id=repo_id, repo_type="dataset", revision=current_sha)
+            except Exception as exc:
+                err = _translate_hf_error(f"checking files in {repo_id}@{current_sha[:12]}", exc)
+                raise type(err)(f"{err}{empty_note}") from None
+            meaningful = [str(f) for f in existing_files if str(f) != ".gitattributes"]
+            if meaningful:
+                raise HubConflictError(f"someone else pushed to {repo_id}; try again")
+            effective_parent = current_sha
+        else:
+            effective_parent = parent_commit
+
         commit_kwargs: Dict[str, Any] = {
             "repo_id": repo_id,
             "repo_type": "dataset",
             "operations": operations,
             "commit_message": message,
+            "parent_commit": effective_parent,
         }
-        if parent_commit is not None:
-            commit_kwargs["parent_commit"] = parent_commit
         try:
             info = api.create_commit(**commit_kwargs)
         except Exception as exc:
-            raise _translate_hf_error(f"committing pick to {repo_id}", exc) from None
+            err = _translate_hf_error(f"committing pick to {repo_id}", exc)
+            if isinstance(err, HubConflictError):
+                raise err from None
+            raise type(err)(f"{err}{empty_note}") from None
         oid = getattr(info, "oid", None)
         if isinstance(oid, str) and _HEX40_RE.fullmatch(oid):
             return oid
@@ -739,7 +808,7 @@ class HFHub:
         tail = url.rstrip("/").rsplit("/", 1)[-1]
         if _HEX40_RE.fullmatch(tail):
             return tail
-        raise HubError(f"Hub commit to {repo_id} did not return a commit SHA")
+        raise HubError(f"Hub commit to {repo_id} did not return a commit SHA{empty_note}")
 
     def commit_url(self, repo_id: str, commit_sha: str) -> str:
         return f"https://huggingface.co/datasets/{repo_id}/commit/{commit_sha}"

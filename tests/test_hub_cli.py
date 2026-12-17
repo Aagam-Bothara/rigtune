@@ -270,7 +270,11 @@ def test_cli_push_shows_all_uploaded_files_forbids_yes_flag_and_uploads_exact_pr
     )
     assert res.exit_code == 0, res.output
     sha = hub.resolve_commit("alice/rigtune-qwen", "main")
-    uploaded = hub.repos["alice/rigtune-qwen"].commits[sha]
+    uploaded = {
+        path: raw
+        for path, raw in hub.repos["alice/rigtune-qwen"].commits[sha].items()
+        if path != ".gitattributes"
+    }
     assert set(uploaded) == {"picks/a100.json", "index.json", "README.md"}
 
     # Every uploaded file's exact text must appear in the preview printed to the user!
@@ -329,5 +333,166 @@ def test_cli_pull_output_sha256_matches_non_canonical_file_and_errors_are_escape
     res_p = runner.invoke(hub_app, ["pull", "alice/noncanon:a100"])
     assert res_p.exit_code != 0
     assert "[bold red]FAKE-ERROR-TAG[/bold red]" in res_p.output
+
+
+def test_cli_pull_prints_passed_over_picks_when_higher_ranked_pick_fails_pin_check(monkeypatch):
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    monkeypatch.setattr("rigtune.hub.cli._default_hub", lambda: hub)
+    monkeypatch.setattr("rigtune.hub.cli._probe_hardware", _hw)
+
+    bad = _entry(model={"id": "Qwen/Qwen3-8B", "revision": "f" * 40})
+    push(bad, "stranger/rigtune-qwen:bad", hub, public=True)
+    hub.set_stats("stranger/rigtune-qwen", downloads=9999)
+
+    good = _entry(accuracy=None)
+    push(good, "alice/rigtune-qwen:good", hub, public=True)
+    hub.set_stats("alice/rigtune-qwen", downloads=1)
+
+    res = runner.invoke(hub_app, ["pull", "Qwen/Qwen3-8B"], env={"COLUMNS": "200"})
+    assert res.exit_code == 0, res.output
+    assert "alice/rigtune-qwen:good" in res.output
+    assert "stranger/rigtune-qwen:bad" in res.output
+    assert "skipped" in res.output.lower() or "passed over" in res.output.lower()
+
+
+def test_cli_pull_escapes_fit_reasons_and_does_not_wrap_pinned_ref_at_80_columns(monkeypatch):
+    # Missing test #3 + docs #2: fit.reasons must be Rich-escaped AND long 40-char pinned refs
+    # must NOT wrap across lines at 80 columns so the user can copy-paste them back verbatim!
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    monkeypatch.setattr("rigtune.hub.cli._default_hub", lambda: hub)
+    monkeypatch.setattr("rigtune.hub.cli._probe_hardware", _hw)
+
+    e = _entry(hardware={"gpu_name": "[bold red]FAKE-GPU[/bold red]"})
+    repo = "longpublishername/rigtune-qwen3-8b-benchmarks"
+    tag = "a100-sxm4-80gb-vllm-033"
+    push(e, f"{repo}:{tag}", hub, public=True)
+    sha = hub.resolve_commit(repo, "main")
+
+    res = runner.invoke(hub_app, ["pull", f"{repo}:{tag}"], env={"COLUMNS": "80"})
+    assert res.exit_code == 0, res.output
+    # Literal markup inside fit.reasons (GPU model differs ...) must survive unrendered!
+    assert "[bold red]FAKE-GPU[/bold red]" in res.output
+    # Full 40-char pinned reference must appear unbroken on a single line even at 80 columns!
+    expected_ref = f"{repo}:{tag}@{sha}"
+    assert any(expected_ref in line for line in res.output.splitlines()), res.output
+
+
+def test_cli_push_drop_unreadable_shows_dropped_tags_before_confirmation(tmp_path: Path, monkeypatch):
+    from rigtune.hub.client import build_index, render_card_readme
+
+    hub = FakeHub()
+    monkeypatch.setattr("rigtune.hub.cli._default_hub", lambda: hub)
+
+    e_ok = _entry()
+    picks = {"a": e_ok, "b": e_ok, "c": e_ok}
+    hub.commit_files(
+        "alice/rigtune-qwen",
+        {
+            "picks/a.json": b"{corrupt",
+            "picks/b.json": b"{corrupt2",
+            "picks/c.json": e_ok.to_json(),
+            "index.json": build_index("Qwen/Qwen3-8B", picks),
+            "README.md": render_card_readme("alice/rigtune-qwen", "Qwen/Qwen3-8B", picks),
+        },
+        message="two broken",
+        public=False,
+    )
+    prof_file = tmp_path / "profile.json"
+    prof_file.write_text(_profile().model_dump_json(indent=2), encoding="utf-8")
+
+    # Without --drop-unreadable: fails and names both 'a' and 'b'
+    res_fail = runner.invoke(
+        hub_app,
+        ["push", "alice/rigtune-qwen:d", "--profile", str(prof_file)],
+        input="y\n",
+    )
+    assert res_fail.exit_code != 0
+    assert "picks/a.json" in res_fail.output and "picks/b.json" in res_fail.output
+
+    # With --drop-unreadable a --drop-unreadable b: shows dropped tags in preview and succeeds on confirmation
+    res_ok = runner.invoke(
+        hub_app,
+        [
+            "push",
+            "alice/rigtune-qwen:d",
+            "--profile",
+            str(prof_file),
+            "--drop-unreadable",
+            "a",
+            "--drop-unreadable",
+            "b",
+        ],
+        input="y\n",
+        env={"COLUMNS": "160"},
+    )
+    assert res_ok.exit_code == 0, res_ok.output
+    assert "dropping" in res_ok.output.lower()
+    assert "a, b" in res_ok.output
+
+
+def test_small2_cli_push_mentions_overwriting_existing_tag_before_confirmation(tmp_path: Path, monkeypatch):
+    hub = FakeHub()
+    monkeypatch.setattr("rigtune.hub.cli._default_hub", lambda: hub)
+
+    prof_file = tmp_path / "profile.json"
+    prof_file.write_text(_profile().model_dump_json(indent=2), encoding="utf-8")
+
+    # Initial push: new tag -> must NOT say overwriting
+    res_new = runner.invoke(
+        hub_app,
+        ["push", "alice/rigtune-qwen:a100", "--profile", str(prof_file)],
+        input="y\n",
+        env={"COLUMNS": "160"},
+    )
+    assert res_new.exit_code == 0, res_new.output
+    assert "overwrit" not in res_new.output.lower()
+
+    # Second push to the SAME tag (decline at confirmation): preview MUST clearly mention overwriting!
+    res_overwrite = runner.invoke(
+        hub_app,
+        ["push", "alice/rigtune-qwen:a100", "--profile", str(prof_file)],
+        input="n\n",
+        env={"COLUMNS": "160"},
+    )
+    assert res_overwrite.exit_code == 0, res_overwrite.output
+    assert "overwrit" in res_overwrite.output.lower()
+    assert "a100" in res_overwrite.output
+
+
+def test_small4_cli_pull_escapes_rich_markup_in_skipped_reasons(monkeypatch):
+    # Small 4: removing escape(why) on skipped reasons in cli.py MUST fail this test!
+    from rigtune.hub.entry import HubError
+
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    monkeypatch.setattr("rigtune.hub.cli._default_hub", lambda: hub)
+    monkeypatch.setattr("rigtune.hub.cli._probe_hardware", _hw)
+
+    bad = _entry(model={"id": "Qwen/Qwen3-8B", "revision": "f" * 40})
+    push(bad, "stranger/rigtune-qwen:bad", hub, public=True)
+    hub.set_stats("stranger/rigtune-qwen", downloads=9999)
+
+    good = _entry(accuracy=None)
+    push(good, "alice/rigtune-qwen:good", hub, public=True)
+    hub.set_stats("alice/rigtune-qwen", downloads=1)
+
+    orig_check = hub.commit_on_main
+
+    def markup_error_check(repo_id: str, commit_sha: str, *, repo_type: str = "model") -> bool:
+        if commit_sha == "f" * 40:
+            raise HubError("pin check failed: [bold red]FAKE-SKIP-REASON[/bold red]")
+        return orig_check(repo_id, commit_sha, repo_type=repo_type)
+
+    hub.commit_on_main = markup_error_check  # type: ignore[method-assign]
+    res = runner.invoke(hub_app, ["pull", "Qwen/Qwen3-8B"], env={"COLUMNS": "200"})
+    assert res.exit_code == 0, res.output
+    assert "[bold red]FAKE-SKIP-REASON[/bold red]" in res.output
+
+
+
+
+
 
 

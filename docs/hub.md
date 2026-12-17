@@ -1,10 +1,13 @@
 # rigtune Hub
 
-Share and reuse measured serving picks on the Hugging Face Hub (`rigtune pull`, `rigtune push`, `rigtune search`).
+Share and reuse measured serving picks on the Hugging Face Hub (`rigtune.hub`: search, pull, and push).
 
 > **Status (not yet proven on live infrastructure):** All hub code and security defenses are verified
 > by unit tests against an in-memory `FakeHub` and a signature-checked mock of `HfApi`. Nothing in
 > this document has been run against the live Hugging Face Hub or measured on real GPUs yet.
+>
+> **CLI wiring status:** `rigtune.hub.cli.hub_app` is not mounted on the top-level `rigtune` CLI yet;
+> it will be wired into `rigtune` after the merge.
 
 ## Repository layout
 
@@ -14,18 +17,18 @@ per publisher and model (for example `alice/rigtune-qwen3-8b`):
 ```text
 owner/rigtune-qwen3-8b/
 ├── README.md          # YAML frontmatter tags (<= 15) + escaped Markdown summary table
-├── index.json         # Summary of every tag in the repo (<= 256 KiB, <= 200 picks)
+├── index.json         # Summary of every tag in the repo (<= 512 KiB, <= 200 picks)
 └── picks/
     ├── a100-vllm.json # Canonical schema-1 HubEntry (<= 64 KiB)
     └── h200-sglang.json
 ```
 
 All three files are updated together in one atomic commit (`HfApi.create_commit` with
-`parent_commit` optimistic concurrency). Repositories are created **private by default**
-(`--public` is required to publish publicly). Pushing checks the repository's real visibility on
-the Hub first and refuses a mismatch (e.g. pushing privately to an existing public repository, or
-pushing `--public` to an existing private repository). Pushing also refuses existing dataset
-repositories that hold unrelated files without a rigtune `index.json`.
+`parent_commit` optimistic concurrency, including on a first push). Repositories are created
+**private by default** (`--public` is required to publish publicly). Pushing checks the repository's
+real visibility both before the preview and again right after `create_repo`, refusing a mismatch
+(including a visibility flip during confirmation) and refusing existing dataset repositories that
+hold unrelated files without a rigtune `index.json`.
 
 ## Reference grammar
 
@@ -33,8 +36,8 @@ repositories that hold unrelated files without a rigtune `index.json`.
 - `owner/repo:tag`: a specific pick tag from a dataset repository.
 - `owner/repo@<40-char-sha>` or `owner/repo:tag@<40-char-sha>`: an immutable commit-pinned pick.
 
-`rigtune pull` prints full 40-character commit SHAs so every printed reference can be copied back
-into `rigtune pull` verbatim.
+`pull` prints full 40-character commit SHAs without line wrapping (`soft_wrap=True`), so long
+printed references do not break mid-hash at 80 columns and can be copied back into `pull` verbatim.
 
 ## Entry schema (`SCHEMA = 1`) and privacy
 
@@ -43,54 +46,75 @@ on `Profile`. Every field on `Config` is either carried explicitly (including `g
 `kv_tier`, `kernels`, `text_only`, `tp`, `prefix_cache`, `prefill_budget`, `spec_decode`,
 `spec_head_quant`) or refused explicitly:
 
-- Local model paths (including relative directories matching `owner/name` via `pairing.is_local`)
-  are refused.
+- Every shared pick requires a pinned 40-character `model_revision` (in both `pack()` and `parse()`),
+  so local models (including relative paths such as `models/acme-finetune`, from any working
+  directory) and unpinned checkpoints are refused.
 - Non-bundled workload names (including `file-<stem>-<digest>`) and non-bundled eval-set names are
   replaced with `"custom"` / `"custom-sessions"` so private file names never leak into `picks/`,
   `index.json`, or `README.md`.
 - Hostnames, GPU UUIDs, local cache paths, error tracebacks, and environment tokens never enter the
   entry.
 - `Config.extra` arbitrary flags (including `llamacpp-cpu` `extra["threads"]` in schema 1),
-  `--trust-remote-code` profiles, disaggregated prefill/decode profiles, NVML `power_limit_w` /
-  `sm_clock_mhz` locks, and external pre-quantized weight repositories (`hf_paths` for AWQ/GPTQ/W8A8)
-  are refused by `pack()`.
-- Metrics are read strictly from `by_concurrency[served_concurrency]` (never mixing another
-  concurrency's `tok_s`), and accuracy is attached only for an exact `Config.key()` match.
+  `--trust-remote-code` profiles, disaggregated prefill/decode profiles, mixed-GPU multi-GPU
+  profiles (e.g. A100 + A40), NVML `power_limit_w` / `sm_clock_mhz` locks, external pre-quantized
+  weight repositories (`awq`, `gptq`, `w8a8`, `hf_paths`), and external/unpinned llama.cpp GGUFs
+  (`gguf_paths`, `draft_paths`) are refused in schema 1.
+- Metrics (including `suspect` and `client_bound`) are read strictly from
+  `by_concurrency[served_concurrency]` when per-concurrency metrics exist (preserving trial-level
+  `spec_acceptance` when absent per-level), and accuracy is attached only for an exact
+  `Config.key()` match.
 - Custom goals (`objective="custom"`) and a checkpoint's own DSpark head (`dspark:<k>`) are
   supported cleanly.
 
 Before uploading, `push` builds all files (`picks/<tag>.json`, `index.json`, `README.md`), prints
-the target visibility and exact bytes of every file, requires interactive confirmation (there is no
-`--yes` bypass), and uploads those exact bytes.
+the target visibility, warns when overwriting an existing tag or dropping unreadable tags via
+`--drop-unreadable`, prints the exact bytes of every file, requires interactive confirmation (there
+is no `--yes` bypass), and uploads those exact bytes. Unreadable existing picks are never dropped
+silently; if multiple picks are corrupt, pass `--drop-unreadable <tag>` for each unreadable tag to
+remove them from `index.json` and `README.md` (readable picks are never dropped). If a first push
+fails after `create_repo` runs, the error notes that nothing was uploaded and an empty repository
+may have been left on the Hub.
 
 ## Security model
 
 Every file pulled from the Hub is treated as hostile input:
 
 1. **No arbitrary engine flags:** `Config.extra` is forbidden; `config_of()` always returns
-   `extra={}`. Kernel values starting with `-` (e.g. `attn=--trust-remote-code`) are refused.
-2. **Pinned commits verified on `main`:** `pull()` resolves a 40-character commit SHA before
-   downloading any file (preventing TOCTOU swaps on floating `main`), verifies that every pinned
-   model and draft commit in `pins_of(entry)` is in that repository's `main` branch history
-   (`HfApi.list_repo_commits`), and writes the exact verified bytes when `--output` is passed so
-   the saved file's `sha256` matches the printed digest.
+   `extra={}`. Kernel values starting with `-` (e.g. `attn=--trust-remote-code`) and out-of-bounds
+   integer kernel settings (`cgmax`/`cgpmax`/`tcmax`/`cgsizes` > `65536`, `O` > `3`) are refused.
+2. **Every commit pin verified on `main`:** `pull()` resolves a 40-character commit SHA before
+   downloading any file (preventing TOCTOU swaps on floating `main`), verifies that the pick
+   repository's own dataset commit is on its `main` branch history (once per commit), requires
+   non-null 40-character commits for the target model and every second-model drafter (refusing
+   conflicting commits for the same repository), checks each against that repository's `main`
+   branch history (`HfApi.list_repo_commits`), tries every collected candidate during
+   `pull OWNER/MODEL` (not capped at `search`'s 20-row display limit) while dropping a publisher
+   for the rest of the pull after its first failed pin check (reporting which picks were passed
+   over and why), and writes the exact verified bytes when `--output` is passed so the saved file's
+   `sha256` matches the printed digest.
 3. **Third-party draft refusal:** A pick naming a second-model drafter whose owner is neither the
    target model's owner nor listed in `rigtune.speculative` (`candidates_for` / `eagle3_heads_for`)
    is refused unless the user passes `--allow-third-party-draft`.
 4. **Strict parsing:** Size caps are enforced both before download (`get_paths_info`) and after
-   reading from disk (`64 KiB` entry, `256 KiB` index); duplicate JSON keys, `NaN`/`Infinity`, deep
+   reading from disk (`64 KiB` entry, `512 KiB` index); duplicate JSON keys, `NaN`/`Infinity`, deep
    nesting, unknown fields (`extra="forbid"`), non-ASCII/invalid dates, lone surrogates, C0/C1
    control chars, format/BiDi chars, and line/paragraph separators (`Cc`, `Cf`, `Cs`, `Zl`, `Zp`)
-   are all rejected. Validation errors escape echoed keys and text with `ascii()` / safe escaping.
-5. **Terminal & Markdown safety:** Every Hub-supplied string and error message is escaped with
-   `rich.markup.escape` (or printed as plain `Text`) before reaching the terminal; generated
-   `README.md` table cells escape backslashes, HTML brackets, Markdown links, pipes, and backticks.
-6. **Anti-spoofing & anti-spam:** `search()` queries `HfApi.list_datasets(filter=...)`, verifies
-   `entry.model.id` inside each parsed JSON, counts every attempted repository (including invalid
-   ones) against the per-author cap (`3` repos, `12` downloads per author), enforces hard search
-   caps (`30` repos, `60` downloads, `4 MiB` total bytes), isolates bad repositories so one hostile
-   entry never aborts a search, never ranks by self-reported `tok/s`, and labels every metric as
-   *"reported by `<author>`"*.
+   are all rejected. Validation errors escape and shorten echoed keys and text.
+5. **Terminal & Markdown safety:** Every Hub-supplied string, fit reason, and error message is
+   escaped with `rich.markup.escape` (or printed as plain `Text`) before reaching the terminal;
+   generated `README.md` table cells escape backslashes, HTML brackets, Markdown links, pipes, and
+   backticks.
+6. **Fair anti-spam search & attribution:** `search()` queries `HfApi.list_datasets(filter=...)`
+   (including a GPU-tagged query when local hardware has a GPU), interleaves repositories
+   round-robin across publishers (`<= 3` repos/author), reads `index.json` first and uses its GPU,
+   engine, and engine-version metadata to choose which `picks/<tag>.json` files to download
+   round-robin across publishers (`<= 12` downloads/author, `<= 60` repos scanned, `<= 120`
+   downloads, separate byte budgets of `2 MiB` for indexes / `2 MiB` for picks and `512 KiB` /
+   `256 KiB` per publisher), isolates bad repositories without confusing download errors with
+   invalid picks (reporting when the Hub could not be reached), never ranks by self-reported
+   `tok/s`, and reports when a search was cut short by any cap (including per-publisher caps).
+   `search` prints a footer stating that all metrics are self-reported by each publisher, and
+   `pull` attributes metrics explicitly as *"reported by `<author>`"*.
 7. **Always measure locally:** `rigtune` treats a pulled pick as a candidate to re-measure on the
    user's own GPU before serving, never as trusted truth.
 
@@ -102,29 +126,38 @@ Every file pulled from the Hub is treated as hostile input:
 - Requires `hardware.gpu_count == tp * replicas` for GPU engines (and `0` for CPU engines).
 - Checks **every** local GPU used by the pick (vendor, compute capability, VRAM, model name,
   backend capabilities), so mixed-GPU machines (e.g. A100 + A40) are never marked `"same"`.
-- Defers VRAM size differences to `"close"` rather than guessing an OOM cutoff, so rigtune's real
-  memory planner decides exact fit on pull.
+- Defers realistic VRAM differences — and large paged `ctx * batch` footprints on vLLM/SGLang —
+  to `"close"` so rigtune's memory planner decides exact fit on pull, while refusing impossible
+  up-front `ctx * batch` allocations on llama.cpp and ranking matching GPU + VRAM picks ahead of
+  higher-download picks from other GPUs.
+- Never labels `llamacpp-*` GGUF picks as `"same"` in schema 1: returns `"close"` with a warning
+  that llama.cpp resolves GGUF weights locally and they may differ from the measured GGUF file.
 - Delegates precision (`supported_quants`), KV-cache dtype (`kv_dtypes`), speculative method rules
-  (`speculative.vllm_config` / `sglang_config`), kernel keys and rules (`kernels.VLLM_KEYS` /
-  `SGLANG_KEYS` / `kernels_refusal`), KV-tier checks (`parse_kv_tier`, host RAM reserve,
-  `tier_disk_refusal`, `kvtier.refusal`, `disk_tier_budget`), and known failures (`known_failure`)
-  directly to rigtune's own backend modules.
+  (`speculative.vllm_config` / `sglang_config`, including refusing checkpoint's own `dspark` on
+  vLLM `<= 0.34`), kernel keys and rules (`kernels.VLLM_KEYS` / `SGLANG_KEYS` / `vllm_refusal` /
+  `kernels_refusal`), KV-tier checks (`parse_kv_tier`, refusing `tp > 1` on both vLLM and SGLang
+  and `prefix_cache=False` on SGLang, host RAM reserve + `tier_host_need`, `tier_disk_refusal`,
+  `kvtier.refusal`, `disk_tier_budget`), and known failures (`known_failure`) directly to rigtune's
+  own backend modules.
 - Compares engine library versions (`torch`, `transformers`, `tokenizers`, `flashinfer`) using
   `rigtune.cache.LIBRARY_MATCH`.
 - Refuses entries requiring `dcp > 1` or `attn_dp > 1` until `Config` supports them.
 
-## CLI commands
+## CLI usage (unmounted until merge)
+
+`rigtune.hub.cli.hub_app` is not mounted on the top-level `rigtune` command yet. Until Claude wires
+it into `rigtune/cli.py`, invoke the Typer app directly via Python:
 
 ```bash
 # Search public picks for a model (ranked for local hardware)
-rigtune hub search Qwen/Qwen3-8B
+python -c "from rigtune.hub.cli import hub_app; hub_app()" search Qwen/Qwen3-8B
 
 # Pull the best-fitting pick for a model or an exact commit-pinned pick
-rigtune hub pull Qwen/Qwen3-8B
-rigtune hub pull alice/rigtune-qwen3-8b:a100-vllm
-rigtune hub pull alice/rigtune-qwen3-8b:a100-vllm@<40-char-sha>
+python -c "from rigtune.hub.cli import hub_app; hub_app()" pull Qwen/Qwen3-8B
+python -c "from rigtune.hub.cli import hub_app; hub_app()" pull alice/rigtune-qwen3-8b:a100-vllm
+python -c "from rigtune.hub.cli import hub_app; hub_app()" pull alice/rigtune-qwen3-8b:a100-vllm@<40-char-sha>
 
 # Preview all files and push a local measured profile (private by default; always confirms)
-rigtune hub push alice/rigtune-qwen3-8b:a100-vllm --profile ./profile.json
-rigtune hub push alice/rigtune-qwen3-8b:a100-vllm --model Qwen/Qwen3-8B --public
+python -c "from rigtune.hub.cli import hub_app; hub_app()" push alice/rigtune-qwen3-8b:a100-vllm --profile ./profile.json
+python -c "from rigtune.hub.cli import hub_app; hub_app()" push alice/rigtune-qwen3-8b:a100-vllm --model Qwen/Qwen3-8B --public
 ```
