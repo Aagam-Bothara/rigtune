@@ -45,6 +45,20 @@ rigtune report                   # writes benchmarks/RESULTS.md + benchmarks/thr
 - **SLO**: whether the row's TTFT at its scored concurrency is under the workload's ceiling. `rigtune report` compares rigtune against the *best default that meets the SLO*; defaults that miss it are shown but do not count as the baseline.
 
 
+## Explain a budget cutoff without launching an engine
+
+Run `python -m benchmarks.decision_replay` from the checkout. The defaults are the December drop-in ledgers
+in sorted path order (PCIe, SXM) and 600, 900, 1200 and 1500 runner seconds. Pass ledger paths in order and
+repeat `--budget SECONDS` to override. Input and calibration numbers start at one. Event numbers start at zero.
+
+This fixes the historical proposal order. Each decision uses earlier runner durations, including failed calls.
+The displayed mean and confirmation hold explain the original gate. They exclude time outside the runner.
+At a changed admission the report stops before consuming that result. A longer budget opens a possibility,
+with eligibility still to check. A shorter one needs the continuation measured again. Neither predicts a winner.
+A separate retrospective checks the original table and sums the precision baseline, seed, discovery of the
+recorded pick and fresh confirmations of pick and seed. Subtracting compile timers assumes all else unchanged.
+Missing timers stay unknown. Incomplete or unsupported histories return a nonzero exit status.
+
 ## Timed replay on a CPU
 
 Run `python -m benchmarks.timed_replay` from the checkout for the two December drop-in ledgers and four HC logs.
