@@ -722,8 +722,14 @@ def head_context_env(args: List[str], ctx: int, target_ctx: int) -> Dict[str, st
 
 
 def sglang_graph_bytes(cfg: Config, vram_bytes: int, version: Optional[str]) -> int:
-    """CUDA-graph memory `cfg` adds by raising SGLang's decode cap (kernels.sglang_graph_extra_bytes); 0 for every
-    config without that setting, before anything else is looked at."""
+    """Extra graph reserve for attention DP or a raised decode cap. Automatic layouts exclude kernel overrides."""
+    if cfg.attn_dp > 1:
+        # SGLang 0.5.23 arg_groups/memory_hook.py:89-188,370-378. Use the full engine width and request cap
+        # before scheduler division. Use the largest default cap if the card or release is unknown.
+        cap = kernels.sglang_default_decode_cap(vram_bytes / (1024 * 1024), cfg.batch, cfg.tp, version)
+        if cap is None:
+            cap = min(512, cfg.batch)
+        return int(cap * cfg.attn_dp * (4.5 if cap > 300 else 3) * 1024 * 1024)
     if cfg.kernels is None:
         return 0
     # A draft, an EAGLE3 head, an assistant or the checkpoint's own MTP head: each runs a second worker that
@@ -731,6 +737,24 @@ def sglang_graph_bytes(cfg: Config, vram_bytes: int, version: Optional[str]) -> 
     second = bool(cfg.spec_decode) and speculative.parse(cfg.spec_decode)[0] not in speculative.LOOKUP
     return kernels.sglang_graph_extra_bytes(kernels.parse(cfg.kernels), vram_bytes / (1024 * 1024), cfg.batch,
                                             cfg.tp, version, second_model=second)
+
+
+def early_pool_fraction(cfg: Config, total: int, free: int, version: Optional[str]) -> float:
+    """MLA/DCP size KV before capture. Mirror 0.5.23 memory_hook.py:281-328,357-399,
+    including the unsplit prefill chunk. The pool takes a fraction of pre-load free
+    memory (kv_cache_configurator.py:2990-3007), and the CLI renders two decimals.
+    """
+    available = min(total, free)
+    if available <= 0:
+        return 0.0
+    cap = kernels.sglang_default_decode_cap(total / 2**20, cfg.batch, cfg.tp, version) or min(cfg.batch, 512)
+    chunk = cfg.prefill_budget or sglang_default_chunk(total, version)
+    mib = 512 + 1.5 * max(2048, chunk) + 128 * cfg.tp + 2 * cap
+    if cfg.dcp == 1:  # prefill graphs possible for MLA without DCP
+        mib += 1536
+    outside = max(10 * GiB if total > 60 * GiB else 0,
+                  int(mib * 2**20) + sglang_graph_bytes(cfg, total, version))
+    return max(0, (available - outside) * 100 // available) / 100
 
 
 class SglangBackend(BaseBackend):
@@ -935,7 +959,21 @@ class SglangBackend(BaseBackend):
         return kernels.sglang_same_as_default(kernels.parse(cfg.kernels), vram_mib, cfg.batch, cfg.tp,
                                               self.version(hw))
 
+    def known_failure(self, cfg: Config) -> Optional[str]:
+        if cfg.dcp > 1 or cfg.attn_dp > 1:
+            from rigtune.parallel import config_error
+
+            return config_error(cfg)
+        return None
+
     def config_refusal(self, cfg: Config, model: PreparedModel) -> Optional[str]:
+        if cfg.dcp > 1 or cfg.attn_dp > 1:
+            from rigtune.parallel import validate_parallel
+
+            try:
+                validate_parallel(cfg, model.arch)
+            except ValueError as exc:
+                return str(exc)
         if cfg.kernels is not None:  # each setting must be one the parser of the SGLang that will run reported
             return kernels.sglang_unconfirmed(kernels.parse(cfg.kernels), _engine_facts())
         return None
@@ -952,24 +990,25 @@ class SglangBackend(BaseBackend):
             "--served-model-name", model.spec.hf_id,
             "--host", "127.0.0.1",
             "--port", str(port),
-            "--context-length", str(cfg.ctx),
-            "--max-running-requests", str(cfg.batch),
         ]
-        if cfg.gpu_memory_utilization is not None:
-            args += ["--mem-fraction-static", f"{cfg.gpu_memory_utilization:.2f}"]
-        if cfg.prefill_budget is not None:
-            args += ["--chunked-prefill-size", str(cfg.prefill_budget)]
-        if cfg.quant == "fp8":
-            args += ["--quantization", "fp8"]
-        elif cfg.quant in ("bf16", "fp16"):
-            args += ["--dtype", "bfloat16" if cfg.quant == "bf16" else "float16"]
+        fixed = cfg.fixed_parallel
+        if not fixed:
+            args += ["--context-length", str(cfg.ctx), "--max-running-requests", str(cfg.batch)]
+            if cfg.gpu_memory_utilization is not None:
+                args += ["--mem-fraction-static", f"{cfg.gpu_memory_utilization:.2f}"]
+            if cfg.prefill_budget is not None:
+                args += ["--chunked-prefill-size", str(cfg.prefill_budget)]
+            if cfg.quant == "fp8":
+                args += ["--quantization", "fp8"]
+            elif cfg.quant in ("bf16", "fp16"):
+                args += ["--dtype", "bfloat16" if cfg.quant == "bf16" else "float16"]
         # awq / gptq, and a checkpoint served as stored (ckpt-*): its quantization_config selects the kernel.
         if cfg.kv_dtype != "auto":
             args += ["--kv-cache-dtype", cfg.kv_dtype]
         if cfg.prefix_cache is False:
             args += ["--disable-radix-cache"]
         revision = model.spec.revision if cfg.quant not in INT4_METHODS else None
-        if cfg.spec_decode:  # the path and revision are read by an MTP head only: the target's own
+        if cfg.spec_decode and not fixed:  # the path and revision are read by an MTP head only: the target's own
             kind, second, _ = speculative.parse(cfg.spec_decode)
             # A second model (a draft, an EAGLE3 head, an assistant) is loaded as its checkpoint stores it, as vLLM
             # loads one (config/speculative.py line 1425 at v0.33.0: the draft's quantization is the speculative
@@ -985,6 +1024,13 @@ class SglangBackend(BaseBackend):
                 draft_quantization="unquant" if kind in speculative.SECOND_MODEL else None)
         if cfg.tp > 1:
             args += ["--tp-size", str(cfg.tp)]
+        if cfg.dcp > 1:
+            # MLA only. 0.5.23 layers/dcp/comm.py:337-367 pads all ranks before gathering.
+            args += ["--dcp-size", str(cfg.dcp), "--attention-backend", "flashinfer"]
+        if cfg.attn_dp > 1:
+            # SGLang splits the totals itself (0.5.23 arg_groups/parallel_hook.py:326-335 and
+            # mem_cache/kv_cache_configurator.py:3126-3132). FFN TP still spans all cfg.tp GPUs.
+            args += ["--attn-dp-size", str(cfg.attn_dp), "--load-balance-method", "total_requests"]
         if revision:
             args += ["--revision", revision]
         if remote_code_allowed(cfg, model):

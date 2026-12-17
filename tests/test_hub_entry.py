@@ -544,18 +544,26 @@ def test_config_model_fields_every_field_is_carried_or_refused():
         "spec_decode",
         "spec_head_quant",
         "tp",
+        "dcp",
+        "attn_dp",
         "kv_tier",
         "kernels",
         "text_only",
         "gmu_before_spec",
     }
     refused = {
+        "fixed_parallel",  # requires extra, which cannot be packed
         "extra",
         "power_limit_w",
         "sm_clock_mhz",
     }
     assert carried.isdisjoint(refused)
     assert set(Config.model_fields) == carried | refused
+
+    command = _profile(cfg_updates={"fixed_parallel": True, "extra": {"dcp_size": "2"},
+                                     "power_limit_w": None, "sm_clock_mhz": None})
+    with pytest.raises(HubError):
+        pack(command)
 
     # Verify every refused field causes pack() to raise HubError.
     for field_name, bad_val in (
@@ -610,6 +618,13 @@ def test_config_model_fields_every_field_is_carried_or_refused():
     assert cfg1.kv_tier == "host:32+disk:64"
     assert cfg1.kernels == "attn=flashinfer,cg=full"
     assert cfg1.text_only is True
+
+    split = _profile(cfg_updates={"tp": 2, "dcp": 2, "power_limit_w": None, "sm_clock_mhz": None})
+    split = split.model_copy(update={"hardware": _hw(gpu_count=2)})
+    assert config_of(parse(pack(split).to_json()))[0].dcp == 2
+    split.config.dcp = 1
+    split.config.attn_dp = 2
+    assert config_of(parse(pack(split).to_json()))[0].attn_dp == 2
 
     # Test 2: llama.cpp fields (n_gpu_layers, n_batch).
     p2 = _profile(

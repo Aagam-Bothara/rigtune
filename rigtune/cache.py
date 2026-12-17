@@ -150,9 +150,47 @@ def load(hw: HardwareDescriptor, model: ModelSpec, objective: str, workload: str
     return profile
 
 
+def parallel_error(profile: Profile, hw: HardwareDescriptor) -> Optional[str]:
+    """Check the active layout, including a different row selected for a traffic mix."""
+    from rigtune.parallel import VERSIONS, validate_parallel
+
+    cfg = profile.config
+    if cfg.dcp == cfg.attn_dp == 1:
+        return None
+    from rigtune.layout import split_devices
+
+    label = "DCP" if cfg.dcp > 1 else "attention DP"
+    devices = split_devices(hw, cfg.tp)
+    if not devices:
+        return f"{label} needs {cfg.tp} visible Ampere or newer NVIDIA GPUs"
+    if cfg.quant in ("fp8", "ckpt-fp8") and any(g.cc < (8, 9) for g in devices):
+        return f"{label} with FP8 needs compute capability 8.9 or newer on every selected GPU"
+    recorded = profile.split_vram_bytes
+    if recorded is None:
+        # An old profile has only the probe's order. Require capacity for any
+        # possible original group, including the largest cards in the probe.
+        recorded = sorted((g.vram_total_bytes for g in profile.hardware.gpus if g.vendor == "nvidia"), reverse=True)
+    before = sorted(recorded[:cfg.tp])
+    now = sorted(g.vram_total_bytes for g in devices)
+    if len(before) != cfg.tp or not before[0] or any(n < b for n, b in zip(now, before)):
+        return f"{label} needs at least the GPU memory of the calibrated group. Check CUDA_VISIBLE_DEVICES."
+    if (profile.backend not in VERSIONS or hw.backend_version(profile.backend) != VERSIONS[profile.backend]
+            or cfg.backend != profile.backend or profile.backend_version != VERSIONS[profile.backend]):
+        return f"{label} requires a verified engine version"
+    if profile.replicas != 1 or profile.disagg or not profile.prepared:
+        return f"{label} requires one prepared engine"
+    try:
+        validate_parallel(cfg, profile.prepared.arch)
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
 def invalid_reason(profile: Profile, hw: HardwareDescriptor) -> Optional[str]:
     if profile.hardware_hash != hardware_hash(hw):
         return "hardware changed"
+    if why := parallel_error(profile, hw):
+        return why
     current = hw.backend_version(profile.backend)
     if profile.backend_version != current:
         return f"{profile.backend} version changed ({profile.backend_version} -> {current})"
@@ -221,6 +259,8 @@ def portable_problems(profile: Profile, hw: HardwareDescriptor,
     changed, _ = library_changes(profile, hw)
     if changed:
         refuse.append(f"{profile.backend}'s libraries differ ({', '.join(changed)})")
+    if why := parallel_error(profile, hw):
+        refuse.append(why)
     cfg, prepared = profile.config, profile.prepared
     host = []
     if cfg.kv_tier is not None:

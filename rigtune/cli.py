@@ -106,7 +106,13 @@ def _print_profile(p: Profile) -> None:
         each = "one per GPU" if p.config.tp <= 1 else f"each a tensor-parallel engine on {p.config.tp} GPUs"
         console.print(f"[bold]layout[/]:  {p.replicas} replicas, {each}, behind a load balancer")
     elif p.config.tp > 1:
-        console.print(f"[bold]layout[/]:  tensor parallel across {p.config.tp} GPUs")
+        from rigtune.parallel import attention_groups, attention_label
+
+        if attention_groups(p.config) > 1:
+            console.print(f"[bold]layout[/]:  {attention_label(p.config)} ({p.config.tp} GPUs total)")
+        else:
+            split = f", DCP {p.config.dcp}" if p.config.dcp > 1 else ""
+            console.print(f"[bold]layout[/]:  tensor parallel across {p.config.tp} GPUs{split}")
     if p.options:
         console.print(f"[bold]options[/]: {', '.join(f'{k}={v}' for k, v in sorted(p.options.items()))}")
     _print_field("launch", " ".join(p.launch_args))
@@ -172,10 +178,13 @@ def _calibrating(view, fn, *args, **kwargs):
     """Run a calibration, and turn an eval-set problem found during it (an item too long for every feasible
     context, which needs the plan to see) into a one-line error instead of a traceback under the live view."""
     from rigtune.evalset import EvalSetError
-    from rigtune.pipeline import OptionRefused
+    from rigtune.pipeline import OptionRefused, ParallelTrialFailed
 
     try:
         return fn(*args, **kwargs)
+    except ParallelTrialFailed:
+        view.stop()
+        raise
     except EvalSetError as exc:
         view.stop()
         err.print(f"[red]--eval-set: {exc}[/]")
@@ -2921,12 +2930,13 @@ def drop_in_argv(argv: Sequence[str], environ=os.environ, said: Optional[List[st
     named = _option_names(opts)
     as_is = bool(named & {"--as-is", "--skip-calibration"})
     budget = [] if named & {"--budget", "--as-is", "--skip-calibration"} else ["--budget", DROP_IN_BUDGET]
-    held = [] if as_is else _drop_in_keep(named)
+    fixed = seed.fixed_args is not None
+    held = [] if as_is or fixed else _drop_in_keep(named)
     fastest = not as_is and not named & set(DROP_IN_GOAL) and not any("ttft" in v.lower() for v in _limits(opts))
     promise = fastest and not named & set(DROP_IN_NO_PROMISE)
     # Every speculation method, the checkpoint's own MTP head and the Hub's drafters included: the largest measured
     # gains (Qwen3.5's MTP head, a DSpark drafter for Qwen3-8B) are among them, not in --speculative on's list.
-    every_spec = not as_is and "--speculative" not in named
+    every_spec = not as_is and not fixed and "--speculative" not in named
     if said is not None and not {"--help", "-h"} & set(opts):  # help for rigtune's options: nothing starts
         said += _drop_in_start_lines(engine, seed, opts, as_is=as_is, held=held, fastest=promise,
                                      every_spec=every_spec)
@@ -2964,6 +2974,9 @@ def _drop_in_start_lines(engine: str, seed, opts: List[str], as_is: bool, held: 
     lines += [f"  {note}" for note in seed.notes]
     if as_is:
         return lines + ["  --as-is: your command is served as it is; nothing is measured or changed"]
+    if seed.fixed_args is not None:
+        return lines + ["  explicit parallel command, one trial on a cache miss, no changes to the layout",
+                        "  --as-is skips measurement"]
     given = next((o.split("=", 1)[1] if "=" in o else (opts[i + 1] if i + 1 < len(opts) else "")
                   for i, o in enumerate(opts) if o.split("=", 1)[0] == "--budget"), DROP_IN_BUDGET)
     if not given or given.startswith("-"):  # --budget left without its value: serve's own error says so
@@ -3069,7 +3082,16 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         raise SystemExit(2)
     for line in said:
         err.print(line, markup=False, highlight=False, soft_wrap=True)
-    app(args=dropped if dropped is not None else args, prog_name="rigtune")
+    from rigtune.pipeline import ParallelTrialFailed
+
+    try:
+        app(args=dropped if dropped is not None else args, prog_name="rigtune")
+    except ParallelTrialFailed:
+        if dropped is None:
+            raise
+        # Reuse the sanitized command and rigtune's server, including any required API key.
+        err.print("Parallel measurement failed. Serving your command uncalibrated.")
+        app(args=[*dropped, "--as-is"], prog_name="rigtune")
 
 
 if __name__ == "__main__":

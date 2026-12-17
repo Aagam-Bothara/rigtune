@@ -1334,3 +1334,12 @@ def test_when_every_setup_fails_the_command_fails(stub, monkeypatch, hw_cpu):
     out = stub / "deep" / "out.json"
     r = CliRunner().invoke(app, ["recipes", "run", str(file), "--repeats", "1", "--out", str(out)])
     assert r.exit_code == 1 and "no setup finished" in r.output and out.exists()
+
+
+@pytest.mark.parametrize("flags", ["-tp 4 -dcp 2", "-tp 2 -dp 2"])
+def test_improve_does_not_rewrite_an_explicit_parallel_layout(tmp_path, hw_a100, monkeypatch, flags):
+    from rigtune import pipeline
+
+    monkeypatch.setattr(pipeline, "resolve_profile", lambda *a, **kw: pytest.fail("must not tune this command"))
+    with pytest.raises(R.RecipeError, match="cannot be improved"):
+        _improve(tmp_path, hw_a100, f"vllm serve org/m {flags}")

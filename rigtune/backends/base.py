@@ -610,6 +610,8 @@ class BaseBackend:
         is this engine's own, as large as cfg.kv_tier says (the caller budgets them all together: layout.py), and a
         tensor-parallel engine gets none, as everywhere (tier_refusal). A group's tensor-parallel engine judges
         peer-to-peer by NVLink between the group's own GPUs (launch_spec's `gpus`)."""
+        if cfg.dcp > 1 or cfg.attn_dp > 1:
+            raise ValueError("DCP and attention DP are not supported in a replica group")
         group = [gpu_index] if isinstance(gpu_index, int) else list(gpu_index)
         if len(group) > 1:
             cfg = cfg.model_copy(update={"kv_tier": None})

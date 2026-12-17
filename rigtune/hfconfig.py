@@ -198,13 +198,36 @@ def _tp_constraints(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "tp_intermediate_sizes": tuple(n for k in keys if (n := positive(k))),
         "routed_experts": experts or None,
     }
+    # Count only routed gate, up and down projections identifiable in both engines.
+    # DeepSeek replaces layer i when i >= first and i % freq == 0. Qwen3 uses i+1.
+    layers = positive("num_hidden_layers")
+    width = positive("moe_intermediate_size")
+    count = 0
+    if deepseek:
+        first, freq = cfg.get("first_k_dense_replace"), cfg.get("moe_layer_freq", 1)
+        if type(first) is int and 0 <= first < layers and type(freq) is int and freq > 0:
+            count = (layers - 1) // freq - (first - 1) // freq
+    elif names == {"Qwen3MoeForCausalLM"}:
+        experts = positive("num_experts")
+        step, dense = cfg.get("decoder_sparse_step", 1), cfg.get("mlp_only_layers", [])
+        if (type(step) is int and step > 0 and isinstance(dense, list)
+                and all(type(i) is int and 0 <= i < layers for i in dense)):
+            count = layers // step - sum((i + 1) % step == 0 for i in set(dense))
+    if count and experts and width and positive("hidden_size"):
+        out["routed_params"] = count * experts * 3 * width * positive("hidden_size")
+        out["routed_width"] = width
     linear = ("linear_num_key_heads", "linear_num_value_heads")
     layers = cfg.get("layer_types")
     if (not layers or "linear_attention" in layers) and any(k in cfg for k in linear):
         out["tp_linear_heads"] = tuple(positive(k) for k in linear)
 
     quant = cfg.get("quantization_config")
-    blocks = quant.get("weight_block_size") if isinstance(quant, dict) and quant.get("quant_method") == "fp8" else None
+    native = isinstance(quant, dict) and quant.get("quant_method") == "fp8"
+    if (native and quant.get("activation_scheme") == "dynamic" and not quant.get("quantization")
+            and not quant.get("store_dtype")
+            and not quant.get("kv_cache_scheme") and not quant.get("kv_cache_quant_algo")):
+        out["native_fp8"] = True
+    blocks = quant.get("weight_block_size") if native else None
     if blocks is not None:
         valid = (isinstance(blocks, (list, tuple)) and len(blocks) == 2
                  and all(type(n) is int and n > 0 for n in blocks))

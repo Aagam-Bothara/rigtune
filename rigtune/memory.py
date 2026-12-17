@@ -212,6 +212,18 @@ class MemoryModel:
         return self.hybrid_fn(cfg, arch)
 
 
+def routed_bytes(model: PreparedModel, cfg: Config) -> int:
+    """Known routed weights only. Scales, shared experts and all other bytes stay at attention width."""
+    a = model.arch
+    size = {"bf16": 2, "fp16": 2, "fp8": 1, "ckpt-fp8": 1}.get(cfg.quant, 0)
+    if not a.routed_width or a.routed_width % cfg.tp or (cfg.quant == "ckpt-fp8" and not a.native_fp8):
+        return 0
+    if cfg.backend == "sglang" and (a.routed_width // cfg.tp) % 128:
+        return 0  # some kernels pad expert shards to 128
+    routed = a.routed_params * size
+    return routed if 0 < routed <= model.weights_for(cfg.quant) else 0
+
+
 def estimate(
     hw: HardwareDescriptor,
     model: PreparedModel,
@@ -227,12 +239,21 @@ def estimate(
     if mm.extra_weights_fn is not None:
         weights += int(mm.extra_weights_fn(cfg, model))
     mla = model.arch.mla_head_dim is not None
-    if cfg.tp > 1 and not mla:  # the KV heads as held across all GPUs, copies included
+    width = cfg.tp
+    if cfg.attn_dp > 1 or (cfg.tp > 1 and cfg.extra):
+        from rigtune.parallel import attention_groups
+
+        # Experts use the full width. Leave a request's entire history with its attention group.
+        width //= attention_groups(cfg)
+        if width < cfg.tp:
+            routed = routed_bytes(model, cfg)
+            weights = (weights - routed) // width + routed // cfg.tp
+    if width > 1 and not mla:  # the KV heads as held across the attention group, copies included
         # before a drafter's layers are counted in the target's, which hold heads of their own
         arch = model.arch
-        held = {"num_kv_heads": kv_heads_held(arch.num_kv_heads, cfg.tp)}
+        held = {"num_kv_heads": kv_heads_held(arch.num_kv_heads, width)}
         if arch.full_kv_heads:
-            held["full_kv_heads"] = kv_heads_held(arch.full_kv_heads, cfg.tp)
+            held["full_kv_heads"] = kv_heads_held(arch.full_kv_heads, width)
         model = model.model_copy(update={"arch": arch.model_copy(update=held)})
     extra_layers = int(mm.extra_layers_fn(cfg, model)) if mm.extra_layers_fn is not None else 0
     if mla and cfg.spec_decode:
@@ -247,7 +268,14 @@ def estimate(
             "full_attention_layers": (arch.full_attention_layers + extra_layers
                                       if arch.full_attention_layers is not None else None)})
         model = model.model_copy(update={"arch": grown})
-    kv = kv_cache_bytes(model, cfg, mm.kv_tokens_fn(cfg), mm.hybrid_for(cfg, model.arch))
+    tokens = mm.kv_tokens_fn(cfg)
+    if cfg.dcp > 1:
+        # Uniform full attention only. One local page covers D logical pages across the group.
+        # Allow larger page alignment for MLA. This is a planning estimate, not measured capacity.
+        page = 64 if mla else 16
+        streams = max(1, cfg.batch)
+        tokens = -(-tokens // (streams * page * cfg.dcp)) * streams * page
+    kv = kv_cache_bytes(model, cfg, tokens, mm.hybrid_for(cfg, model.arch))
 
     # Partial GPU offload (llama.cpp): only the offloaded fraction lands on the device.
     if mm.device == "gpu" and cfg.n_gpu_layers is not None:
@@ -257,10 +285,11 @@ def estimate(
 
     # Tensor parallel: weights and KV are sharded across GPUs (the KV as its heads are held, above, so a head copied
     # to several GPUs counts on each), and recurrent state evenly; workspace and margin stay per GPU.
-    if cfg.tp > 1:
-        weights //= cfg.tp
+    if width > 1:
+        if width == cfg.tp:
+            weights //= width
         if not mla:  # Each TP rank already holds the entire compressed row.
-            kv //= cfg.tp
+            kv //= width
 
     if available is None:
         available = hw.gpu.vram_free_bytes if (mm.device == "gpu" and hw.gpu) else hw.cpu.ram_free_bytes
@@ -282,6 +311,12 @@ def estimate(
     reserve_fits = True
     if cfg.gpu_memory_utilization is not None and hw.gpu is not None and mm.device == "gpu":
         reserve_fits = cfg.gpu_memory_utilization * hw.gpu.vram_total_bytes <= available
+        if mla and cfg.backend == "sglang" and (cfg.dcp > 1 or cfg.attn_dp > 1):
+            # These automatic layouts leave graphs and activations OUTSIDE the static
+            # pool. Test both limits without charging those graphs against it again.
+            static = int(cfg.gpu_memory_utilization * min(available, hw.gpu.vram_total_bytes))
+            budget = min(int(BUDGET_FRACTION * available), static + workspace + margin)
+            reserve_fits = static > 0
 
     return MemoryEstimate(
         config_key=cfg.key(),
