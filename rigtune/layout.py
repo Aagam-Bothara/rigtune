@@ -377,7 +377,7 @@ def _tp_width_reason(model: PreparedModel, tp: int) -> Optional[str]:
                 return "KV heads cannot split or replicate evenly"
     if tp > 1 and any(n <= 0 or n % tp for n in a.tp_linear_heads):
         return "linear attention key or value heads are missing or do not split evenly"
-    # SGLang deepseek_v2.py:714-718 and deepseek.py:119-124 check this independently of attention.
+    # SGLang deepseek_v2.py:714-718, deepseek.py:119-124 and qwen3_moe.py:243-250 check MoE TP.
     if model.backend == "sglang" and a.routed_experts and tp > a.routed_experts:
         return "more ranks than routed experts"
     if any(width % tp for width in a.tp_intermediate_sizes):
@@ -1120,7 +1120,8 @@ def _split_trials(hw: HardwareDescriptor, model: PreparedModel, backend: BaseBac
     elif not options.attn_dp:
         notes.append("attention DP skipped: " + options.reason_for("attention DP"))
     elif model.arch.mla_head_dim and not model.arch.routed_experts:
-        notes.append("attention DP skipped: cannot verify routed experts in this MLA checkpoint")
+        notes.append("attention DP skipped: cannot verify routed experts from this profile or checkpoint. "
+                     "Recalibrate if the profile predates saved expert counts.")
     else:
         # Two active requests per group at the busiest successful level. Prefer using the
         # copies already present. With no copies, try just one extra group. Fit before launch.

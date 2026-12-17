@@ -659,3 +659,36 @@ def test_saved_memory_is_in_visible_order_even_when_a_split_loses(eight, monkeyp
     assert saved.config.attn_dp == 1
     assert any(t.config.attn_dp > 1 for t in saved.calibration_table)
     assert saved.split_vram_bytes == [n * GiB for n in (85, 84, 83, 82, 81, 80, 87, 86)]
+
+
+def test_cached_deepseek_v2_lite_keeps_its_attention_dp_trial(eight):
+    from rigtune.hfconfig import arch_from_config
+
+    hw, base = eight
+    base.prepared.arch = arch_from_config(dict(
+        architectures=["DeepseekV2ForCausalLM"], model_type="deepseek_v2", num_hidden_layers=27,
+        hidden_size=2048, num_attention_heads=16, num_key_value_heads=16, kv_lora_rank=512,
+        qk_rope_head_dim=64, qk_nope_head_dim=128, v_head_dim=128, n_routed_experts=64,
+        moe_intermediate_size=1408, first_k_dense_replace=1, intermediate_size=10944,
+    ), for_tp=True)
+    base.prepared.weights_bytes = {"bf16": 32 * 2**30}
+    cached = Profile.model_validate_json(base.model_dump_json())
+    fresh = measure(eight, Busy(pressure=False))
+    assert fresh.config.attn_dp == 8
+    assert measure((hw, cached), Busy(pressure=False)).config == fresh.config
+    assert cached.prepared.arch.tp_intermediate_sizes == (1408, 10944)
+    assert cached.prepared.arch.routed_experts == 64
+    assert cached.prepared.arch.routed_width == 1408
+    assert cached.prepared.arch.routed_params == 26 * 64 * 3 * 1408 * 2048
+
+
+def test_older_profiles_without_expert_facts_still_explain_the_skip(eight):
+    from tests.test_parallel import mla
+
+    hw, base = eight
+    base.prepared.arch = mla()
+    assert not {"routed_experts", "routed_width", "routed_params"} & base.prepared.arch.model_dump().keys()
+    cached = Profile.model_validate_json(base.model_dump_json())
+    result = measure((hw, cached), Busy(pressure=False))
+    assert result.config.attn_dp == 1
+    assert any("routed experts" in n and "profile" in n for n in result.notes)

@@ -199,20 +199,27 @@ class ArchInfo(BaseModel):
     mla_unknown: Optional[str] = None
     native_fp8: Optional[bool] = None  # verified native FP8 weights without a KV override, kept for replay
 
-    # Needed only while finding an initial TP width from a freshly prepared checkpoint.
-    tp_intermediate_sizes: Tuple[int, ...] = Field(default=(), exclude=True)
-    routed_experts: Optional[int] = Field(default=None, exclude=True)
-    routed_params: int = Field(default=0, exclude=True)
-    routed_width: int = Field(default=0, exclude=True)
-    tp_linear_heads: Tuple[int, ...] = Field(default=(), exclude=True)
+    # A cached single-GPU result can later become the control for attention DP.
+    # Keep the routed weights and their shard checks together.
+    routed_experts: Optional[int] = None
+    routed_params: int = 0
+    routed_width: int = 0
+    tp_intermediate_sizes: Tuple[int, ...] = ()
+    tp_linear_heads: Tuple[int, ...] = ()
     # None means no block quantization. An empty tuple means the declared shape is invalid.
-    tp_fp8_block: Optional[Tuple[int, ...]] = Field(default=None, exclude=True)
-    tp_mla_dims: Tuple[int, int, int] = Field(default=(0, 0, 0), exclude=True)  # non-rotary QK, rotary QK, V
+    tp_fp8_block: Optional[Tuple[int, ...]] = None
+    tp_mla_dims: Tuple[int, int, int] = (0, 0, 0)  # non-rotary QK, rotary QK, V
 
     @model_serializer(mode="wrap")
     def _omit_unset_mla(self, handler) -> Dict[str, Any]:
         """Keep old profiles byte-identical and preserve the geometry when a prepared model is reloaded."""
         data = handler(self)
+        for field in ("routed_experts", "routed_params", "routed_width"):
+            if not data.get(field):
+                data.pop(field, None)
+        for field in ("tp_intermediate_sizes", "tp_linear_heads", "tp_fp8_block", "tp_mla_dims"):
+            if not (self.routed_experts or self.routed_params) or getattr(self, field) == type(self).model_fields[field].default:
+                data.pop(field, None)
         for field in ("mla_head_dim", "mla_unknown", "native_fp8"):
             if data.get(field) is None:
                 data.pop(field, None)
