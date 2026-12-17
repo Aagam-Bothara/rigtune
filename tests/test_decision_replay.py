@@ -52,10 +52,12 @@ def test_cannot_look_past_the_decision_or_read_its_score():
 def test_first_and_seed_are_exempt_even_at_a_tiny_cutoff():
     cal = recording()
     assert dr.replay(cal, 1).changed == 2
-    cal.record["profile"]["options"]["rounds"] = "2"
+    for row in cal.trials:
+        row["objective"]["options"]["rounds"] = "2"
     assert dr.replay(cal, 900).changed == 2
     assert dr.replay(cal, 900).calls[2].held_s == pytest.approx(390.906)
-    cal.record["profile"]["options"]["confirm"] = "off"
+    for row in cal.trials:
+        row["objective"]["options"]["confirm"] = "off"
     assert dr.replay(cal, 600).calls[2].held_s == 0
 
 
@@ -145,3 +147,23 @@ def test_an_existing_block_is_not_a_runner_call_at_the_fork():
     row["trial"].update(failure_kind="skipped_blocked", launched=False, error="skipped: blocked")
     with pytest.raises(dr.Missing):
         dr.replay(cal, 600)
+
+
+def test_post_run_options_cannot_change_a_prior_decision():
+    cal = recording()
+    expected = dr.replay(cal, 900)
+    cal.record["profile"]["options"]["rounds"] = "3"
+    assert dr.replay(cal, 900) == expected
+    with pytest.raises(dr.Missing):
+        dr.retained(cal)
+
+
+def test_discovery_and_both_confirms_must_belong_to_the_same_run():
+    cal = recording()
+    cal.record["profile"]["calibration_id"] = "unrelated"
+    with pytest.raises(dr.Missing):
+        dr.retained(cal)
+    cal = recording()
+    cal.trials[-1]["workload"]["fingerprint"] = "other traffic"
+    with pytest.raises(dr.Missing):
+        dr.retained(cal)

@@ -58,15 +58,18 @@ def _decision(gate, elapsed, stage, config):
 
 def replay(cal, budget):
     """Keep the original proposals fixed. Stop BEFORE consuming the first changed outcome."""
-    if not cal.record or not math.isfinite(budget) or budget <= 0:
+    if not cal.record or not cal.trials or not math.isfinite(budget) or budget <= 0:
         raise Missing("missing settings or invalid cutoff")
     p = cal.record["profile"]
-    opts = p["options"]
+    # The objective and admission options were stamped before launch. An edited
+    # post-run profile must never influence where the reconstructed gate forks.
+    objective = cal.trials[0]["objective"]
+    opts = objective["options"]
     if (p["layout"] != "single" or p["phases"] != "unified" or p["power_mode"] != "off"
             or p["eval_set"] or "budget" not in opts or p["calibration_constraints"].get("arrival_rate")):
         raise Missing("unsupported settings")
     clock = Clock(cal.trials)
-    gate = StagedSearch(p["objective"], clock, clock=lambda: clock.seconds, budget_s=budget,
+    gate = StagedSearch(objective["name"], clock, clock=lambda: clock.seconds, budget_s=budget,
                         confirm_top=0 if opts.get("confirm") == "off" else 3,
                         confirm_rounds=int(opts.get("rounds", 1)))
     gate._started = 0.0
@@ -97,7 +100,8 @@ def replay(cal, budget):
         else:
             clock.run(cfg, stage)
             gate._trial_seconds.append(row["duration_s"])
-    if not calls or cal.scan.problems() or cal.record["seq"] != len(calls):
+    if (cal.scan.problems() or cal.record["seq"] != len(calls) or opts != p["options"]
+            or p["calibration_id"] != cal.calibration_id or cal.record["calibration_id"] != cal.calibration_id):
         raise Missing("incomplete history")
     return Report(tuple(calls), None)
 
@@ -141,6 +145,7 @@ def retained(cal):
         raise Missing("duplicate attempt")
     seconds = sum(r["duration_s"] for r in chosen)
     compile_times = [(r.get("startup") or {}).get("compile_s") for r in chosen]
+
     def plausible(c, row):
         startup = (row.get("startup") or {}).get("seconds")
         return (type(c) in (float, int) and type(startup) in (float, int)
