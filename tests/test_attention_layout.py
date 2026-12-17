@@ -440,3 +440,53 @@ def test_sglang_dcp_note_describes_the_entire_trial(eight):
     note = next(n for n in out.notes if "DCP tried" in n)
     assert "FlashInfer MLA" in note and "prefill graphs off" in note and "before graph capture" in note
     assert "triton" not in note.lower()
+
+
+@pytest.mark.parametrize("field", ["dcp", "attn_dp"])
+@pytest.mark.parametrize("portable", [False, True])
+def test_reordered_vram_checked_for_split_replay(monkeypatch, prepared_vllm, field, portable):
+    from rigtune import cache
+    from rigtune.hardware import hardware_hash
+    from rigtune.models import Config, GiB
+    from tests.test_parallel import mla
+
+    hw = _gpus(3)
+    hw.backends["vllm"].version = "0.33.0"
+    hw.gpus[2].vram_total_bytes = 24 * GiB
+    hw.gpus[2].vram_free_bytes = 23 * GiB
+    prepared_vllm.arch = mla()
+    prepared_vllm.weights_bytes = {"bf16": 64 * GiB}
+    cfg = Config(backend="vllm", quant="bf16", tp=2, batch=4, **{field: 2})
+    p = Profile(rigtune_version="0.7", hardware_hash=hardware_hash(hw), hardware=hw, model_id=prepared_vllm.spec.hf_id,
+                backend="vllm", backend_version="0.33.0", objective="throughput", config=cfg,
+                launch_args=[], prepared=prepared_vllm)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1,0,2")
+    assert not cache.invalid_reason(p, hw)
+    assert not cache.portable_problems(p, hw)[0]
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,2,1")
+    assert cache.portable_problems(p, hw)[0] if portable else cache.invalid_reason(p, hw)
+
+
+
+def test_split_replay_checks_recorded_devices_and_engine(eight, monkeypatch):
+    from rigtune.cache import parallel_error
+
+    hw, base = eight
+    # Calibration actually used indices 1..8. The descriptor stays in NVML order.
+    hw.gpus = _gpus(9).gpus
+    base.config.tp = 8
+    base.prepared.weights_bytes["bf16"] = 90 * 2**30
+    base.calibration_table = [Busy().run(base.config, "grid")]
+    hw.gpus[0].vram_total_bytes = 24 * 2**30
+    hw.gpus[0].vram_free_bytes = 23 * 2**30
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1,2,3,4,5,6,7,8,0")
+    out = Profile.model_validate_json(measure(eight, Busy()).model_dump_json())
+    assert out.config.attn_dp > 1 and not parallel_error(out, hw)
+    out.config.backend = "sglang"
+    assert "engine" in parallel_error(out, hw)
+    out.config.backend = "vllm"
+    out.config.quant = "fp8"
+    assert "FP8" in parallel_error(out, hw)
+    out.config.quant = "bf16"
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7,8")
+    assert "memory" in parallel_error(out, hw)

@@ -1330,6 +1330,8 @@ def calibrate_layout(
     out = base.model_copy(deep=True)
     out.layout = layout
     out.options = {**base.options, "layout": layout}
+    if any(r.config.dcp > 1 or r.config.attn_dp > 1 for r in results):
+        out.split_vram_bytes = [g.vram_total_bytes for g in _tp_devices(hw)]
     out.calibration_table = list(base.calibration_table) + results
     out.calibration_trials = base.calibration_trials + len(results)
     out.calibration_seconds = base.calibration_seconds + elapsed

@@ -160,8 +160,20 @@ def parallel_error(profile: Profile, hw: HardwareDescriptor) -> Optional[str]:
     from rigtune.layout import split_devices
 
     label = "DCP" if cfg.dcp > 1 else "attention DP"
-    if not split_devices(hw, cfg.tp):
+    devices = split_devices(hw, cfg.tp)
+    if not devices:
         return f"{label} needs {cfg.tp} visible Ampere or newer NVIDIA GPUs"
+    if cfg.quant in ("fp8", "ckpt-fp8") and any(g.cc < (8, 9) for g in devices):
+        return f"{label} with FP8 needs compute capability 8.9 or newer on every selected GPU"
+    recorded = profile.split_vram_bytes
+    if recorded is None:
+        # An old profile has only the probe's order. Require capacity for any
+        # possible original group, including the largest cards in the probe.
+        recorded = sorted((g.vram_total_bytes for g in profile.hardware.gpus if g.vendor == "nvidia"), reverse=True)
+    before = sorted(recorded[:cfg.tp])
+    now = sorted(g.vram_total_bytes for g in devices)
+    if len(before) != cfg.tp or not before[0] or any(n < b for n, b in zip(now, before)):
+        return f"{label} needs at least the GPU memory of the calibrated group. Check CUDA_VISIBLE_DEVICES."
     if (profile.backend not in VERSIONS or hw.backend_version(profile.backend) != VERSIONS[profile.backend]
             or cfg.backend != profile.backend or profile.backend_version != VERSIONS[profile.backend]):
         return f"{label} requires a verified engine version"
