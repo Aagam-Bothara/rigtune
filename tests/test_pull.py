@@ -7,6 +7,7 @@ import dataclasses
 import importlib
 import json
 import re
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -187,7 +188,7 @@ def test_a_draft_sglang_has_no_room_for_is_refused(world, monkeypatch):
     _draft_files(monkeypatch)
     assert _check(world, settings=settings, **on_sglang).profile.launch_args.count(SHA_DRAFT) == 1
     _draft_files(monkeypatch, size_bytes=12 * GiB)  # outside the 90% the engine reserves
-    assert "no room for its draft model" in _refused(world, settings=settings, **on_sglang)
+    assert "leaves no room for its draft model" in _refused(world, settings=settings, **on_sglang)
 
 
 def test_the_models_own_head_is_sized_at_the_pinned_commit(world, monkeypatch):
@@ -236,7 +237,7 @@ def test_llama_cpp_picks_are_refused_for_their_unpinned_files(world):
 
 
 @pytest.mark.parametrize("free, settings, said", [
-    (79, {"ctx": 131072, "batch": 256}, "it does not fit GPU 0 (NVIDIA A100-SXM4-80GB): the plan needs "),
+    (9, {"ctx": 32768}, "it does not fit GPU 0 (NVIDIA A100-SXM4-80GB): its weights take "),
     (40, {"gpu_memory_utilization": 0.9, "ctx": 4096, "batch": 16}, "it reserves more of GPU 0"),
     (79, {"ctx": 200_000, "batch": 1}, "its context of 200,000 tokens is past the model's own 131,072"),
     (79, {"quant": "ckpt-fp8"}, "cannot load this model at ckpt-fp8 here"),
@@ -246,6 +247,41 @@ def test_what_a_launch_here_would_meet_is_refused_first(world, free, settings, s
     world.hw = _machine(free=free)
     assert said in _refused(world, settings=settings)
     assert not world.launched
+
+
+def _recorded():
+    """Every recorded trial of one vLLM or SGLang engine on one GPU that ran, from the profiles in benchmarks/."""
+    for path in sorted((Path(__file__).parent.parent / "benchmarks").rglob("*.json")):
+        if "profile" not in str(path.relative_to(path.parents[2])):
+            continue
+        try:
+            p = Profile.model_validate_json(path.read_text(encoding="utf-8"))
+        except ValueError:
+            continue
+        for t in p.calibration_table:
+            pm = p.prepared_all.get(t.config.backend) or (p.prepared if p.backend == t.config.backend else None)
+            if (t.ok and pm is not None and t.replicas == t.config.tp == 1 and t.disagg is None
+                    and t.config.backend in ("vllm", "sglang")):
+                yield p.hardware, pm, t.config
+
+
+def test_no_recorded_trial_that_ran_would_have_been_refused_for_memory():
+    from rigtune.backends import get_backend
+
+    trials = list(_recorded())
+    assert len(trials) > 400
+    refused = [(c.key(), why) for hw, pm, c in trials
+               if (why := pulled._does_not_fit(hw, get_backend(c.backend), pm, c, 1))]
+    assert refused == []
+
+
+@pytest.mark.parametrize("engine", [{}, {"engine": {"name": "sglang", "version": "0.5.23"}}])
+def test_a_cache_smaller_than_every_slot_full_is_not_refused(world, engine):
+    """The engines make requests wait for a full cache; they refuse to start only without room for one."""
+    ready = _check(world, settings={"ctx": 131072, "batch": 256, "gpu_memory_utilization": 0.9}, **engine)
+    assert ready.profile.config.batch == 256
+    world.hw = _machine(free=20)  # the weights fit, one request of 131,072 tokens beside them does not
+    assert "one request of 131,072 tokens" in _refused(world, settings={"ctx": 131072, "batch": 256}, **engine)
 
 
 def test_a_context_too_short_for_the_workload_is_refused(world):

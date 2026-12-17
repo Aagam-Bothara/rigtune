@@ -451,32 +451,39 @@ def spec_stage_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: "Pl
     return fn
 
 
+def setting_refusal(hw: HardwareDescriptor, be: BaseBackend, pm: PreparedModel, c: Config) -> Optional[str]:
+    """Why `c` leaves no room for what the engine allocates beside its pool, or for a whole batch; None when it does."""
+    # SGLang 0.5.19 captures prefill CUDA graphs up to its prefill budget, outside its memory fraction: on an
+    # RTX 4090 (24 GB) every trial with a budget of 8192 or 16384 ran out of memory at start-up, at 93% and
+    # at 88% reserved, in four calibrations.
+    if (c.backend == "sglang" and hw.gpu is not None and hw.gpu.vram_total_bytes < 32 * GiB
+            and (c.prefill_budget or 0) >= 8192):
+        return (f"SGLang runs out of memory at start-up with a prefill budget of {c.prefill_budget} on a GPU under "
+                "32 GiB")
+    # SGLang: a draft or EAGLE3 head needs its weights' room outside the reservation, a DFlash or DSpark drafter its
+    # logits buffer at this batch (SglangBackend.spec_fraction); a second model of unknown size gets a limit of 0,
+    # so it is never combined in.
+    cap = getattr(be, "spec_fraction", None)
+    limit = cap(c.spec_decode, pm, hw, c.batch) if cap is not None and c.spec_decode else None
+    if limit is not None and (c.gpu_memory_utilization or 0) > limit + 1e-9:
+        return f"it reserves {c.gpu_memory_utilization:.0%} of the GPU, which leaves no room for its draft model"
+    if c.prefill_budget is not None and c.prefill_budget < c.batch and not c.backend.startswith("llamacpp"):
+        return f"its prefill budget of {c.prefill_budget} is under its batch of {c.batch}"
+    return None
+
+
 def combination_fits(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: "PlanResult"):
     """Whether a combined config can run: it must fit in memory, and on vLLM and SGLang the prefill
     budget must cover the batch (each stage keeps that true on its own; a combination may not)."""
     from rigtune.memory import estimate
 
-    small_gpu = hw.gpu is not None and hw.gpu.vram_total_bytes < 32 * 2**30
-
     def fn(c: Config) -> bool:
-        # SGLang 0.5.19 captures prefill CUDA graphs up to its prefill budget, outside its memory fraction: on an
-        # RTX 4090 (24 GB) every trial with a budget of 8192 or 16384 ran out of memory at start-up, at 93% and
-        # at 88% reserved, in four calibrations.
-        if c.backend == "sglang" and small_gpu and (c.prefill_budget or 0) >= 8192:
-            return False
         pm = plan.prepared.get(c.backend)
         if pm is None or reg[c.backend].known_failure(c) or reg[c.backend].config_refusal(c, pm):
             return False
         if c.kv_tier is not None and tier_refusal(hw, reg[c.backend], pm, c) is not None:
             return False  # a combination may carry a tier to a config its engine or the host cannot give one
-        # SGLang: a draft or EAGLE3 head needs its weights' room outside the reservation, a DFlash or DSpark drafter its
-        # logits buffer at this batch (SglangBackend.spec_fraction); a second model of unknown size gets a limit of 0,
-        # so it is never combined in.
-        cap = getattr(reg[c.backend], "spec_fraction", None)
-        limit = cap(c.spec_decode, pm, hw, c.batch) if cap is not None and c.spec_decode else None
-        if limit is not None and (c.gpu_memory_utilization or 0) > limit + 1e-9:
-            return False
-        if c.prefill_budget is not None and c.prefill_budget < c.batch and not c.backend.startswith("llamacpp"):
+        if setting_refusal(hw, reg[c.backend], pm, c) is not None:
             return False
         try:
             return estimate(hw, pm, c, reg[c.backend].memory_model(hw)).feasible

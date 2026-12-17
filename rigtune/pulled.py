@@ -11,6 +11,7 @@ are the commits it pins: no flag, path, environment variable or repository code 
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import shlex
 import sys
@@ -29,6 +30,7 @@ from rigtune.calibrate.workload import Workload
 from rigtune.disagg import nvidia_gpus
 from rigtune.hub.entry import _safe_error_text, config_of, pins_of
 from rigtune.hub.ops import Pulled
+from rigtune.memory import MemoryModel
 from rigtune.models import Config, GiB, HardwareDescriptor, ModelSpec, PreparedModel, Profile, TrialResult
 from rigtune.quantized import PREQUANTIZED
 
@@ -231,19 +233,37 @@ def refusal(hw: HardwareDescriptor, be: BaseBackend, pm: PreparedModel, cfg: Con
         return f"its RAM cache cannot run here: {why}"
     if why := _does_not_fit(hw, be, pm, cfg, replicas):
         return why
-    if not pipeline.combination_fits(hw, {cfg.backend: be}, pipeline.PlanResult(
-            hw=hw, spec=pm.spec, candidates=[cfg.backend], prepared={cfg.backend: pm}))(cfg):
-        return (f"rigtune's memory plan for {_engine(cfg.backend)} leaves out a setting like this on this GPU: no room "
-                "for its draft model or its start-up buffers, or a prefill budget under its batch")
-    return None
+    return pipeline.setting_refusal(hw, be, pm, cfg)
+
+
+def _for_one_request(be: BaseBackend) -> BaseBackend:
+    """`be` with its memory plan holding one request of the whole context instead of a share of every slot's. vLLM and
+    SGLang make requests wait for a full cache and refuse to start only without room for one (vLLM 0.33.0
+    v1/core/kv_cache_utils.get_kv_cache_configs): of the trials recorded in benchmarks/, nine that ran were over the
+    calibration's plan."""
+    out = copy.copy(be)
+
+    def memory_model(hw: HardwareDescriptor) -> MemoryModel:
+        mm = be.memory_model(hw)
+        hybrid = mm.hybrid_fn
+        mm.kv_tokens_fn = lambda c: c.ctx * c.attn_dp  # one in each attention group
+        if hybrid is not None:
+            mm.hybrid_fn = lambda c, arch: hybrid(c.model_copy(update={"batch": 1}), arch)
+        return mm
+
+    out.memory_model = memory_model  # type: ignore[method-assign]
+    return out
 
 
 def _does_not_fit(hw: HardwareDescriptor, be: BaseBackend, pm: PreparedModel, cfg: Config,
                   replicas: int) -> Optional[str]:
-    """The memory plan on every GPU the pick would run on, as each engine of it is launched."""
+    """The memory plan on every GPU the pick would run on, as each engine of it is launched. On vLLM and SGLang it asks
+    for the weights and one request (_for_one_request), and not for a fast pick: that is what is measured."""
     from rigtune.layout import _replica_cfg, _split_fit, _tp_devices, _tp_width_reason
     from rigtune.memory import estimate
 
+    paged = cfg.backend in ("vllm", "sglang")
+    be = _for_one_request(be) if paged else be
     if cfg.dcp > 1 or cfg.attn_dp > 1:
         if replicas > 1:
             return "DCP and attention DP run as one engine, not as several"
@@ -261,9 +281,13 @@ def _does_not_fit(hw: HardwareDescriptor, be: BaseBackend, pm: PreparedModel, cf
         gpu = where.gpu
         place = f"GPU {gpu.index} ({gpu.name})" if gpu is not None else "this machine's RAM"
         if plan.total <= plan.budget:
+            if cfg.backend == "sglang":
+                continue  # it sizes its pool from what is free; vLLM refuses to start (v1/worker/utils.request_memory)
             return f"it reserves more of {place} than is free now"
-        return (f"it does not fit {place}: the plan needs {plan.total / GiB:.1f} GiB (weights "
-                f"{plan.weights / GiB:.1f}, KV cache {plan.kv_cache / GiB:.1f}) and {plan.budget / GiB:.1f} GiB can be "
+        held = f"one request of {cfg.ctx:,} tokens" if paged else "its KV cache"
+        return (f"it does not fit {place}: its weights take {plan.weights / GiB:.1f} GiB, {held} "
+                f"{plan.kv_cache / GiB:.1f} and the engine itself "
+                f"{(plan.runtime_workspace + plan.safety_margin) / GiB:.1f}, and {plan.budget / GiB:.1f} GiB can be "
                 "used")
     return None
 
