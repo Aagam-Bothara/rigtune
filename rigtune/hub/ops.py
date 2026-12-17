@@ -23,6 +23,7 @@ from dataclasses import dataclass, replace
 from typing import Dict, List, Literal, Optional, Sequence, Set, Tuple
 
 from rigtune.hub.client import (
+    MAX_COMMIT_HISTORY_ITEMS,
     MAX_INDEX_BYTES,
     MAX_PICKS_PER_REPO,
     Hub,
@@ -62,6 +63,7 @@ MAX_SEARCH_BYTES = 4 * 1024 * 1024
 MAX_SEARCH_INDEX_BYTES = 128 * 1024
 MAX_INDEX_BYTES_PER_AUTHOR = 256 * 1024
 MAX_PICK_BYTES_PER_AUTHOR = 256 * 1024
+MAX_REASONS_SHOWN = 5  # of the picks passed over, in an error
 MAX_PIN_FAILURES_PER_AUTHOR = 3
 MAX_SEARCH_LIST_LIMIT = 1000
 _FIT_RANK = {"same": 0, "close": 1, "no": 2}
@@ -610,6 +612,30 @@ def search(
     )
 
 
+class _Histories(Dict[Tuple[str, str], Set[str]]):
+    """Each repository's main history, read once a pull, and the lookups that failed: every publisher pins the same
+    model, so one the Hub won't answer for would otherwise be asked for again by each of their picks."""
+
+    TRIES = 3
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failed: Dict[Tuple[str, str], List[HubError]] = {}
+
+    def read(self, hub: Hub, repo_type: str, repo_id: str) -> Set[str]:
+        key = (repo_type, repo_id.lower())
+        if key not in self:
+            errors = self.failed.setdefault(key, [])
+            if len(errors) >= self.TRIES:
+                raise errors[-1]
+            try:
+                self[key] = set(hub.main_commits(repo_id, repo_type=repo_type))
+            except HubError as exc:
+                errors.append(exc)
+                raise
+        return self[key]
+
+
 def _commit_on_main_cached(
     hub: Hub,
     repo_id: str,
@@ -617,7 +643,7 @@ def _commit_on_main_cached(
     *,
     repo_type: str,
     commit_cache: Optional[Dict[Tuple[str, str, str], bool]] = None,
-    history_cache: Optional[Dict[Tuple[str, str], Set[str]]] = None,
+    history_cache: Optional[_Histories] = None,
 ) -> bool:
     key = (repo_type, repo_id.lower(), commit_sha)
     if commit_cache is not None and key in commit_cache:
@@ -627,10 +653,7 @@ def _commit_on_main_cached(
         and hasattr(hub, "main_commits")
         and "commit_on_main" not in getattr(hub, "__dict__", {})
     ):
-        hkey = (repo_type, repo_id.lower())
-        if hkey not in history_cache:
-            history_cache[hkey] = set(hub.main_commits(repo_id, repo_type=repo_type))
-        ok = commit_sha in history_cache[hkey]
+        ok = commit_sha in history_cache.read(hub, repo_type, repo_id)
     else:
         ok = hub.commit_on_main(repo_id, commit_sha, repo_type=repo_type)
     if commit_cache is not None:
@@ -644,7 +667,7 @@ def _verify_entry_pins(
     ref_label: str,
     *,
     commit_cache: Optional[Dict[Tuple[str, str, str], bool]] = None,
-    history_cache: Optional[Dict[Tuple[str, str], Set[str]]] = None,
+    history_cache: Optional[_Histories] = None,
 ) -> None:
     """Require every pinned model and draft commit SHA to be in its repository's main branch history."""
     from rigtune import speculative
@@ -668,7 +691,8 @@ def _verify_entry_pins(
             hub, repo, sha, repo_type="model", commit_cache=commit_cache, history_cache=history_cache
         ):
             raise _HubPickRefusedError(
-                f"refused pick {ref_label}: commit {sha} for {repo} is not in its main branch history"
+                f"refused pick {ref_label}: commit {sha} for {repo} is not in its main branch history "
+                f"(the newest {MAX_COMMIT_HISTORY_ITEMS} commits)"
             )
 
 
@@ -678,14 +702,15 @@ def _verify_dataset_commit(
     hub: Hub,
     *,
     commit_cache: Optional[Dict[Tuple[str, str, str], bool]] = None,
-    history_cache: Optional[Dict[Tuple[str, str], Set[str]]] = None,
+    history_cache: Optional[_Histories] = None,
 ) -> None:
     """Require the pick repository's own commit SHA to be in its main branch history."""
     if not _commit_on_main_cached(
         hub, repo_id, commit, repo_type="dataset", commit_cache=commit_cache, history_cache=history_cache
     ):
         raise _HubPickRefusedError(
-            f"refused pick from {repo_id}@{commit}: commit {commit} is not in {repo_id}'s main branch history"
+            f"refused pick from {repo_id}@{commit}: commit {commit} is not in {repo_id}'s main branch history "
+            f"(the newest {MAX_COMMIT_HISTORY_ITEMS} commits)"
         )
 
 
@@ -699,7 +724,7 @@ def _pull_exact_tag(
     versions: Dict[str, str],
     allow_third_party_draft: bool,
     commit_cache: Optional[Dict[Tuple[str, str, str], bool]] = None,
-    history_cache: Optional[Dict[Tuple[str, str], Set[str]]] = None,
+    history_cache: Optional[_Histories] = None,
     verify_dataset_commit: bool = True,
 ) -> Pulled:
     if verify_dataset_commit:
@@ -792,7 +817,7 @@ def pull(
         skipped: List[Tuple[str, str]] = []
         author_failures: Dict[str, int] = {}
         commit_cache: Dict[Tuple[str, str, str], bool] = {}
-        history_cache: Dict[Tuple[str, str], Set[str]] = {}
+        history_cache = _Histories()
         for chosen in usable:
             author_key = chosen.author.lower()
             if author_failures.get(author_key, 0) >= MAX_PIN_FAILURES_PER_AUTHOR:
@@ -831,7 +856,9 @@ def pull(
                 skipped.append((ref_label, str(exc)))
                 continue
             return replace(pulled, skipped=tuple(skipped))
-        summary = "; ".join(f"{r}: {why}" for r, why in skipped)
+        summary = "; ".join(f"{r}: {why}" for r, why in skipped[:MAX_REASONS_SHOWN])
+        if len(skipped) > MAX_REASONS_SHOWN:
+            summary += f"; and {len(skipped) - MAX_REASONS_SHOWN} more"
         dl_errs = getattr(matches, "download_errors", 0)
         cut_note = (
             f"; search was cut short ({'; '.join(matches.truncation_reasons)})"
@@ -847,7 +874,7 @@ def pull(
     # Specific pick reference: resolve commit SHA FIRST so every download is immutable (anti-TOCTOU).
     commit = hub.resolve_commit(parsed.repo, parsed.revision or "main")
     ref_commit_cache: Dict[Tuple[str, str, str], bool] = {}
-    ref_history_cache: Dict[Tuple[str, str], Set[str]] = {}
+    ref_history_cache = _Histories()
     # Only verify dataset history when the caller supplied an explicit revision (could be an unmerged PR commit);
     # when resolved directly from "main" above, the commit is already known to be on main.
     if parsed.revision is not None:

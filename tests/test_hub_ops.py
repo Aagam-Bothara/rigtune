@@ -1338,22 +1338,49 @@ def test_f5_hostile_pull_caches_repo_history_and_skips_dataset_check_when_resolv
     assert [c for c in history_calls if c[0] == "dataset"] == [("dataset", "honest/rigtune-qwen")]
 
 
+def _ten_publishers():
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    for k in range(10):
+        picks = {"t": _entry(model_id="Qwen/Qwen3-8B", admitted=True, title=f"pick {k}")}
+        hub.commit_files(
+            f"pub{k}/rigtune-qwen",
+            {
+                "picks/t.json": picks["t"].to_json(),
+                "index.json": build_index("Qwen/Qwen3-8B", picks),
+                "README.md": render_card_readme(f"pub{k}/rigtune-qwen", "Qwen/Qwen3-8B", picks),
+            },
+            message="one pick",
+            public=True,
+        )
+    return hub
 
 
+@pytest.mark.parametrize("failures", [2, 3, 99])
+def test_a_models_history_the_hub_will_not_give_is_not_asked_for_again_by_every_pick(failures):
+    """Every publisher pins the same model. A short outage costs its first picks only, and a long one a few lookups."""
+    hub, asked = _ten_publishers(), []
+    real = hub.main_commits
+
+    def main_commits(repo_id, *, repo_type="model"):
+        asked.append(repo_id)
+        if len(asked) <= failures:
+            raise HubError("timed out reading the commit history")
+        return real(repo_id, repo_type=repo_type)
+
+    hub.main_commits = main_commits  # type: ignore[method-assign]
+    if failures == 2:
+        assert len(pull("Qwen/Qwen3-8B", _hw(), hub).skipped) == 2 and len(asked) == 3
+        return
+    with pytest.raises(HubError) as err:
+        pull("Qwen/Qwen3-8B", _hw(), hub)
+    assert len(asked) == 3
+    said = str(err.value)
+    assert said.count("timed out") == 5 and "and 5 more" in said
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+def test_a_pin_off_the_history_read_says_how_much_of_it_was_read():
+    hub = _ten_publishers()
+    hub.model_commits["qwen/qwen3-8b"] = {"f" * 40}
+    with pytest.raises(HubError, match="newest 500 commits"):
+        pull("Qwen/Qwen3-8B", _hw(), hub)

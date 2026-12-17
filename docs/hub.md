@@ -147,7 +147,7 @@ Every file pulled from the Hub is treated as hostile input:
   (`known_failure`) directly to rigtune's own backend modules.
 - Compares engine library versions (`torch`, `transformers`, `tokenizers`, `flashinfer`) using
   `rigtune.cache.LIBRARY_MATCH`.
-- Refuses entries requiring `dcp > 1` or `attn_dp > 1` until `Config` supports them.
+- Refuses a `dcp` or `attn_dp` split the engine cannot run; pulling checks it again with the model at hand.
 
 ## CLI usage (unmounted until merge)
 
