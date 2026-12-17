@@ -1,4 +1,4 @@
-"""One attempt per split, counted inside the shared budget, including failed attempts."""
+"""One extra trial in all for DCP or attention DP, including a failed start."""
 
 import io
 
@@ -38,18 +38,18 @@ def eight(job):  # noqa: F811
     return hw, base
 
 
-@pytest.mark.parametrize("slots,attempts", [(0, []), (1, [(2, 1)]), (2, [(2, 1), (1, 4)]),
-                                            (4, [(2, 1), (1, 4)])])
-def test_split_attempts_share_existing_slots(eight, slots, attempts):
+@pytest.mark.parametrize("slots", [0, 1, 2, 4])
+def test_at_most_one_extra_split_when_tuning(eight, slots):
+    attempts = [(2, 1)] if slots else []
     eight[1].config.batch, eight[1].config.prefill_budget = 512, 32768  # lead already at both limits
     runner = Busy()
     out = measure(eight, runner, tune_trials=slots)
     assert [(c.dcp, c.attn_dp) for c in runner.calls if c.attn_dp > 1 or c.dcp > 1] == attempts
-    assert len(runner.calls) <= 2 + slots
+    assert len(runner.calls) == 2 + len(attempts)
     for name in ("DCP", "attention DP"):
         assert any(name in n and ("tried" in n or "skipped" in n) for n in out.notes)
-    if slots >= 2:
-        assert out.config.attn_dp == 4
+    if slots:
+        assert out.config.dcp == 2
 
 
 @pytest.mark.parametrize("engine", ["vllm", "sglang"])
@@ -200,7 +200,8 @@ def test_different_skips_each_report_only_their_own_reason(eight):
     assert "attention DP skipped: reserved for verified MoE models" in notes
 
 
-def test_early_pool_leaves_graph_and_activation_room_on_every_rank(eight):
+@pytest.mark.parametrize("pressure,cap", [(True, .79), (False, .51)])
+def test_early_pool_leaves_graph_and_activation_room_on_every_rank(eight, pressure, cap):
     from tests.test_parallel import mla
 
     hw, base = eight
@@ -210,13 +211,12 @@ def test_early_pool_leaves_graph_and_activation_room_on_every_rank(eight):
     base.backend_version = "0.5.23"
     base.prepared.arch = mla(routed_experts=64)
     base.config.batch, base.config.gpu_memory_utilization = 512, .90
-    runner = Busy()
+    runner = Busy(pressure=pressure)
     out = measure(eight, runner)
     # 70 GiB free. DCP leaves 14.5 GiB. DP8 also leaves 18 GiB for DP and 1.5 for prefill.
-    assert [c.gpu_memory_utilization for c in runner.calls if c.dcp > 1] == [.79]
-    assert [c.gpu_memory_utilization for c in runner.calls if c.attn_dp > 1] == [.51]
-    assert out.config.gpu_memory_utilization == .51 and base.config.gpu_memory_utilization == .90
-    assert out.launch_args[out.launch_args.index("--mem-fraction-static") + 1] == "0.51"
+    assert [c.gpu_memory_utilization for c in runner.calls if c.dcp > 1 or c.attn_dp > 1] == [cap]
+    assert out.config.gpu_memory_utilization == cap and base.config.gpu_memory_utilization == .90
+    assert out.launch_args[out.launch_args.index("--mem-fraction-static") + 1] == str(cap)
 
 
 def test_only_fitting_width_uses_an_eligible_measured_sibling(eight):
@@ -231,16 +231,16 @@ def test_only_fitting_width_uses_an_eligible_measured_sibling(eight):
     base.calibration_table = [ref, sibling]
     runner.calls.clear()
     out = measure(eight, runner)
-    assert [(c.dcp, c.attn_dp) for c in runner.calls] == [(2, 1), (1, 4)]
+    assert [(c.dcp, c.attn_dp) for c in runner.calls] == [(2, 1)]
     assert any("eligible" in n and "control" in n for n in out.notes)
-    assert out.config.attn_dp == 4
+    assert out.config.dcp == 2
 
 
 def test_splits_use_the_best_eligible_tuned_row_and_run_last(eight):
     _, base = eight
     base.config.kv_dtype = "fp8_e5m2"
     base.config.prefill_budget = 2048
-    base.config.batch = 512  # two ordinary steps, then both splits
+    base.config.batch = 512  # two ordinary steps, then one split
 
     class Tuned(Busy):
         def run(self, cfg, stage):
@@ -254,9 +254,8 @@ def test_splits_use_the_best_eligible_tuned_row_and_run_last(eight):
 
     runner = Tuned()
     out = measure(eight, runner)
-    assert [(c.dcp, c.attn_dp) for c in runner.calls[-2:]] == [(2, 1), (1, 4)]
-    for cfg in runner.calls[-2:]:
-        assert cfg.model_copy(update={"dcp": 1, "attn_dp": 1}) in runner.calls[:-2]
+    assert runner.calls[-1].dcp == 2 and all(c.attn_dp == 1 for c in runner.calls)
+    assert runner.calls[-1].model_copy(update={"dcp": 1}) in runner.calls[:-1]
     assert any("eligible" in n and "control" in n for n in out.notes)
     assert len(runner.calls) <= 6
 
@@ -281,7 +280,7 @@ def test_replica_cannot_be_a_split_control(eight):
     hw, base = eight
     row = Busy().run(base.config.model_copy(update={"tp": 4}), "layout")
     row.replicas = 2
-    _, spent = _split_trials(hw, base.prepared, get_backend(base.backend), base, [row], 4,
+    _, spent = _split_trials(hw, base.prepared, get_backend(base.backend), base, [row],
                               lambda *_: pytest.fail("split on replicas"), "throughput", Constraints())
     assert spent == 0
 
@@ -309,7 +308,8 @@ def test_sglang_online_fp8_must_also_fit_during_conversion(eight):
 
 @pytest.mark.parametrize("engine", ["vllm", "sglang"])
 @pytest.mark.parametrize("quant", ["fp8", "ckpt-fp8"])
-def test_fp8_weights_with_auto_kv_split_and_replay(eight, engine, quant):
+@pytest.mark.parametrize("pressure", [True, False])
+def test_fp8_weights_with_auto_kv_split_and_replay(eight, engine, quant, pressure):
     from rigtune.hfconfig import arch_from_config
     from rigtune.layout import _split_fit
 
@@ -328,10 +328,9 @@ def test_fp8_weights_with_auto_kv_split_and_replay(eight, engine, quant):
     hw.backends[engine] = hw.backends["vllm"].model_copy(update={"version": base.backend_version})
     for g in hw.gpus:
         g.compute_capability = (9, 0)
-    runner = Busy()
+    runner = Busy(pressure=pressure)
     out = measure(eight, runner)
-    assert any(c.dcp == 2 for c in runner.calls)
-    assert out.config.attn_dp == 8
+    assert (out.config.dcp, out.config.attn_dp) == ((2, 1) if pressure else (1, 8))
     assert ("--quantization" in out.launch_args) == (quant == "fp8")
     restored = Profile.model_validate_json(out.model_dump_json())
     get_backend(engine).launch_spec(restored.config, restored.prepared, 8000)
@@ -476,11 +475,11 @@ def test_split_replay_checks_recorded_devices_and_engine(eight, monkeypatch):
     hw.gpus = _gpus(9).gpus
     base.config.tp = 8
     base.prepared.weights_bytes["bf16"] = 90 * 2**30
-    base.calibration_table = [Busy().run(base.config, "grid")]
+    base.calibration_table = [Busy(pressure=False).run(base.config, "grid")]
     hw.gpus[0].vram_total_bytes = 24 * 2**30
     hw.gpus[0].vram_free_bytes = 23 * 2**30
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1,2,3,4,5,6,7,8,0")
-    out = Profile.model_validate_json(measure(eight, Busy()).model_dump_json())
+    out = Profile.model_validate_json(measure(eight, Busy(pressure=False)).model_dump_json())
     assert out.config.attn_dp > 1 and not parallel_error(out, hw)
     out.config.backend = "sglang"
     assert "engine" in parallel_error(out, hw)
@@ -490,3 +489,136 @@ def test_split_replay_checks_recorded_devices_and_engine(eight, monkeypatch):
     out.config.quant = "bf16"
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7,8")
     assert "memory" in parallel_error(out, hw)
+
+
+@pytest.mark.parametrize("pressure,fail", [(True, True), (True, False), (False, False)])
+def test_losing_split_never_takes_the_second_layouts_budget_trial(job, pressure, fail):  # noqa: F811
+    hw, base = job
+    base.prepared.arch = moe()
+    base.config.batch = 16
+    calls = []
+
+    class Four:
+        def trial(self, c, stage, replicas):
+            calls.append((replicas, c))
+            split = c.dcp > 1 or c.attn_dp > 1
+            if split or c.tp == 2:
+                rates = {8: 400, 64: 1200}
+            elif replicas > 1:
+                rates = {8: 745, 64: 2812}
+            elif c.prefill_budget:
+                rates = {8: 1092, 64: 2543}
+            else:
+                rates = {8: 900, 64: 1700 if c.batch == 32 else 1850}
+            m = _metrics(rates)
+            if pressure:
+                m.by_concurrency["64"].cache_pressure = {"preempted": 1}
+            return TrialResult(config=c, stage=stage, replicas=replicas, metrics=m,
+                               error="split failed" if split and fail else None)
+
+        def run_replicas(self, cfg, gpus, stage):
+            return self.trial(cfg, stage, len(gpus) // cfg.tp)
+
+        def run(self, cfg, stage):
+            return self.trial(cfg, stage, 1)
+
+    runner = Four()
+    out = calibrate_layout(hw, "throughput", base, {"vllm": get_backend("vllm")}, "auto",
+                           tp_runner=runner, replica_runner=runner)
+    # Five initial layouts. Finish the lead before the other layout. Both get the budget step.
+    assert [(n, bool(c.prefill_budget)) for n, c in calls[5:-1]] == [
+        (4, False), (4, True), (1, False), (1, True)]
+    assert len(calls) == 10 and out.calibration_trials == base.calibration_trials + 10
+    assert [(c.dcp, c.attn_dp) for _, c in calls if c.dcp > 1 or c.attn_dp > 1] == [
+        (2, 1) if pressure else (1, 2)]
+    assert calls[-1][1].model_copy(update={"dcp": 1, "attn_dp": 1}) == calls[-2][1]
+    assert out.config == calls[-2][1] and out.replicas == 1
+    winner = next(r for r in out.calibration_table if r.config == out.config)
+    assert {k: v.tok_s for k, v in winner.metrics.by_concurrency.items()} == {"8": 1092, "64": 2543}
+
+
+@pytest.mark.parametrize("change", [{"quant": "fp16"}, {"ctx": 2048}])
+def test_fallback_control_must_match_context_and_precision(eight, change):
+    _, base = eight
+    base.config.tp, base.config.kv_dtype = 8, "fp8_e5m2"
+    base.prepared.weights_bytes.update(bf16=100 * 2**30, fp16=100 * 2**30)
+    runner = Busy()
+    sibling = base.config.model_copy(update={"kv_dtype": "auto", **change})
+    base.calibration_table = [runner.run(c, "grid") for c in (base.config, sibling)]
+    runner.calls.clear()
+    measure(eight, runner)
+    assert not runner.calls
+
+
+def test_group_width_is_checked_even_if_the_entire_width_is_legal(eight):
+    from rigtune.layout import _split_fit, _tp_width_reason
+
+    hw, base = eight
+    model = base.prepared
+    hw.gpus = _gpus(12).gpus
+    model.arch = moe(num_attention_heads=48, num_kv_heads=2, full_kv_heads=3)
+    cfg = base.config.model_copy(update={"tp": 12, "attn_dp": 3})
+    assert _tp_width_reason(model, 12) is None
+    assert "KV heads" in _split_fit(hw, model, get_backend("vllm"), cfg)
+
+
+@pytest.mark.parametrize("goal", ["latency", "efficiency"])
+def test_losing_split_still_sets_the_relative_throughput_floor(goal):
+    from rigtune.calibrate.objectives import Constraints, strict_refusal
+    from rigtune.layout import _pick_tuned
+    from tests.test_layout_by_level import _trial
+
+    slow = _trial(4, 1, {8: 60})
+    fast = _trial(2, 2, {8: 100})
+    split = _trial(4, 1, {8: 150})
+    split.config.attn_dp = 2
+    pool = [slow, fast, split]
+    for cost, row in enumerate(pool, 1):
+        level = row.metrics.by_concurrency["8"]
+        level.tpot_ms, level.joules_per_token = 2 * cost, cost
+    cons = Constraints(strict=True)
+    # The throughput floor rises from 50 to 75 even though the split is too costly to win.
+    assert _pick_tuned(pool[:2], goal, cons, {})[0] is slow
+    chosen, _ = _pick_tuned(pool, goal, cons, {})
+    assert chosen is fast
+    assert strict_refusal(chosen, pool, goal, cons) is None
+
+
+def test_a_losing_split_cannot_change_the_ordinary_winner_by_rescaling_levels():
+    from rigtune.layout import _pick_tuned
+    from tests.test_layout_by_level import _trial
+
+    a = _trial(4, 1, {8: 1000, 64: 2250})
+    b = _trial(2, 2, {8: 745, 64: 2800})
+    split = _trial(4, 1, {8: 1250, 64: 1000})
+    split.config.attn_dp = 2
+    assert _pick_tuned([a, b], "throughput", None, {})[0] is a
+    assert _pick_tuned([a, b, split], "throughput", None, {})[0] is a
+
+
+@pytest.mark.parametrize("setting", [{"kv_dtype": "fp8_e5m2"}, {"kernels": "attn=TRITON_ATTN"}])
+def test_replicas_can_lead_while_tp_tuning_opens_an_extra_trial(job, setting):  # noqa: F811
+    hw, base = job
+    base.prepared.arch = moe()
+    base.config = base.config.model_copy(update={"batch": 16, **setting})
+
+    class Contenders(Busy):
+        def run_replicas(self, cfg, gpus, stage):
+            t = self.run(cfg, stage)
+            t.replicas = len(gpus) // cfg.tp
+            t.metrics = _metrics({8: 500, 64: 3000 if cfg.tp == 1 else 1000})
+            return t
+
+        def run(self, cfg, stage):
+            t = super().run(cfg, stage)
+            t.metrics = _metrics({8: 900, 64: 1200})
+            return t
+
+    runner = Contenders(pressure=False)
+    calibrate_layout(hw, "throughput", base, {"vllm": get_backend("vllm")}, "auto",
+                     tp_runner=runner, replica_runner=runner)
+    assert len(runner.calls) == 10
+    split = runner.calls[-1]
+    assert split.attn_dp == 2 and split.tp == 4
+    assert split.kv_dtype == "auto" and not split.kernels
+    assert split.model_copy(update={"attn_dp": 1}) in runner.calls[:-1]
