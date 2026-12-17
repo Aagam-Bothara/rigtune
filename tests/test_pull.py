@@ -268,6 +268,20 @@ def test_a_split_this_model_cannot_take_is_refused(world, settings, gpus, said):
     assert said in _refused(world, settings=settings, hardware={"gpu_count": gpus})
 
 
+def test_a_split_this_model_takes_is_kept_as_published(world, monkeypatch, llama3b_arch):
+    import rigtune.backends.vllm as vl
+
+    few_heads = llama3b_arch.model_copy(update={"num_kv_heads": 2})
+    monkeypatch.setattr(vl, "load_arch", lambda spec, token=None: few_heads)
+    world.hw = _machine(gpus=4)
+    split = {"settings": {"tp": 4, "dcp": 2}, "hardware": {"gpu_count": 4}}
+    ready = _check(world, **split)
+    assert (ready.profile.config.dcp, ready.profile.layout) == (2, "tp")
+    assert ready.profile.split_vram_bytes == [80 * GiB] * 4  # what serving it later is checked against
+    world.hw.backends["vllm"] = world.hw.backends["vllm"].model_copy(update={"version": "0.34.0"})
+    assert "DCP requires a verified engine version" in _refused(world, **split)
+
+
 # --------------------------------------------------------------------------- the user's own command
 
 
