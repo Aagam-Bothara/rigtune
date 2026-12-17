@@ -181,6 +181,26 @@ def test_a_block_drafter_is_planned_by_its_own_config_at_that_commit(world, monk
     assert "states no block size" in _refused(world, settings=settings)
 
 
+def test_a_draft_sglang_has_no_room_for_is_refused(world, monkeypatch):
+    on_sglang = {"engine": {"name": "sglang", "version": "0.5.23"}}
+    settings = {"spec_decode": f"draft:{DRAFT}:4", "spec_revision": SHA_DRAFT, "gpu_memory_utilization": 0.9}
+    _draft_files(monkeypatch)
+    assert _check(world, settings=settings, **on_sglang).profile.launch_args.count(SHA_DRAFT) == 1
+    _draft_files(monkeypatch, size_bytes=12 * GiB)  # outside the 90% the engine reserves
+    assert "no room for its draft model" in _refused(world, settings=settings, **on_sglang)
+
+
+def test_the_models_own_head_is_sized_at_the_pinned_commit(world, monkeypatch):
+    import rigtune.introspect as ins
+
+    asked = []
+    head = ins.MtpHead(layers=1, config_key="mtp", tensors=9, bytes=GiB, shared_bytes=GiB)
+    monkeypatch.setattr(ins, "inspect_model",
+                        lambda spec, **kw: asked.append(spec.revision) or ins.ModelFacts(mtp=head))
+    ready = _check(world, settings={"spec_decode": "mtp:2"})
+    assert asked == [SHA_MODEL] and ready.profile.prepared.spec_bytes == {"mtp": GiB, "mtp_shared": GiB}
+
+
 @pytest.mark.parametrize("fields, said", [({"sha": "c" * 40}, "not known"), ({"size_bytes": None}, "not known")])
 def test_a_draft_that_cannot_be_read_at_its_commit_is_refused(world, monkeypatch, fields, said):
     _draft_files(monkeypatch, **fields)
@@ -278,6 +298,9 @@ def test_a_split_this_model_takes_is_kept_as_published(world, monkeypatch, llama
     ready = _check(world, **split)
     assert (ready.profile.config.dcp, ready.profile.layout) == (2, "tp")
     assert ready.profile.split_vram_bytes == [80 * GiB] * 4  # what serving it later is checked against
+    world.hw.gpus[3].vram_free_bytes = 2 * GiB
+    assert "cannot verify fit on GPU 3" in _refused(world, **split)
+    world.hw.gpus[3].vram_free_bytes = 79 * GiB
     world.hw.backends["vllm"] = world.hw.backends["vllm"].model_copy(update={"version": "0.34.0"})
     assert "DCP requires a verified engine version" in _refused(world, **split)
 
