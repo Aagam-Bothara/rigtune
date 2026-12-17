@@ -401,6 +401,7 @@ def _check_backend_capabilities(
             _append_unique(no_reasons, f"{entry.engine.name} does not support kv_tier")
         else:
             host_gib, disk_gib = parse_kv_tier(entry.settings.kv_tier)
+            engines = max(1, min(entry.settings.replicas, len(hw.gpus) // max(1, cfg.tp)))
             tier_failed = False
             if cfg.tp > 1:
                 _append_unique(
@@ -416,40 +417,48 @@ def _check_backend_capabilities(
                 tier_failed = True
             if host_gib > 0 and hw.cpu.ram_total_bytes > 0:
                 reserve = backend.tier_host_reserve()
-                need_bytes = backend.tier_host_need(cfg, host_gib * GiB) + reserve
+                need_bytes = engines * (backend.tier_host_need(cfg, host_gib * GiB) + reserve)
                 if hw.cpu.ram_total_bytes < need_bytes:
+                    eng_note = f" across {engines} engines" if engines > 1 else ""
                     _append_unique(
                         no_reasons,
-                        f"kv_tier={entry.settings.kv_tier!r} needs ~{need_bytes / GiB:.0f} GiB host RAM "
-                        f"(including reserve); local machine has {hw.cpu.ram_total_bytes / GiB:.0f} GiB",
+                        f"kv_tier={entry.settings.kv_tier!r} needs ~{need_bytes / GiB:.0f} GiB host RAM"
+                        f"{eng_note} (including reserve); local machine has {hw.cpu.ram_total_bytes / GiB:.0f} GiB",
                     )
                     tier_failed = True
             if disk_gib > 0:
-                disk_refusal = backend.tier_disk_refusal()
-                if disk_refusal:
-                    _append_unique(no_reasons, disk_refusal)
+                if engines > 1:
+                    _append_unique(
+                        no_reasons,
+                        f"kv_tier={entry.settings.kv_tier!r} disk tier is not supported across {engines} engines",
+                    )
                     tier_failed = True
                 else:
-                    mount_refusal = kvtier.refusal()
-                    if mount_refusal:
-                        _append_unique(no_reasons, mount_refusal)
+                    disk_refusal = backend.tier_disk_refusal()
+                    if disk_refusal:
+                        _append_unique(no_reasons, disk_refusal)
                         tier_failed = True
                     else:
-                        disk_budget = disk_tier_budget(kvtier.tier_root())
-                        if disk_budget <= 0:
-                            _append_unique(
-                                no_reasons,
-                                f"kv_tier={entry.settings.kv_tier!r} needs {disk_gib} GiB disk space, "
-                                "but free local disk space could not be verified",
-                            )
+                        mount_refusal = kvtier.refusal()
+                        if mount_refusal:
+                            _append_unique(no_reasons, mount_refusal)
                             tier_failed = True
-                        elif disk_gib * GiB > disk_budget:
-                            _append_unique(
-                                no_reasons,
-                                f"kv_tier={entry.settings.kv_tier!r} needs {disk_gib} GiB disk space; "
-                                f"local disk budget is {disk_budget / GiB:.0f} GiB",
-                            )
-                            tier_failed = True
+                        else:
+                            disk_budget = disk_tier_budget(kvtier.tier_root())
+                            if disk_budget <= 0:
+                                _append_unique(
+                                    no_reasons,
+                                    f"kv_tier={entry.settings.kv_tier!r} needs {disk_gib} GiB disk space, "
+                                    "but free local disk space could not be verified",
+                                )
+                                tier_failed = True
+                            elif disk_gib * GiB > disk_budget:
+                                _append_unique(
+                                    no_reasons,
+                                    f"kv_tier={entry.settings.kv_tier!r} needs {disk_gib} GiB disk space; "
+                                    f"local disk budget is {disk_budget / GiB:.0f} GiB",
+                                )
+                                tier_failed = True
             if not tier_failed:
                 _append_unique(
                     close_reasons,

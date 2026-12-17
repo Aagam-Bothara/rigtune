@@ -523,6 +523,38 @@ def test_s1_llamacpp_gguf_pick_never_returns_same_and_warns_weights_may_differ()
     assert any("gguf" in r.lower() and "measured" in r.lower() for r in res.reasons)
 
 
+def test_f6_kv_tier_counts_all_replica_engines_and_refuses_disk_with_multiple_engines(monkeypatch):
+    # F6: kv_tier="host:64" on 4 replica engines needs 4 * (64 GiB + reserve), so 256 GiB host RAM
+    # MUST return "no" (while 512 GiB returns "close"); disk tier with engines > 1 MUST return "no"!
+    entry_host4 = _entry(
+        hardware={"gpu_count": 4, "interconnect": "nvlink"},
+        settings={"tp": 1, "replicas": 4, "kv_tier": "host:64"},
+    )
+    hw_256 = _hw(gpu_count=4, ram_gib=256)
+    res_no = fit(entry_host4, hw_256, {})
+    assert res_no.level == "no"
+    assert any("host ram" in r.lower() or "kv_tier" in r.lower() for r in res_no.reasons)
+
+    hw_512 = _hw(gpu_count=4, ram_gib=512)
+    res_close = fit(entry_host4, hw_512, {})
+    assert res_close.level == "close"
+
+    # Disk part with engines > 1 MUST be refused even when disk mount and budget look fine!
+    import importlib
+
+    fit_mod = importlib.import_module("rigtune.hub.fit")
+    monkeypatch.setattr("rigtune.kvtier.refusal", lambda: None)
+    monkeypatch.setattr(fit_mod, "disk_tier_budget", lambda _root: 1024 * 1024**3)
+    entry_disk2 = _entry(
+        hardware={"gpu_count": 2, "interconnect": "nvlink"},
+        settings={"tp": 1, "replicas": 2, "kv_tier": "host:16+disk:32"},
+    )
+    res_disk_no = fit(entry_disk2, _hw(gpu_count=2, ram_gib=512), {})
+    assert res_disk_no.level == "no"
+    assert any("disk" in r.lower() and ("engine" in r.lower() or "replica" in r.lower()) for r in res_disk_no.reasons)
+
+
+
 
 
 
