@@ -432,7 +432,7 @@ def _second_run_dies(world, monkeypatch, row: str) -> None:
     def flaky(cfg, stage, replicas=1):
         res = real(cfg, stage, replicas)
         if stage == row and world.stages.count(stage) == 2:
-            return TrialResult(config=cfg, stage=stage, metrics=TrialMetrics(), launched=False, error="died")
+            return TrialResult(config=cfg, stage=stage, metrics=TrialMetrics(), launched=False, error="\x1b[2Jdied")
         return res
 
     monkeypatch.setattr(world, "trial", flaky)
@@ -443,7 +443,8 @@ def test_a_pick_whose_rival_does_not_run_here_is_recommended_with_nothing_to_com
     world.speeds["other"] = "\x1b[2Jcould not bind\nmore"
     got = _measured(world, against)
     assert got.won and f"recommended: {name} did not run here (" in got.said
-    assert "could not bind), so there was nothing to compare the pick with" in got.said and "\x1b" not in got.said and "keep" not in got.said
+    assert "could not bind), so there was nothing to compare the pick with" in got.said
+    assert "\x1b" not in got.said and "keep" not in got.said
     saved = _saved(got)
     assert [t.stage for t in saved.calibration_table] == ["pull"] and "which did not run" in saved.notes[1]
 
@@ -457,6 +458,13 @@ def test_a_pick_that_alone_meets_the_limits_is_recommended(world):
     assert "over the limits" in saved.notes[1]
     world.more["rigtune"] = {"answers": AnswerStats(answers=16, mean_tokens=20, finish_reasons={"stop": 16})}
     assert not _measured(world).won  # its answers became much shorter
+
+
+def test_a_rival_that_failed_one_run_settles_nothing(world, monkeypatch):
+    _second_run_dies(world, monkeypatch, "compare:vllm-default")
+    got = _measured(world)
+    assert not got.won and "the stock vLLM set-up failed 1 of its 2 runs (\\x1b[2Jdied)" in got.said
+    assert "\x1b" not in got.said and "run this again with --repeats 3" in got.said
 
 
 def test_one_failed_run_of_the_pick_is_enough_not_to_recommend_it(world, monkeypatch):

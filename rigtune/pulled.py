@@ -429,6 +429,10 @@ def outcome(ready: Ready, result: ComparisonResult, repeats: int) -> Tuple[bool,
     elif not any(r.ok for r in rival.run_records):
         return True, lines + [f"recommended: {name} did not run here ({_first_line(rival.error)}), so there was "
                               f"nothing to compare the pick with. The pick met your limits in every run{graded}"]
+    elif lost := sum(not r.ok for r in rival.run_records):
+        error = _first_line(next(r.error for r in rival.run_records if not r.ok))
+        why = (f"{name} failed {lost} of its {repeats} runs ({error}), so its speed is not settled: run this again with "
+               f"--repeats {max(3, repeats + 1)}")
     elif not v.counted_runs:
         cards = f", on {mine} GPUs against {theirs}" if mine > theirs else ""
         return True, lines + [f"recommended: the pick is the only one that meets your limits: {name} missed them in "
