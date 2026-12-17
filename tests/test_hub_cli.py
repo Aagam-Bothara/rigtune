@@ -492,6 +492,35 @@ def test_small4_cli_pull_escapes_rich_markup_in_skipped_reasons(monkeypatch):
     assert "[bold red]FAKE-SKIP-REASON[/bold red]" in res.output
 
 
+def test_f4_cli_search_warns_when_some_publishers_time_out_and_one_answers(monkeypatch):
+    # F4 Case 2: if five publishers time out and one answers, search shows the one AND a warning!
+    from rigtune.hub.entry import HubError
+
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    monkeypatch.setattr("rigtune.hub.cli._default_hub", lambda: hub)
+    monkeypatch.setattr("rigtune.hub.cli._probe_hardware", _hw)
+
+    for i in range(5):
+        push(_entry(), f"flaky{i}/rigtune-qwen:a100", hub, public=True)
+    push(_entry(), "alice/rigtune-qwen:good", hub, public=True)
+
+    orig_dl = hub.download_bytes
+
+    def flaky_dl(repo_id: str, filename: str, *, revision: str, max_bytes: int) -> bytes:
+        if repo_id.startswith("flaky"):
+            raise HubError("timed out contacting huggingface.co")
+        return orig_dl(repo_id, filename, revision=revision, max_bytes=max_bytes)
+
+    hub.download_bytes = flaky_dl  # type: ignore[method-assign]
+    res = runner.invoke(hub_app, ["search", "Qwen/Qwen3-8B"], env={"COLUMNS": "160"})
+    assert res.exit_code == 0, res.output
+    assert "alice/rigtune-qwen:good" in res.output
+    assert "5" in res.output
+    assert "download error" in res.output.lower() or "warning" in res.output.lower()
+
+
+
 
 
 

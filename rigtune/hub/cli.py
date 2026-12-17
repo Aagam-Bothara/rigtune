@@ -150,6 +150,11 @@ def search_cmd(
             f"Note: search was cut short ({escape('; '.join(found.truncation_reasons))}); "
             "pass an explicit owner/repo:tag if your pick was not shown."
         )
+    if getattr(found, "download_errors", 0) > 0:
+        out.print(
+            f"[yellow]Warning[/]: {found.download_errors} download error(s) occurred while contacting "
+            "the Hugging Face Hub; some picks may be missing."
+        )
     out.print(
         "Metrics above are self-reported by each publisher; rigtune re-measures locally before serving."
     )

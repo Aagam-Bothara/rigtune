@@ -1238,6 +1238,46 @@ def test_f3_search_caps_single_index_at_128_kib_while_push_keeps_512_kib():
     assert "alice/big-index" in url
 
 
+def test_f4_pull_all_passed_over_reports_cut_short_and_junk_600kb_index_not_unreachable(monkeypatch):
+    # F4 Case 1: when search was cut short AND every collected candidate was passed over during pull,
+    # pull's error MUST say the search was cut short!
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    d_bad = json.loads(_entry(model_id="Qwen/Qwen3-8B", title="bad").to_json().decode("utf-8"))
+    d_bad["model"]["revision"] = "f" * 40
+    bad_entry = parse(json.dumps(d_bad).encode("utf-8"))
+    for i in range(4):
+        push(bad_entry, f"hostile{i}/rigtune-qwen:p", hub, public=True)
+        hub.set_stats(f"hostile{i}/rigtune-qwen", downloads=100 - i)
+    monkeypatch.setattr("rigtune.hub.ops.MAX_SEARCH_REPOS", 2)
+    with pytest.raises(HubError) as exc_cut:
+        pull("Qwen/Qwen3-8B", _hw(), hub)
+    msg_cut = str(exc_cut.value).lower()
+    assert "passed over" in msg_cut
+    assert "cut short" in msg_cut
+
+    # F4 Case 3: one 600 KB junk index with nothing else MUST say "no Hub picks found",
+    # NOT "could not reach the Hugging Face Hub"!
+    hub_junk = FakeHub()
+    e_ok = _entry(model_id="Qwen/Qwen3-8B")
+    readme = render_card_readme("junk/rigtune-qwen", "Qwen/Qwen3-8B", {"p": e_ok})
+    hub_junk.commit_files(
+        "junk/rigtune-qwen",
+        {"index.json": b"{" + (b" " * (600 * 1024)) + b"}", "README.md": readme},
+        message="600kb junk index",
+        public=True,
+    )
+    res_junk = search("Qwen/Qwen3-8B", _hw(), hub_junk)
+    assert res_junk == []
+    assert res_junk.download_errors == 0
+    with pytest.raises(HubError) as exc_junk:
+        pull("Qwen/Qwen3-8B", _hw(), hub_junk)
+    msg_junk = str(exc_junk.value).lower()
+    assert "no hub picks found" in msg_junk
+    assert "could not reach" not in msg_junk
+
+
+
 
 
 

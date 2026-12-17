@@ -425,7 +425,7 @@ def search(
         cap = min(max_bytes, remaining_phase, remaining_author)
         try:
             data = hub.download_bytes(repo_id, filename, revision=commit, max_bytes=cap)
-        except HubError:
+        except HubSizeError:
             if cap < max_bytes:
                 if remaining_phase <= remaining_author:
                     _note_cut(f"{phase} byte cap ({phase_budget} bytes) reached")
@@ -522,12 +522,14 @@ def search(
                 break
             if author_bad_picks.get(author_key, 0) >= MAX_BAD_PICKS_PER_AUTHOR:
                 continue
-            if author_downloads.get(author_key, 0) >= MAX_DOWNLOADS_PER_AUTHOR:
-                continue
-            if author_pick_bytes.get(author_key, 0) >= MAX_PICK_BYTES_PER_AUTHOR:
-                continue
             queue = pick_queues[author_key]
             if not queue:
+                continue
+            if author_downloads.get(author_key, 0) >= MAX_DOWNLOADS_PER_AUTHOR:
+                _note_cut(f"per-publisher download cap ({MAX_DOWNLOADS_PER_AUTHOR}) reached")
+                continue
+            if author_pick_bytes.get(author_key, 0) >= MAX_PICK_BYTES_PER_AUTHOR:
+                _note_cut("per-publisher pick byte cap reached")
                 continue
             _score, repo, commit, tag = queue.pop(0)
             try:
@@ -536,8 +538,8 @@ def search(
                 )
                 if raw is None:
                     continue
-            except HubNotFoundError as exc:
-                logger.debug("skipping missing pick %s:%s: %s", repo.repo_id, tag, exc)
+            except (HubNotFoundError, HubSizeError) as exc:
+                logger.debug("skipping missing or oversized pick %s:%s: %s", repo.repo_id, tag, exc)
                 author_bad_picks[author_key] = author_bad_picks.get(author_key, 0) + 1
                 if queue and author_bad_picks[author_key] < MAX_BAD_PICKS_PER_AUTHOR:
                     next_authors.append(author_key)
@@ -585,13 +587,17 @@ def search(
                 )
             )
             if queue:
-                if author_downloads.get(author_key, 0) < MAX_DOWNLOADS_PER_AUTHOR:
-                    next_authors.append(author_key)
-                else:
+                if author_downloads.get(author_key, 0) >= MAX_DOWNLOADS_PER_AUTHOR:
                     _note_cut(f"per-publisher download cap ({MAX_DOWNLOADS_PER_AUTHOR}) reached")
+                elif author_pick_bytes.get(author_key, 0) >= MAX_PICK_BYTES_PER_AUTHOR:
+                    _note_cut("per-publisher pick byte cap reached")
+                else:
+                    next_authors.append(author_key)
         active_authors = next_authors
 
     results.sort(key=lambda item: _rank_key(item, hw))
+    if len(results) > limit:
+        _note_cut(f"result limit ({limit} picks) reached ({len(results)} found)")
     return SearchResults(
         results[:limit],
         truncated=bool(truncation_reasons),
@@ -744,14 +750,16 @@ def pull(
         if not usable:
             best = matches[0]
             reasons = "; ".join(best.fit.reasons) if best.fit else "no compatible pick"
+            dl_errs = getattr(matches, "download_errors", 0)
             cut_note = (
                 f"; search was cut short ({'; '.join(matches.truncation_reasons)})"
                 if getattr(matches, "truncated", False)
                 else ""
             )
+            dl_note = f"; {dl_errs} download error(s) during search" if dl_errs > 0 else ""
             raise HubError(
                 f"found {len(matches)} pick(s) for {parsed.repo}, but none fits this machine "
-                f"(closest {best.ref}: {reasons}){cut_note}"
+                f"(closest {best.ref}: {reasons}){cut_note}{dl_note}"
             )
         skipped: List[Tuple[str, str]] = []
         author_failures: Dict[str, int] = {}
@@ -792,8 +800,16 @@ def pull(
                 continue
             return replace(pulled, skipped=tuple(skipped))
         summary = "; ".join(f"{r}: {why}" for r, why in skipped)
+        dl_errs = getattr(matches, "download_errors", 0)
+        cut_note = (
+            f"; search was cut short ({'; '.join(matches.truncation_reasons)})"
+            if getattr(matches, "truncated", False)
+            else ""
+        )
+        dl_note = f"; {dl_errs} download error(s) during search" if dl_errs > 0 else ""
         raise HubError(
-            f"found {len(usable)} compatible pick(s) for {parsed.repo}, but all were passed over ({summary})"
+            f"found {len(usable)} compatible pick(s) for {parsed.repo}, but all were passed over "
+            f"({summary}){cut_note}{dl_note}"
         )
 
     # Specific pick reference: resolve commit SHA FIRST so every download is immutable (anti-TOCTOU).
