@@ -537,8 +537,12 @@ class DisaggSupervisor:
         return self.pair.decode_urls
 
     def start(self) -> None:
-        if not self._launch():
-            return  # stopped while starting
+        try:
+            if not self._launch():
+                return  # stopped while starting
+        except BaseException:  # Ctrl+C while the engines load: none of them may keep its GPU
+            self.stop()
+            raise
         with self._lock:
             if self._stop.is_set():
                 return

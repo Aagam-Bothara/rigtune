@@ -254,9 +254,13 @@ class Supervisor:
         from rigtune import kvtier
 
         kvtier.sweep()  # disk tiers a killed rigtune left behind
-        self._check_tier()
-        if not self._launch():
-            return  # stopped while starting
+        try:
+            self._check_tier()
+            if not self._launch():
+                return  # stopped while starting
+        except BaseException:  # Ctrl+C while the engine loads, which takes minutes: it must not keep the GPU
+            self.stop()
+            raise
         with self._lock:
             if self._stop.is_set():
                 return

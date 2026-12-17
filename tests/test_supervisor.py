@@ -328,3 +328,40 @@ def test_a_disaggregated_pair_that_fails_to_start_reports_return_codes_and_its_l
         sup.start()
     assert "prefill rc=1, decode rc=None" in str(failed.value) and "CUDA out of memory" in str(failed.value)
     assert not sup.pair.alive() and not sup.status()["ready"]
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, RuntimeError])
+def test_an_interrupted_start_stops_the_engine_it_was_waiting_for(monkeypatch, error):
+    """Loading takes minutes, and Ctrl+C mostly comes then: serve's own shutdown is not set up yet."""
+    class Loading(FakeChild):
+        def wait_ready(self, timeout=None, **kwargs):
+            raise error()
+
+    be, child = FakeBackend(), Loading()
+    monkeypatch.setattr(be, "launch", lambda *a, **kw: child)
+    sup = Supervisor(be, _cfg(), None, port=12345)
+    with pytest.raises(error):
+        sup.start()
+    assert not child.alive() and sup._thread is None
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, RuntimeError])
+def test_an_interrupted_start_of_split_engines_stops_them(monkeypatch, error):
+    import rigtune.disagg as D
+    from tests.test_phases import _pd_spec
+
+    class Pair:
+        stopped = False
+
+        def wait_ready(self, timeout=None):
+            raise error()
+
+        def stop(self):
+            self.stopped = True
+
+    pair = Pair()
+    monkeypatch.setattr(D, "launch_pair", lambda *a, **kw: (pair, None))
+    sup = D.DisaggSupervisor(FakeBackend(), _pd_spec(), None)
+    with pytest.raises(error):
+        sup.start()
+    assert pair.stopped and sup._thread is None
