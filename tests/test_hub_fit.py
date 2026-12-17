@@ -523,6 +523,13 @@ def test_s1_llamacpp_gguf_pick_never_returns_same_and_warns_weights_may_differ()
     assert any("gguf" in r.lower() and "measured" in r.lower() for r in res.reasons)
 
 
-
-
-
+def test_fit_checks_a_kv_tier_on_an_engine_with_a_second_model():
+    """SGLang's second pool is sized from the draft's own config, which a pick does not carry: fit asks for the tier's
+    RAM alone and leaves the rest to the launch."""
+    pick = _entry(
+        engine={"name": "sglang", "version": "0.5.23", "libs": {}},
+        settings={"kv_tier": "host:64", "spec_decode": "mtp:1"},
+    )
+    assert fit(pick, _hw(backend="sglang", version="0.5.23", libs={}, ram_gib=256), {}).level == "close"
+    short = fit(pick, _hw(backend="sglang", version="0.5.23", libs={}, ram_gib=70), {})
+    assert short.level == "no" and any("host RAM" in r for r in short.reasons)

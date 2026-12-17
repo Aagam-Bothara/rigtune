@@ -868,3 +868,37 @@ def test_a_pool_the_log_garbles_is_not_known(engines, prepared_vllm, monkeypatch
     logs = ["Available KV cache memory: 1.2.3 GiB", *["Available KV cache memory: 18.0 GiB"] * 3]
     res, _ = _layout_trial(monkeypatch, prepared_vllm, _cfg(), logs=logs, read_pools=True)
     assert res.ok and res.memory.measured.kv_mb == 18 * 1024  # the others', as where one engine logged none
+
+
+# ---- an interrupted launch
+
+
+@pytest.mark.parametrize("when", ["second start", "waiting"])
+@pytest.mark.parametrize("error", [KeyboardInterrupt, OSError])
+def test_engines_started_before_an_interrupt_are_stopped(monkeypatch, when, error):
+    """launch_replicas returns the engines to its caller, who then stops them; interrupted, it must do so itself."""
+    from rigtune import layout
+
+    started, stopped = [], []
+
+    class Process:
+        def __init__(self, spec, port, url, log_path=None):
+            self.port = port
+
+        def start(self):
+            started.append(self)  # the process exists, and the interrupt comes before start() returns
+            if when == "second start" and len(started) == 2:
+                raise error()
+            return self
+
+        def wait_ready(self, timeout):
+            raise error()
+
+        def stop(self):
+            stopped.append(self)
+
+    monkeypatch.setattr(layout, "Process", Process)
+    backend = SimpleNamespace(health_path="/health", replica_launch_spec=lambda *a: None)
+    with pytest.raises(error):
+        layout.launch_replicas(backend, Config(backend="vllm", quant="bf16", ctx=4096, batch=8), None, [0, 1])
+    assert len(started) == 2 and stopped == started

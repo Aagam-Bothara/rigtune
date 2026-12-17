@@ -124,13 +124,20 @@ def launch_replicas(backend: BaseBackend, cfg: Config, model: PreparedModel, gpu
     groups = gpu_groups(gpus, cfg.tp)
     ports = _free_ports(len(groups))
     stamp = int(time.time())
-    procs = []
-    for group, port in zip(groups, ports):
-        spec = backend.replica_launch_spec(cfg, model, port, group)
-        log = log_dir / f"{stamp}_replica{'-'.join(map(str, group))}.log" if log_dir else None
-        procs.append(Process(spec, port, f"http://127.0.0.1:{port}{backend.health_path}", log_path=log).start())
-    rs = ReplicaSet(procs)
-    if not all(p.wait_ready(timeout=startup_timeout) for p in procs):
+    rs = ReplicaSet([])
+    procs = rs.processes
+    try:
+        for group, port in zip(groups, ports):
+            spec = backend.replica_launch_spec(cfg, model, port, group)
+            log = log_dir / f"{stamp}_replica{'-'.join(map(str, group))}.log" if log_dir else None
+            proc = Process(spec, port, f"http://127.0.0.1:{port}{backend.health_path}", log_path=log)
+            procs.append(proc)  # before it starts: an interrupt during the start must find it
+            proc.start()
+        ready = all(p.wait_ready(timeout=startup_timeout) for p in procs)
+    except BaseException:  # Ctrl+C included: the caller never gets the set, so nobody else could stop them
+        rs.stop()
+        raise
+    if not ready:
         err = "replicas failed to start: " + ", ".join(f"GPU {','.join(map(str, g))} rc={p.returncode()}"
                                                        for g, p in zip(groups, procs))
         tail = next((p.tail_log(10) for p in procs if p.tail_log(10)), "")

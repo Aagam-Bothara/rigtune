@@ -416,7 +416,9 @@ def _check_backend_capabilities(
                 tier_failed = True
             if host_gib > 0 and hw.cpu.ram_total_bytes > 0:
                 reserve = backend.tier_host_reserve()
-                need_bytes = backend.tier_host_need(cfg, host_gib * GiB) + reserve
+                # The tier alone: what an engine adds for a second model (tier_host_need) depends on that model's
+                # config, which a pick does not carry. The launch checks it with the model at hand.
+                need_bytes = host_gib * GiB + reserve
                 if hw.cpu.ram_total_bytes < need_bytes:
                     _append_unique(
                         no_reasons,
