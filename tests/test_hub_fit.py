@@ -188,7 +188,7 @@ def test_fit_close_on_minor_lib_or_flashinfer_or_cuda_tag_change():
     assert any("flashinfer" in r for r in res_fi.reasons)
 
 
-def test_fit_close_on_same_major_cc_more_vram_fewer_replicas_and_interconnect():
+def test_fit_on_same_major_cc_more_vram_fewer_replicas_and_interconnect():
     # H100 80GB entry on H200 141GB (both cc 9.0) -> close
     h100 = _entry(hardware={"gpu_name": "NVIDIA H100 80GB HBM3", "compute_capability": [9, 0], "vram_gib": 80})
     h200 = _hw(name="NVIDIA H200", cc=(9, 0), vram_gib=141)
@@ -196,11 +196,11 @@ def test_fit_close_on_same_major_cc_more_vram_fewer_replicas_and_interconnect():
     assert res_h200.level == "close"
     assert any("H100" in r or "H200" in r or "GPU" in r for r in res_h200.reasons)
 
-    # Entry has tp=1, replicas=4 on 4 GPUs; local has 2 GPUs -> close; `rigtune pull` runs a pick as it was
-    # published or not at all, so the reason promises no fewer replicas
+    # Entry has tp=1, replicas=4 on 4 GPUs; local has 2 GPUs -> no: `rigtune pull` runs a pick as it was published
+    # or not at all
     rep4 = _entry(hardware={"gpu_count": 4}, settings={"tp": 1, "replicas": 4})
     res_rep = fit(rep4, _hw(gpu_count=2), {})
-    assert res_rep.level == "close"
+    assert res_rep.level == "no"
     assert ("entry used 4 GPUs (tp=1, replicas=4); this machine has 2 GPU(s), too few to run it as published"
             in res_rep.reasons)
 

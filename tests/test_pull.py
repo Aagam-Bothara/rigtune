@@ -358,8 +358,20 @@ def test_each_gpu_the_pick_would_run_on_must_hold_it(world):
 
 
 def test_more_engines_than_the_gpus_present_are_refused(world):
-    said = _refused(world, settings={"replicas": 2}, hardware={"gpu_count": 2})
-    assert said == "it runs 2 engines of 1 GPU(s) each, and this machine has 1 NVIDIA GPU(s)"
+    two = world.hw
+    world.hw = _machine(gpus=2)
+    found = world.pulled(settings={"replicas": 2}, hardware={"gpu_count": 2})
+    with pytest.raises(pulled.PullRefused) as exc:  # on a machine that lost a GPU since the hub's own check of it
+        pulled.check(found, two, get_workload("default"), "balanced", None)
+    assert str(exc.value) == "it runs 2 engines of 1 GPU(s) each, and this machine has 1 NVIDIA GPU(s)"
+
+
+def test_a_pick_for_more_gpus_is_passed_over_for_one_that_fits(world):
+    """The one for two GPUs ranks first in every other way. Chosen, it could only be refused."""
+    world.publish("alice/rigtune-qwen:two", settings={"replicas": 2}, hardware={"gpu_count": 2})
+    world.hub.set_stats("alice/rigtune-qwen", downloads=10_000)
+    world.publish("bob/rigtune-qwen:one")
+    assert world.hw.gpus[1:] == [] and pull(MODEL, world.hw, world.hub).repo == "bob/rigtune-qwen"
 
 
 def test_the_ram_caches_of_all_its_engines_are_counted_together(world, monkeypatch):
@@ -774,7 +786,7 @@ def test_a_losing_pull_saves_nothing_and_keeps_the_users_command(world):
 
 def test_a_refused_pull_launches_and_downloads_nothing(world):
     res = world.invoke(world.publish(settings={"replicas": 2}, hardware={"gpu_count": 2}))
-    assert res.exit_code == 1 and "not measured here: it runs 2 engines" in res.output
+    assert res.exit_code == 1 and "this machine has 1 GPU(s), too few to run it as published" in res.output
     assert not world.stages and not world.downloads
 
 

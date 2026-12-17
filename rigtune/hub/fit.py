@@ -539,8 +539,9 @@ def fit(
                     f"entry requires tp={need_tp} GPUs, but this machine has {len(hw.gpus)}",
                 )
             elif len(hw.gpus) < need_total:
+                # rigtune pull measures a pick as published, so `pull OWNER/MODEL` must go on to one that fits here.
                 _append_unique(
-                    close_reasons,
+                    no_reasons,
                     f"entry used {need_total} GPUs (tp={need_tp}, replicas={entry.settings.replicas}); "
                     f"this machine has {len(hw.gpus)} GPU(s), too few to run it as published",
                 )
