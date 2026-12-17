@@ -10,7 +10,7 @@ import hashlib
 import time
 from typing import Any, ClassVar, Dict, List, Literal, Mapping, Optional, Tuple
 
-from pydantic import AliasChoices, BaseModel, Field, field_validator, model_serializer
+from pydantic import AliasChoices, BaseModel, Field, PrivateAttr, field_validator, model_serializer
 
 Objective = Literal["throughput", "latency", "balanced", "efficiency"]
 OBJECTIVES: Tuple[str, ...] = ("throughput", "latency", "balanced", "efficiency")
@@ -820,6 +820,34 @@ class StartupCost(BaseModel):
     parsed: List[str] = Field(default_factory=list)  # which lines were found: an empty list read nothing
 
 
+class TrialTiming(BaseModel):
+    """Parent-clock offsets from a single runner attempt, only in the local ledger.
+
+    A missing end means we didn't see the call return. Stopping the engine and
+    waiting for device memory are separate observations, neither proves release.
+    """
+
+    _origin: float = PrivateAttr(default_factory=lambda: time.monotonic())
+    memory_start_s: Optional[float] = None
+    memory_end_s: Optional[float] = None
+    launch_start_s: Optional[float] = None
+    launch_end_s: Optional[float] = None
+    health_end_s: Optional[float] = None
+    healthy: Optional[bool] = None
+    measure_start_s: Optional[float] = None
+    measure_end_s: Optional[float] = None
+    quality_start_s: Optional[float] = None
+    quality_end_s: Optional[float] = None
+    gate_start_s: Optional[float] = None
+    gate_end_s: Optional[float] = None
+    exception_s: Optional[float] = None
+    stop_start_s: Optional[float] = None
+    stop_end_s: Optional[float] = None
+
+    def elapsed(self) -> float:
+        return round(time.monotonic() - self._origin, 6)
+
+
 class TrialResult(BaseModel):
     config: Config
     stage: str
@@ -839,6 +867,7 @@ class TrialResult(BaseModel):
     # model dump like failure_kind, so profiles and comparison results stay as they were; the trial ledger records it
     # beside the trial, not inside it.
     startup: Optional[StartupCost] = Field(default=None, exclude=True)
+    timing: Optional[TrialTiming] = Field(default=None, exclude=True)
 
     @property
     def ok(self) -> bool:

@@ -31,7 +31,7 @@ from rigtune.calibrate.datasets import CHARS_PER_TOKEN, Session, Step
 from rigtune.calibrate.pressure import CacheWatch, LayoutWatch
 from rigtune.calibrate.tokens import TokenCounter, worst_source
 from rigtune.calibrate.workload import TURN_OVERHEAD, Workload
-from rigtune.models import AnswerStats, HostPressure, Remeasured, TrialMetrics
+from rigtune.models import AnswerStats, HostPressure, Remeasured, TrialMetrics, TrialTiming
 
 logger = logging.getLogger(__name__)
 
@@ -1890,6 +1890,7 @@ def run_trial(
     on_level: Optional[Callable[[int, List[RequestOutcome]], None]] = None,
     redo: Optional[doctor.Redos] = None,
     watch: Sequence[str] = (),
+    timing: Optional[TrialTiming] = None,
 ) -> TrialMetrics:
     """Run the workload at each concurrency level and fold into one TrialMetrics.
 

@@ -26,6 +26,7 @@ import dataclasses
 import itertools
 import logging
 import math
+import os
 import random
 import re
 import time
@@ -57,6 +58,7 @@ from rigtune.models import (
     PreparedModel,
     SpecAcceptance,
     StartupCost,
+    TrialTiming,
     TrialMetrics,
     TrialResult,
 )
@@ -708,7 +710,9 @@ class SubprocessTrialRunner:
     def run(self, cfg: Config, stage: str, arrival_rate: Optional[float] = None) -> TrialResult:
         from rigtune.pairing import redact_trial
         self._stamps = None
-        result = self._run(cfg, stage, arrival_rate)
+        timing = TrialTiming() if cfg.tp == 1 and os.getenv("RIGTUNE_TRIAL_TIMING") == "1" else None
+        result = self._run(cfg, stage, arrival_rate, timing)
+        result.timing = timing
         if self._stamps is not None:  # an engine process was started for this trial, ready or not
             started, ready, log, stopped = self._stamps
             result.startup = StartupCost(
@@ -717,7 +721,8 @@ class SubprocessTrialRunner:
         model = self.models[cfg.backend]
         return redact_trial(result, getattr(model, "spec_paths", {}))
 
-    def _run(self, cfg: Config, stage: str, arrival_rate: Optional[float] = None) -> TrialResult:
+    def _run(self, cfg: Config, stage: str, arrival_rate: Optional[float] = None,
+             timing: Optional[TrialTiming] = None) -> TrialResult:
         backend = self.backends[cfg.backend]
         model = self.models[cfg.backend]
         port = free_port()
@@ -733,7 +738,11 @@ class SubprocessTrialRunner:
             hooks = dataclasses.replace(hooks, tier_report=True,
                                         tier_details_field=backend.tier_details_field())
         observation = MemoryObservation(predicted=self._predict(cfg, backend, model))
+        if timing is not None:
+            timing.memory_start_s = timing.elapsed()
         waited = self.memory_floor.wait(hooks.gpu_ids, self.sleep)  # the last engine's processes gone first
+        if timing is not None:
+            timing.memory_end_s = timing.elapsed()
         if waited:
             logger.info("waited %.0f s for the GPUs' memory to come back down before launching %s", waited, cfg.key())
         baseline_mb = device_used_mb(hooks.gpu_ids)
@@ -744,8 +753,16 @@ class SubprocessTrialRunner:
                 kvtier.clear(port)  # starts empty: files another engine left are hits this one never earned
                 if cfg.tier_gib[1]:
                     kvtier.prepare(port)  # a 0700 directory of its own; a full disk fails the trial (OSError)
+            if timing is not None:
+                timing.launch_start_s = timing.elapsed()
             proc = backend.launch(cfg, model, port, log_path=log_path)
-            if not proc.wait_ready(timeout=self.startup_timeout):
+            if timing is not None:
+                timing.launch_end_s = timing.elapsed()
+            ready = proc.wait_ready(timeout=self.startup_timeout)
+            if timing is not None:
+                timing.health_end_s = timing.elapsed()
+                timing.healthy = ready
+            if not ready:
                 tail, log = proc.tail_log(20), proc.tail_log(400)
                 observation.measured = parse_log(cfg.backend, log)
                 kills = 0 if doctor.holds_host_memory(cfg) else doctor.oom_kills_between(host_before, doctor.read_host())
@@ -807,8 +824,11 @@ class SubprocessTrialRunner:
                 size = getattr(proc, "log_size", None)  # a stand-in process may keep no log
                 spec_window = (spec_counters(f"http://127.0.0.1:{port}", hooks) if cfg.backend == "vllm" else None,
                                size() if size else 0)
+            if timing is not None:
+                timing.measure_start_s = timing.elapsed()
             metrics = run_trial(
                 f"http://127.0.0.1:{port}", hooks, self.workload, pid=proc.pid,
+                **({"timing": timing} if timing is not None else {}),
                 request_timeout=self.request_timeout, enough=self.enough, close_call=self.close_call,
                 idle_tail_s=self.idle_tail_s, arrival_rate=arrival_rate, answers=self.answers, redo=self.redos,
                 **({"on_level": self.on_level} if self.on_level is not None else {}),
@@ -817,18 +837,28 @@ class SubprocessTrialRunner:
                 **({"watch": [f"http://127.0.0.1:{port}"]}
                    if stage == "layout" or (cfg.tp > 1 and not stage.startswith("compare")) else {}),
             )
+            if timing is not None:
+                timing.measure_end_s = timing.elapsed()
             if spec_window is not None and metrics.ok:
                 metrics.spec_acceptance = _acceptance(cfg.backend, spec_window, port, hooks, proc)
             if self.quality is not None and metrics.ok and arrival_rate is None:
                 # The engine is up and warm: answer the quality prompts here rather than launch it again later.
+                if timing is not None:
+                    timing.quality_start_s = timing.elapsed()
                 self.quality.record(f"http://127.0.0.1:{port}", cfg.backend, cfg.quant)
+                if timing is not None:
+                    timing.quality_end_s = timing.elapsed()
             observation.measured = merge(
                 parse_log(cfg.backend, proc.tail_log(400)), metrics.peak_mem_mb, baseline_mb,
                 metrics.telemetry_source,
             )
             if self.gate is not None and metrics.ok:
                 # Same warm engine, after the log is read: grading traffic would push its memory lines out of the tail.
+                if timing is not None:
+                    timing.gate_start_s = timing.elapsed()
                 self.gate.record(f"http://127.0.0.1:{port}", hooks.model_name, cfg)
+                if timing is not None:
+                    timing.gate_end_s = timing.elapsed()
             err = None
             if not metrics.ok:
                 err = metrics.failure_summary()
@@ -837,6 +867,8 @@ class SubprocessTrialRunner:
             return TrialResult(config=cfg, stage=stage, metrics=metrics, error=err, memory=observation,
                                failure_kind="request_failures" if err else None)
         except Exception as exc:
+            if timing is not None:
+                timing.exception_s = timing.elapsed()
             if getattr(model, "spec_paths", {}):
                 from rigtune.pairing import redact_paths
                 logger.error("trial %s crashed: %s", cfg.key(), redact_paths(str(exc), model.spec_paths))
@@ -847,9 +879,13 @@ class SubprocessTrialRunner:
         finally:
             self._restore_power()
             if proc is not None:
+                if timing is not None:
+                    timing.stop_start_s = timing.elapsed()
                 t_stop = time.monotonic()
                 proc.stop()  # first, and whatever follows: nothing here may leave an engine holding the GPU
                 stopped = round(time.monotonic() - t_stop, 3)
+                if timing is not None:
+                    timing.stop_end_s = timing.elapsed()
                 log = ""
                 if cfg.backend in STARTUP_LOGS:  # the engines whose start-up lines are known
                     try:  # its file outlives the process; a log that cannot be read costs the record, not the trial

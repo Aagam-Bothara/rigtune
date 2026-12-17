@@ -346,6 +346,8 @@ class Ledger:
         }
         if res.startup is not None:  # beside the trial, so a rebuilt profile reads the same trial as before
             record["startup"] = res.startup.model_dump(mode="json")
+        if res.timing is not None:
+            record["timing"] = res.timing.model_dump(mode="json", exclude_none=True)
         record["trial"] = trial
         rid = self._append(record)
         self._recorded.append((res, rid))
