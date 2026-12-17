@@ -566,6 +566,9 @@ class TrialMetrics(BaseModel):
     reuse_distance: Optional[float] = None  # median requests dispatched between two steps of one session (P - 1)
     idle_gap: Optional[float] = None  # median of those dispatched after its previous step finished (P - c)
     working_set_tokens: Optional[int] = None  # peak of the live sessions' last prompts and answers, in tokens
+    # The sessions that peak is made of (effective_pool is a mean over the level). Left out of the file when unset, as
+    # on every trial without sessions and every profile written before it.
+    working_set_sessions: Optional[int] = None
     ttft_by_turn_ms: Dict[str, float] = Field(default_factory=dict)  # median time to first token, by step number
     # The engine's prompt counts for the steps served (p50/p90/max/mean), and steps reached per session (mean/max):
     # what a session profile records for the drift watch, from the level its winning trial was scored at.
@@ -650,7 +653,7 @@ class TrialMetrics(BaseModel):
         data = handler(self)
         for name in ("answers", "spec_acceptance", "hw_slowdown_share", "sw_thermal_share", "host",
                      "client_lag_p99_ms", "client_lag_max_ms", "client_busy_share", "remeasured",
-                     "task_p50_s", "task_p95_s", "tasks_done", "tasks_unfinished"):
+                     "task_p50_s", "task_p95_s", "tasks_done", "tasks_unfinished", "working_set_sessions"):
             if data.get(name) is None:
                 data.pop(name, None)
         if not data.get("client_bound"):

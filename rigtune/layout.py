@@ -144,10 +144,10 @@ GENERATORS_PER_REPLICA = 2
 
 
 def all_generators(workload: Workload, users: int, replicas: int) -> float:
-    """What to multiply a replicas trial's `working_set_tokens` and `effective_pool` by at a level of `users`, for all
-    the level's sessions. Its load generators each replay sessions of their own (calibrate/measure.py _drive_clients),
-    and the level records the largest working set any one of them saw and the sessions live in one of them: all the
-    sessions live over the most in one. The peaks of the processes need not fall together, so it can overstate."""
+    """What to multiply a replicas trial's `working_set_tokens` and `working_set_sessions` by at a level of `users`, for
+    all the level's sessions. Its load generators each replay sessions of their own (calibrate/measure.py _drive_clients),
+    and the level records the largest working set any one of them saw and the sessions behind it: all the sessions live
+    over the most in one. The peaks of the processes need not fall together, so it can overstate."""
     from rigtune.calibrate.measure import _apportion, _split_level
 
     dealt = _split_level(list(range(workload.level_requests(users))), GENERATORS_PER_REPLICA * replicas, users,

@@ -509,6 +509,7 @@ class RequestOutcome:
     distance: Optional[int] = None  # requests dispatched between this session's previous step and this one
     idle_gap: Optional[int] = None  # of those, the ones dispatched after its previous step had finished
     working_set: int = 0  # tokens the live sessions' last prompts and answers held when it was dispatched
+    holding: int = 0  # the live sessions those were: one whose first answer has not come holds none yet
     tag: str = ""  # Step.tag
     chained: bool = False  # sent the moment the step before it finished (Step.chain), ahead of the queue
     primer: bool = False  # a window's primer (Step.primer): it loads the GPU like any request, but is not measured
@@ -931,6 +932,7 @@ class _SessionScheduler:
         self.in_flight = 0
         self.dispatched = 0
         self.working_set = 0  # tokens the live sessions' last prompts and answers make up
+        self.holding = 0  # how many sessions make it up
         self.open_counted = 0  # counted sessions not yet ended
         self.skipped: List[RequestOutcome] = []
         self._admit()
@@ -966,6 +968,7 @@ class _SessionScheduler:
     def _retire(self, state: _LiveSession) -> None:
         self.live -= 1
         self.working_set -= state.footprint
+        self.holding -= state.footprint > 0
         if state.counted:
             self._count_open(-1)
         self._admit()
@@ -994,7 +997,8 @@ class _SessionScheduler:
                                   distance=None if state.last_seq is None else self.dispatched - state.last_seq - 1,
                                   idle_gap=None if state.done_at is None else self.dispatched - state.done_at,
                                   live=self.live, request_chars=len(rendered), reusable_chars=reusable,
-                                  working_set=self.working_set, tag=step.tag, chained=state.chained,
+                                  working_set=self.working_set, holding=self.holding, tag=step.tag,
+                                  chained=state.chained,
                                   primer=step.primer, lcp=step.lcp, new=step.new, filler=not state.counted)
             self.dispatched += 1
             self.in_flight += 1
@@ -1014,6 +1018,7 @@ class _SessionScheduler:
         state.advance(messages, out, self.history, self.counter)
         footprint = (out.prompt_tokens or 0) + out.tokens
         self.working_set += footprint - state.footprint
+        self.holding += (footprint > 0) - (state.footprint > 0)
         state.footprint, state.done_at = footprint, self.dispatched
         if state.chained:
             self.ready.insert(0, state)
@@ -1121,7 +1126,8 @@ async def _drive_sessions(base_url: str, hooks: LlmtraceHooks, workload: Workloa
                 state, messages, meta = pending.pop(fut)
                 out = fut.result()
                 for name in ("session", "turn", "seq", "distance", "idle_gap", "live", "request_chars",
-                             "reusable_chars", "working_set", "tag", "chained", "primer", "lcp", "new", "filler"):
+                             "reusable_chars", "working_set", "holding", "tag", "chained", "primer", "lcp", "new",
+                             "filler"):
                     setattr(out, name, getattr(meta, name))
                 sched.done(state, messages, out)
                 out.text = ""  # the history keeps the answer; the outcome need not
@@ -1220,7 +1226,8 @@ def _session_stats(outcomes: List[RequestOutcome], wall_s: float) -> Dict[str, A
     sent = [o for o in sent if not o.primer] or sent  # the rest describes measured requests, not windows' primers
     if sent and wall_s > 0:
         out["effective_pool"] = round(statistics.fmean(o.live for o in sent), 1)
-        out["working_set_tokens"] = max(o.working_set for o in sent)
+        peak = max(sent, key=lambda o: (o.working_set, o.holding))
+        out["working_set_tokens"], out["working_set_sessions"] = peak.working_set, peak.holding or None
     for name in ("distance", "idle_gap"):
         values = [getattr(o, name) for o in sent if getattr(o, name) is not None]
         if values:
@@ -1468,8 +1475,8 @@ _TIER_FIELDS = ("cached_by_source", "ttft_returning_ms", "ttft_returning_p95_ms"
 _REUSE_FIELDS = ("prompt_tokens_total", "cached_tokens_total", "prefix_reuse", "prefix_reuse_first",
                  "prefix_reuse_later", "reuse_expected", "reuse_expected_first", "reuse_expected_later",
                  "reuse_source", "sessions", "sessions_cut", "sessions_truncated", "mean_in_flight", "effective_pool",
-                 "reuse_distance", "idle_gap", "working_set_tokens", "ttft_by_turn_ms", "prompt_tokens_seen",
-                 "turns_seen")
+                 "reuse_distance", "idle_gap", "working_set_tokens", "working_set_sessions", "ttft_by_turn_ms",
+                 "prompt_tokens_seen", "turns_seen")
 _REUSE_FIELDS += ("refill_behind_edit", "reuse_by_kind", "chain_latency_ms")  # explicit requests (agent traces)
 
 

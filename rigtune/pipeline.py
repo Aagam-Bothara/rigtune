@@ -670,7 +670,8 @@ def tier_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: 
         if not m.working_set_tokens:
             return [], f"{lead}: its trial recorded no working set"
         mm = be.memory_model(hw)
-        held, live = float(m.working_set_tokens), m.effective_pool or m.concurrency or 1
+        # The sessions behind that peak; a trial recorded before they were counted has the level's mean.
+        held, live = float(m.working_set_tokens), m.working_set_sessions or m.effective_pool or m.concurrency or 1
         if engines > 1:  # recorded by one load generator, of its own sessions
             from rigtune.layout import all_generators
 
