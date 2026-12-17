@@ -172,6 +172,21 @@ class Supervisor:
         self.tier_warning = warning
         self.cfg = self.cfg.model_copy(update={"kv_tier": None})
 
+    def check_engram(self, engines: int = 1) -> None:
+        """Pinned weights cannot be dropped like a KV tier if available RAM shrank since calibration."""
+        if not isinstance(self.model, PreparedModel) or not self.model.engram:
+            return
+        pinned = self.model.engram_for(self.cfg)[1]
+        if not pinned:
+            return
+        from rigtune.hardware import probe_cpu
+        from rigtune.memory import host_tier_budget
+        from rigtune.models import HardwareDescriptor
+
+        hw = HardwareDescriptor(os="", python="", cpu=probe_cpu())
+        if pinned * engines > host_tier_budget(hw, self.backend.tier_host_reserve() * engines):
+            raise RuntimeError("Insufficient host RAM for the calibrated Engram tables. Free RAM or recalibrate.")
+
     def _check_tier(self) -> None:
         """Check the tier again before serving. A replica's is checked for all of them together, before any starts
         (layout.ReplicaSupervisor), and again for itself before it restarts (_claim_tier)."""
@@ -223,9 +238,9 @@ class Supervisor:
                 launched = len(room.launching) if room is not None else 0
                 try:
                     hw = HardwareDescriptor(os="", python="", cpu=probe_cpu())
-                    short = tier_room_refusal(hw, self.backend, self.cfg, need, 1 + starting)
+                    short = tier_room_refusal(hw, self.backend, self.cfg, need, 1 + starting, self.model)
                     for_sibling = bool(short and launched) and tier_room_refusal(
-                        hw, self.backend, self.cfg, need, 1 + starting - launched) is None
+                        hw, self.backend, self.cfg, need, 1 + starting - launched, self.model) is None
                 except Exception as exc:
                     reason = f"its host memory could not be checked ({exc})"
                     break
@@ -255,6 +270,8 @@ class Supervisor:
 
         kvtier.sweep()  # disk tiers a killed rigtune left behind
         try:
+            if self.gpu_index is None:
+                self.check_engram()
             self._check_tier()
             if not self._launch():
                 return  # stopped while starting

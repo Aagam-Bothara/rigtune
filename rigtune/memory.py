@@ -233,7 +233,8 @@ def estimate(
     arch = cache_arch(model, cfg)
     if arch is not model.arch:
         model = model.model_copy(update={"arch": arch})
-    weights = model.weights_for(cfg.quant)
+    deduction, host = model.engram_for(cfg) if mm.device == "gpu" else (0, 0)
+    weights = model.weights_for(cfg.quant) - deduction
     if mm.extra_weights_fn is not None:
         weights += int(mm.extra_weights_fn(cfg, model))
     mla = model.arch.mla_head_dim is not None
@@ -329,7 +330,7 @@ def estimate(
         safety_margin=margin,
         total=total,
         budget=budget,
-        feasible=total <= budget and reserve_fits,
+        feasible=total <= budget and reserve_fits and (host == 0 or host <= host_tier_budget(hw)),
     )
 
 
@@ -450,7 +451,10 @@ def plan(
     for cfg in configs:
         est = estimate(hw, model, cfg, mm)
         if not est.feasible:
-            logger.debug("drop %s: %.2f GiB > budget %.2f GiB", cfg.key(), est.total / 2**30, est.budget / 2**30)
+            if model.engram and model.engram_for(cfg)[1] > host_tier_budget(hw):
+                logger.info("drop %s: insufficient host RAM for Engram tables", cfg.key())
+            else:
+                logger.debug("drop %s: %.2f GiB > budget %.2f GiB", cfg.key(), est.total / 2**30, est.budget / 2**30)
             continue
         if mm.device == "gpu" and cfg.n_gpu_layers is not None and cfg.n_gpu_layers < model.arch.num_layers:
             # Remainder lives in host RAM; make sure that fits too.

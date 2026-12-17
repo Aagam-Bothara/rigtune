@@ -234,7 +234,7 @@ def _template(root: Path) -> Optional[str]:
     return None
 
 
-def _local_params(root: Path, weights: List[Path]) -> Optional[int]:
+def _local_params(root: Path, weights: List[Path], ple: Optional[dict] = None) -> Optional[int]:
     """Count actual tensor elements only when every declared shard is present and valid."""
     from rigtune.introspect import SAFETENSORS_DTYPE_BYTES
     if not weights:
@@ -276,6 +276,8 @@ def _local_params(root: Path, weights: List[Path]) -> Optional[int]:
                 count = math.prod(shape)
                 if offsets[1] - offsets[0] != count * width:
                     return None
+                if ple is not None and ".ple.ple_embedding.ngram_embedding." in name:
+                    ple[name] = (tensor["dtype"], shape)
                 spans.append(tuple(offsets))
                 names.add(name)
                 total += count

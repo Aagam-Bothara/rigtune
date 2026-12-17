@@ -506,14 +506,15 @@ TIER_OVER_POOL = 1.2  # and offered only above 1.2x the GPU pool: offloading is 
 # 0.8x the pool, 1.25x the working set is under 1.0x the pool, never the 1.2x a tier needs.
 
 
-def _host_room(hw: HardwareDescriptor, be: BaseBackend, engines: int = 1) -> Tuple[int, str]:
+def _host_room(hw: HardwareDescriptor, be: BaseBackend, engines: int = 1,
+               pinned: int = 0) -> Tuple[int, str]:
     """Host bytes the tiers of `engines` engines may take together on `be`, and what binds: the planner's budget with
     the reserve ("host RAM"), or the engine's own cap where that is lower (vLLM: "/dev/shm", one for the machine).
     The reserve is left once per engine: it covers the engine's own host memory, and SGLang checks its 10 GiB against
     what its siblings' pools and processes left free (0.5.23 srt/mem_cache/pool_host/base.py lines 104-107)."""
     from rigtune.memory import host_tier_budget
 
-    room = host_tier_budget(hw, be.tier_host_reserve() * engines)
+    room = host_tier_budget(hw, (be.tier_host_reserve() + pinned) * engines)
     cap = be.tier_host_cap()
     if cap is not None and cap < room:
         return cap, "/dev/shm, where vLLM keeps its CPU tier,"
@@ -526,7 +527,7 @@ def tier_refusal(hw: HardwareDescriptor, be: BaseBackend, pm: PreparedModel, c: 
     the host RAM it would take, and for a disk tier the engine's file tier, the directory rule and disk. With
     `engines` above 1 (the replicas layout) each of them gets a tier of that size, and all are budgeted together."""
     reason, need = tier_fixed_refusal(be, pm, c, replicas=engines > 1)
-    return reason or tier_room_refusal(hw, be, c, need, engines)
+    return reason or tier_room_refusal(hw, be, c, need, engines, pm)
 
 
 def tier_fixed_refusal(be: BaseBackend, pm: PreparedModel, c: Config,
@@ -545,7 +546,7 @@ def tier_fixed_refusal(be: BaseBackend, pm: PreparedModel, c: Config,
 
 
 def tier_room_refusal(hw: HardwareDescriptor, be: BaseBackend, c: Config, need: int,
-                      engines: int = 1) -> Optional[str]:
+                      engines: int = 1, pm: Optional[PreparedModel] = None) -> Optional[str]:
     """The part of tier_refusal that depends on the host as it is now: its kind of memory, the host RAM and /dev/shm
     free for `engines` tiers of `need` bytes each, and the disk free for a disk tier."""
     from rigtune import kvtier
@@ -557,7 +558,8 @@ def tier_room_refusal(hw: HardwareDescriptor, be: BaseBackend, c: Config, need: 
         return (f"{hw.gpu.name} has no memory of its own (it shares the system's), so a CPU tier would take from "
                 "the memory the GPU's KV cache is already in")
     need = need * engines
-    room, binding = _host_room(hw, be, engines)
+    pinned = pm.engram_for(c)[1] if isinstance(pm, PreparedModel) else 0
+    room, binding = _host_room(hw, be, engines, pinned)
     if need > room:
         if engines > 1:
             return (f"the tiers of {engines} engines take {need / GiB:.0f} GiB of host RAM together and "
@@ -585,7 +587,8 @@ def gpu_pool_bytes(leader: TrialResult, hw: HardwareDescriptor, pm: PreparedMode
     if hw.gpu is None or c.gpu_memory_utilization is None:
         return 0, "unknown"
     reserved = int(c.gpu_memory_utilization * hw.gpu.vram_total_bytes)
-    return max(0, reserved - pm.weights_for(c.quant) - mm.runtime_workspace), "planned"
+    device_weights = pm.weights_for(c.quant) - pm.engram_for(c)[0]
+    return max(0, reserved - device_weights - mm.runtime_workspace), "planned"
 
 
 MAX_AUTO_KERNELS = 4  # cap auto kernel search trials per engine so calibration stays bounded
@@ -735,7 +738,7 @@ def tier_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: 
                    if m.reuse_expected is not None and m.prefix_reuse is not None else ""))
         if w <= TIER_WORKING_SET_GATE * g:
             return [], f"{lead}: {seen}"
-        room, binding = _host_room(hw, be, engines)
+        room, binding = _host_room(hw, be, engines, pm.engram_for(c)[1])
         per_byte = be.tier_host_need(c, pm, GiB) * engines / GiB  # SGLang adds a second model's host pool
         least = math.ceil(max(w, TIER_OVER_POOL * g) / GiB)  # replicas: all of the working set, in whole GiB
         if engines > 1 and TIER_HEADROOM * w >= TIER_OVER_POOL * g and least * GiB * per_byte > room:

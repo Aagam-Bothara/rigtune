@@ -267,6 +267,8 @@ class PreparedModel(BaseModel):
     hf_path: Optional[str] = None
     gguf_paths: Dict[str, str] = Field(default_factory=dict)  # quant -> path
     weights_bytes: Dict[str, int] = Field(default_factory=dict)  # quant/precision -> bytes
+    # Checkpoint bytes in pinned tables and their padded host allocation per verified precision.
+    engram: Dict[str, Tuple[int, int]] = Field(default_factory=dict)
     hf_paths: Dict[str, str] = Field(default_factory=dict)  # quant -> pre-quantized repo (AWQ, GPTQ)
     draft_paths: Dict[str, str] = Field(default_factory=dict)  # draft model id -> GGUF path (llama.cpp)
     # Second models for speculative decoding that the Hub has and that fit this target: spec kind -> repository
@@ -294,10 +296,18 @@ class PreparedModel(BaseModel):
     def _omit_unverified_drafts(self, handler) -> Dict[str, Any]:
         """Written only by a verified-drafts calibration, so a table-mode profile is saved as it always was."""
         data = handler(self)
-        for name, unset in (("spec_revisions", {}), ("spec_pairs", []), ("drafts_mode", "table")):
+        for name, unset in (("engram", {}), ("spec_revisions", {}), ("spec_pairs", []),
+                            ("drafts_mode", "table")):
             if data.get(name) == unset:
                 data.pop(name, None)
         return data
+
+    def engram_for(self, cfg: Config) -> Tuple[int, int]:
+        """(GPU deduction, host bytes) for the verified default launch only."""
+        if (not self.engram or cfg.backend != self.backend or cfg.tp != 1 or cfg.fixed_parallel
+                or cfg.extra or cfg.n_gpu_layers is not None or cfg.quant in self.hf_paths):
+            return 0, 0
+        return self.engram.get(cfg.quant, (0, 0))
 
     def weights_for(self, quant: str) -> int:
         if quant in self.weights_bytes:
