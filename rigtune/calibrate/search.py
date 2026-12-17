@@ -710,7 +710,11 @@ class SubprocessTrialRunner:
     def run(self, cfg: Config, stage: str, arrival_rate: Optional[float] = None) -> TrialResult:
         from rigtune.pairing import redact_trial
         self._stamps = None
-        timing = TrialTiming() if cfg.tp == 1 and os.getenv("RIGTUNE_TRIAL_TIMING") == "1" else None
+        timing = None
+        if (os.getenv("RIGTUNE_TRIAL_TIMING") == "1" and cfg.tp == 1
+                and cfg.backend in ("vllm", "sglang", "llamacpp-cuda")
+                and stage != "layout" and not stage.startswith("compare:")):
+            timing = TrialTiming()
         result = self._run(cfg, stage, arrival_rate, timing)
         result.timing = timing
         if self._stamps is not None:  # an engine process was started for this trial, ready or not

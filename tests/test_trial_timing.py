@@ -20,14 +20,17 @@ def runner_for(monkeypatch, mode):
     monkeypatch.setattr(search.time, "monotonic", lambda: now[0])
 
     class Process(_Live):
-        started_at = 105.0
-        ready_at = 112.0
+        started_at = None
+        ready_at = None
 
         def wait_ready(self, timeout):
             spend(7)
             if mode[0] == "raise":
                 raise RuntimeError("health failed")
-            return mode[0] != "dead"
+            if mode[0] == "dead":
+                return False
+            self.ready_at = now[0]
+            return True
 
         def stop(self):
             spend(6)
@@ -37,7 +40,9 @@ def runner_for(monkeypatch, mode):
             spend(3)
             if mode[0] == "missing":
                 raise RuntimeError("no process")
-            return Process()
+            process = Process()
+            process.started_at = now[0]
+            return process
 
     runner = search.SubprocessTrialRunner(
         backends={"vllm": Backend("")}, models={"vllm": None}, hw=None, workload=Workload())
@@ -103,6 +108,8 @@ def test_failures_keep_partial_stamps_and_cannot_reuse_success(monkeypatch):
             assert t.launch_end_s is t.health_end_s is t.stop_start_s is None
         else:
             assert t.launch_end_s == 5 and t.stop_end_s - t.stop_start_s == 6
+            if case in {"raise", "dead"}:
+                assert result.startup.seconds is None
             if case == "raise":
                 assert t.healthy is t.health_end_s is None and t.exception_s == 12
             elif case == "dead":
@@ -154,3 +161,16 @@ def test_first_workload_success_does_not_count_short_warmup_or_wait_for_drain(mo
     seen.clear()
     run()
     assert sent == seen and levels == [(1, 4), (1, 4)]
+
+
+@pytest.mark.parametrize("backend,width,stage", [
+    ("vllm-cpu", 1, "batch"), ("llamacpp-cpu", 1, "quant"), ("vllm", 1, "compare:my-command"),
+    ("vllm", 1, "layout"), ("sglang", 2, "spec"),
+])
+def test_calibration_switch_leaves_other_runs_alone(monkeypatch, backend, width, stage):
+    monkeypatch.setenv("RIGTUNE_TRIAL_TIMING", "1")
+    runner = runner_for(monkeypatch, ["off"])
+    runner.backends[backend] = runner.backends["vllm"]
+    runner.models[backend] = None
+    result = runner.run(CFG.model_copy(update={"backend": backend, "tp": width}), stage)
+    assert result.ok and result.timing is None

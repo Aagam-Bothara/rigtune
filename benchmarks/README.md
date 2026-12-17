@@ -47,9 +47,10 @@ rigtune report                   # writes benchmarks/RESULTS.md + benchmarks/thr
 
 ## Opt-in launch timing
 
-Set `RIGTUNE_TRIAL_TIMING=1` for a single-GPU calibration to add a `timing` sibling to individual runner
-attempts in the local ledger. Off by default. There are no extra requests. Leave it off for ordinary comparisons
-since observing time may affect a close cutoff.
+Set `RIGTUNE_TRIAL_TIMING=1` for a single-GPU vLLM, SGLang or llama.cpp CUDA calibration to add a
+`timing` sibling to individual runner attempts in the local ledger. CPU, layout and compare runs are excluded.
+Off by default. There are no extra requests. Leave it off for ordinary comparisons since observing time may
+affect a close cutoff. These timings have been checked with fake clocks only.
 
 Values ending in `_s` are monotonic offsets in seconds from the start of that attempt. Subtract the start of a
 call from its end for elapsed time. Memory is the pre-launch memory-floor check including any wait. Launch is
