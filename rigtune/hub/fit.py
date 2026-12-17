@@ -18,6 +18,7 @@ from rigtune.backends import vllm as vllm_backend
 from rigtune.hub.entry import HubEntry, HubError, config_of
 from rigtune.memory import disk_tier_budget
 from rigtune.models import GiB, GPUInfo, HardwareDescriptor, parse_kv_tier
+from rigtune.quantized import PREQUANTIZED
 
 FitLevel = Literal["same", "close", "no"]
 
@@ -125,6 +126,7 @@ def _check_spec_support(
     entry: HubEntry,
     local_version: Optional[str],
     no_reasons: List[str],
+    close_reasons: List[str],
 ) -> None:
     """Ask rigtune's speculative helpers whether `entry.engine.name` can run this speculation setting."""
     spec = entry.settings.spec_decode
@@ -136,7 +138,7 @@ def _check_spec_support(
 
     engine_name = entry.engine.name
     try:
-        kind, _second, _k = speculative.parse(spec)
+        kind, _second, k = speculative.parse(spec)
     except ValueError as exc:
         _append_unique(no_reasons, f"invalid spec_decode {spec!r}: {exc}")
         return
@@ -151,6 +153,28 @@ def _check_spec_support(
         except ValueError as exc:
             _append_unique(no_reasons, f"vllm refuses spec_decode {spec!r}: {exc}")
             return
+        if speculative.own_drafter(spec):
+            # vllm.py:1157-1158: checkpoint's own DSpark drafter requires vLLM main after 0.34 (PR #69028).
+            ver = _version_pair(local_version)
+            is_dev = bool(local_version and "dev" in local_version.lower())
+            if ver is not None and ver <= (0, 34) and not is_dev:
+                _append_unique(
+                    no_reasons,
+                    f"vllm {local_version} does not support a checkpoint's own DSpark drafter "
+                    "(requires vLLM main after 0.34)",
+                )
+            elif not vllm_backend._vllm_runs_own_drafter():
+                _append_unique(
+                    close_reasons,
+                    "vllm support for a checkpoint's own DSpark drafter was not confirmed locally",
+                )
+            pb = entry.settings.prefill_budget
+            if pb is not None and pb // (k + 1) < entry.settings.batch:
+                _append_unique(
+                    no_reasons,
+                    f"vllm prefill_budget {pb} cannot run batch {entry.settings.batch} with own DSpark "
+                    f"(needs at least {entry.settings.batch * (k + 1)})",
+                )
         if local_version:
             if kind == "draft" and not speculative.vllm_supports_draft(local_version):
                 _append_unique(no_reasons, f"vllm {local_version} does not support draft-model speculation")
@@ -263,6 +287,11 @@ def _check_backend_capabilities(
 
     for hw_view in hw_views:
         # 1. Quantization support via backend.supported_quants(hw_view).
+        if cfg.quant.lower() in PREQUANTIZED:
+            _append_unique(
+                no_reasons,
+                f"pre-quantized precision {cfg.quant!r} loads weights from an unpinned external repository",
+            )
         supported_quants = backend.supported_quants(hw_view)
         if supported_quants and not cfg.quant.startswith("ckpt-"):
             allowed_quants = set(supported_quants)
@@ -323,7 +352,43 @@ def _check_backend_capabilities(
         _check_kernels_for_gpu(entry, backend, hw_view, cfg, local_version, no_reasons)
 
     # 4. Speculative decoding compatibility with this engine.
-    _check_spec_support(entry, local_version, no_reasons)
+    _check_spec_support(entry, local_version, no_reasons, close_reasons)
+
+    # 4b. Basic engine batch/prefill and physical KV lower-bound sanity checks.
+    if entry.engine.name == "vllm" and cfg.prefill_budget is not None and cfg.prefill_budget < cfg.batch:
+        _append_unique(
+            no_reasons,
+            f"vllm requires prefill_budget ({cfg.prefill_budget}) >= batch ({cfg.batch})",
+        )
+    is_llamacpp = entry.engine.name.startswith("llamacpp")
+    if is_llamacpp:
+        _append_unique(
+            close_reasons,
+            "llama.cpp resolves GGUF weights locally (schema 1 pins only the base model); "
+            "weights may not be the measured GGUF file",
+        )
+    kv_frac = 1.0 if is_llamacpp else 0.25
+    # Conservative 1 KiB/token lower bound. llama.cpp allocates ctx * batch slots up front, while paged
+    # engines (vLLM, SGLang) only need room for active tokens — so defer paged engines to "close" and
+    # let rigtune's real memory planner decide after pull.
+    min_kv_bytes = int(cfg.ctx * cfg.batch * kv_frac * 1024)
+    if entry.engine.name.endswith("-cpu"):
+        pool_bytes = hw.cpu.ram_total_bytes
+    else:
+        pool_bytes = sum(g.vram_total_bytes for g in used_gpus[: max(1, cfg.tp)])
+    if pool_bytes > 0 and min_kv_bytes > pool_bytes:
+        if is_llamacpp:
+            _append_unique(
+                no_reasons,
+                f"ctx={cfg.ctx} with batch={cfg.batch} exceeds physical memory lower bound for llama.cpp "
+                f"(>= {min_kv_bytes / GiB:.0f} GiB KV > {pool_bytes / GiB:.0f} GiB available)",
+            )
+        else:
+            _append_unique(
+                close_reasons,
+                f"large ctx={cfg.ctx} with batch={cfg.batch} on {entry.engine.name}; "
+                "memory planner will verify exact KV fit",
+            )
 
     # 5. Known engine failure combinations.
     failure = backend.known_failure(cfg)
@@ -337,9 +402,21 @@ def _check_backend_capabilities(
         else:
             host_gib, disk_gib = parse_kv_tier(entry.settings.kv_tier)
             tier_failed = False
+            if cfg.tp > 1:
+                _append_unique(
+                    no_reasons,
+                    f"{entry.engine.name} does not offer kv_tier with tensor parallelism (tp={cfg.tp})",
+                )
+                tier_failed = True
+            if entry.engine.name == "sglang" and cfg.prefix_cache is False:
+                _append_unique(
+                    no_reasons,
+                    "sglang's hierarchical KV cache refuses prefix_cache=False (--disable-radix-cache)",
+                )
+                tier_failed = True
             if host_gib > 0 and hw.cpu.ram_total_bytes > 0:
                 reserve = backend.tier_host_reserve()
-                need_bytes = host_gib * GiB + reserve
+                need_bytes = backend.tier_host_need(cfg, host_gib * GiB) + reserve
                 if hw.cpu.ram_total_bytes < need_bytes:
                     _append_unique(
                         no_reasons,

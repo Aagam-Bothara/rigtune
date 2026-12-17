@@ -303,6 +303,7 @@ def test_pull_resists_toctou_mutation_on_main():
                 {"picks/a100.json": poisoned.to_json()},
                 message="hijack main",
                 public=True,
+                parent_commit=resolved_sha,
             )
 
     hub.on_after_resolve = hijack_main
@@ -507,6 +508,555 @@ def test_pulled_pinned_ref_is_full_40_char_sha_and_parseable():
     assert reparsed.repo == "alice/rigtune-qwen"
     assert reparsed.tag == "a100"
     assert reparsed.revision == sha
+
+
+def test_pull_skips_bad_top_ranked_pick_and_records_passed_over_reasons():
+    # Group A: a hostile top-ranked pick (admitted=True, high downloads, PR commit not on main,
+    # OR failing commit_on_main error) must NOT block pull OWNER/MODEL or pull repo@commit when a good pick exists.
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+
+    # 1. pull OWNER/MODEL: hostile pick ranks #1 (admitted=True, high downloads) with bogus model revision.
+    bad_rev = "f" * 40
+    e_bad_dict = json.loads(_entry(admitted=True, title="poison-top").to_json().decode("utf-8"))
+    e_bad_dict["model"]["revision"] = bad_rev
+    e_bad = parse(json.dumps(e_bad_dict).encode("utf-8"))
+    push(e_bad, "stranger/rigtune-qwen:poison", hub, public=True)
+    hub.set_stats("stranger/rigtune-qwen", downloads=99_999)
+
+    # Second hostile pick whose draft commit isn't on main (same-owner draft so fit() is "same").
+    e_bad_draft = _entry(
+        admitted=True,
+        title="poison-draft",
+        spec_decode="eagle3:Qwen/Qwen3-8B-eagle3:3",
+        spec_revision="e" * 40,
+    )
+    push(e_bad_draft, "stranger2/rigtune-qwen:poison-draft", hub, public=True)
+    hub.set_stats("stranger2/rigtune-qwen", downloads=50_000)
+
+    # Honest pick ranks lower (no accuracy, fewer downloads), with valid main-branch commit!
+    e_good = _entry(admitted=None, title="honest-good")
+    push(e_good, "alice/rigtune-qwen:honest", hub, public=True)
+    hub.set_stats("alice/rigtune-qwen", downloads=5)
+
+    pulled = pull("Qwen/Qwen3-8B", _hw(), hub)
+    assert pulled.repo == "alice/rigtune-qwen"
+    assert pulled.tag == "honest"
+    assert len(pulled.skipped) == 2
+    skipped_refs = [ref for ref, _ in pulled.skipped]
+    assert any("stranger/rigtune-qwen:poison" in r for r in skipped_refs)
+    assert any("stranger2/rigtune-qwen:poison-draft" in r for r in skipped_refs)
+    assert all("main branch" in why or "commit" in why for _, why in pulled.skipped)
+
+    # 2. pull owner/repo@commit with two tags in one repo: higher-ranked tag has PR commit, lower-ranked tag is valid!
+    hub2 = FakeHub()
+    hub2.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    push(e_bad, "mixed/rigtune-qwen:bad-top", hub2, public=True)
+    push(e_good, "mixed/rigtune-qwen:good-second", hub2, public=True)
+    sha_mixed = hub2.resolve_commit("mixed/rigtune-qwen", "main")
+
+    pulled_at = pull(f"mixed/rigtune-qwen@{sha_mixed}", _hw(), hub2)
+    assert pulled_at.tag == "good-second"
+    assert len(pulled_at.skipped) == 1
+    assert "mixed/rigtune-qwen:bad-top" in pulled_at.skipped[0][0]
+
+
+def test_pull_refuses_dataset_pr_commit_not_on_main_branch():
+    # Group C: owner/repo:tag@<sha> and owner/repo@<sha> must verify the pick repo's own commit
+    # is on that dataset repository's main branch history (not an unmerged PR commit).
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    e = _entry(title="official-main")
+    push(e, "official/rigtune-qwen:a100", hub, public=True)
+
+    # Simulate an unmerged PR commit on official/rigtune-qwen (exists in commits, NOT in main_history).
+    pr_entry = _entry(title="stranger-pr-pick")
+    pr_sha = "9" * 40
+    hub.repos["official/rigtune-qwen"].commits[pr_sha] = {
+        "picks/a100.json": pr_entry.to_json(),
+        "index.json": build_index(pr_entry.model.id, {"a100": pr_entry}),
+        "README.md": render_card_readme("official/rigtune-qwen", pr_entry.model.id, {"a100": pr_entry}),
+    }
+
+    with pytest.raises(HubError, match="main branch"):
+        pull(f"official/rigtune-qwen:a100@{pr_sha}", _hw(), hub)
+
+    with pytest.raises(HubError, match="main branch"):
+        pull(f"official/rigtune-qwen@{pr_sha}", _hw(), hub)
+
+
+def test_first_push_rejects_concurrent_race_and_visibility_flip_during_prompt():
+    # Group E:
+    # 1. Two concurrent first pushes to a brand-new repo: second must fail with HubConflictError,
+    #    never silently overwriting the first push's index!
+    from rigtune.hub.ops import commit_push, prepare_push
+
+    hub = FakeHub()
+    prep1 = prepare_push(_entry(title="first-a"), "alice/brand-new:pa", hub, public=False)
+    prep2 = prepare_push(_entry(title="first-b"), "alice/brand-new:pb", hub, public=False)
+    assert prep1.parent_commit is None and prep2.parent_commit is None
+
+    commit_push(prep1, hub)
+    with pytest.raises(HubError, match="someone else pushed|try again"):
+        commit_push(prep2, hub)
+    sha = hub.resolve_commit("alice/brand-new", "main")
+    idx = json.loads(hub.download_bytes("alice/brand-new", "index.json", revision=sha, max_bytes=262144))
+    assert set(idx["picks"]) == {"pa"}
+
+    # 2. Repository created as PUBLIC while the user is looking at a PRIVATE preview -> must refuse!
+    hub2 = FakeHub()
+    prep_priv = prepare_push(_entry(title="secret"), "alice/flipped-repo:p1", hub2, public=False)
+    assert prep_priv.existing_private is None
+    # Someone creates alice/flipped-repo as PUBLIC during the prompt!
+    hub2.commit_files("alice/flipped-repo", {".gitattributes": b""}, message="init public", public=True)
+    with pytest.raises(HubError, match="PUBLIC|visibility"):
+        commit_push(prep_priv, hub2)
+    # Nothing from prep_priv was uploaded!
+    sha_pub = hub2.resolve_commit("alice/flipped-repo", "main")
+    assert "picks/p1.json" not in hub2.list_repo_files("alice/flipped-repo", revision=sha_pub)
+
+    # 3. Existing PRIVATE repo flipped to PUBLIC during the confirmation prompt -> must also refuse!
+    hub3 = FakeHub()
+    push(_entry(title="v1"), "alice/existing-priv:v1", hub3, public=False)
+    prep_next = prepare_push(_entry(title="v2"), "alice/existing-priv:v2", hub3, public=False)
+    # Repo is toggled public on the Hub while user is confirming
+    hub3.repos["alice/existing-priv"].private = False
+    with pytest.raises(HubError, match="PUBLIC|visibility"):
+        commit_push(prep_next, hub3)
+    sha3 = hub3.resolve_commit("alice/existing-priv", "main")
+    assert "picks/v2.json" not in hub3.list_repo_files("alice/existing-priv", revision=sha3)
+
+
+def test_search_fairness_defeats_5_hostile_accounts_250_spam_repos_40_other_gpus_and_13_tag_repo():
+    # Group F:
+    # 1. Five hostile accounts with many invalid picks must NOT starve the 6th honest account.
+    hub1 = FakeHub()
+    hub1.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    e_ok = _entry(model_id="Qwen/Qwen3-8B", title="honest")
+    for h_idx in range(5):
+        repo_id = f"hostile{h_idx}/rigtune-qwen"
+        fake_picks = {f"bad-{j:02d}": e_ok for j in range(25)}
+        files = {f"picks/{t}.json": b"{invalid json" for t in fake_picks}
+        files["index.json"] = build_index("Qwen/Qwen3-8B", fake_picks)
+        files["README.md"] = render_card_readme(repo_id, "Qwen/Qwen3-8B", fake_picks)
+        hub1.commit_files(repo_id, files, message="hostile", public=True)
+        hub1.set_stats(repo_id, downloads=50_000 - h_idx)
+
+    push(e_ok, "honest/rigtune-qwen:good", hub1, public=True)
+    hub1.set_stats("honest/rigtune-qwen", downloads=1)
+    pulled1 = pull("Qwen/Qwen3-8B", _hw(), hub1)
+    assert pulled1.repo == "honest/rigtune-qwen" and pulled1.tag == "good"
+
+    # 2. 250 repositories from one author must NOT fill the listing and hide the honest publisher.
+    hub2 = FakeHub()
+    hub2.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    readme_spam = render_card_readme("spam/x", "Qwen/Qwen3-8B", {"p": e_ok})
+    for i in range(250):
+        rid = f"mega-spammer/repo-{i:03d}"
+        hub2.commit_files(rid, {"index.json": b"{bad", "README.md": readme_spam}, message="s", public=True)
+        hub2.set_stats(rid, downloads=100_000 - i)
+    push(e_ok, "honest/rigtune-qwen:found-past-250", hub2, public=True)
+    hub2.set_stats("honest/rigtune-qwen", downloads=1)
+    found2 = search("Qwen/Qwen3-8B", _hw(), hub2, limit=20)
+    assert any(f.repo == "honest/rigtune-qwen" for f in found2)
+
+    # 3. 40 honest publishers for OTHER GPUs (H100) must NOT prevent reading the 1 matching A100 publisher.
+    hub3 = FakeHub()
+    hub3.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    e_h100 = _entry(
+        model_id="Qwen/Qwen3-8B",
+        gpu_name="NVIDIA H100 80GB HBM3",
+        cc=[9, 0],
+        vram_gib=80,
+        title="h100",
+    )
+    for i in range(40):
+        rid = f"h100pub{i:02d}/rigtune-qwen"
+        push(e_h100, f"{rid}:h100", hub3, public=True)
+        hub3.set_stats(rid, downloads=10_000 - i)
+    push(e_ok, "a100pub/rigtune-qwen:a100", hub3, public=True)
+    hub3.set_stats("a100pub/rigtune-qwen", downloads=1)
+    pulled3 = pull("Qwen/Qwen3-8B", _hw(), hub3)
+    assert pulled3.repo == "a100pub/rigtune-qwen" and pulled3.tag == "a100"
+
+    # 4. One honest repository with 13 tags where the alphabetically last tag matches our A100+vLLM
+    # must prioritize the matching tag using index.json metadata instead of cutting off before tag #13!
+    hub4 = FakeHub()
+    hub4.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    picks13 = {f"a-h100-{j:02d}": e_h100 for j in range(12)}
+    picks13["z-a100-match"] = e_ok
+    files13 = {f"picks/{t}.json": e.to_json() for t, e in picks13.items()}
+    files13["index.json"] = build_index("Qwen/Qwen3-8B", picks13)
+    files13["README.md"] = render_card_readme("alice/multi-gpu-repo", "Qwen/Qwen3-8B", picks13)
+    hub4.commit_files("alice/multi-gpu-repo", files13, message="13 tags", public=True)
+    pulled4 = pull("Qwen/Qwen3-8B", _hw(), hub4)
+    assert pulled4.tag == "z-a100-match"
+
+    # 5. When a search IS cut short by caps, SearchResults reports truncated=True and a clear reason!
+    hub5 = FakeHub()
+    for i in range(80):
+        rid = f"pub{i:03d}/rigtune-qwen"
+        push(e_ok, f"{rid}:p", hub5, public=True)
+    res5 = search("Qwen/Qwen3-8B", _hw(), hub5, limit=20)
+    assert res5.truncated is True
+    assert len(res5.truncation_reasons) >= 1
+
+
+def test_pull_ranks_matching_gpu_and_vram_above_higher_download_other_gpu():
+    # Group G: on a 24 GB RTX 4090, a 24 GB RTX 4090 pick ("close" due to engine version drift)
+    # MUST beat a 48 GB L40S pick with far more downloads (and even admitted=True)!
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+
+    e_l40s = _entry(
+        model_id="Qwen/Qwen3-8B",
+        gpu_name="NVIDIA L40S",
+        cc=[8, 9],
+        vram_gib=48,
+        engine_version="0.33.0",
+        admitted=True,
+        title="l40s-48gb",
+    )
+    push(e_l40s, "popular/rigtune-qwen:l40s", hub, public=True)
+    hub.set_stats("popular/rigtune-qwen", downloads=50_000, likes=500)
+
+    e_4090 = _entry(
+        model_id="Qwen/Qwen3-8B",
+        gpu_name="NVIDIA GeForce RTX 4090",
+        cc=[8, 9],
+        vram_gib=24,
+        engine_version="0.32.0",
+        admitted=None,
+        title="4090-24gb",
+    )
+    push(e_4090, "alice/rigtune-qwen:rtx4090", hub, public=True)
+    hub.set_stats("alice/rigtune-qwen", downloads=2, likes=0)
+
+    hw_4090 = _hw(name="NVIDIA GeForce RTX 4090", cc=(8, 9), vram_gib=24, version="0.33.0")
+    pulled = pull("Qwen/Qwen3-8B", hw_4090, hub)
+    assert pulled.repo == "alice/rigtune-qwen"
+    assert pulled.tag == "rtx4090"
+
+
+def test_group_h_push_names_unreadable_old_tag_and_missing_search_index_model_and_byte_cap(monkeypatch):
+    # Group H #2: unreadable old pick error must name the broken tag (and overwriting that tag still works!).
+    hub = FakeHub()
+    push(_entry(title="ok-1"), "alice/rigtune-qwen:broken-tag", hub, public=False)
+    orig_dl = hub.download_bytes
+
+    def fail_tag(repo_id: str, filename: str, *, revision: str, max_bytes: int) -> bytes:
+        if filename == "picks/broken-tag.json":
+            raise HubError("read timeout")
+        return orig_dl(repo_id, filename, revision=revision, max_bytes=max_bytes)
+
+    hub.download_bytes = fail_tag  # type: ignore[method-assign]
+    with pytest.raises(HubError) as exc_info:
+        push(_entry(title="new-2"), "alice/rigtune-qwen:other-tag", hub, public=False)
+    assert "broken-tag" in str(exc_info.value)
+    # Overwriting broken-tag itself skips reading the broken file and repairs the repository!
+    push(_entry(title="fixed"), "alice/rigtune-qwen:broken-tag", hub, public=False)
+
+    # Missing test #2: index.json's model check must reject a repo whose index.model != requested model
+    # even when the pick inside DOES match the requested model (and must not even download the pick!).
+    hub_idx = FakeHub()
+    e_qwen = _entry(model_id="Qwen/Qwen3-8B")
+    hub_idx.commit_files(
+        "spoof/wrong-index-model",
+        {
+            "picks/ok.json": e_qwen.to_json(),
+            "index.json": build_index("meta-llama/Llama-3.1-8B-Instruct", {"ok": e_qwen}),
+            "README.md": render_card_readme("spoof/wrong-index-model", "Qwen/Qwen3-8B", {"ok": e_qwen}),
+        },
+        message="spoof index model",
+        public=True,
+    )
+    downloaded_paths: list[str] = []
+    orig_dl2 = hub_idx.download_bytes
+
+    def track_dl(repo_id: str, filename: str, *, revision: str, max_bytes: int) -> bytes:
+        downloaded_paths.append(filename)
+        return orig_dl2(repo_id, filename, revision=revision, max_bytes=max_bytes)
+
+    hub_idx.download_bytes = track_dl  # type: ignore[method-assign]
+    assert search("Qwen/Qwen3-8B", _hw(), hub_idx) == []
+    assert "picks/ok.json" not in downloaded_paths
+
+    # Missing test #4: MAX_SEARCH_BYTES cap actually cuts off a search before MAX_SEARCH_DOWNLOADS is hit!
+    hub_bytes = FakeHub()
+    for i in range(10):
+        push(_entry(model_id="Qwen/Qwen3-8B", title=f"p{i}"), f"author{i}/rigtune-qwen:p{i}", hub_bytes, public=True)
+    monkeypatch.setattr("rigtune.hub.ops.MAX_SEARCH_BYTES", 3000)
+    res = search("Qwen/Qwen3-8B", _hw(), hub_bytes, limit=20)
+    assert res.truncated is True
+    assert any("byte cap" in r for r in res.truncation_reasons)
+    assert res.bytes_downloaded <= 3000
+
+
+@pytest.mark.parametrize("num_hostile", [2, 5, 20])
+def test_m1_hostile_accounts_with_many_off_main_picks_cannot_block_pull(num_hostile: int):
+    # M1: 2, 5, or 20 hostile accounts each publishing 11 off-main admitted=True picks (filling > 20 results)
+    # must NOT block pull OWNER/MODEL when an honest pick exists, and must drop each hostile publisher
+    # after its first failed pin check so commit_on_main isn't hammered!
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+
+    for a in range(num_hostile):
+        repo_id = f"hostile{a:02d}/rigtune-qwen"
+        bad_picks = {}
+        for j in range(11):
+            # Mix bogus model revisions and bogus same-owner draft revisions across accounts.
+            if a % 2 == 0:
+                d = json.loads(_entry(admitted=True, title=f"h{a}-p{j}").to_json().decode("utf-8"))
+                d["model"]["revision"] = f"{a:02x}{j:02x}" + "f" * 36
+                bad_picks[f"p{j:02d}"] = parse(json.dumps(d).encode("utf-8"))
+            else:
+                bad_picks[f"p{j:02d}"] = _entry(
+                    admitted=True,
+                    title=f"h{a}-d{j}",
+                    spec_decode="eagle3:Qwen/Qwen3-8B-eagle3:3",
+                    spec_revision=f"{a:02x}{j:02x}" + "e" * 36,
+                )
+        files = {f"picks/{t}.json": e.to_json() for t, e in bad_picks.items()}
+        files["index.json"] = build_index("Qwen/Qwen3-8B", bad_picks)
+        files["README.md"] = render_card_readme(repo_id, "Qwen/Qwen3-8B", bad_picks)
+        hub.commit_files(repo_id, files, message="hostile", public=True)
+        hub.set_stats(repo_id, downloads=50_000 - a)
+
+    push(_entry(admitted=None, title="honest-pick"), "honest/rigtune-qwen:good", hub, public=True)
+    hub.set_stats("honest/rigtune-qwen", downloads=1)
+
+    commit_checks = {"count": 0}
+    orig_check = hub.commit_on_main
+
+    def counting_check(repo_id: str, commit_sha: str, *, repo_type: str = "model") -> bool:
+        commit_checks["count"] += 1
+        return orig_check(repo_id, commit_sha, repo_type=repo_type)
+
+    hub.commit_on_main = counting_check  # type: ignore[method-assign]
+    pulled = pull("Qwen/Qwen3-8B", _hw(), hub)
+    assert pulled.repo == "honest/rigtune-qwen"
+    assert pulled.tag == "good"
+    # Each hostile publisher is dropped after 1 failed pin check (at most 2-3 commit_on_main calls per publisher,
+    # NOT 22+ per publisher!).
+    assert commit_checks["count"] <= num_hostile * 3 + 3
+
+
+def test_m2_large_padded_indexes_and_padded_picks_cannot_starve_honest_publishers():
+    # M2 Case 1: 6 hostile accounts with 17 space-padded ~350 KiB indexes + 2 honest publishers with most downloads.
+    hub1 = FakeHub()
+    hub1.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    e_ok = _entry(model_id="Qwen/Qwen3-8B", title="honest")
+    for i in range(2):
+        push(e_ok, f"honest{i}/rigtune-qwen:ok", hub1, public=True)
+        hub1.set_stats(f"honest{i}/rigtune-qwen", downloads=100_000 - i)
+
+    padded_idx = build_index("Qwen/Qwen3-8B", {"p": e_ok}) + (b" " * (500 * 1024))
+    readme_tag = render_card_readme("hostile/x", "Qwen/Qwen3-8B", {"p": e_ok})
+    created = 0
+    for a in range(6):
+        for r in range(3):
+            if created >= 17:
+                break
+            rid = f"padhostile{a}/repo-{r}"
+            hub1.commit_files(
+                rid,
+                {"index.json": padded_idx, "picks/p.json": e_ok.to_json(), "README.md": readme_tag},
+                message="padded",
+                public=True,
+            )
+            hub1.set_stats(rid, downloads=50_000 - created)
+            created += 1
+
+    res1 = search("Qwen/Qwen3-8B", _hw(), hub1, limit=20)
+    repos1 = {f.repo for f in res1}
+    assert "honest0/rigtune-qwen" in repos1
+    assert "honest1/rigtune-qwen" in repos1
+
+    # M2 Case 2 (harder mix): 10 hostile accounts with HIGHER downloads and ~480 KiB padded indexes,
+    # while 2 honest publishers have the LOWEST downloads and normal 1 KiB indexes.
+    hub2 = FakeHub()
+    hub2.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    huge_idx = build_index("Qwen/Qwen3-8B", {"p": e_ok}) + (b" " * (480 * 1024))
+    for a in range(10):
+        rid = f"bloated{a:02d}/rigtune-qwen"
+        hub2.commit_files(
+            rid,
+            {"index.json": huge_idx, "picks/p.json": b"{bad", "README.md": readme_tag},
+            message="bloated",
+            public=True,
+        )
+        hub2.set_stats(rid, downloads=90_000 - a)
+    for i in range(2):
+        push(e_ok, f"smallhonest{i}/rigtune-qwen:ok", hub2, public=True)
+        hub2.set_stats(f"smallhonest{i}/rigtune-qwen", downloads=2 - i)
+
+    res2 = search("Qwen/Qwen3-8B", _hw(), hub2, limit=20)
+    repos2 = {f.repo for f in res2}
+    assert "smallhonest0/rigtune-qwen" in repos2
+    assert "smallhonest1/rigtune-qwen" in repos2
+    assert res2.truncated is True
+
+    # M2 Case 3 (padded picks in Phase 2): 6 hostile accounts with space-padded 60 KiB picks + honest pick.
+    hub3 = FakeHub()
+    hub3.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    d_bad = json.loads(e_ok.to_json().decode("utf-8"))
+    d_bad["model"]["revision"] = "f" * 40
+    padded_pick = json.dumps(d_bad).encode("utf-8") + (b" " * (60 * 1024))
+    for a in range(6):
+        rid = f"bigpick{a}/rigtune-qwen"
+        picks = {f"p{j:02d}": e_ok for j in range(10)}
+        files = {f"picks/{t}.json": padded_pick for t in picks}
+        files["index.json"] = build_index("Qwen/Qwen3-8B", picks)
+        files["README.md"] = render_card_readme(rid, "Qwen/Qwen3-8B", picks)
+        hub3.commit_files(rid, files, message="big picks", public=True)
+        hub3.set_stats(rid, downloads=50_000 - a)
+    push(e_ok, "honest/rigtune-qwen:ok", hub3, public=True)
+    hub3.set_stats("honest/rigtune-qwen", downloads=1)
+
+    res3 = search("Qwen/Qwen3-8B", _hw(), hub3, limit=100)
+    assert any(f.repo == "honest/rigtune-qwen" for f in res3)
+    pulled3 = pull("Qwen/Qwen3-8B", _hw(), hub3)
+    assert pulled3.repo == "honest/rigtune-qwen"
+
+
+def test_s2_search_scores_index_engine_version_and_reports_per_publisher_truncation():
+    # S2: in a 16-tag repo for the same GPU where 15 tags are vllm 0.32.0 and the 16th tag
+    # matches local vllm 0.33.0, index scoring must download the matching version first AND
+    # report truncated=True because the per-publisher download cap skipped remaining tags!
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    e_old = _entry(model_id="Qwen/Qwen3-8B", engine_version="0.32.0", title="old-ver")
+    e_match = _entry(model_id="Qwen/Qwen3-8B", engine_version="0.33.0", title="match-ver")
+
+    picks16 = {f"a-v032-{i:02d}": e_old for i in range(15)}
+    picks16["z-v033-match"] = e_match
+    files16 = {f"picks/{t}.json": e.to_json() for t, e in picks16.items()}
+    files16["index.json"] = build_index("Qwen/Qwen3-8B", picks16)
+    files16["README.md"] = render_card_readme("alice/many-versions", "Qwen/Qwen3-8B", picks16)
+    hub.commit_files("alice/many-versions", files16, message="16 tags", public=True)
+
+    res = search("Qwen/Qwen3-8B", _hw(version="0.33.0"), hub, limit=20)
+    assert any(f.tag == "z-v033-match" for f in res)
+    assert res[0].tag == "z-v033-match"
+    assert res.truncated is True
+    assert any("per-publisher" in r.lower() or "publisher" in r.lower() for r in res.truncation_reasons)
+
+
+def test_s3_network_timeouts_do_not_drop_honest_publisher_and_all_timeouts_report_unreachable():
+    # S3 Case 1: two download timeouts on an honest publisher with 4 picks must NOT drop the publisher
+    # as "bad picks" — its remaining 2 good picks must still be downloaded!
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    e = _entry(model_id="Qwen/Qwen3-8B")
+    picks4 = {f"p{i}": e for i in range(4)}
+    files4 = {f"picks/{t}.json": e.to_json() for t in picks4}
+    files4["index.json"] = build_index("Qwen/Qwen3-8B", picks4)
+    files4["README.md"] = render_card_readme("alice/flaky-net", "Qwen/Qwen3-8B", picks4)
+    hub.commit_files("alice/flaky-net", files4, message="4 picks", public=True)
+
+    orig_dl = hub.download_bytes
+
+    def flaky_dl(repo_id: str, filename: str, *, revision: str, max_bytes: int) -> bytes:
+        if filename in ("picks/p0.json", "picks/p1.json"):
+            raise HubError("timed out connecting to huggingface.co")
+        return orig_dl(repo_id, filename, revision=revision, max_bytes=max_bytes)
+
+    hub.download_bytes = flaky_dl  # type: ignore[method-assign]
+    res = search("Qwen/Qwen3-8B", _hw(), hub, limit=20)
+    assert sorted(f.tag for f in res) == ["p2", "p3"]
+    assert res.download_errors == 2
+
+    # S3 Case 2: when EVERY download times out, pull() must say the Hub could not be reached
+    # (NOT misleading "no Hub picks found")!
+    def all_timeout(repo_id: str, filename: str, *, revision: str, max_bytes: int) -> bytes:
+        raise HubError("connection timed out")
+
+    hub.download_bytes = all_timeout  # type: ignore[method-assign]
+    with pytest.raises(HubError, match="could not reach|unreachable|download error"):
+        pull("Qwen/Qwen3-8B", _hw(), hub)
+
+
+def test_s4_two_unreadable_picks_do_not_lock_repo_and_never_drop_silently():
+    # S4: when a repo has TWO unreadable picks ('a' and 'b') plus a healthy pick ('c'),
+    # default push must refuse, name BOTH broken tags, and never drop anything silently;
+    # passing drop_unreadable=('a', 'b') unlocks the repo while preserving 'c', and
+    # refusing to drop a healthy tag ('c') prevents accidental loss.
+    hub = FakeHub()
+    e_ok = _entry(model_id="Qwen/Qwen3-8B", title="healthy")
+    picks = {"a": e_ok, "b": e_ok, "c": e_ok}
+    hub.commit_files(
+        "alice/rigtune-qwen",
+        {
+            "picks/a.json": b"{not valid json",
+            "picks/b.json": b'{"schema": 99}',
+            "picks/c.json": e_ok.to_json(),
+            "index.json": build_index("Qwen/Qwen3-8B", picks),
+            "README.md": render_card_readme("alice/rigtune-qwen", "Qwen/Qwen3-8B", picks),
+        },
+        message="two broken picks",
+        public=False,
+    )
+
+    # Default push refuses and names BOTH unreadable tags (and suggests --drop-unreadable)
+    with pytest.raises(HubError) as exc_info:
+        push(_entry(title="new"), "alice/rigtune-qwen:d", hub, public=False)
+    msg = str(exc_info.value)
+    assert "picks/a.json" in msg and "picks/b.json" in msg
+    assert "drop-unreadable" in msg
+
+    # Trying to drop a healthy pick is refused
+    with pytest.raises(HubError, match="readable"):
+        push(_entry(title="new"), "alice/rigtune-qwen:d", hub, public=False, drop_unreadable=("a", "b", "c"))
+
+    # Dropping only one broken pick still fails on the remaining one
+    with pytest.raises(HubError) as exc_partial:
+        push(_entry(title="new"), "alice/rigtune-qwen:d", hub, public=False, drop_unreadable=("a",))
+    assert "b" in str(exc_partial.value)
+
+    # Explicitly dropping both broken picks unlocks the repo and keeps healthy 'c' intact!
+    from rigtune.hub.ops import prepare_push
+
+    prepared = prepare_push(
+        _entry(title="new"), "alice/rigtune-qwen:d", hub, public=False, drop_unreadable=("a", "b")
+    )
+    assert prepared.dropped_tags == ("a", "b")
+    url = push(_entry(title="new"), "alice/rigtune-qwen:d", hub, public=False, drop_unreadable=("a", "b"))
+    assert "alice/rigtune-qwen" in url
+
+    sha = hub.resolve_commit("alice/rigtune-qwen", "main")
+    idx = json.loads(hub.download_bytes("alice/rigtune-qwen", "index.json", revision=sha, max_bytes=65536))
+    assert sorted(idx["picks"].keys()) == ["c", "d"]
+
+
+def test_small1_plain_pull_lists_dataset_history_once():
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    push(_entry(model_id="Qwen/Qwen3-8B"), "alice/rigtune-qwen:a100", hub, public=True)
+
+    dataset_checks: list[tuple[str, str]] = []
+    orig_check = hub.commit_on_main
+
+    def counting_check(repo_id: str, commit_sha: str, *, repo_type: str = "model") -> bool:
+        if repo_type == "dataset":
+            dataset_checks.append((repo_id, commit_sha))
+        return orig_check(repo_id, commit_sha, repo_type=repo_type)
+
+    hub.commit_on_main = counting_check  # type: ignore[method-assign]
+    pulled = pull("alice/rigtune-qwen:a100", _hw(), hub)
+    assert pulled.tag == "a100"
+    assert len(dataset_checks) == 1
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 

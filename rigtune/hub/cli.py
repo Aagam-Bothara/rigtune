@@ -7,7 +7,7 @@ All strings originating from Hub entries or repositories are escaped with `rich.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 import typer
 from rich.console import Console
@@ -100,7 +100,19 @@ def search_cmd(
         raise typer.Exit(code=1)
 
     if not found:
+        dl_errs = getattr(found, "download_errors", 0)
+        if dl_errs > 0:
+            err.print(
+                f"[red]error:[/] could not reach the Hugging Face Hub while searching for "
+                f"{escape(model)} ({dl_errs} download error(s))"
+            )
+            raise typer.Exit(code=1)
         out.print(f"No Hub picks found for {escape(model)}.")
+        if getattr(found, "truncated", False):
+            out.print(
+                f"Note: search was cut short ({escape('; '.join(found.truncation_reasons))}); "
+                "pass an explicit owner/repo:tag if your pick was not reached."
+            )
         return
 
     table = Table(title=f"Hub picks for {escape(model)}", show_lines=False)
@@ -133,6 +145,11 @@ def search_cmd(
             escape(acc_str),
         )
     out.print(table)
+    if getattr(found, "truncated", False):
+        out.print(
+            f"Note: search was cut short ({escape('; '.join(found.truncation_reasons))}); "
+            "pass an explicit owner/repo:tag if your pick was not shown."
+        )
     out.print(
         "Metrics above are self-reported by each publisher; rigtune re-measures locally before serving."
     )
@@ -170,20 +187,24 @@ def pull_cmd(
         raise typer.Exit(code=1)
 
     e = pulled.entry
-    out.print(f"[bold]pick[/]:     {escape(pulled.pinned_ref)}")
-    out.print(f"[bold]sha256[/]:   {escape(pulled.sha256)}")
+    out.print(f"[bold]pick[/]:     {escape(pulled.pinned_ref)}", soft_wrap=True)
+    out.print(f"[bold]sha256[/]:   {escape(pulled.sha256)}", soft_wrap=True)
     if e.title:
         out.print(Text.assemble(("title", "bold"), ":    " + e.title))
     out.print(f"[bold]model[/]:    {escape(e.model.id)}")
     out.print(f"[bold]fit[/]:      {escape(pulled.fit.level)}")
     for reason in pulled.fit.reasons:
         out.print(f"           - {escape(reason)}")
+    if pulled.skipped:
+        out.print(f"[bold]skipped[/]:  {len(pulled.skipped)} higher-ranked pick(s) passed over:")
+        for skipped_ref, why in pulled.skipped:
+            out.print(f"           - {escape(skipped_ref)}: {escape(why)}", soft_wrap=True)
 
     cfg_desc = f"{cfg.key()} x{replicas}" if replicas > 1 else cfg.key()
-    out.print(f"[bold]config[/]:   {escape(cfg_desc)}")
+    out.print(f"[bold]config[/]:   {escape(cfg_desc)}", soft_wrap=True)
     if pins:
         pin_text = ", ".join(f"{repo}@{sha}" for repo, sha in sorted(pins.items()))
-        out.print(f"[bold]pins[/]:     {escape(pin_text)}")
+        out.print(f"[bold]pins[/]:     {escape(pin_text)}", soft_wrap=True)
 
     delta = ""
     if e.metrics.baseline_tok_s and e.metrics.baseline_tok_s > 0:
@@ -225,6 +246,11 @@ def push_cmd(
     public: bool = typer.Option(
         False, "--public", help="Create or update the Hub dataset repository as PUBLIC (default: private)."
     ),
+    drop_unreadable: Optional[List[str]] = typer.Option(
+        None,
+        "--drop-unreadable",
+        help="Explicitly drop an unreadable existing pick tag from index.json and README.md (repeatable).",
+    ),
 ) -> None:
     """Pack a local measured profile, preview every file to upload, and push after confirmation."""
     out = _console()
@@ -233,7 +259,9 @@ def push_cmd(
     try:
         profile = _load_profile(profile_path, model, objective, workload)
         entry = pack(profile, title=title)
-        prepared = prepare_push(entry, ref, hub, public=public)
+        prepared = prepare_push(
+            entry, ref, hub, public=public, drop_unreadable=drop_unreadable or ()
+        )
     except HubError as exc:
         err.print(f"[red]error:[/] {escape(str(exc))}")
         raise typer.Exit(code=1)
@@ -252,13 +280,27 @@ def push_cmd(
         )
     out.print(f"[bold]target[/]:     {escape(prepared.repo_id)}:{escape(prepared.tag)}")
     out.print(f"[bold]visibility[/]: {visibility}")
+    if prepared.overwrites_existing_tag:
+        out.print(
+            f"[yellow]action[/]:     OVERWRITING existing tag {escape(prepared.tag)} in {escape(prepared.repo_id)}"
+        )
+    if prepared.dropped_tags:
+        out.print(
+            f"[yellow]dropping[/]:   {escape(', '.join(prepared.dropped_tags))} "
+            "(unreadable picks removed from index.json and README.md)"
+        )
     out.print(f"[bold]files[/]:      {len(prepared.files)} file(s) to upload (exact bytes):")
     for path in sorted(prepared.files):
         raw = prepared.files[path]
         out.print(f"\n[bold]--- {escape(path)} ({len(raw)} bytes) ---[/]")
         out.print(Text(raw.decode("utf-8").rstrip("\n")), soft_wrap=True)
 
-    confirmed = typer.confirm("Upload these exact files to the Hugging Face Hub?", default=False)
+    confirm_msg = (
+        f"Overwrite existing tag {prepared.tag!r} and upload these exact files to the Hugging Face Hub?"
+        if prepared.overwrites_existing_tag
+        else "Upload these exact files to the Hugging Face Hub?"
+    )
+    confirmed = typer.confirm(confirm_msg, default=False)
     if not confirmed:
         out.print("Aborted; nothing was uploaded.")
         return
