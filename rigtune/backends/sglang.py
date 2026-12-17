@@ -1032,6 +1032,8 @@ class SglangBackend(BaseBackend):
             # mem_cache/kv_cache_configurator.py:3126-3132). FFN TP still spans all cfg.tp GPUs.
             args += ["--attn-dp-size", str(cfg.attn_dp), "--load-balance-method", "total_requests"]
         if revision:
+            # The tokenizer follows it, and has no flag of its own: 0.5.23 loads it with revision=get_model().revision
+            # (managers/tokenizer_manager.py lines 642-648, scheduler.py 910-916, detokenizer_manager.py 142-148).
             args += ["--revision", revision]
         if remote_code_allowed(cfg, model):
             args += ["--trust-remote-code"]

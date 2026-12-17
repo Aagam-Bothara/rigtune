@@ -1468,6 +1468,7 @@ class VllmBackend(BaseBackend):
         if cfg.dcp > 1:  # DCP stripes the KV cache within the same TP ranks.
             args += ["--decode-context-parallel-size", str(cfg.dcp)]
         if model.spec.revision and cfg.quant not in PREQUANTIZED:
+            # The tokenizer follows it: 0.33.0 config/model.py lines 609-610 give an unset tokenizer_revision this one.
             args += ["--revision", model.spec.revision]
         if remote_code_allowed(cfg, model):
             args += ["--trust-remote-code"]
