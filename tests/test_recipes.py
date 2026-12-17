@@ -1134,6 +1134,7 @@ def test_the_command_end_to_end(stub, monkeypatch, hw_cpu):
     from rigtune.cli import app
 
     monkeypatch.setattr(hwmod, "probe", lambda: hw_cpu)
+    monkeypatch.setattr("rigtune.calibrate.pressure.POLL_S", 0.01)  # these levels last a fraction of a second
     _prompts(stub)
     base = "python -m sglang.launch_server --model-path MODEL --port 30000 --api-key s3cret"
     file = _file(stub, {"bulk": {"prompts": "bulk.jsonl", "users": [2, 4]}},
@@ -1148,7 +1149,7 @@ def test_the_command_end_to_end(stub, monkeypatch, hw_cpu):
     data = json.loads(out.read_text(encoding="utf-8"))
     cells = {(c["recipe"], c["users"]): c for c in data["cells"]}
     assert len(cells) == 6 and all(len(cells[s, u]["runs"]) == 2 for s in ("slow", "fast") for u in (2, 4))
-    assert cells["fast", 4]["runs"][0]["cache_pressure"] == {"cache_peak": 0.5, "waiting_peak": 2}
+    assert cells["slow", 4]["runs"][0]["cache_pressure"] == {"cache_peak": 0.5, "waiting_peak": 2}
     assert cells["broken", 2]["error"].startswith("it did not start: ") and cells["broken", 2]["runs"] == []
     everything = r.output + out.read_text(encoding="utf-8")
     assert "s3cret" not in everything and "prompt 1 " not in everything

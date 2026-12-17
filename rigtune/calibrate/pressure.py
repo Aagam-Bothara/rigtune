@@ -19,7 +19,7 @@ import math
 import re
 import threading
 import time
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
 import httpx
 
@@ -72,6 +72,15 @@ _SAMPLE = re.compile(r"(vllm:\w+)(\{.*\})?\s+(\S+)")
 _SGLANG = {"token_usage": "cache_peak", "num_waiting_reqs": "waiting_peak"}
 
 
+class Reading(NamedTuple):
+    sent: float  # time.perf_counter, the clock the load generators time their requests by
+    answered: float
+    figures: Figures
+
+
+Window = Tuple[float, float]  # from a run's first request sent to its last answered, on the same clock
+
+
 def _figures(samples: Iterable[Tuple[str, str, Any]]) -> Figures:
     """(figure, label, value) samples as a reading, without a figure any of whose values is not a number."""
     out: Figures = {}
@@ -107,7 +116,7 @@ class CacheWatch:
         self.base = base_url.rstrip("/")
         self.metrics_path = metrics_path
         self.headers = dict(headers or {})
-        self._readings: List[Figures] = []  # before the level, every POLL_S while it runs, and after it
+        self._readings: List[Reading] = []  # before the level, every POLL_S while it runs, and after it
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._client: Optional[httpx.Client] = None
@@ -116,8 +125,8 @@ class CacheWatch:
         # Loading the certificates takes longer (over a second on a busy machine) than all of a level's readings.
         self._client = httpx.Client(timeout=5.0, headers=self.headers, verify=self.base.startswith("https:"))
         if not self._balancer():
-            self._readings.append(self._read())
-        if any(self._readings):
+            self._take()
+        if any(r.figures for r in self._readings):
             self._thread = threading.Thread(target=self._poll, name="rigtune-cache-watch", daemon=True)
             self._thread.start()
 
@@ -128,26 +137,36 @@ class CacheWatch:
         self._stop.set()
         if self._thread is not None:
             self._thread.join()  # at most one request's timeout
-            self._readings.append(self._read())  # the count of requests pushed out, up to the level's last
+            self._take()  # the count of requests pushed out, up to the level's last
         if self._client is not None:
             self._client.close()
 
-    def summary(self) -> Dict[str, float]:
-        """`cache_peak` (0-1), `waiting_peak` and `preempted`, each only when every reading had it: a peak may be in
-        the one that did not, and a count that was not there at the start did not start at 0."""
+    def summary(self, windows: Sequence[Window]) -> Dict[str, float]:
+        """`cache_peak` (0-1), `waiting_peak` and `preempted` over the level's runs of requests.
+
+        The peaks come from the readings taken while requests ran; the engine idles while the load generators start
+        and once the last answer is in, and those readings only give the count of preemptions its start and end. Each
+        figure is there only when every one of its readings had it: a peak may be in the one that did not, and a count
+        that was not there at the start did not start at 0. Nothing when a run went by without a reading, or one
+        failed during it."""
+        inside = [[r.figures for r in self._readings if start <= r.sent and r.answered <= end]
+                  for start, end in windows]
+        failed = any(not r.figures and r.sent < end and r.answered > start
+                     for r in self._readings for start, end in windows)
+        if not inside or not all(inside) or failed:
+            return {}
+        during = [figures for run in inside for figures in run]
+        before = [r.figures for r in self._readings if r.answered <= windows[0][0]][-1:]
+        after = [r.figures for r in self._readings if r.sent >= windows[-1][1]][:1]
         out: Dict[str, float] = {}
-        if cache := _in_every("cache_peak", self._readings):
+        if cache := _in_every("cache_peak", during):
             out["cache_peak"] = round(max(max(x.values()) for x in cache), 4)
-        if waiting := _in_every("waiting_peak", self._readings):
+        if waiting := _in_every("waiting_peak", during):
             out["waiting_peak"] = max(0, *(int(sum(x.values())) for x in waiting))
-        counts = _in_every("preempted", self._readings)
-        if len(counts) > 1 and all(a[k] <= b[k] for a, b in zip(counts, counts[1:]) for k in a):  # else it restarted
+        counts = _in_every("preempted", before + during + after) if before and after else []
+        if counts and all(a[k] <= b[k] for a, b in zip(counts, counts[1:]) for k in a):  # else it restarted
             out["preempted"] = int(sum(counts[-1].values()) - sum(counts[0].values()))
         return out
-
-    def polled(self) -> bool:
-        """Whether the engine was read while the level ran, and not only before and after it."""
-        return len(self._readings) > 2
 
     def _balancer(self) -> bool:
         try:
@@ -157,7 +176,12 @@ class CacheWatch:
 
     def _poll(self) -> None:
         while not self._stop.wait(POLL_S):
-            self._readings.append(self._read())
+            self._take()
+
+    def _take(self) -> None:
+        sent = time.perf_counter()
+        figures = self._read()
+        self._readings.append(Reading(sent, time.perf_counter(), figures))
 
     def _read(self) -> Figures:
         """One reading, empty when the engine gave none."""
@@ -186,14 +210,12 @@ class LayoutWatch:
     fullest cache of any of them, and their waiting and preempted requests summed (the sum of each engine's own longest
     queue, which need not have been at one moment).
 
-    A figure any engine is missing is left out (CacheWatch.summary), and so is everything when one engine was not read
-    while the level ran: half the engines, or an idle moment of a busy one, would look like room to spare. Read for
-    every layout trial, so it may not cost one anything: each engine has a thread of its own, and one that fails or
-    hangs holds a level up for GRACE_S at most, outside its measured time."""
+    A figure any engine is missing (CacheWatch.summary) is left out: half the engines, or an idle moment of a busy one,
+    would look like room to spare. Read for every layout trial, so it may not cost one anything: each engine has a
+    thread of its own, and one that fails or hangs holds a level up for GRACE_S at most, outside its measured time."""
 
     def __init__(self, urls: Sequence[str], metrics_path: Optional[str], headers: Optional[Dict[str, str]] = None):
         self._watches = [CacheWatch(url, metrics_path, headers) for url in urls]
-        self._read: List[Optional[Dict[str, float]]] = [None] * len(self._watches)
         self._ready = [threading.Event() for _ in self._watches]
         self._done = [threading.Event() for _ in self._watches]
         self._over = threading.Event()
@@ -211,11 +233,11 @@ class LayoutWatch:
         if self._in_time:
             _all_set(self._done)
 
-    def summary(self) -> Dict[str, float]:
+    def summary(self, windows: Sequence[Window]) -> Dict[str, float]:
         """As CacheWatch.summary, for the engines together."""
-        read = [r for r in self._read if r is not None]
-        if len(read) < len(self._watches):
+        if not self._in_time or not all(d.is_set() for d in self._done):
             return {}
+        read = [w.summary(windows) for w in self._watches]
         return {key: (max if key == "cache_peak" else sum)(r[key] for r in read)
                 for key in ("cache_peak", "waiting_peak", "preempted") if all(key in r for r in read)}
 
@@ -226,8 +248,6 @@ class LayoutWatch:
             self._ready[i].set()
             self._over.wait()
             watch.stop()
-            if watch.polled():
-                self._read[i] = watch.summary()
         except Exception as exc:
             logger.debug("no cache readings from %s: %s", watch.base, exc)
         finally:

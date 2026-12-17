@@ -1679,6 +1679,14 @@ class _Level:
     outcomes: List[RequestOutcome]
 
 
+def _request_window(outcomes: List[RequestOutcome]) -> Optional[Tuple[float, float]]:
+    """When a run's requests were under way, from the first sent to the last answered, whichever process sent them
+    (perf_counter is one clock for a machine's processes). None when no request says."""
+    sent = [(o.started_s, o.started_s + o.duration_s) for o in outcomes
+            if o.skipped is None and o.started_s is not None]
+    return (min(s for s, _ in sent), max(e for _, e in sent)) if sent else None
+
+
 def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: int, c: int, counter: TokenCounter,
                    clients: int, request_timeout: float, answers: bool,
                    close_call: Optional[Callable[[TrialMetrics], bool]], tail: Callable[[TrialMetrics], bool],
@@ -1727,6 +1735,7 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
     try:
         outcomes, wall = drive(level)
         own = outcomes  # the level's own prompts, the same for every configuration
+        ran = [_request_window(own)]
         if close_call is not None and close_call(_metrics_from(outcomes, wall, c, hooks.tier_report)):
             # Too close to the ceiling to call from these requests: as many again, on prompts of their own.
             _close(windows, closed)  # preparing them, and any client processes starting: not the level's
@@ -1734,6 +1743,7 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
             if n < len(extra.prompts):
                 extra = extra.head(n)
             more, more_wall = drive(extra)
+            ran.append(_request_window(more))
             outcomes, wall, resampled = outcomes + more, wall + more_wall, True
         host_after = doctor.read_host()  # the level's requests, not the idle tail after them
         if windows and tail(_metrics_from(outcomes, wall, c, hooks.tier_report)):
@@ -1754,7 +1764,7 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
             watch.stop()
     m = _metrics_from(outcomes, wall, c, hooks.tier_report)
     if watch is not None:
-        m.cache_pressure = watch.summary()
+        m.cache_pressure = watch.summary([w for w in ran if w is not None]) if all(ran) else {}
     if answers:
         m.answers = answer_stats(own)
     if counters is not None:

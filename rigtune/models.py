@@ -574,7 +574,8 @@ class TrialMetrics(BaseModel):
     # Multi-GPU layout trials, and any trial under --overload (calibrate/pressure.py): `cache_peak` (0-1),
     # `waiting_peak` (requests waiting at once) and `preempted`, each when the engine reported it. For replicas, the
     # fullest engine's cache and the other two summed over the engines; a key is absent, never 0, when any engine's
-    # part of it is unknown. Kept per concurrency level (by_concurrency).
+    # part of it is unknown, and all are when the requests ended before a reading. Kept per concurrency level
+    # (by_concurrency).
     cache_pressure: Dict[str, float] = Field(default_factory=dict)
     # Trials with a KV-cache tier only (calibrate/measure.py _tier_stats); empty or None on every other trial.
     # Cached prompt tokens by where they came from: SGLang's own split per reply ("device", "host",
