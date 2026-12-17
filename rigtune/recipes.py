@@ -624,9 +624,9 @@ class Cell:
         return statistics.median(got) if got else None
 
     def pressure(self, key: str) -> Optional[float]:
-        """The highest over the repeats."""
-        got = [m.cache_pressure[key] for m in self.runs if key in m.cache_pressure]
-        return max(got) if got else None
+        """The highest over the repeats, or nothing where any repeat did not read it: it may have been that one's."""
+        got = [m.cache_pressure.get(key) for m in self.runs]
+        return None if not got or any(v is None for v in got) else max(got)  # type: ignore[type-var]
 
     @property
     def lost(self) -> Tuple[int, int]:

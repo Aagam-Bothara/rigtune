@@ -21,7 +21,7 @@ from rigtune.calibrate.workload import Workload, get_workload
 from rigtune.models import Config, Profile, TrialMetrics, TrialResult
 from tests.conftest import make_hw
 from tests.test_measure_and_proxy import _Server
-from tests.test_overload import _vllm
+from tests.test_overload import KV, PRE, _scrapes, _vllm
 
 CFG = Config(backend="fake", quant="none", ctx=128, batch=1)
 
@@ -72,7 +72,8 @@ def _level(monkeypatch, apps, metrics_path, readings=4, seconds=0.0, release=Non
         while min(asked.get(u, 0) for u in urls) < readings and time.perf_counter() - t0 < 1.0:
             await asyncio.sleep(0.01)
         level_s.append(time.perf_counter() - t0)
-        return [M.RequestOutcome(ok=True, ttft_s=0.01, duration_s=0.05, tokens=4, token_source="usage")]
+        return [M.RequestOutcome(ok=True, ttft_s=0.01, duration_s=level_s[0], tokens=4, token_source="usage",
+                                 started_s=t0)]
 
     monkeypatch.setattr(M, "_drive", drive)
     monkeypatch.setattr(P.CacheWatch, "_read", read)
@@ -118,6 +119,12 @@ def test_an_engine_that_cannot_be_read_leaves_everything_unknown(monkeypatch, ot
     good = _vllm([(0.9, 5, 5)])
     assert _level(monkeypatch, [good, other], "/metrics")[0] == {}
     assert _level(monkeypatch, [other], "/metrics")[0] == {}
+
+
+def test_replicas_give_a_figure_only_when_every_reading_of_every_engine_had_it(monkeypatch):
+    """The second engine never says what waits, and its count of preemptions appears only after the first reading."""
+    b = _scrapes({KV: 0.2}, {KV: 0.9, PRE: 1})
+    assert _level(monkeypatch, [_vllm([(0.5, 4, 5)]), b], "/metrics")[0] == {"cache_peak": 0.9}
 
 
 def test_an_engine_that_misses_readings_under_load_is_unknown_not_idle(monkeypatch):
@@ -167,11 +174,13 @@ def test_an_engine_whose_first_reading_comes_too_late_stays_unknown_and_is_not_w
         hangs.stop()
         assert time.perf_counter() - t0 < 0.5
         answers.start()
+        t0 = time.perf_counter()
         release.set()
         time.sleep(0.5)  # the level, in which it answers: its preemptions would be counted from within it
+        level = [(t0, time.perf_counter())]
         answers.stop()
         assert answers._done[0].wait(5)
-        assert answers.summary() == hangs.summary() == {}
+        assert answers.summary(level) == hangs.summary(level) == {}
 
 
 def test_an_engine_that_hangs_during_the_level_does_not_hold_up_its_end(monkeypatch):
@@ -323,16 +332,23 @@ def test_a_trial_that_is_not_a_layouts_asks_the_engine_for_nothing_more(monkeypa
 
 
 def test_a_real_replicas_trial_reads_the_engines_behind_the_balancer(tmp_path, monkeypatch):
-    """Two fake engine processes behind rigtune's own balancer; only the engines' reply to the watch is made up."""
+    """Two fake engine processes behind rigtune's own balancer, loaded by generators in processes of their own; only
+    the engines' reply to the watch is made up, and fuller while the generators start than under their load."""
     from rigtune.layout import LayoutTrialRunner
     from tests.test_supervisor import FakeBackend
 
-    bases = set()
+    bases, gone = set(), []
+
+    class Tel(M.Telemetry):
+        def __enter__(self):  # as the generators are told to go
+            gone.append(1)
+            return super().__enter__()
 
     def loads(self):
         bases.add(self.base)
-        self._seen(0.5, 3)
-        return True
+        return {"cache_peak": {"0": 0.5 if gone else 0.9}, "waiting_peak": {"0": 3.0 if gone else 9.0}}
+
+    monkeypatch.setattr(M, "Telemetry", Tel)
 
     monkeypatch.setattr(P, "POLL_S", 0.001)
     monkeypatch.setattr(P.CacheWatch, "_read_sglang", loads)

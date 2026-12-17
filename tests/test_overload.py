@@ -139,14 +139,18 @@ def _vllm(readings):
     return app
 
 
-def _watch(app, path, seconds=0.3):
+def _watch(app, path, seconds=0.3, after=lambda: None):
+    """What a watch says of a level whose requests ran for `seconds`; `after` is called once they have ended."""
     with _Server(app) as s:
         w = P.CacheWatch(s.url, path)
         w.start()
+        t0 = time.perf_counter()
         time.sleep(seconds)
+        window = (t0, time.perf_counter())
+        after()
         w.stop()
         w.stop()
-    return w.summary()
+    return w.summary([window])
 
 
 def test_vllms_fullest_cache_longest_queue_and_preemptions_are_read(monkeypatch):
@@ -170,8 +174,14 @@ def test_sglang_is_read_without_a_launch_flag(monkeypatch):
 
 
 def test_the_last_preemptions_are_counted_after_the_level(monkeypatch):
-    monkeypatch.setattr(P, "POLL_S", 60.0)  # no reading falls between the first and the one at the end
-    assert _watch(_vllm([(0.1, 0, 5), (0.2, 0, 8)]), "/metrics", 0.05)["preempted"] == 3
+    monkeypatch.setattr(P, "POLL_S", 0.1)
+    app, count = FastAPI(), {"now": 5}
+
+    @app.get("/metrics")
+    def metrics():
+        return PlainTextResponse(f'vllm:num_preemptions_total{{engine="0"}} {count["now"]}')
+
+    assert _watch(app, "/metrics", after=lambda: count.update(now=8)) == {"preempted": 3}
 
 
 def test_one_replicas_answer_through_the_balancer_is_not_taken_for_the_whole():
@@ -187,10 +197,55 @@ def test_an_engine_without_the_readings_gives_none(path):
     gone = P.CacheWatch("http://127.0.0.1:9", path)
     gone.start()
     gone.stop()
-    assert gone.summary() == {}
+    assert gone.summary([(0.0, time.perf_counter())]) == {}
 
 
-def test_a_reading_that_breaks_off_keeps_what_was_seen(monkeypatch):
+def _scrapes(*readings, **always):
+    """A vLLM whose /metrics serves `readings` in turn and then repeats the last: {series: value, or the text of one}."""
+    app, left = FastAPI(), [{**always, **r} for r in readings]
+
+    @app.get("/metrics")
+    def metrics():
+        now = left.pop(0) if len(left) > 1 else left[0]
+        named = {k if "{" in k else k + '{engine="0"}': v for k, v in now.items()}
+        return PlainTextResponse("\n".join(f"vllm:{k} {v}" for k, v in named.items()))
+
+    return app
+
+
+RUN, WAIT, KV, PRE = "num_requests_running", "num_requests_waiting", "kv_cache_usage_perc", "num_preemptions_total"
+
+
+@pytest.mark.parametrize("readings, known", [
+    ([{RUN: 1, KV: 0.5, PRE: 1}], {"cache_peak": 0.5, "preempted": 0}),  # never says what waits
+    ([{RUN: 1, WAIT: 2, KV: 0}, {RUN: 1, WAIT: 2}, {RUN: 1, WAIT: 2, KV: 0}], {"waiting_peak": 2}),  # not under load
+    ([{WAIT: 2, KV: 0.5}, {WAIT: 2, KV: 0.5, PRE: 1}], {"cache_peak": 0.5, "waiting_peak": 2}),  # no count to start from
+    ([{WAIT: 2, KV: 0.5, PRE: 1}, {WAIT: 2, KV: "NaN", PRE: 1}, {WAIT: 2, KV: 0.5, PRE: 1}],
+     {"waiting_peak": 2, "preempted": 0}),
+    ([{KV: 0.5}], {"cache_peak": 0.5}),  # one figure alone is still a figure
+    ([{"num_requests_waiting_by_reason": 7, KV: 0.5}], {"cache_peak": 0.5}),  # another series
+    # a second engine of one server whose count only appears later was not at 0 before
+    ([{PRE: 1, KV: 0.5}, {PRE: 1, 'num_preemptions_total{engine="1"}': 40, KV: 0.5}], {"cache_peak": 0.5}),
+    ([{PRE: 5, KV: 0.5}, {PRE: 0, KV: 0.5}, {PRE: 9, KV: 0.5}], {"cache_peak": 0.5}),  # restarted, then past its start
+])
+def test_a_figure_missing_from_a_vllm_reading_is_unknown_not_zero(monkeypatch, readings, known):
+    monkeypatch.setattr(P, "POLL_S", 0.02)
+    assert _watch(_scrapes(*readings), "/metrics") == known
+
+
+@pytest.mark.parametrize("ranks, known", [
+    ([{"token_usage": 0.4}], {"cache_peak": 0.4}),
+    ([{"token_usage": 0.4, "num_waiting_reqs": 1}, {"token_usage": 0.2}], {"cache_peak": 0.4}),  # one rank's is not all
+    ([{"token_usage": None, "num_waiting_reqs": 1}], {"waiting_peak": 1}),
+])
+def test_a_figure_missing_from_an_sglang_reading_is_unknown_not_zero(monkeypatch, ranks, known):
+    monkeypatch.setattr(P, "POLL_S", 0.02)
+    app = FastAPI()
+    app.get("/v1/loads")(lambda: {"loads": ranks})
+    assert _watch(app, None) == known
+
+
+def test_a_reading_that_breaks_off_leaves_the_peaks_unknown(monkeypatch):
     monkeypatch.setattr(P, "POLL_S", 0.02)
     app, n = FastAPI(), []
 
@@ -199,7 +254,46 @@ def test_a_reading_that_breaks_off_keeps_what_was_seen(monkeypatch):
         n.append(1)
         return {"loads": [{"token_usage": 0.5, "num_waiting_reqs": 3}]} if len(n) == 1 else {"loads": [{}]}
 
-    assert _watch(app, None) == {"cache_peak": 0.5, "waiting_peak": 3} and len(n) > 2
+    assert _watch(app, None) == {} and len(n) > 2
+
+
+def _at(sent, answered, cache=None, waiting=0, preempted=0):
+    """A reading asked for and answered at those times; without a cache figure, one that failed."""
+    return P.Reading(sent, answered, {} if cache is None else {
+        "cache_peak": {"0": cache}, "waiting_peak": {"0": waiting}, "preempted": {"0": preempted}})
+
+
+@pytest.mark.parametrize("during, said", [
+    ([_at(12, 13, 0.4, 2, 6)], (0.4, 2)),
+    ([], None),  # the review's: every reading fell before the requests or after them
+    ([_at(9, 11, 0.9, 9, 5)], None),  # under way as the first request was sent: it may say what was before
+    ([_at(19, 21, 0.9, 9, 5)], None),  # and as the last was answered
+    ([_at(9, 11, 0.9, 9, 5), _at(12, 13, 0.4, 2, 6), _at(19, 21, 0.95, 9, 7)], (0.4, 2)),
+    ([_at(12, 13, 0.4, 2, 6), _at(14, 15)], None),  # one failed while requests ran
+    ([_at(12, 13, 0.4, 2, 6), _at(19, 24)], None),  # or gave up only after the last answer
+    ([_at(9, 11), _at(12, 13, 0.4, 2, 6)], None),
+    ([_at(5, 6), _at(12, 13, 0.4, 2, 6), _at(21, 22)], (0.4, 2)),  # what failed outside them says nothing of them
+])
+def test_only_readings_taken_while_the_requests_ran_say_what_they_did(during, said):
+    """The requests ran from 10 to 20; the readings round them, of a busier engine, are never the level's peak."""
+    w = P.CacheWatch("http://x", None)
+    w._readings = [_at(1, 2, 0.99, 50, 5), *sorted(during), _at(30, 31, 0.98, 40, 9)]
+    if during and during[0].sent == 5:  # the count starts at the last reading before the requests, which failed here
+        assert w.summary([(10, 20)]) == {"cache_peak": 0.4, "waiting_peak": 2}
+    else:
+        assert w.summary([(10, 20)]) == (dict(cache_peak=said[0], waiting_peak=said[1], preempted=4) if said else {})
+
+
+def test_each_run_of_requests_in_a_level_needs_a_reading():
+    """A close call's second run; the engine idles in between, while more generators start."""
+    w = P.CacheWatch("http://x", None)
+    first, second = _at(12, 13, 0.4, 2, 6), _at(42, 43, 0.6, 1, 8)
+    around = [_at(1, 2, 0, 0, 5), _at(25, 26, 0.9, 9, 6), _at(60, 61, 0, 0, 9)]
+    for runs, known in (([first, second], {"cache_peak": 0.6, "waiting_peak": 2, "preempted": 4}), ([first], {}),
+                        ([second], {})):
+        w._readings = sorted(around + runs)
+        assert w.summary([(10, 20), (40, 50)]) == known
+    assert w.summary([]) == {}
 
 
 def test_a_trial_records_it_per_level_only_under_overload(monkeypatch):
@@ -217,11 +311,15 @@ def test_a_trial_records_it_per_level_only_under_overload(monkeypatch):
         def stop(self):
             self.stopped += 1
 
-        def summary(self):
+        def summary(self, windows):
+            self.windows = windows
             return {"cache_peak": 0.5}
 
+    sent = [(3.0, 1.0), (1.0, 0.5), (2.0, 4.0), (None, 9.0)]  # (sent, took); the last was never sent
+
     async def drive(*a, **kw):
-        return [M.RequestOutcome(ok=True, ttft_s=0.01, duration_s=0.05, tokens=4, token_source="usage")]
+        return [M.RequestOutcome(ok=True, ttft_s=0.01, duration_s=took, tokens=4, token_source="usage", started_s=at)
+                for at, took in sent]
 
     monkeypatch.setattr(M, "CacheWatch", Watch)
     monkeypatch.setattr(M, "_drive", drive)
@@ -231,6 +329,14 @@ def test_a_trial_records_it_per_level_only_under_overload(monkeypatch):
     over = M.run_trial("http://x", LlmtraceHooks(headers={"Authorization": "Bearer k"}), replace(wl, overload=2), warmup=False, counter=TokenCounter())
     assert len(made) == 3 and made[0].given == ("http://x", None, {"Authorization": "Bearer k"})
     assert all(m.cache_pressure == {"cache_peak": 0.5} for m in over.by_concurrency.values())
+    assert all(w.windows == [(1.0, 6.0)] for w in made)  # from the first request sent to the last answered
+    M.run_trial("http://x", LlmtraceHooks(), replace(wl, overload=2, concurrencies=(1,)), warmup=False,
+                counter=TokenCounter(), close_call=lambda m: True)
+    assert made[-1].windows == [(1.0, 6.0)] * 2  # a close call's second run is a window of its own
+    sent[:] = [(None, 0.0)]  # no request says when it was sent: nothing to place a reading by
+    none = M.run_trial("http://x", LlmtraceHooks(), replace(wl, overload=2, concurrencies=(1,)), warmup=False,
+                       counter=TokenCounter())
+    assert none.by_concurrency["1"].cache_pressure == {}
 
     async def broken(*a, **kw):
         raise RuntimeError("engine died")
@@ -251,6 +357,12 @@ def test_the_note_says_what_each_level_did_to_the_cache():
         "overload: at 8 users the KV cache reached 31%, up to 0 requests waited; at 64 users the KV cache reached 99%, "
         "up to 40 requests waited, 12 were pushed out and restarted")
     assert P.pressure_note(TrialMetrics(by_concurrency={"1": level()})) is None
+    # what an engine did not report is not said, and what is left reads as a sentence
+    alone = TrialMetrics(by_concurrency={"8": level(preempted=3), "16": level(waiting_peak=4),
+                                         "32": level(cache_peak=0.5)})
+    assert P.pressure_note(alone) == (
+        "overload: at 8 users 3 requests were pushed out and restarted; at 16 users up to 4 requests waited; "
+        "at 32 users the KV cache reached 50%")
 
 
 @pytest.mark.usefixtures("no_network")
@@ -267,6 +379,11 @@ def test_the_profile_carries_the_note_and_the_option(hw_a100, spec, monkeypatch)
     trials = [r.metrics.tok_s for r in p.calibration_table]
     assert noted == [max(trials)] and trials[0] != max(trials)  # the pick's, not the first trial's
     assert "overload: noted" in p.notes and p.options["overload"] == "2" and p.workload_spec["overload"] == 2
+    # A model that no single GPU holds is searched on several, whose trials record their cache without the option too:
+    # that is for the search to read, and no overload to tell of.
+    plain = pipeline.calibrate(hw_a100, spec, "throughput", planned, reg, runner=FakeRunner(),
+                               workload=get_workload("chat"))
+    assert "overload: noted" not in plain.notes
 
 
 def test_every_command_that_measures_or_plans_takes_the_option(tmp_path, monkeypatch, hw_a100):
@@ -328,7 +445,8 @@ def test_a_result_is_written_as_it_was_without_the_option():
     assert TrialMetrics.model_validate_json(read.model_dump_json()).cache_pressure == {"cache_peak": 0.5}
 
 
-def test_the_engines_key_is_sent_with_the_readings():
+def test_the_engines_key_is_sent_with_the_readings(monkeypatch):
+    monkeypatch.setattr(P, "POLL_S", 0.02)
     app = FastAPI()
 
     @app.get("/v1/loads")
@@ -341,13 +459,16 @@ def test_the_engines_key_is_sent_with_the_readings():
         for headers, read in (({"Authorization": "Bearer k"}, True), (None, False)):
             w = P.CacheWatch(s.url, None, headers)
             w.start()
+            t0 = time.perf_counter()
+            time.sleep(0.3)
+            t1 = time.perf_counter()
             w.stop()
-            assert bool(w.summary()) is read
+            assert bool(w.summary([(t0, t1)])) is read
 
 
 def test_a_counter_that_restarts_gives_no_count(monkeypatch):
-    monkeypatch.setattr(P, "POLL_S", 60.0)
-    assert "preempted" not in _watch(_vllm([(0.1, 0, 5), (0.1, 0, 2)]), "/metrics", 0.05)
+    monkeypatch.setattr(P, "POLL_S", 0.02)
+    assert _watch(_vllm([(0.1, 0, 5), (0.1, 0, 2)]), "/metrics") == {"cache_peak": 0.1, "waiting_peak": 0}
 
 
 def test_a_drafter_keeps_room_for_its_own_cache(hw_a100):

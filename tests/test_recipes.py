@@ -528,6 +528,20 @@ def test_the_table_says_speed_per_user_and_how_far_behind(monkeypatch):
     assert "100.0" in rows[1] and "25% behind" in rows[1] and "failed: boom" in rows[2]
 
 
+def test_a_peak_one_repeat_did_not_read_is_left_blank_not_taken_from_the_others(monkeypatch):
+    from rich.console import Console
+
+    from rigtune import cli
+
+    cell = R.Cell(setup="a", job="x", users=8, runs=[_level(cache_peak=0.25, waiting_peak=1), _level(waiting_peak=3)])
+    assert cell.pressure("cache_peak") is None and cell.pressure("waiting_peak") == 3
+    assert R.Cell(setup="a", job="x", users=8).pressure("cache_peak") is None
+    shown = Console(width=260, record=True, quiet=False)
+    monkeypatch.setattr(cli, "console", shown)
+    cli._print_recipes([cell], [_job()], 2)
+    assert "25%" not in shown.export_text()
+
+
 # ---- the same work for every setup, at the load it says
 
 def _replay(tmp_path, jobs, setups, delay=lambda name, body: 0.0, answer="x y", repeats=1, counter=None, monkeypatch=None,
@@ -1120,6 +1134,7 @@ def test_the_command_end_to_end(stub, monkeypatch, hw_cpu):
     from rigtune.cli import app
 
     monkeypatch.setattr(hwmod, "probe", lambda: hw_cpu)
+    monkeypatch.setattr("rigtune.calibrate.pressure.POLL_S", 0.01)  # these levels last a fraction of a second
     _prompts(stub)
     base = "python -m sglang.launch_server --model-path MODEL --port 30000 --api-key s3cret"
     file = _file(stub, {"bulk": {"prompts": "bulk.jsonl", "users": [2, 4]}},
@@ -1134,7 +1149,7 @@ def test_the_command_end_to_end(stub, monkeypatch, hw_cpu):
     data = json.loads(out.read_text(encoding="utf-8"))
     cells = {(c["recipe"], c["users"]): c for c in data["cells"]}
     assert len(cells) == 6 and all(len(cells[s, u]["runs"]) == 2 for s in ("slow", "fast") for u in (2, 4))
-    assert cells["fast", 4]["runs"][0]["cache_pressure"] == {"cache_peak": 0.5, "waiting_peak": 2}
+    assert cells["slow", 4]["runs"][0]["cache_pressure"] == {"cache_peak": 0.5, "waiting_peak": 2}
     assert cells["broken", 2]["error"].startswith("it did not start: ") and cells["broken", 2]["runs"] == []
     everything = r.output + out.read_text(encoding="utf-8")
     assert "s3cret" not in everything and "prompt 1 " not in everything
