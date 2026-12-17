@@ -622,3 +622,40 @@ def test_replicas_can_lead_while_tp_tuning_opens_an_extra_trial(job, setting):  
     assert split.attn_dp == 2 and split.tp == 4
     assert split.kv_dtype == "auto" and not split.kernels
     assert split.model_copy(update={"attn_dp": 1}) in runner.calls[:-1]
+
+
+@pytest.mark.parametrize("old", [False, True])
+def test_replay_compares_visible_memory_in_the_hardware_hash_steps(eight, old):
+    from rigtune.cache import invalid_reason, parallel_error
+    from rigtune.hardware import hardware_hash
+    from rigtune.models import GiB, MiB
+
+    hw, base = eight
+    for g in hw.gpus:
+        g.vram_total_bytes = 80 * GiB + 123 * MiB
+    base.hardware_hash = hardware_hash(hw)
+    saved = Profile.model_validate_json(measure(eight, Busy()).model_dump_json())
+    assert saved.config.dcp == 2
+    if old:
+        saved.split_vram_bytes = None
+    hw.gpus[-1].vram_total_bytes -= MiB
+    assert hardware_hash(hw) == saved.hardware_hash
+    assert invalid_reason(saved, hw) is None
+    assert portable_problems(saved, hw)[0] == []
+    hw.gpus[-1].vram_total_bytes = 80 * GiB - MiB
+    assert "memory" in parallel_error(saved, hw)
+    hw.gpus[-1].vram_total_bytes = 96 * GiB
+    assert parallel_error(saved, hw) is None
+
+
+def test_saved_memory_is_in_visible_order_even_when_a_split_loses(eight, monkeypatch):
+    from rigtune.models import GiB
+
+    hw, _ = eight
+    for i, g in enumerate(hw.gpus):
+        g.vram_total_bytes = (80 + i) * GiB
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "5,4,3,2,1,0,7,6")
+    saved = Profile.model_validate_json(measure(eight, Busy(pressure=False, speed=500)).model_dump_json())
+    assert saved.config.attn_dp == 1
+    assert any(t.config.attn_dp > 1 for t in saved.calibration_table)
+    assert saved.split_vram_bytes == [n * GiB for n in (85, 84, 83, 82, 81, 80, 87, 86)]
