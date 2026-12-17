@@ -408,7 +408,6 @@ def test_only_the_users_own_command_is_measured_beside_the_pick(world):
     ([700, 900], [651, 750], "no faster than the stock vLLM set-up by more than the noise between runs (+7.5%)"),
     ([660, 661], [651, 652], "no faster than the stock vLLM set-up by more than the noise between runs (+1.4%)"),
     ("CUDA out of memory\nmore", [651, 655], "the pick did not run here: CUDA out of memory. "),
-    ([1136, 1140], "could not bind", "the stock vLLM set-up did not (could not start or failed: could not bind)"),
 ])
 def test_a_pick_that_does_not_clearly_win_is_not_recommended(world, pick, other, said):
     world.speeds = {"rigtune": pick, "other": other}
@@ -422,16 +421,46 @@ def test_a_pick_over_the_limits_is_not_recommended_however_fast(world):
     assert not got.won and "the pick met your limits in 0 of 2 runs" in got.said and "(over the limits)" in got.said
 
 
-def test_one_failed_run_of_the_pick_is_enough_not_to_recommend_it(world, monkeypatch):
+def _saved(got) -> Profile:
+    path = pulled.save(got.ready, got.result, got.cons, 2, 1.0)
+    return Profile.model_validate_json(path.read_text(encoding="utf-8"))
+
+
+def _second_run_dies(world, monkeypatch, row: str) -> None:
     real = world.trial
 
     def flaky(cfg, stage, replicas=1):
         res = real(cfg, stage, replicas)
-        if stage == "compare:rigtune" and world.stages.count(stage) == 2:
+        if stage == row and world.stages.count(stage) == 2:
             return TrialResult(config=cfg, stage=stage, metrics=TrialMetrics(), launched=False, error="died")
         return res
 
     monkeypatch.setattr(world, "trial", flaky)
+
+
+@pytest.mark.parametrize("against, name", [(None, "the stock vLLM set-up"), (f"vllm serve {MODEL}", "your command")])
+def test_a_pick_whose_rival_does_not_run_here_is_recommended_with_nothing_to_compare(world, against, name):
+    world.speeds["other"] = "\x1b[2Jcould not bind\nmore"
+    got = _measured(world, against)
+    assert got.won and f"recommended: {name} did not run here (" in got.said
+    assert "could not bind), so there was nothing to compare the pick with" in got.said and "\x1b" not in got.said and "keep" not in got.said
+    saved = _saved(got)
+    assert [t.stage for t in saved.calibration_table] == ["pull"] and "which did not run" in saved.notes[1]
+
+
+def test_a_pick_that_alone_meets_the_limits_is_recommended(world):
+    world.more["other"] = {"ttft_p95_ms": 900, "ttft_ms": 800}
+    world.speeds["other"] = [2000.0, 2010.0]  # however fast it is past them
+    got = _measured(world)
+    assert got.won and "the pick is the only one that meets your limits: the stock vLLM set-up missed them" in got.said
+    saved = _saved(got)
+    assert "over the limits" in saved.notes[1]
+    world.more["rigtune"] = {"answers": AnswerStats(answers=16, mean_tokens=20, finish_reasons={"stop": 16})}
+    assert not _measured(world).won  # its answers became much shorter
+
+
+def test_one_failed_run_of_the_pick_is_enough_not_to_recommend_it(world, monkeypatch):
+    _second_run_dies(world, monkeypatch, "compare:rigtune")
     got = _measured(world)
     assert not got.won and "the pick met your limits in 1 of 2 runs" in got.said and "1136.0, failed" in got.said
 

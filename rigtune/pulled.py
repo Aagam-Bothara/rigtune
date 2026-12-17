@@ -401,7 +401,8 @@ def outcome(ready: Ready, result: ComparisonResult, repeats: int) -> Tuple[bool,
     """(whether the pick is recommended, what to tell the user), by `rigtune verdict`'s rule at BAR: runs that met the
     limits, medians, every round and the ranges of the runs. Stricter in one thing: each of the pick's runs must have
     met the limits. Too few runs for a firm verdict still count, and it is said. A pick on more GPUs than its rival
-    must also be faster per GPU, by the same rule."""
+    must also be faster per GPU, by the same rule. One whose rival cannot serve here, or only over the limits, is
+    recommended for that, and the reason is said."""
     judged = result.model_copy(deep=True)
     pick, rival, name = judged.rigtune_row, _rival_row(judged), ready.rival_name
     assert pick is not None
@@ -418,23 +419,27 @@ def outcome(ready: Ready, result: ComparisonResult, repeats: int) -> Tuple[bool,
     mine, theirs = _gpus(pick), _gpus(rival)
     each = (f"{vd.median(list(vd.counted(pick).values())) / mine:.1f} tok/s a GPU on {mine} GPUs against "
             f"{v.median_tok_s / theirs:.1f} on {theirs}" if met and v.median_tok_s and mine > theirs else "")
+    graded = ". Its answers were not graded: rigtune compare --check-answers does that"
     if not any(r.ok for r in pick.run_records):
         why = f"the pick did not run here: {_first_line(pick.error)}"
     elif met < repeats:
         why = f"the pick met your limits in {met} of {repeats} runs"
     elif changed == vd.CHANGED:
         why = f"the pick's answers changed on the workload {how}".replace(rival.label, name)
+    elif not any(r.ok for r in rival.run_records):
+        return True, lines + [f"recommended: {name} did not run here ({_first_line(rival.error)}), so there was "
+                              f"nothing to compare the pick with. The pick met your limits in every run{graded}"]
     elif not v.counted_runs:
-        reason = v.reason if rival.ok else f"could not start or failed: {_first_line(rival.error)}"
-        why = f"the pick met your limits and {name} did not ({reason}), so there is no speed to compare it with"
+        cards = f", on {mine} GPUs against {theirs}" if mine > theirs else ""
+        return True, lines + [f"recommended: the pick is the only one that meets your limits: {name} missed them in "
+                              f"every run{cards}{graded}"]
     elif _ahead(v) and each and not _ahead(_judge(pick, rival, theirs / mine)):
         why = f"the pick was faster than {name} ({v.gain * 100:+.1f}%) only because it uses more GPUs: {each}"
     elif _ahead(v):
         few = f"; {repeats} runs each are few, and --repeats 3 is firmer" if v.outcome == vd.PROVISIONAL else ""
         cards = f", and {each}" if each else ""
         return True, lines + [f"recommended: the pick was faster than {name} ({v.gain * 100:+.1f}%{cards}) by more "
-                              f"than the noise between runs, and met your limits in every run{few}. Its answers were "
-                              "not graded: rigtune compare --check-answers does that"]
+                              f"than the noise between runs, and met your limits in every run{few}{graded}"]
     elif v.gain is not None and v.gain < 0:
         why = f"{name} was faster: the pick gave {v.gain * 100:+.1f}% tok/s" + (", within the noise" if v.overlap
                                                                                      else "")
@@ -456,7 +461,10 @@ def save(ready: Ready, result: ComparisonResult, constraints: Constraints, repea
     pick, rival = result.rigtune_row, _rival_row(result)
     assert pick is not None
     won = TrialResult(config=profile.config, stage="pull", metrics=pick.metrics, replicas=profile.replicas)
-    profile.calibration_table = [won, TrialResult(config=rival.config, stage="baseline", metrics=rival.metrics)]
+    profile.calibration_table = [won] + ([TrialResult(config=rival.config, stage="baseline", metrics=rival.metrics)]
+                                         if rival.ok else [])
+    beside = ("which did not run" if not rival.ok or rival.scored_tok_s is None
+              else f"{rival.scored_tok_s:.1f}" + ("" if vd.counted(rival) else ", over the limits"))
     profile.calibration_trials, profile.calibration_seconds = 2 * repeats, seconds
     profile.served_concurrency = (capacity_level(won, profile.objective, constraints) or pick.scored_concurrency)
     profile.created_at = time.time()
@@ -471,7 +479,7 @@ def save(ready: Ready, result: ComparisonResult, constraints: Constraints, repea
         profile.objective, constraints, ready.workload), "pulled": pulled.sha256[:16]}
     profile.notes = [f"pulled from {pulled.pinned_ref}, sha256 {pulled.sha256}",
                      f"measured on this machine beside {ready.rival_name} ({rival.config_key}), {repeats} runs each: "
-                     f"{pick.scored_tok_s:.1f} tok/s against {rival.scored_tok_s:.1f}"]
+                     f"{pick.scored_tok_s:.1f} tok/s against {beside}"]
     return cache.save(profile)
 
 
