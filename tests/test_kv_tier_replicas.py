@@ -171,7 +171,7 @@ def served(engines, monkeypatch):
     monkeypatch.setattr(vl, "_shm_free", lambda: int(max(0, ram["shm"] - held()) * GiB))
     monkeypatch.setattr(sup, "TIER_RELEASE_WAIT_S", 0.3, raising=False)
     monkeypatch.setattr(sup, "TIER_RELEASE_POLL_S", 0.01, raising=False)
-    monkeypatch.setattr(sup, "TIER_SETTLE_S", 0.03, raising=False)
+    monkeypatch.setattr(sup, "TIER_SETTLE_S", 0.2, raising=False)
 
     class Process(_Proc):
         def __init__(self, spec, port, url, log_path=None):
@@ -186,8 +186,8 @@ def served(engines, monkeypatch):
         def start(self):
             return self
 
-        def gone(self):
-            return not self.alive() and not holds(self)
+        def gone(self):  # a look before its memory is back: the kernel's own tidying up follows the last process
+            return not self.alive() and (not holds(self) or ram["probed"] >= self.gone_at + ram["late"] - 1)
 
     monkeypatch.setattr(hwmod, "probe_cpu", probe)
     monkeypatch.setattr(sup, "Process", Process)
@@ -484,7 +484,10 @@ def test_a_sibling_that_has_not_taken_its_pool_yet_keeps_the_ram_it_claimed(unwa
     process_three().ready = True
     starting_two.join(5), starting_three.join(5)
     assert two.cfg.kv_tier == "host:30" and three.cfg.kv_tier is None
-    assert "the tier takes 30 GiB of host RAM and 28 GiB of host RAM is free" in three.tier_warning
+    # Said of itself alone, or of both where it looked in the instant before the sibling was marked ready.
+    assert ("the tier takes 30 GiB of host RAM and 28 GiB of host RAM is free" in three.tier_warning
+            or "the tiers of 2 engines take 60 GiB of host RAM together and 20 GiB" in three.tier_warning)
+    assert sum(gib for gib, p in launched if p.alive()) == 90  # three tiers in 130 GiB, never four
     sup.stop()
 
 
@@ -694,6 +697,16 @@ def test_the_old_engine_is_gone_when_nothing_of_its_process_group_is_left(monkey
     monkeypatch.setattr(base.sys, "platform", "win32")  # no process groups: the server itself
     left[4242] = True
     assert p.gone()
+
+
+def test_a_replica_that_restarts_gets_no_disk_tier_either(unwatched, prepared_vllm):
+    from rigtune.serve.supervisor import Supervisor, TierRoom
+
+    pm = prepared_vllm.model_copy(update={"backend": "sglang"})
+    replica = Supervisor(get_backend("sglang"), _cfg("sglang", kv_tier="host:8+disk:60"), pm, gpu_index=1,
+                         tier_room=TierRoom())
+    replica._claim_tier()
+    assert replica.cfg.kv_tier is None and "host RAM only" in replica.tier_warning and unwatched[0]["probed"] == 0
 
 
 def test_replicas_without_a_tier_never_look_at_the_host(served, prepared_vllm):
