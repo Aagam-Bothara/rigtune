@@ -1573,6 +1573,7 @@ class VllmBackend(BaseBackend):
             health_path="/health",
             model_name=model.spec.hf_id,  # --served-model-name
             tokenizer_id=model.spec.hf_id,
+            tokenizer_revision=model.spec.revision,
             gpu_ids=[hw.gpu.index] if hw.gpu else [],
             metrics_path="/metrics",  # vllm:prefix_cache_queries and vllm:prefix_cache_hits, on by default
             trust_remote_code=model.spec.trust_remote_code,

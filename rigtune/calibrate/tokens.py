@@ -71,7 +71,7 @@ class TokenCounter:
         try:
             from tokenizers import Tokenizer  # type: ignore
 
-            tok = Tokenizer.from_pretrained(hf_id)
+            tok = Tokenizer.from_pretrained(hf_id, **pin)
             return cls(lambda s: len(tok.encode(s, add_special_tokens=False).ids), name=f"tokenizers:{hf_id}")
         except Exception as exc:
             logger.debug("tokenizers unavailable for %s: %s", hf_id, exc)

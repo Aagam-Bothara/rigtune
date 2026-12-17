@@ -1934,7 +1934,8 @@ def run_trial(
     if workload.overload:  # a request waits for a cache holding 1/overload of the plan's, so it may take as much longer
         request_timeout *= workload.overload
     if counter is None:
-        counter = TokenCounter.for_model(hooks.tokenizer_id, trust_remote_code=hooks.trust_remote_code)
+        pin = {"revision": hooks.tokenizer_revision} if hooks.tokenizer_revision else {}
+        counter = TokenCounter.for_model(hooks.tokenizer_id, trust_remote_code=hooks.trust_remote_code, **pin)
     workload.ensure_prompts()
     if not workload.fitted:
         workload.fit_prompts(counter)

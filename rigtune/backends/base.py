@@ -43,6 +43,7 @@ class LlmtraceHooks:
     stream_usage: bool = True  # backend reports usage in the final stream chunk when asked
     model_name: Optional[str] = None  # value to put in the "model" field of requests
     tokenizer_id: Optional[str] = None  # HF id whose tokenizer counts tokens when usage is absent
+    tokenizer_revision: Optional[str] = None  # the model's pinned revision, so its tokenizer is the one counted with
     gpu_ids: List[int] = field(default_factory=list)  # NVML indices llmtrace should sample
     process_memory: bool = False  # sample RSS of the backend process (CPU backends)
     # Prometheus endpoint with prefix-cache counters (vLLM), read around each level of a session file whose replies
