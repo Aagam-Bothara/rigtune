@@ -172,11 +172,13 @@ def test_the_drafts_kv_type_is_the_one_sglang_gives_it(prepared_vllm, monkeypatc
     assert get_backend("sglang").tier_host_need(cfg, prepared_vllm, 56 * GiB) == (56 + 56 * row // target) * GiB
 
 
-def test_a_checkpoint_served_as_stored_may_keep_its_cache_in_fp8(prepared_vllm, monkeypatch):
-    # Its own config can ask for an fp8 cache under "auto" (kv_cache_dtype.py lines 52-63): half the target's row is
-    # twice the tokens, in the draft's pool too. The profile does not say, so the larger is budgeted.
+@pytest.mark.parametrize("quant", ["ckpt-fp8", "w8a8"])
+def test_a_checkpoint_served_as_stored_may_keep_its_cache_in_fp8(prepared_vllm, monkeypatch, quant):
+    # Its own config can ask for an fp8 cache under "auto" (kv_cache_dtype.py lines 52-63, compressed_tensors.py
+    # lines 142-151): half the target's row is twice the tokens, in the draft's pool too. The profile does not say, so
+    # the larger is budgeted.
     monkeypatch.setattr(sg, "second_model_config", lambda repo, model: HEAD)
-    cfg = _tiered("eagle3:org/second:3", quant="ckpt-fp8")
+    cfg = _tiered("eagle3:org/second:3", quant=quant)
     assert get_backend("sglang").tier_host_need(cfg, prepared_vllm, 28 * GiB) == 30 * GiB
 
 

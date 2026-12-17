@@ -287,7 +287,10 @@ class ReplicaSupervisor:
             for s in self.supervisors:
                 s.start()
                 started.append(s)
-        except Exception:
+        except BaseException:
+            if self.tier_room is not None:
+                for s in self.supervisors:
+                    self.tier_room.settled(s)
             for s in started:
                 s.stop()
             raise

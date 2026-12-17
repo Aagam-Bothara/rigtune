@@ -26,7 +26,7 @@ from rigtune.hfconfig import dtype_bytes, kv_element_bytes, load_arch
 from rigtune.memory import HOST_TIER_RESERVE, MIN_SAFETY_MARGIN, HybridKV, MemoryModel, estimate
 from rigtune.models import ArchInfo, Config, GiB, HardwareDescriptor, ModelSpec, PreparedModel
 from rigtune.hardware import engine_gpu_indices, nvlink_between, nvlink_on_any_gpu, sglang_python
-from rigtune.quantized import INT4_METHODS, as_stored, hf_weight_options, is_stored, stored_quant
+from rigtune.quantized import INT4_METHODS, PREQUANTIZED, as_stored, hf_weight_options, is_stored, stored_quant
 
 logger = logging.getLogger(__name__)
 
@@ -702,8 +702,9 @@ def sglang_draft_share(cfg: Config, model: PreparedModel) -> Tuple[float, Option
     if not elements:
         return 0.0, f"its size per token is not known: {why}"
     auto = cfg.kv_dtype == "auto"
-    # A checkpoint served as stored can ask for an fp8 cache itself (kv_cache_dtype.py 52-63): more, narrower tokens.
-    target = (1 if is_stored(cfg.quant) else 2) if auto else kv_element_bytes(cfg.kv_dtype)
+    # A checkpoint served as stored (ckpt-*, or pre-quantized like w8a8 compressed-tensors) can ask for an fp8 cache
+    # itself (kv_cache_dtype.py 52-63, compressed_tensors.py 142-151): more, narrower tokens.
+    target = (1 if is_stored(cfg.quant) or cfg.quant in PREQUANTIZED else 2) if auto else kv_element_bytes(cfg.kv_dtype)
     draft = 2 if auto or kind in speculative.BLOCK_DRAFTERS else kv_element_bytes(cfg.kv_dtype)
     row = arch.full_kv_bytes_per_token(target) if arch.is_hybrid else arch.kv_bytes_per_token(target)
     return (elements * draft / row, None) if row else (0.0, "this model's own cache per token is not known")

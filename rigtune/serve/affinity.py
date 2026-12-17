@@ -144,6 +144,8 @@ def _ends(body: Mapping[str, Any]) -> Tuple[bytes, ...]:
     one, and they stop at MAX_BLOCKS. None for a prompt that is not a list of messages."""
     messages = body.get("messages")
     if not isinstance(messages, list):
+        messages = body.get("input")
+    if not isinstance(messages, list):
         return ()
     h = hashlib.blake2b(key=_KEY, digest_size=8)
     out: List[bytes] = []
@@ -181,6 +183,7 @@ class PrefixDirectory:
                  clock: Callable[[], float] = time.monotonic):
         self._seen: List[OrderedDict[bytes, float]] = [OrderedDict() for _ in range(n)]
         self._ends: List[OrderedDict[bytes, float]] = [OrderedDict() for _ in range(n)]  # where each prompt ended
+        self._spent: List[OrderedDict[bytes, float]] = [OrderedDict() for _ in range(n)]  # ends spent by in-flight turns
         self.ttl_s = ttl_s
         self.max_entries = max_entries
         self._clock = clock
@@ -215,6 +218,10 @@ class PrefixDirectory:
                 seen.popitem(last=False)
             if not prompt.ends:
                 return
+            for prior in prompt.ends[:-1]:  # superseded turns: clear from every replica (including migrations)
+                for other_ends, other_spent in zip(self._ends, self._spent):
+                    other_ends.pop(prior, None)
+                    other_spent.pop(prior, None)
             ends = self._ends[i]
             ends[prompt.ends[-1]] = now
             ends.move_to_end(prompt.ends[-1])
@@ -232,13 +239,38 @@ class PrefixDirectory:
     def spend(self, i: int, end: bytes) -> None:
         """A request now goes on from `end` on replica i: no other does, until that one is answered."""
         with self._lock:
-            self._ends[i].pop(end, None)
+            ts = self._ends[i].pop(end, None)
+            if ts is not None:
+                spent = self._spent[i]
+                spent[end] = ts
+                spent.move_to_end(end)
+                while len(spent) > self.max_entries:
+                    spent.popitem(last=False)
+
+    def unspend(self, i: int, prompt: Prompt) -> None:
+        """Restore the turn end a failed request spent on replica i so a retry can still find its warm cache."""
+        if not prompt.ends:
+            return
+        cutoff = self._clock() - self.ttl_s
+        with self._lock:
+            spent = self._spent[i]
+            for b in reversed(prompt.ends[:-1]):
+                ts = spent.pop(b, None)
+                if ts is not None:
+                    if ts >= cutoff and b not in self._ends[i]:
+                        ends = self._ends[i]
+                        ends[b] = ts
+                        ends.move_to_end(b)
+                        while len(ends) > self.max_entries:
+                            ends.popitem(last=False)
+                    return
 
     def forget(self, i: int) -> None:
         """Replica i restarted or could not be reached: whatever it held is gone."""
         with self._lock:
             self._seen[i].clear()
             self._ends[i].clear()
+            self._spent[i].clear()
 
     def sizes(self) -> List[int]:
         """Per replica, the blocks it is still expected to hold."""
@@ -288,9 +320,9 @@ class Balancer:
         """The cheapest replica not in `exclude` and not too far ahead of the least busy one, with a slot taken on
         it; release it with release(). A replica that could not be reached lately is left out unless every one is."""
         cached = self.directory.cached_tokens(prompt)
-        ends = self.directory.continued(prompt) if self.routing == "sticky" else [None] * len(cached)
         now = self._clock()
         with self._lock:
+            ends = self.directory.continued(prompt) if self.routing == "sticky" else [None] * len(cached)
             pool = [i for i in range(len(self.inflight)) if i not in exclude]
             if not pool:
                 raise ValueError("no replica to choose from")
@@ -299,7 +331,10 @@ class Balancer:
             ahead, back = self.max_ahead(pool), self.max_ahead(pool, returning=True)
             pool = [i for i in pool  # the least busy always qualifies
                     if self.inflight[i] < least + (back if ends[i] is not None else ahead)]
-            costs = {i: max(0, prompt.tokens - cached[i]) + self.load_tokens * (self.inflight[i] + self._queued(i, now))
+            # Beyond MAX_BLOCKS, cached_tokens saturates; credit a returning replica up to its sticky bound.
+            bonus = self.load_tokens * back if len(prompt.blocks) >= MAX_BLOCKS else 0
+            costs = {i: (max(0, prompt.tokens - cached[i]) + self.load_tokens * (self.inflight[i] + self._queued(i, now))
+                         - (bonus if ends[i] is not None else 0))
                      for i in pool}
             low = min(costs.values())
             tied = [i for i in pool if costs[i] == low]
@@ -338,6 +373,12 @@ class Balancer:
         with self._lock:  # held while recording, so a mark_down cannot slip in between (lock order: this, then the
             if self._epoch[i] == epoch:  # directory's; nothing takes them the other way round)
                 self.directory.record(i, prompt)
+
+    def unspend(self, i: int, prompt: Prompt, epoch: int) -> None:
+        """A request on replica i failed without answering: give back any turn end it spent if the replica stayed up."""
+        with self._lock:
+            if self._epoch[i] == epoch:
+                self.directory.unspend(i, prompt)
 
     def mark_down(self, i: int, for_s: float = DOWN_S, request: bool = True) -> None:
         """Replica i could not be reached: leave it out for a while, and forget what it held (a restart empties it).

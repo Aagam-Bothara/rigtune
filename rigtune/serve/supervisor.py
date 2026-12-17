@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 import time
@@ -11,7 +12,7 @@ from typing import Optional, Sequence, Set, Union
 import httpx
 
 from rigtune.backends.base import BaseBackend, Process, free_port
-from rigtune.models import Config, PreparedModel, StartupCost
+from rigtune.models import Config, GiB, PreparedModel, StartupCost
 
 logger = logging.getLogger(__name__)
 
@@ -50,12 +51,34 @@ class TierRoom:
 
     def __init__(self) -> None:
         self.lock = threading.Lock()  # held from a look at the host to the claim made on it
+        self.changed = threading.Condition(self.lock)
         self.starting: Set["Supervisor"] = set()
+        self.launching: Set["Supervisor"] = set()  # claimed replicas whose child process is already starting up
+
+    def begin_launch(self, replica: "Supervisor") -> None:
+        """`replica`'s child process has started and may already hold its host tier while finishing startup."""
+        with self.lock:
+            if replica in self.starting:
+                self.launching.add(replica)
 
     def settled(self, replica: "Supervisor") -> None:
         """`replica` is ready, so its tier is no longer part of what is free; or it did not start, and takes none."""
         with self.lock:
             self.starting.discard(replica)
+            self.launching.discard(replica)
+            self.changed.notify_all()
+
+    def wake(self) -> None:
+        """Wake any replica waiting on a launching sibling (for example on shutdown)."""
+        with self.lock:
+            self.changed.notify_all()
+
+
+def _host_refusal(need: int, room: int, binding: str, engines: int) -> str:
+    if engines > 1:
+        return (f"the tiers of {engines} engines take {need / GiB:.0f} GiB of host RAM together and "
+                f"{room / GiB:.0f} GiB of {binding} is free")
+    return f"the tier takes {need / GiB:.0f} GiB of host RAM and {room / GiB:.0f} GiB of {binding} is free"
 
 
 def _tier_refused(backend: BaseBackend, model: PreparedModel, cfg: Config, engines: int) -> Optional[str]:
@@ -156,26 +179,88 @@ class Supervisor:
             self.drop_tier(warning)
 
     def _claim_tier(self) -> None:
-        """Before a replica restarts, its old process stopped: is there room now for its own tier and its own share of
-        the reserve? The pools of the siblings that run are not part of what is free, so they are not counted; the
-        tiers of those still starting are, since they have yet to take theirs. Where there is no room within
-        TIER_RELEASE_WAIT_S, this replica alone is served without its tier."""
-        room = self.tier_room
-        if room is None or not self._tiered:
+        """Before an engine restarts, its old process stopped: is there room now for its own tier and its own share of
+        the reserve? For replicas, running siblings' pools are not part of what is free, while starting siblings' tiers
+        are accounted for; if a launching sibling may have already allocated its pool, wait for it to settle before
+        giving up. Where there is no room within TIER_RELEASE_WAIT_S, this engine is served without its tier."""
+        if not self._tiered:
             return
-        deadline = time.monotonic() + TIER_RELEASE_WAIT_S
+        from rigtune import kvtier
+        from rigtune.hardware import probe_cpu
+        from rigtune.memory import disk_tier_budget
+        from rigtune.models import HardwareDescriptor
+        from rigtune.pipeline import _host_room
+
+        room = self.tier_room
+        host_gib, disk_gib = self.cfg.tier_gib
+        # Static / engine / disk checks run once outside room.lock and never wait 60 s.
+        reason = self.backend.tier_refusal(self.cfg, self.model)
+        if not reason and room is not None and disk_gib:
+            reason = "replicas get a tier in host RAM only"
+        per_engine = 0
+        if not reason:
+            try:
+                per_engine = self.backend.tier_host_need(self.cfg, self.model, host_gib * GiB)
+            except Exception as exc:
+                reason = f"its host memory could not be checked ({exc})"
+        if not reason and disk_gib:
+            root = kvtier.tier_root()
+            reason = self.backend.tier_disk_refusal() or kvtier.refusal(root)
+            if not reason and disk_gib * GiB > disk_tier_budget(root):
+                reason = f"{disk_gib} GiB of disk is not free under {root}"
+        if reason:
+            self._drop_tier_on_restart(reason)
+            return
+
+        started = time.monotonic()
+        deadline = started + TIER_RELEASE_WAIT_S
+        launch_deadline = started + self.startup_timeout
+        lock = room.lock if room is not None else contextlib.nullcontext()
         while True:
-            with room.lock:
-                reason = _tier_refused(self.backend, self.model, self.cfg, 1 + len(room.starting))
-                if reason is None:
-                    room.starting.add(self)
+            wait_for_launch = False
+            with lock:
+                engines = 1 + len(room.starting) if room is not None else 1
+                try:
+                    hw = HardwareDescriptor(os="", python="", cpu=probe_cpu())
+                    room_bytes, binding = _host_room(hw, self.backend, engines)
+                except Exception as exc:
+                    reason = f"its host memory could not be checked ({exc})"
+                    break
+                need = per_engine * engines
+                if need <= room_bytes:
+                    if room is not None:
+                        room.starting.add(self)
                     return
+                reason = _host_refusal(need, room_bytes, binding, engines)
+                if room is not None and room.launching:
+                    unlaunched = 1 + len(room.starting - room.launching)
+                    alt_room, _ = _host_room(hw, self.backend, unlaunched)
+                    if per_engine * unlaunched <= alt_room:
+                        wait_for_launch = True
+                elif binding != "host RAM" and engines == 1:
+                    break  # /dev/shm unlinks on process exit; waiting 60 s will not free it
+                if wait_for_launch and room is not None:
+                    if self._stop.is_set():
+                        return
+                    now = time.monotonic()
+                    if now >= launch_deadline:
+                        break
+                    room.changed.wait(timeout=min(TIER_RELEASE_POLL_S, launch_deadline - now))
+                    if self._stop.is_set():
+                        return
+                    continue
             if time.monotonic() >= deadline:
                 break
             if self._stop.wait(TIER_RELEASE_POLL_S):
                 return  # the server is stopping: nothing is launched
+        self._drop_tier_on_restart(reason)
+
+    def _drop_tier_on_restart(self, reason: str) -> None:
         self.drop_tier(_without_tier(self.cfg, reason))
-        logger.warning("the replica on GPU %s restarts: %s", self.gpu_index, self.tier_warning)
+        if self.gpu_index is not None:
+            logger.warning("the replica on GPU %s restarts: %s", self.gpu_index, self.tier_warning)
+        else:
+            logger.warning("%s restarts: %s", self.backend.name, self.tier_warning)
 
     def start(self) -> None:
         from rigtune import kvtier
@@ -232,6 +317,8 @@ class Supervisor:
             else:
                 self.process = self.backend.launch(self.cfg, self.model, self.port, log_path=self.log_path)
             process = self.process
+        if self.tier_room is not None:
+            self.tier_room.begin_launch(self)
         # Startup takes minutes; stop() must be able to end it, so the lock is not held while waiting.
         ready = process.wait_ready(timeout=self.startup_timeout)
         with self._lock:
@@ -310,6 +397,8 @@ class Supervisor:
 
     def stop(self) -> None:
         self._stop.set()
+        if self.tier_room is not None:
+            self.tier_room.wake()
         with self._lock:  # a child created before this point is stopped here; _launch creates none after it
             self._ready = False
             if self.process is not None:

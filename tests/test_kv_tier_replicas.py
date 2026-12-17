@@ -391,13 +391,87 @@ def test_stopping_the_server_ends_the_wait_for_memory(unwatched, prepared_vllm, 
     assert not waiting.is_alive() and not two._launch()
 
 
-def test_one_engine_restarts_as_it_started(served, prepared_vllm):
-    """Not a replica: nothing else on the machine was given a tier beside it, and its restart is as it was."""
+def test_one_engine_restart_rechecks_host_memory(served, prepared_vllm):
+    """A single-engine server also rechecks free RAM on restart and drops its tier when it no longer fits."""
     from rigtune.serve.supervisor import Supervisor
 
+    ram, _ = served
     s = Supervisor(get_backend("vllm"), _cfg(kv_tier="host:30"), prepared_vllm)
     s._claim_tier()
-    assert served[0]["probed"] == 0 and s.cfg.kv_tier == "host:30"
+    assert ram["probed"] == 1 and s.cfg.kv_tier == "host:30"
+    ram["free"] = 10
+    s._claim_tier()
+    assert s.cfg.kv_tier is None and "takes 30 GiB of host RAM" in s.tier_warning
+
+
+def test_launching_sibling_that_already_allocated_is_not_double_counted(unwatched, prepared_vllm, monkeypatch):
+    """A sibling already launching (past allocation, still in CUDA graphs) must not cause another restarting replica
+    to time out at TIER_RELEASE_WAIT_S and drop its tier when room exists after it settles."""
+    import rigtune.serve.supervisor as supmod
+
+    ram, launched = unwatched
+    ram["free"] = 250  # enough for all 4 x 40 GiB at initial start
+    sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:40"))
+    sup.start()
+    ram.update(free=185, slow=True)  # 105 GiB free beside R0, R1 (80 GiB)
+    r2, r3 = _dead(sup, launched, 2, 3)
+    r2._claim_tier()
+    assert r2.cfg.kv_tier == "host:40"
+    monkeypatch.setattr(supmod, "TIER_RELEASE_WAIT_S", 0.05)
+    t2 = threading.Thread(daemon=True, target=r2._launch)
+    t2.start()
+    _until(lambda: r2 in sup.tier_room.launching)
+    # R2 has allocated its 40 GiB in RAM (65 GiB free left for R3) before finishing CUDA graphs.
+    ram["free"] = 145
+    t3 = threading.Thread(daemon=True, target=r3._claim_tier)
+    t3.start()
+    time.sleep(0.08)  # longer than TIER_RELEASE_WAIT_S (0.05s) while R2 is still launching
+    assert t3.is_alive() and r3.cfg.kv_tier == "host:40"
+    ram["free"] = 185  # restore fixture total now that held() will count R2's 40 GiB once ready=True
+    launched[-1][1].ready = True  # R2 settles; R3 wakes and sees 65 GiB free with engines=1
+    t2.join(5)
+    t3.join(5)
+    assert r3.cfg.kv_tier == "host:40"
+    sup.stop()
+
+
+def test_replica_supervisor_stops_started_engines_on_keyboard_interrupt(served, prepared_vllm, monkeypatch):
+    ram, launched = served
+    sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"), gpus=(0, 1))
+    real_start = sup.supervisors[1].start
+    monkeypatch.setattr(sup.supervisors[1], "start", lambda: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        sup.start()
+    assert launched[0][1].stopped and not sup.tier_room.starting
+    monkeypatch.setattr(sup.supervisors[1], "start", real_start)
+
+
+def test_claim_tier_fails_fast_on_static_shm_or_probe_errors_and_avoids_repeated_draft_lookups(
+        unwatched, prepared_vllm, monkeypatch):
+    import rigtune.hardware as hwmod
+    import rigtune.serve.supervisor as supmod
+
+    ram, launched = unwatched
+    sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"))
+    sup.start()
+    monkeypatch.setattr(supmod, "TIER_RELEASE_WAIT_S", 5.0)
+    monkeypatch.setattr(supmod, "TIER_RELEASE_POLL_S", 0.05)
+
+    # /dev/shm exhausted with engines=1: fails immediately (no 5 s wait).
+    ram["shm"] = 95
+    [r1] = _dead(sup, launched, 1)
+    t0 = time.monotonic()
+    r1._claim_tier()
+    assert r1.cfg.kv_tier is None and time.monotonic() - t0 < 1.0
+
+    # probe_cpu failure: fails immediately (no 5 s wait).
+    ram["shm"] = 2000
+    monkeypatch.setattr(hwmod, "probe_cpu", lambda: (_ for _ in ()).throw(RuntimeError("no /proc/meminfo")))
+    [r2] = _dead(sup, launched, 2)
+    t0 = time.monotonic()
+    r2._claim_tier()
+    assert r2.cfg.kv_tier is None and time.monotonic() - t0 < 1.0
+    sup.stop()
 
 
 def test_replicas_without_a_tier_never_look_at_the_host(served, prepared_vllm):

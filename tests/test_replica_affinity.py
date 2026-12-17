@@ -1119,3 +1119,70 @@ def test_the_poll_survives_a_bad_reading_and_a_busy_engine_is_not_marked_gone(mo
                 time.sleep(0.02)
             assert calls["n"] >= 2 and reps[0]["engine"]["waiting"] == 1  # it read again after the failure
             assert not reps[1]["unreachable"] and reps[1]["engine"] is None  # busy: no reading, not gone
+
+
+def test_sticky_choose_is_atomic_and_unspends_on_failure():
+    import threading
+
+    bal = Balancer(2, routing="sticky")
+    sys_prompt = "s" * 24_000  # ~6,000 tokens: beats 3 x 1024 load penalty on warm replica 0
+    t1 = read_prompt(_chat("u1", system=sys_prompt), ends=True)
+    bal.answered(0, t1, bal.epoch(0))
+    for _ in range(3):
+        bal.inflight[0] += 1
+
+    # Two concurrent branches from Turn 1: single-spend must let at most one take warm replica 0.
+    t2a = read_prompt(_chat("u1", "a1", "u2a", system=sys_prompt), ends=True)
+    t2b = read_prompt(_chat("u1", "a1", "u2b", system=sys_prompt), ends=True)
+    barrier = threading.Barrier(2)
+    picks = []
+
+    def run(p):
+        barrier.wait()
+        picks.append(bal.choose(p))
+
+    threads = [threading.Thread(target=run, args=(p,)) for p in (t2a, t2b)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(5)
+    assert sorted(picks) == [0, 1]
+
+    # Failed Turn 2 on warm replica 0 restores the spent turn end so a retry goes back to replica 0.
+    bal2 = Balancer(2, routing="sticky")
+    bal2.answered(0, t1, bal2.epoch(0))
+    bal2.inflight[0] = 4
+    ep = bal2.epoch(0)
+    first = bal2.choose(t2a)
+    assert first == 0
+    bal2.release(0)
+    bal2.unspend(0, t2a, ep)
+    retry = bal2.choose(t2a)
+    assert retry == 0
+
+
+def test_sticky_long_prefix_responses_input_and_migration_cleanup():
+    # Past MAX_BLOCKS (131,072 chars), a returning conversation still prefers its warm replica at inflight=[1, 0].
+    bal = Balancer(2, routing="sticky")
+    sys_big = "s" * 131_072
+    a1 = read_prompt(_chat("a" * 20_000, system=sys_big), ends=True)
+    b1 = read_prompt(_chat("b" * 20_000, system=sys_big), ends=True)
+    bal.answered(0, a1, bal.epoch(0))
+    bal.answered(1, b1, bal.epoch(1))
+    bal.inflight[0] = 1
+    a2 = read_prompt(_chat("a" * 20_000, "r1", "next", system=sys_big), ends=True)
+    assert bal.choose(a2) == 0
+
+    # OpenAI Responses API `input: [...]` produces message ends.
+    resp_raw = json.dumps({"model": "m", "input": [{"role": "user", "content": "hi"}]}).encode()
+    assert len(read_prompt(resp_raw, ends=True).ends) == 1
+
+    # When a conversation migrates to replica 1, Turn 1's stale end is removed from replica 0.
+    bal3 = Balancer(3, routing="sticky")
+    t1 = read_prompt(_chat("u1", system="s" * 2000), ends=True)
+    t2 = read_prompt(_chat("u1", "a1", "u2", system="s" * 2000), ends=True)
+    t3 = read_prompt(_chat("u1", "a1", "u2", "a2", "u3", system="s" * 2000), ends=True)
+    bal3.answered(0, t1, bal3.epoch(0))
+    bal3.answered(1, t2, bal3.epoch(1))
+    cont = bal3.directory.continued(t3)
+    assert cont[0] is None and cont[1] is not None and cont[2] is None

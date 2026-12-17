@@ -559,6 +559,8 @@ def create_app(
                     bal.release(replica)
                     if replica_answered:
                         bal.answered(replica, prompt, replica_epoch)
+                    elif prompt.ends:
+                        bal.unspend(replica, prompt, replica_epoch)
                 if acquired_local and tracker is not None:
                     tracker.release_local()
                 if route is not None and tracker is not None:
