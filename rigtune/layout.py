@@ -282,17 +282,14 @@ class ReplicaSupervisor:
                     s.drop_tier(warning)
             else:  # none has taken its own yet
                 self.tier_room.starting.update(self.supervisors)
-        started = []
         try:
             for s in self.supervisors:
                 s.start()
-                started.append(s)
-        except BaseException:
-            if self.tier_room is not None:
-                for s in self.supervisors:
-                    self.tier_room.settled(s)
-            for s in started:
+        except BaseException:  # Ctrl+C too: it mostly comes while an engine loads, inside that one's start()
+            for s in self.supervisors:  # the one that was starting has a process as well; the rest have none
                 s.stop()
+                if self.tier_room is not None:
+                    self.tier_room.settled(s)
             raise
 
     def healthy(self) -> bool:

@@ -172,14 +172,83 @@ def test_the_drafts_kv_type_is_the_one_sglang_gives_it(prepared_vllm, monkeypatc
     assert get_backend("sglang").tier_host_need(cfg, prepared_vllm, 56 * GiB) == (56 + 56 * row // target) * GiB
 
 
-@pytest.mark.parametrize("quant", ["ckpt-fp8", "w8a8"])
-def test_a_checkpoint_served_as_stored_may_keep_its_cache_in_fp8(prepared_vllm, monkeypatch, quant):
-    # Its own config can ask for an fp8 cache under "auto" (kv_cache_dtype.py lines 52-63, compressed_tensors.py
-    # lines 142-151): half the target's row is twice the tokens, in the draft's pool too. The profile does not say, so
-    # the larger is budgeted.
+STATIC_FP8 = {"type": "float", "num_bits": 8, "strategy": "tensor", "symmetric": True, "dynamic": False}
+W8A8 = {"quant_method": "compressed-tensors", "config_groups": {"group_0": {}}}
+
+
+def _served_as(monkeypatch, pm, quant, config, kv_dtype="auto"):
+    """GiB a 28 GiB tier takes with a one-layer head beside a checkpoint served at `quant` whose config.json is
+    `config`: 29 with a 2-byte cache, 30 where SGLang turns the target's to fp8 (twice the tokens, in the head's pool
+    too), and what was read to tell."""
+    read = []
     monkeypatch.setattr(sg, "second_model_config", lambda repo, model: HEAD)
-    cfg = _tiered("eagle3:org/second:3", quant=quant)
-    assert get_backend("sglang").tier_host_need(cfg, prepared_vllm, 28 * GiB) == 30 * GiB
+    monkeypatch.setattr(sg, "checkpoint_config", lambda repo, revision, hub_off, path=None:
+                        read.append((repo, revision)) or config)
+    cfg = _tiered("eagle3:org/second:3", quant=quant, kv_dtype=kv_dtype)
+    return get_backend("sglang").tier_host_need(cfg, pm, 28 * GiB) / GiB, read
+
+
+@pytest.mark.parametrize("quant", ["bf16", "fp16", "fp8", "awq", "gptq"])
+def test_what_cannot_turn_the_cache_to_fp8_is_not_counted_as_if_it_did(prepared_vllm, monkeypatch, quant):
+    """Under --kv-cache-dtype auto SGLang 0.5.23 takes fp8 only where the quantization config it loaded says
+    kv_cache_quant_algo FP8 (mem_cache/kv_cache_dtype.py lines 47-58). Its AWQ and GPTQ configs have no such field
+    (layers/quantization/awq/awq.py, gptq/gptq.py), an fp8 one made at launch for plain weights has it unset
+    (model_loader/weight_utils.py line 373), and plain weights load none."""
+    pm = prepared_vllm.model_copy(update={"hf_paths": {"awq": "org/model-AWQ", "gptq": "org/model-GPTQ"}})
+    assert _served_as(monkeypatch, pm, quant, {"quantization_config": {"kv_cache_scheme": STATIC_FP8}}) == (29, [])
+
+
+@pytest.mark.parametrize("scheme, gib", [
+    (STATIC_FP8, 30), ({"type": "float", "num_bits": 8, "strategy": "tensor"}, 30),  # symmetric and static unless said
+    (None, 29), ({**STATIC_FP8, "dynamic": True}, 29), ({**STATIC_FP8, "symmetric": False}, 29),
+    ({**STATIC_FP8, "strategy": "channel"}, 29), ({**STATIC_FP8, "num_bits": 4}, 29), ({**STATIC_FP8, "type": "int"}, 29),
+    ("fp8", 30)])  # not a scheme SGLang's compressed-tensors config can read: not known, so the larger
+def test_a_w8a8_checkpoint_keeps_an_fp8_cache_only_where_it_declares_one_sglang_takes(prepared_vllm, monkeypatch,
+                                                                                    scheme, gib):
+    # layers/quantization/compressed_tensors/compressed_tensors.py lines 142-151 and 1276-1285.
+    pm = prepared_vllm.model_copy(update={"hf_paths": {"w8a8": "RedHatAI/model-quantized.w8a8"}})
+    q = dict(W8A8) if scheme is None else {**W8A8, "kv_cache_scheme": scheme}
+    assert _served_as(monkeypatch, pm, "w8a8", {"quantization_config": q}) == (
+        gib, [("RedHatAI/model-quantized.w8a8", None)])  # the repository the launch names, not the model's own
+
+
+@pytest.mark.parametrize("config, gib", [
+    ({"quantization_config": {"quant_method": "fp8", "activation_scheme": "dynamic"}}, 29),
+    ({"quantization_config": {"quant_method": "fp8", "kv_cache_quant_algo": "fp8"}}, 30),  # fp8.py lines 366-368
+    ({"quantization_config": {**W8A8, "kv_cache_scheme": STATIC_FP8}}, 30),
+    ({"quantization_config": W8A8}, 29),
+    ({"text_config": {"quantization_config": {**W8A8, "kv_cache_scheme": STATIC_FP8}}}, 30),
+    # checkpoint_quantization.py lines 53-72: the top level's first, then the text model's, then compression_config
+    ({"quantization_config": W8A8, "text_config": {"quantization_config": {**W8A8, "kv_cache_scheme": STATIC_FP8}}}, 29),
+    ({"compression_config": {**W8A8, "kv_cache_scheme": STATIC_FP8}}, 30),
+    ({"text_config": {"quantization_config": W8A8}}, 29), ({"compression_config": W8A8}, 29),  # read, and say none
+    ({"quantization_config": {"quant_method": "modelopt", "quant_algo": "FP8"}}, 30),  # a method not read here
+    ({}, 30),  # declared in another file (ModelOpt's hf_quant_config.json): not known
+    (None, 30)])  # could not be read
+def test_a_checkpoint_served_as_stored_keeps_the_cache_its_config_declares(prepared_vllm, monkeypatch, config, gib):
+    pm = prepared_vllm.model_copy(update={"spec": prepared_vllm.spec.model_copy(update={"revision": "a" * 40})})
+    assert _served_as(monkeypatch, pm, "ckpt-fp8", config) == (gib, [(pm.spec.hf_id, "a" * 40)])
+
+
+@pytest.mark.parametrize("update, config", [
+    ({}, HEAD), ({"spec_decode": "ngram:12"}, HEAD), ({"spec_decode": "draft:org/second:3"}, HEAD),
+    ({"spec_decode": "draft:org/second:3"}, None),  # the second model's config cannot be read
+    ({"prefix_cache": False}, HEAD), ({"tp": 2}, HEAD)])  # the engine's own rules, before any config is read
+def test_one_look_answers_as_the_two_questions_do(prepared_vllm, monkeypatch, update, config):
+    monkeypatch.setattr(sg, "_hicache_features", lambda: ALL)
+    monkeypatch.setattr(sg, "second_model_config", lambda repo, model: config)
+    be, cfg = get_backend("sglang"), _tiered(None).model_copy(update=update)
+    refusal = be.tier_refusal(cfg, prepared_vllm)
+    need = 0 if refusal else be.tier_host_need(cfg, prepared_vllm, 28 * GiB)
+    assert be.tier_check(cfg, prepared_vllm, 28 * GiB) == (refusal, need)
+    assert (refusal is None) == (update in ({}, {"spec_decode": "ngram:12"}) or (config is HEAD and len(update) == 1
+                                                                             and "spec_decode" in update))
+
+
+def test_a_cache_type_asked_for_is_the_one_counted_whatever_the_checkpoint_declares(prepared_vllm, monkeypatch):
+    config = {"quantization_config": {**W8A8, "kv_cache_scheme": STATIC_FP8}}
+    assert _served_as(monkeypatch, prepared_vllm, "ckpt-fp8", config, kv_dtype="fp8_e4m3") == (29, [])  # 1 over 28
+    assert _served_as(monkeypatch, prepared_vllm, "ckpt-fp8", config, kv_dtype="bf16") == (29, [])
 
 
 def test_an_mtp_head_is_counted_by_its_own_layers(monkeypatch):

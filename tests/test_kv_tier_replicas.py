@@ -112,7 +112,16 @@ def test_replicas_get_no_disk_tier(engines, prepared_vllm):
 
 class _Proc:
     def __init__(self, port):
-        self.port, self.pid, self.stopped, self.ready = port, 4242, False, True
+        self.port, self.pid, self.stopped, self.ready, self._taken = port, 4242, False, True, False
+
+    @property
+    def taken(self):
+        """Whether it has allocated its pool: when a test says so, and no later than when it is ready."""
+        return self._taken or self.ready
+
+    @taken.setter
+    def taken(self, value):
+        self._taken = value
 
     def wait_ready(self, timeout=0):
         while not self.ready and not self.stopped:
@@ -131,10 +140,10 @@ class _Proc:
 
 @pytest.fixture
 def served(engines, monkeypatch):
-    """Engines launched as stand-ins that take their tier's RAM (and /dev/shm) once ready and until they have stopped
-    and the kernel let go of it (`ram["late"]` more looks at the host), on a machine with `ram["free"]` GiB free, and
-    `ram["shm"]` of /dev/shm, to begin with. `ram["probed"]` counts the looks at it; engines start at once unless
-    `ram["slow"]`."""
+    """Engines launched as stand-ins that take their tier's RAM (and /dev/shm) from when they allocate it (`taken`:
+    part way through a start, as the engines do, and at the latest when ready) until they have stopped and the kernel
+    let go of it (`ram["late"]` more looks at the host), on a machine with `ram["free"]` GiB free, and `ram["shm"]` of
+    /dev/shm, to begin with. `ram["probed"]` counts the looks at it; engines start at once unless `ram["slow"]`."""
     import rigtune.hardware as hwmod
     import rigtune.serve.supervisor as sup
     from rigtune.models import CPUInfo
@@ -146,9 +155,11 @@ def served(engines, monkeypatch):
 
     def holds(p):
         if p.alive():
-            return p.ready
-        p.gone = getattr(p, "gone", None) or ram["probed"]  # the look that first found it stopped
-        return ram["probed"] < p.gone + ram["late"]
+            return p.taken
+        if not p.taken:
+            return False  # it died before it took anything
+        p.gone_at = getattr(p, "gone_at", None) or ram["probed"]  # the look that first found it stopped
+        return ram["probed"] < p.gone_at + ram["late"]
 
     def held():
         return sum(gib for gib, p in launched if holds(p))
@@ -160,6 +171,7 @@ def served(engines, monkeypatch):
     monkeypatch.setattr(vl, "_shm_free", lambda: int(max(0, ram["shm"] - held()) * GiB))
     monkeypatch.setattr(sup, "TIER_RELEASE_WAIT_S", 0.3, raising=False)
     monkeypatch.setattr(sup, "TIER_RELEASE_POLL_S", 0.01, raising=False)
+    monkeypatch.setattr(sup, "TIER_SETTLE_S", 0.2, raising=False)
 
     class Process(_Proc):
         def __init__(self, spec, port, url, log_path=None):
@@ -173,6 +185,9 @@ def served(engines, monkeypatch):
 
         def start(self):
             return self
+
+        def gone(self):  # two looks before its memory is back: the kernel's tidying up follows the last process
+            return not self.alive() and (not holds(self) or ram["probed"] >= self.gone_at + ram["late"] - 2)
 
     monkeypatch.setattr(hwmod, "probe_cpu", probe)
     monkeypatch.setattr(sup, "Process", Process)
@@ -404,35 +419,187 @@ def test_one_engine_restart_rechecks_host_memory(served, prepared_vllm):
     assert s.cfg.kv_tier is None and "takes 30 GiB of host RAM" in s.tier_warning
 
 
-def test_launching_sibling_that_already_allocated_is_not_double_counted(unwatched, prepared_vllm, monkeypatch):
-    """A sibling already launching (past allocation, still in CUDA graphs) must not cause another restarting replica
-    to time out at TIER_RELEASE_WAIT_S and drop its tier when room exists after it settles."""
+def _restarting(replica, launched):
+    """A dead replica restarting in a thread, as its watch would: (the thread, its new process once it has one)."""
+    before = len(launched)
+
+    def restart():
+        replica._claim_tier()
+        with contextlib.suppress(RuntimeError):  # a launch the test lets die
+            replica._launch()
+
+    thread = threading.Thread(daemon=True, target=restart)
+    thread.start()
+    return thread, lambda: launched[before][1] if len(launched) > before else None
+
+
+@pytest.mark.parametrize("backend, tier, free, shm", [
+    # The review's cases. RAM: 105 GiB beside the two that run; the first to restart takes 40 and leaves 65, room for
+    # one more tier and its reserve (0.9 x 65 - 8 = 50.5) and not for two (0.9 x 65 - 16 = 42.5 < 80).
+    ("vllm", 40, 185, 2000),
+    # /dev/shm: 84 GiB beside the two that run; the first takes 38 and leaves 46: one more, not two.
+    ("vllm", 38, 400, 160),
+    ("sglang", 40, 185, 2000)])
+def test_a_sibling_that_holds_its_pool_while_it_finishes_starting_is_not_counted_twice(
+        unwatched, prepared_vllm, backend, tier, free, shm):
+    """vLLM 0.33.0 makes and fills its /dev/shm region when it sets up the KV cache (v1/engine/core.py line 372;
+    v1/worker/gpu_model_runner.py lines 7052-7054), before it captures CUDA graphs and warms up (core.py line 389), so
+    it holds its tier for the rest of a start that can outlast any wait for memory. SGLang 0.5.23 builds its host pool
+    after the graphs (srt/managers/scheduler.py lines 568 and 575), a shorter while before it is ready."""
+    ram, launched = unwatched
+    ram.update(free=4 * (tier + 10) + 60)
+    sup = _supervisor(prepared_vllm, _cfg(backend, kv_tier=f"host:{tier}"))
+    sup.start()
+    ram.update(free=free, shm=shm, slow=True)
+    two, three = _dead(sup, launched, 2, 3)
+    starting_two, process_two = _restarting(two, launched)
+    _until(lambda: process_two() is not None)
+    process_two().taken = True  # its pool is allocated; graph capture and warm-up go on
+    starting_three, process_three = _restarting(three, launched)
+    time.sleep(0.6)  # twice the wait for a dead engine's memory
+    assert starting_three.is_alive() and process_three() is None and three.cfg.kv_tier == f"host:{tier}"
+    process_two().ready = True
+    _until(lambda: process_three() is not None)
+    process_three().ready = True
+    starting_two.join(5), starting_three.join(5)
+    assert [gib > tier - 3 for gib, p in launched if p.alive()] == [True] * 4  # all four with their tiers
+    sup.stop()
+
+
+def test_a_sibling_that_has_not_taken_its_pool_yet_keeps_the_ram_it_claimed(unwatched, prepared_vllm):
+    """Both engines load their weights first, and SGLang captures its graphs too, before the pool: for that long what
+    is free still holds the sibling's tier, and a second restart must not take it as its own."""
+    ram, launched = unwatched
+    sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"))
+    sup.start()
+    ram.update(free=130, slow=True)  # 70 GiB beside the two that run: one tier of 30 and its 8 GiB, not two
+    two, three = _dead(sup, launched, 1, 2)
+    starting_two, process_two = _restarting(two, launched)
+    _until(lambda: process_two() is not None)  # loading: nothing taken yet, and 70 GiB look free
+    starting_three, process_three = _restarting(three, launched)
+    time.sleep(0.6)
+    assert starting_three.is_alive() and process_three() is None  # neither claimed nor given up: it cannot tell yet
+    process_two().ready = True  # pool and all: 40 GiB are left
+    _until(lambda: process_three() is not None)
+    process_three().ready = True
+    starting_two.join(5), starting_three.join(5)
+    assert two.cfg.kv_tier == "host:30" and three.cfg.kv_tier is None
+    # Said of itself alone, or of both where it looked in the instant before the sibling was marked ready.
+    assert ("the tier takes 30 GiB of host RAM and 28 GiB of host RAM is free" in three.tier_warning
+            or "the tiers of 2 engines take 60 GiB of host RAM together and 20 GiB" in three.tier_warning)
+    assert sum(gib for gib, p in launched if p.alive()) == 90  # three tiers in 130 GiB, never four
+    sup.stop()
+
+
+def test_a_sibling_whose_start_fails_gives_its_claim_back(unwatched, prepared_vllm):
+    ram, launched = unwatched
+    sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"))
+    sup.start()
+    ram.update(free=130, slow=True)
+    two, three = _dead(sup, launched, 1, 2)
+    starting_two, process_two = _restarting(two, launched)
+    _until(lambda: process_two() is not None)
+    starting_three, process_three = _restarting(three, launched)
+    time.sleep(0.4)
+    process_two().stopped = True  # it dies while loading
+    _until(lambda: process_three() is not None)
+    process_three().ready = True
+    starting_two.join(5), starting_three.join(5)
+    assert three.cfg.kv_tier == "host:30" and not sup.tier_room.starting and not sup.tier_room.launching
+    sup.stop()
+
+
+def test_the_wait_for_a_starting_sibling_ends_with_its_start_at_the_latest(unwatched, prepared_vllm):
+    ram, launched = unwatched
+    sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"))
+    sup.start()
+    ram.update(free=130, slow=True)
+    two, three = _dead(sup, launched, 1, 2)
+    starting_two, process_two = _restarting(two, launched)
+    _until(lambda: process_two() is not None)
+    three.startup_timeout = 0.5  # as long as any engine is given to start
+    began = time.monotonic()
+    three._claim_tier()
+    assert 0.5 <= time.monotonic() - began < 5 and three.cfg.kv_tier is None
+    assert "the tiers of 2 engines take 60 GiB" in three.tier_warning
+    sup.stop()
+    starting_two.join(5)
+
+
+@pytest.mark.parametrize("ended_by", ["a stop", "the siblings"])
+def test_a_wait_for_a_sibling_ends_when_it_is_ready_or_this_replica_is_stopped_not_at_the_next_look(
+        unwatched, prepared_vllm, monkeypatch, ended_by):
     import rigtune.serve.supervisor as supmod
 
     ram, launched = unwatched
-    ram["free"] = 250  # enough for all 4 x 40 GiB at initial start
-    sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:40"))
+    sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"))
     sup.start()
-    ram.update(free=185, slow=True)  # 105 GiB free beside R0, R1 (80 GiB)
-    r2, r3 = _dead(sup, launched, 2, 3)
-    r2._claim_tier()
-    assert r2.cfg.kv_tier == "host:40"
-    monkeypatch.setattr(supmod, "TIER_RELEASE_WAIT_S", 0.05)
-    t2 = threading.Thread(daemon=True, target=r2._launch)
-    t2.start()
-    _until(lambda: r2 in sup.tier_room.launching)
-    # R2 has allocated its 40 GiB in RAM (65 GiB free left for R3) before finishing CUDA graphs.
-    ram["free"] = 145
-    t3 = threading.Thread(daemon=True, target=r3._claim_tier)
-    t3.start()
-    time.sleep(0.08)  # longer than TIER_RELEASE_WAIT_S (0.05s) while R2 is still launching
-    assert t3.is_alive() and r3.cfg.kv_tier == "host:40"
-    ram["free"] = 185  # restore fixture total now that held() will count R2's 40 GiB once ready=True
-    launched[-1][1].ready = True  # R2 settles; R3 wakes and sees 65 GiB free with engines=1
-    t2.join(5)
-    t3.join(5)
-    assert r3.cfg.kv_tier == "host:40"
+    ram.update(free=130, slow=True)  # 100 GiB beside the one that runs: two tiers and their reserves, not three
+    one, two, three = _dead(sup, launched, 1, 2, 3)
+    starting_one, process_one = _restarting(one, launched)
+    _until(lambda: process_one() is not None)
+    starting_two, process_two = _restarting(two, launched)
+    _until(lambda: process_two() is not None)
+    monkeypatch.setattr(supmod, "TIER_RELEASE_POLL_S", 30.0)  # the next look is far off
+    waiting = threading.Thread(daemon=True, target=three._claim_tier)
+    waiting.start()
+    time.sleep(0.3)
+    assert waiting.is_alive()
+    process_one().ready = True  # a sibling is ready: the others are told
+    time.sleep(0.5)
+    assert waiting.is_alive() and three.cfg.kv_tier == "host:30"  # it looked again, and still cannot tell
+    began = time.monotonic()
+    if ended_by == "a stop":
+        three.stop()  # this replica alone: its siblings go on starting
+        waiting.join(5)
+        assert not waiting.is_alive() and time.monotonic() - began < 2 and three.tier_warning is None
+        assert process_two().alive() and three not in sup.tier_room.starting
+    process_two().ready = True
+    starting_one.join(5), starting_two.join(5)
+    if ended_by == "the siblings":  # both up, 40 GiB left: it can tell now, and need not wait for the next look
+        waiting.join(5)
+        assert not waiting.is_alive() and time.monotonic() - began < 2
+        assert three.cfg.kv_tier is None and "the tier takes 30 GiB" in three.tier_warning
     sup.stop()
+
+
+def test_stopping_the_server_ends_the_wait_for_a_starting_sibling(unwatched, prepared_vllm):
+    ram, launched = unwatched
+    sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"))
+    sup.start()
+    ram.update(free=130, slow=True)
+    two, three = _dead(sup, launched, 1, 2)
+    starting_two, process_two = _restarting(two, launched)
+    _until(lambda: process_two() is not None)
+    starting_three, process_three = _restarting(three, launched)
+    time.sleep(0.2)
+    sup.stop()
+    starting_two.join(5), starting_three.join(5)
+    assert not starting_three.is_alive() and three.tier_warning is None
+    assert not any(p.alive() for _, p in launched)  # whatever it still launched on the way down was stopped with it
+
+
+@pytest.mark.parametrize("stopped_by", [KeyboardInterrupt, RuntimeError])
+def test_an_engine_interrupted_while_it_starts_is_stopped_too(served, prepared_vllm, monkeypatch, stopped_by):
+    """Ctrl+C mostly arrives while an engine loads, which takes minutes: that engine's process is running, and its
+    supervisor has not come back from start()."""
+    ram, launched = served
+    ram["slow"] = True
+    sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"), gpus=(0, 1, 2))
+    waited = []
+
+    def wait_ready(self, timeout=0):
+        waited.append(self)
+        if len(waited) == 2:  # the first is up; the second is loading
+            raise stopped_by("while the second engine loads")
+        return True
+
+    monkeypatch.setattr(_Proc, "wait_ready", wait_ready)
+    with pytest.raises(stopped_by):
+        sup.start()
+    assert len(launched) == 2 and all(p.stopped for _, p in launched)  # the third never began
+    assert not sup.tier_room.starting and not sup.tier_room.launching
+    assert all(s._stop.is_set() for s in sup.supervisors)  # none of them restarts anything later
 
 
 def test_replica_supervisor_stops_started_engines_on_keyboard_interrupt(served, prepared_vllm, monkeypatch):
@@ -446,32 +613,139 @@ def test_replica_supervisor_stops_started_engines_on_keyboard_interrupt(served, 
     monkeypatch.setattr(sup.supervisors[1], "start", real_start)
 
 
-def test_claim_tier_fails_fast_on_static_shm_or_probe_errors_and_avoids_repeated_draft_lookups(
-        unwatched, prepared_vllm, monkeypatch):
-    import rigtune.hardware as hwmod
+@pytest.fixture
+def patient(unwatched, monkeypatch):
+    """A long wait for a dead engine's memory (5 s), so a test can tell whether it was sat through."""
     import rigtune.serve.supervisor as supmod
 
-    ram, launched = unwatched
+    monkeypatch.setattr(supmod, "TIER_RELEASE_WAIT_S", 5.0)
+    return unwatched
+
+
+def _claims(replica):
+    began = time.monotonic()
+    replica._claim_tier()
+    return time.monotonic() - began
+
+
+@pytest.mark.parametrize("short_of", ["free", "shm"])
+def test_a_shortage_that_is_not_the_old_processs_memory_is_not_waited_out(patient, prepared_vllm, short_of):
+    """Once the engine that died and its children are gone, their memory is back: what is still missing then is
+    someone else's, and no wait brings it."""
+    ram, launched = patient
     sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"))
     sup.start()
-    monkeypatch.setattr(supmod, "TIER_RELEASE_WAIT_S", 5.0)
-    monkeypatch.setattr(supmod, "TIER_RELEASE_POLL_S", 0.05)
-
-    # /dev/shm exhausted with engines=1: fails immediately (no 5 s wait).
-    ram["shm"] = 95
-    [r1] = _dead(sup, launched, 1)
-    t0 = time.monotonic()
-    r1._claim_tier()
-    assert r1.cfg.kv_tier is None and time.monotonic() - t0 < 1.0
-
-    # probe_cpu failure: fails immediately (no 5 s wait).
-    ram["shm"] = 2000
-    monkeypatch.setattr(hwmod, "probe_cpu", lambda: (_ for _ in ()).throw(RuntimeError("no /proc/meminfo")))
-    [r2] = _dead(sup, launched, 2)
-    t0 = time.monotonic()
-    r2._claim_tier()
-    assert r2.cfg.kv_tier is None and time.monotonic() - t0 < 1.0
+    ram[short_of] = 100  # 10 GiB beside the three that run
+    [one] = _dead(sup, launched, 1)
+    assert _claims(one) < 1 and one.cfg.kv_tier is None and "the tier takes 30 GiB" in one.tier_warning
     sup.stop()
+
+
+@pytest.mark.parametrize("short_of, free", [("free", 150), ("shm", 125)])
+def test_memory_the_old_process_still_holds_is_waited_for_in_dev_shm_too(patient, prepared_vllm, short_of, free):
+    """vLLM pins its /dev/shm region for the GPU (0.33.0 v1/kv_offload/cpu/gpu_worker.py lines 203-262, 816), as
+    SGLang pins its pool, and a killed process's pinned pages come back late."""
+    ram, launched = patient
+    sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"))
+    sup.start()
+    ram.update({short_of: free, "late": 5})  # 30 GiB too little until the old engine's 30 are back, five looks on
+    [one] = _dead(sup, launched, 1)
+    assert _claims(one) < 2 and one.cfg.kv_tier == "host:30" and one.tier_warning is None
+    sup.stop()
+
+
+def test_what_no_wait_can_change_is_not_waited_for(patient, prepared_vllm, monkeypatch):
+    import rigtune.hardware as hwmod
+
+    ram, launched = patient
+    sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"))
+    sup.start()
+    ram["late"] = 10**9  # the old engines' memory never comes back: any wait would be the whole 5 s
+    one, two, three = _dead(sup, launched, 1, 2, 3)
+    be = one.backend
+    with monkeypatch.context() as m:
+        m.setattr(be, "tier_refusal", lambda cfg, model: "this engine build has no tier")
+        assert _claims(one) < 1 and one.tier_warning.endswith("this engine build has no tier")  # the engine's own
+    with monkeypatch.context() as m:  # a second model's size: not known
+        m.setattr(be, "tier_host_need", lambda cfg, model, host: (_ for _ in ()).throw(ValueError("draft: unknown")))
+        assert _claims(two) < 1 and "could not be checked (draft: unknown)" in two.tier_warning
+    monkeypatch.setattr(hwmod, "probe_cpu", lambda: (_ for _ in ()).throw(RuntimeError("no /proc/meminfo")))
+    assert _claims(three) < 1 and "could not be checked (no /proc/meminfo)" in three.tier_warning
+    assert not sup.tier_room.lock.locked()
+
+
+def test_a_restart_reads_each_config_once_and_not_with_the_room_locked(patient, prepared_vllm, monkeypatch):
+    ram, launched = patient
+    read = []
+    pm = prepared_vllm.model_copy(update={"backend": "sglang", "hf_paths": {"w8a8": "org/model-quantized.w8a8"}})
+    cfg = _cfg("sglang", kv_tier="host:30", spec_decode="draft:org/second:3").model_copy(update={"quant": "w8a8"})
+    sup = _supervisor(pm, cfg)
+
+    def config(repo, revision, hub_off, path=None):
+        read.append((repo, sup.tier_room.lock.locked()))
+        return SAME_WIDTH if repo == "org/second" else {"quantization_config": {"quant_method": "compressed-tensors"}}
+
+    monkeypatch.setattr(sg, "checkpoint_config", config)
+    ram["free"] = 400
+    sup.start()
+    del read[:]
+    # A tier of 30 and as much again for the draft, 60 GiB: 58 are free beside the four pools of 28 the stand-ins
+    # hold, and 86 once the dead one's is back, three looks on.
+    ram.update(free=170, late=3)
+    [one] = _dead(sup, launched, 1)
+    one._claim_tier()
+    assert one.cfg.kv_tier == "host:30" and ram["probed"] >= 4
+    assert sorted(read) == [("org/model-quantized.w8a8", False), ("org/second", False)]  # the Hub may be asked here
+    sup.stop()
+
+
+def test_the_old_engine_is_gone_when_nothing_of_its_process_group_is_left(monkeypatch):
+    """A killed engine's children hold its pool: vLLM's engine core, SGLang's scheduler. They are signalled with the
+    server (Process.stop) and may outlive it."""
+    import rigtune.backends.base as base
+
+    class Server:
+        pid, code = 4242, None
+
+        def poll(self):
+            return self.code
+
+    left = {4242: True}
+
+    def killpg(pgid, sig):
+        assert sig == 0
+        if not left[pgid]:
+            raise ProcessLookupError
+        if left[pgid] == "another user's":
+            raise PermissionError
+
+    monkeypatch.setattr(base.sys, "platform", "linux")
+    monkeypatch.setattr(base.os, "killpg", killpg, raising=False)
+    p = base.Process(base.LaunchSpec(args=["engine"]), 8000, "http://127.0.0.1:8000/health")
+    assert p.gone()  # never started
+    p._proc = Server()
+    assert not p.gone()  # running
+    Server.code = -9
+    assert not p.gone()  # the server is dead, a child is not
+    left[4242] = "another user's"
+    assert not p.gone()  # something is there
+    left[4242] = False
+    assert p.gone()
+    monkeypatch.setattr(base.sys, "platform", "win32")  # no process groups: the server itself
+    left[4242] = True
+    assert p.gone()
+    Server.code = None
+    assert not p.gone()
+
+
+def test_a_replica_that_restarts_gets_no_disk_tier_either(unwatched, prepared_vllm):
+    from rigtune.serve.supervisor import Supervisor, TierRoom
+
+    pm = prepared_vllm.model_copy(update={"backend": "sglang"})
+    replica = Supervisor(get_backend("sglang"), _cfg("sglang", kv_tier="host:8+disk:60"), pm, gpu_index=1,
+                         tier_room=TierRoom())
+    replica._claim_tier()
+    assert replica.cfg.kv_tier is None and "host RAM only" in replica.tier_warning and unwatched[0]["probed"] == 0
 
 
 def test_replicas_without_a_tier_never_look_at_the_host(served, prepared_vllm):

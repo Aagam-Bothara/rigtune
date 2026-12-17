@@ -5,6 +5,7 @@ filesystem."""
 from __future__ import annotations
 
 import os
+import time
 
 import pytest
 
@@ -30,6 +31,9 @@ class _Proc:
 
     def stop(self):
         self.stopped = True
+
+    def tail_log(self, lines=40):
+        return ""
 
 
 @pytest.fixture
@@ -153,4 +157,88 @@ def test_servers_without_a_tier_are_untouched(home, prepared_vllm, monkeypatch):
     sup = Supervisor(be, _cfg(), prepared_vllm, port=8129)
     sup.start()
     assert "kv_tier" not in sup.status() and sup.tier_warning is None
+    sup.stop()
+
+
+# --------------------------------------------------------------------------- one engine that restarts
+
+
+def _dies_and_restarts(sup):
+    """What the watch does for an engine found dead, without its back-off: stop what is left, look again, launch."""
+    sup.process.stop()
+    sup._claim_tier()
+    assert sup._launch()
+
+
+@pytest.fixture
+def quick(monkeypatch):
+    import rigtune.serve.supervisor as supmod
+
+    monkeypatch.setattr(supmod, "TIER_RELEASE_WAIT_S", 0.05)
+    monkeypatch.setattr(supmod, "TIER_RELEASE_POLL_S", 0.01)
+
+
+def test_one_engine_that_restarts_looks_at_the_host_again(home, prepared_vllm, monkeypatch, quick):
+    be, launched = _engine(monkeypatch, "vllm")
+    _ram(monkeypatch, 128)
+    sup = Supervisor(be, _cfg(tier="host:40"), prepared_vllm, port=8140)
+    sup.start()
+    _dies_and_restarts(sup)
+    assert launched[1][0].kv_tier == "host:40" and sup.tier_warning is None  # the same host: as it started
+    _ram(monkeypatch, 24)
+    _dies_and_restarts(sup)
+    assert launched[2][0].kv_tier is None and "--kv-transfer-config" not in launched[2][1].args
+    assert sup.status()["kv_tier"] == {"tier": None, "warning": sup.tier_warning}
+    assert sup.tier_warning.startswith("serving without the host:40 KV-cache tier calibrated: the tier takes 40 GiB")
+    sup.stop()
+
+
+def test_a_disk_tiers_own_old_files_do_not_cost_it_the_tier_on_restart(home, prepared_vllm, monkeypatch, quick):
+    """The engine that died filled its directory; the restart empties it, so its space is the new engine's."""
+    be, launched = _engine(monkeypatch, "sglang")
+    _ram(monkeypatch, 128)
+    port = 8141
+    disk_free = 70 * GiB  # with the directory empty: room for the 60 GiB tier, and not with 50 GiB still in it
+    monkeypatch.setattr(memmod, "disk_tier_budget",
+                        lambda root: disk_free - (50 * GiB if any(kvtier.trial_dir(port).glob("*")) else 0))
+    sup = Supervisor(be, _cfg("sglang", "host:8+disk:60"), prepared_vllm, port=port)
+    sup.start()
+    (kvtier.trial_dir(port) / "block.bin").write_bytes(b"a served prompt's KV cache")
+    _dies_and_restarts(sup)
+    cfg, spec, files = launched[1]
+    assert cfg.kv_tier == "host:8+disk:60" and sup.tier_warning is None and files == []
+    disk_free = 50 * GiB  # and a disk that really filled up
+    _dies_and_restarts(sup)
+    assert launched[2][0].kv_tier is None and "GiB of disk is not free" in sup.tier_warning
+    sup.stop()
+
+
+def test_an_engine_without_a_tier_restarts_without_a_look_at_the_host(home, prepared_vllm, monkeypatch):
+    be, launched = _engine(monkeypatch, "vllm")
+    monkeypatch.setattr(hwmod, "probe_cpu", lambda: pytest.fail("no tier: the host is not probed"))
+    monkeypatch.setattr(be, "tier_refusal", lambda cfg, model: pytest.fail("no tier: the engine is not asked"))
+    sup = Supervisor(be, _cfg(), prepared_vllm, port=8142)
+    sup.start()
+    began = time.monotonic()
+    _dies_and_restarts(sup)
+    assert len(launched) == 2 and time.monotonic() - began < 1 and "kv_tier" not in sup.status()
+    sup.stop()
+
+
+def test_the_watch_checks_one_engines_tier_before_it_restarts_it(home, prepared_vllm, monkeypatch, quick):
+    import rigtune.serve.supervisor as supmod
+
+    be, launched = _engine(monkeypatch, "vllm")
+    monkeypatch.setattr(supmod.Supervisor, "healthy", lambda self: self.process.alive())
+    monkeypatch.setattr(supmod.Supervisor, "_startup_record", lambda self, process: supmod.StartupCost())
+    _ram(monkeypatch, 128)
+    sup = Supervisor(be, _cfg(tier="host:40"), prepared_vllm, port=8143, health_interval=0.01)
+    sup.start()
+    _ram(monkeypatch, 24)
+    sup.process.stopped = True  # it dies
+    for _ in range(600):
+        if len(launched) == 2:
+            break
+        time.sleep(0.01)
+    assert len(launched) == 2 and launched[1][0].kv_tier is None and "40 GiB of host RAM" in sup.tier_warning
     sup.stop()

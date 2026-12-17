@@ -12,7 +12,7 @@ from typing import Optional, Sequence, Set, Union
 import httpx
 
 from rigtune.backends.base import BaseBackend, Process, free_port
-from rigtune.models import Config, GiB, PreparedModel, StartupCost
+from rigtune.models import Config, PreparedModel, StartupCost
 
 logger = logging.getLogger(__name__)
 
@@ -37,12 +37,16 @@ def startup_summary(backend: str, s: StartupCost) -> str:
 # slow poll under load is not an outage, and readiness should not flap where the restart logic would wait.
 MISSES_TOLERATED = 3
 
-# How long a replica that restarts waits for room for its KV-cache tier before it goes without: the kernel can take
-# "tens of seconds" to give back a killed engine's pinned pool (SGLang 0.5.23 srt/mem_cache/pool_host/base.py lines
-# 285-288). vLLM 0.33.0's file in /dev/shm goes with its process, however that ends: it is unlinked once the worker has
-# mapped it, and filled only after (v1/kv_offload/cpu/shared_offload_region.py lines 191-206, 243-249).
+# How long an engine that restarts waits at most for room for its KV-cache tier before it goes without: the kernel can
+# take "tens of seconds" to give back a killed engine's pinned pool (SGLang 0.5.23 srt/mem_cache/pool_host/base.py
+# lines 285-288). vLLM 0.33.0 pins its region in /dev/shm for the GPU too (v1/kv_offload/cpu/gpu_worker.py lines
+# 203-262, 816), so that comes back no sooner; its file goes with its process however that ends, unlinked once the
+# worker has mapped it and filled only after (shared_offload_region.py lines 191-206, 243-249).
 TIER_RELEASE_WAIT_S = 60.0
 TIER_RELEASE_POLL_S = 1.0
+# Once nothing of the old process is left (Process.gone), its memory is the kernel's again, and what is still missing
+# is not its to give back: the host is looked at for this long more, then no longer.
+TIER_SETTLE_S = 3.0
 
 
 class TierRoom:
@@ -74,11 +78,10 @@ class TierRoom:
             self.changed.notify_all()
 
 
-def _host_refusal(need: int, room: int, binding: str, engines: int) -> str:
-    if engines > 1:
-        return (f"the tiers of {engines} engines take {need / GiB:.0f} GiB of host RAM together and "
-                f"{room / GiB:.0f} GiB of {binding} is free")
-    return f"the tier takes {need / GiB:.0f} GiB of host RAM and {room / GiB:.0f} GiB of {binding} is free"
+def _is_gone(process: object) -> bool:
+    """Whether nothing of a stopped engine is left (Process.gone); for a stand-in without that, whether it is dead."""
+    gone = getattr(process, "gone", None)
+    return bool(gone()) if gone is not None else not process.alive()  # type: ignore[attr-defined]
 
 
 def _tier_refused(backend: BaseBackend, model: PreparedModel, cfg: Config, engines: int) -> Optional[str]:
@@ -180,79 +183,64 @@ class Supervisor:
 
     def _claim_tier(self) -> None:
         """Before an engine restarts, its old process stopped: is there room now for its own tier and its own share of
-        the reserve? For replicas, running siblings' pools are not part of what is free, while starting siblings' tiers
-        are accounted for; if a launching sibling may have already allocated its pool, wait for it to settle before
-        giving up. Where there is no room within TIER_RELEASE_WAIT_S, this engine is served without its tier."""
+        the reserve? Where there is not, this engine alone is served without its tier.
+
+        What no wait changes is asked once, and ends it at once: the engine's own refusal, a second model's size
+        (which can mean reading its config from the Hub, so before the room is locked), a host that cannot be read.
+        Host memory is looked at again while it can still come back: until the old process and its children are gone
+        and TIER_SETTLE_S more, TIER_RELEASE_WAIT_S at most.
+
+        Replicas: the pools of siblings that run are not part of what is free, so they are not counted. The tiers of
+        siblings still starting are (TierRoom.starting): they have yet to take theirs, or have and are not ready. Which
+        of the two cannot be told from here, so where this tier would fit only if a launched sibling holds its pool
+        already, this replica waits for that sibling to be ready or to fail, as long as an engine is given to start,
+        and looks again. It never takes RAM a sibling claimed, and never gives up its tier for RAM counted twice."""
         if not self._tiered:
             return
         from rigtune import kvtier
         from rigtune.hardware import probe_cpu
-        from rigtune.memory import disk_tier_budget
         from rigtune.models import HardwareDescriptor
-        from rigtune.pipeline import _host_room
+        from rigtune.pipeline import tier_fixed_refusal, tier_room_refusal
 
-        room = self.tier_room
-        host_gib, disk_gib = self.cfg.tier_gib
-        # Static / engine / disk checks run once outside room.lock and never wait 60 s.
-        reason = self.backend.tier_refusal(self.cfg, self.model)
-        if not reason and room is not None and disk_gib:
-            reason = "replicas get a tier in host RAM only"
-        per_engine = 0
-        if not reason:
-            try:
-                per_engine = self.backend.tier_host_need(self.cfg, self.model, host_gib * GiB)
-            except Exception as exc:
-                reason = f"its host memory could not be checked ({exc})"
-        if not reason and disk_gib:
-            root = kvtier.tier_root()
-            reason = self.backend.tier_disk_refusal() or kvtier.refusal(root)
-            if not reason and disk_gib * GiB > disk_tier_budget(root):
-                reason = f"{disk_gib} GiB of disk is not free under {root}"
-        if reason:
-            self._drop_tier_on_restart(reason)
-            return
-
-        started = time.monotonic()
-        deadline = started + TIER_RELEASE_WAIT_S
-        launch_deadline = started + self.startup_timeout
+        room, old = self.tier_room, self.process
+        # The engine that stopped may have filled its disk tier. A restart empties it (_launch_and_wait): before the
+        # disk is looked at, or the tier's own old files would count against it.
+        kvtier.clear(self.port)
+        try:
+            reason, need = tier_fixed_refusal(self.backend, self.model, self.cfg, replicas=room is not None)
+        except Exception as exc:
+            reason, need = f"its host memory could not be checked ({exc})", 0
+        began = time.monotonic()
+        gone_at: Optional[float] = None
         lock = room.lock if room is not None else contextlib.nullcontext()
-        while True:
-            wait_for_launch = False
+        while not reason:
+            if self._stop.is_set():
+                return  # the server is stopping: nothing is launched
+            if gone_at is None and (old is None or _is_gone(old)):
+                gone_at = time.monotonic()  # found gone before this look, so the look sees its memory back
             with lock:
-                engines = 1 + len(room.starting) if room is not None else 1
+                starting = len(room.starting) if room is not None else 0
+                launched = len(room.launching) if room is not None else 0
                 try:
                     hw = HardwareDescriptor(os="", python="", cpu=probe_cpu())
-                    room_bytes, binding = _host_room(hw, self.backend, engines)
+                    short = tier_room_refusal(hw, self.backend, self.cfg, need, 1 + starting)
+                    for_sibling = bool(short and launched) and tier_room_refusal(
+                        hw, self.backend, self.cfg, need, 1 + starting - launched) is None
                 except Exception as exc:
                     reason = f"its host memory could not be checked ({exc})"
                     break
-                need = per_engine * engines
-                if need <= room_bytes:
+                if short is None:
                     if room is not None:
                         room.starting.add(self)
                     return
-                reason = _host_refusal(need, room_bytes, binding, engines)
-                if room is not None and room.launching:
-                    unlaunched = 1 + len(room.starting - room.launching)
-                    alt_room, _ = _host_room(hw, self.backend, unlaunched)
-                    if per_engine * unlaunched <= alt_room:
-                        wait_for_launch = True
-                elif binding != "host RAM" and engines == 1:
-                    break  # /dev/shm unlinks on process exit; waiting 60 s will not free it
-                if wait_for_launch and room is not None:
-                    if self._stop.is_set():
-                        return
-                    now = time.monotonic()
-                    if now >= launch_deadline:
-                        break
-                    room.changed.wait(timeout=min(TIER_RELEASE_POLL_S, launch_deadline - now))
-                    if self._stop.is_set():
-                        return
+                if for_sibling and time.monotonic() < began + self.startup_timeout:
+                    room.changed.wait(TIER_RELEASE_POLL_S)  # lets go of the lock; a sibling that settles notifies
                     continue
-            if time.monotonic() >= deadline:
-                break
-            if self._stop.wait(TIER_RELEASE_POLL_S):
-                return  # the server is stopping: nothing is launched
+            now = time.monotonic()
+            if now >= began + TIER_RELEASE_WAIT_S or (gone_at is not None and now >= gone_at + TIER_SETTLE_S):
+                reason = short
+            elif self._stop.wait(TIER_RELEASE_POLL_S):
+                return
         self._drop_tier_on_restart(reason)
 
     def _drop_tier_on_restart(self, reason: str) -> None:

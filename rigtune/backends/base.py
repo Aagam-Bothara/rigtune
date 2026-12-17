@@ -159,6 +159,24 @@ class Process:
         logger.error("backend not ready after %.0fs; see %s", timeout, self.log_path)
         return False
 
+    def gone(self) -> bool:
+        """Whether nothing of this launch is left: the server, and every process still in its group (an engine's
+        workers, which hold its memory and are signalled with it in stop(), not waited for). Only then is all its
+        memory the kernel's again. True for one never started."""
+        if self._proc is None:
+            return True
+        if self.alive():
+            return False
+        if sys.platform == "win32":
+            return True
+        try:
+            os.killpg(self._proc.pid, 0)  # own session: group id == server pid
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        return False
+
     def stop(self, grace: float = 15.0) -> None:
         try:
             if self._proc is None:
@@ -577,6 +595,12 @@ class BaseBackend:
     def tier_host_reserve(self) -> int:
         """Host RAM the tier must leave free: the planner's reserve, or more where the engine checks it."""
         return HOST_TIER_RESERVE
+
+    def tier_check(self, cfg: Config, model: PreparedModel, host_bytes: int) -> Tuple[Optional[str], int]:
+        """(tier_refusal, tier_host_need where there is none), from one look at the model: an engine whose answers
+        both come from a file it must read (SGLang: a second model's config) reads it once."""
+        reason = self.tier_refusal(cfg, model)
+        return (reason, 0) if reason else (None, self.tier_host_need(cfg, model, host_bytes))
 
     def tier_host_need(self, cfg: Config, model: PreparedModel, host_bytes: int) -> int:
         """Host RAM a tier of `host_bytes` takes with `cfg`: more than that where the engine adds pools. Asked only
