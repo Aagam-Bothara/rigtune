@@ -119,3 +119,29 @@ def test_cli_keeps_hindsight_separate_and_does_not_echo_arbitrary_text(capsys, t
     assert dr.main([str(path)]) == 1
     output = capsys.readouterr()
     assert secret not in output.out + output.err
+
+
+def test_strict_refusal_duplicate_roles_and_impossible_compile_are_not_evidence():
+    cal = recording()
+    cal.record["profile"]["calibration_constraints"].update(strict=True, tpot_ceiling_ms=0.01)
+    with pytest.raises(dr.Missing):
+        dr.retained(cal)
+    cal = recording()
+    cal.trials[0]["trial"]["config"] = cal.trials[1]["trial"]["config"]
+    cal.trials[0]["config_key"] = cal.trials[1]["config_key"]
+    with pytest.raises(dr.Missing):
+        dr.retained(cal)
+    for value in [245, True, float("inf")]:
+        cal = recording()
+        cal.trials[0]["startup"]["compile_s"] = value
+        assert dr.retained(cal).without_compile_s is None
+
+
+def test_an_existing_block_is_not_a_runner_call_at_the_fork():
+    cal = recording()
+    row = cal.trials[2]
+    row["duration_s"] = None
+    row["outcome"].update(kind="skipped_blocked", launched=False)
+    row["trial"].update(failure_kind="skipped_blocked", launched=False, error="skipped: blocked")
+    with pytest.raises(dr.Missing):
+        dr.replay(cal, 600)

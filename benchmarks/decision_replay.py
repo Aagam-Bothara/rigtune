@@ -86,6 +86,8 @@ def replay(cal, budget):
         if kind == "skipped_budget" and call.reason != "budget":
             raise Missing("impossible budget skip")
         if call.skip != (kind == "skipped_budget"):
+            if kind.startswith("skipped_") and kind != "skipped_budget":
+                raise Missing("cannot infer the effect of another skip reason")
             return Report(tuple(calls), i)
         t = result(row)
         if kind != (failure_kind(t) or "ok") or kind == "env_killed" or (kind == "ok") != t.ok:
@@ -112,7 +114,8 @@ def retained(cal):
     if not cal.record or audit(cal).problem:
         raise Missing("need a complete historical audit")
     p = ledger.rebuild(cal)
-    if ("seed" not in p.options or int(p.options.get("rounds", 1)) != 1
+    if (cal.record["profile"]["calibration_constraints"].get("strict")
+            or "seed" not in p.options or int(p.options.get("rounds", 1)) != 1
             or replay(cal, float(p.options["budget"].removesuffix("s"))).changed is not None):
         raise Missing("need a verified one-round seed comparison")
     rows = [(r, result(r)) for r in cal.trials if r["duration_s"] is not None]
@@ -123,11 +126,11 @@ def retained(cal):
             raise Missing("missing, failed or ambiguous role")
         return hits[0]
 
-    base, _ = one("quant")
+    base, precision = one("quant")
     seed, user = one("seed")
     discoveries = [r for r, t in rows if t.config == p.config and t.ok and t.launched
                    and t.stage not in ("confirm", "quant", "seed")]
-    if not discoveries or user.config == p.config:
+    if not discoveries or len({precision.config.key(), user.config.key(), p.config.key()}) != 3:
         raise Missing("no distinct challenger")
     winner, _ = one("confirm", p.config)
     control, _ = one("confirm", user.config)
@@ -138,7 +141,12 @@ def retained(cal):
         raise Missing("duplicate attempt")
     seconds = sum(r["duration_s"] for r in chosen)
     compile_times = [(r.get("startup") or {}).get("compile_s") for r in chosen]
-    valid = all(isinstance(c, (float, int)) and 0 <= c <= r["duration_s"] for c, r in zip(compile_times, chosen))
+    def plausible(c, row):
+        startup = (row.get("startup") or {}).get("seconds")
+        return (type(c) in (float, int) and type(startup) in (float, int)
+                and 0 <= c <= startup <= row["duration_s"])
+
+    valid = all(plausible(c, r) for c, r in zip(compile_times, chosen))
     return Retained(tuple(r["seq"] for r in chosen), seconds, seconds - sum(compile_times) if valid else None)
 
 
