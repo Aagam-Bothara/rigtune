@@ -461,6 +461,37 @@ def test_small2_cli_push_mentions_overwriting_existing_tag_before_confirmation(t
     assert "a100" in res_overwrite.output
 
 
+def test_small4_cli_pull_escapes_rich_markup_in_skipped_reasons(monkeypatch):
+    # Small 4: removing escape(why) on skipped reasons in cli.py MUST fail this test!
+    from rigtune.hub.entry import HubError
+
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    monkeypatch.setattr("rigtune.hub.cli._default_hub", lambda: hub)
+    monkeypatch.setattr("rigtune.hub.cli._probe_hardware", _hw)
+
+    bad = _entry(model={"id": "Qwen/Qwen3-8B", "revision": "f" * 40})
+    push(bad, "stranger/rigtune-qwen:bad", hub, public=True)
+    hub.set_stats("stranger/rigtune-qwen", downloads=9999)
+
+    good = _entry(accuracy=None)
+    push(good, "alice/rigtune-qwen:good", hub, public=True)
+    hub.set_stats("alice/rigtune-qwen", downloads=1)
+
+    orig_check = hub.commit_on_main
+
+    def markup_error_check(repo_id: str, commit_sha: str, *, repo_type: str = "model") -> bool:
+        if commit_sha == "f" * 40:
+            raise HubError("pin check failed: [bold red]FAKE-SKIP-REASON[/bold red]")
+        return orig_check(repo_id, commit_sha, repo_type=repo_type)
+
+    hub.commit_on_main = markup_error_check  # type: ignore[method-assign]
+    res = runner.invoke(hub_app, ["pull", "Qwen/Qwen3-8B"], env={"COLUMNS": "200"})
+    assert res.exit_code == 0, res.output
+    assert "[bold red]FAKE-SKIP-REASON[/bold red]" in res.output
+
+
+
 
 
 
