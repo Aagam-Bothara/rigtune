@@ -59,15 +59,21 @@ on `Profile`. Every field on `Config` is either carried explicitly (including `g
   profiles (e.g. A100 + A40), NVML `power_limit_w` / `sm_clock_mhz` locks, external pre-quantized
   weight repositories (`awq`, `gptq`, `w8a8`, `hf_paths`), and external/unpinned llama.cpp GGUFs
   (`gguf_paths`, `draft_paths`) are refused in schema 1.
-- Metrics are read strictly from `by_concurrency[served_concurrency]` (with trial-level
-  `spec_acceptance` preserved when absent per-level), and accuracy is attached only for an exact
+- Metrics (including `suspect` and `client_bound`) are read strictly from
+  `by_concurrency[served_concurrency]` when per-concurrency metrics exist (preserving trial-level
+  `spec_acceptance` when absent per-level), and accuracy is attached only for an exact
   `Config.key()` match.
 - Custom goals (`objective="custom"`) and a checkpoint's own DSpark head (`dspark:<k>`) are
   supported cleanly.
 
 Before uploading, `push` builds all files (`picks/<tag>.json`, `index.json`, `README.md`), prints
-the target visibility and exact bytes of every file, requires interactive confirmation (there is no
-`--yes` bypass), and uploads those exact bytes.
+the target visibility, warns when overwriting an existing tag or dropping unreadable tags via
+`--drop-unreadable`, prints the exact bytes of every file, requires interactive confirmation (there
+is no `--yes` bypass), and uploads those exact bytes. Unreadable existing picks are never dropped
+silently; if multiple picks are corrupt, pass `--drop-unreadable <tag>` for each unreadable tag to
+remove them from `index.json` and `README.md` (readable picks are never dropped). If a first push
+fails after `create_repo` runs, the error notes that nothing was uploaded and an empty repository
+may have been left on the Hub.
 
 ## Security model
 
@@ -78,12 +84,14 @@ Every file pulled from the Hub is treated as hostile input:
    integer kernel settings (`cgmax`/`cgpmax`/`tcmax`/`cgsizes` > `65536`, `O` > `3`) are refused.
 2. **Every commit pin verified on `main`:** `pull()` resolves a 40-character commit SHA before
    downloading any file (preventing TOCTOU swaps on floating `main`), verifies that the pick
-   repository's own dataset commit is on its `main` branch history, requires non-null 40-character
-   commits for the target model and every second-model drafter (refusing conflicting commits for
-   the same repository), checks each against that repository's `main` branch history
-   (`HfApi.list_repo_commits`), skips higher-ranked picks that fail pin verification during
-   multi-pick pulls (reporting which picks were passed over and why), and writes the exact verified
-   bytes when `--output` is passed so the saved file's `sha256` matches the printed digest.
+   repository's own dataset commit is on its `main` branch history (once per commit), requires
+   non-null 40-character commits for the target model and every second-model drafter (refusing
+   conflicting commits for the same repository), checks each against that repository's `main`
+   branch history (`HfApi.list_repo_commits`), tries every collected candidate during
+   `pull OWNER/MODEL` (not capped at `search`'s 20-row display limit) while dropping a publisher
+   for the rest of the pull after its first failed pin check (reporting which picks were passed
+   over and why), and writes the exact verified bytes when `--output` is passed so the saved file's
+   `sha256` matches the printed digest.
 3. **Third-party draft refusal:** A pick naming a second-model drafter whose owner is neither the
    target model's owner nor listed in `rigtune.speculative` (`candidates_for` / `eagle3_heads_for`)
    is refused unless the user passes `--allow-third-party-draft`.
@@ -98,12 +106,15 @@ Every file pulled from the Hub is treated as hostile input:
    backticks.
 6. **Fair anti-spam search & attribution:** `search()` queries `HfApi.list_datasets(filter=...)`
    (including a GPU-tagged query when local hardware has a GPU), interleaves repositories
-   round-robin across publishers (`<= 3` repos/author), reads `index.json` first and uses its GPU
-   and engine metadata to choose which `picks/<tag>.json` files to download round-robin across
-   publishers (`<= 12` downloads/author, `<= 60` repos scanned, `<= 120` downloads, `<= 4 MiB` total
-   bytes), isolates bad repositories, never ranks by self-reported `tok/s`, and reports when a
-   search was cut short by caps. `search` prints a footer stating that all metrics are self-reported
-   by each publisher, and `pull` attributes metrics explicitly as *"reported by `<author>`"*.
+   round-robin across publishers (`<= 3` repos/author), reads `index.json` first and uses its GPU,
+   engine, and engine-version metadata to choose which `picks/<tag>.json` files to download
+   round-robin across publishers (`<= 12` downloads/author, `<= 60` repos scanned, `<= 120`
+   downloads, separate byte budgets of `2 MiB` for indexes / `2 MiB` for picks and `512 KiB` /
+   `256 KiB` per publisher), isolates bad repositories without confusing download errors with
+   invalid picks (reporting when the Hub could not be reached), never ranks by self-reported
+   `tok/s`, and reports when a search was cut short by any cap (including per-publisher caps).
+   `search` prints a footer stating that all metrics are self-reported by each publisher, and
+   `pull` attributes metrics explicitly as *"reported by `<author>`"*.
 7. **Always measure locally:** `rigtune` treats a pulled pick as a candidate to re-measure on the
    user's own GPU before serving, never as trusted truth.
 
@@ -115,9 +126,12 @@ Every file pulled from the Hub is treated as hostile input:
 - Requires `hardware.gpu_count == tp * replicas` for GPU engines (and `0` for CPU engines).
 - Checks **every** local GPU used by the pick (vendor, compute capability, VRAM, model name,
   backend capabilities), so mixed-GPU machines (e.g. A100 + A40) are never marked `"same"`.
-- Defers realistic VRAM differences to `"close"` so rigtune's memory planner decides exact fit on
-  pull, while refusing physically impossible `ctx * batch` footprints and ranking matching GPU +
-  VRAM picks ahead of higher-download picks from other GPUs.
+- Defers realistic VRAM differences — and large paged `ctx * batch` footprints on vLLM/SGLang —
+  to `"close"` so rigtune's memory planner decides exact fit on pull, while refusing impossible
+  up-front `ctx * batch` allocations on llama.cpp and ranking matching GPU + VRAM picks ahead of
+  higher-download picks from other GPUs.
+- Never labels `llamacpp-*` GGUF picks as `"same"` in schema 1: returns `"close"` with a warning
+  that llama.cpp resolves GGUF weights locally and they may differ from the measured GGUF file.
 - Delegates precision (`supported_quants`), KV-cache dtype (`kv_dtypes`), speculative method rules
   (`speculative.vllm_config` / `sglang_config`, including refusing checkpoint's own `dspark` on
   vLLM `<= 0.34`), kernel keys and rules (`kernels.VLLM_KEYS` / `SGLANG_KEYS` / `vllm_refusal` /
