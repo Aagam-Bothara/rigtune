@@ -504,6 +504,31 @@ def test_more_gpus_alone_never_win(world, pick, won, said):
     assert got.won is won and said in got.said
 
 
+@pytest.mark.parametrize("settings, against, said", [
+    ({"quant": "fp8"}, f"vllm serve {MODEL}", "in every run, at fp8, against your bf16; "),
+    ({"quant": "fp8"}, None, "in every run, at fp8, against the stock vLLM set-up's bf16; "),
+    ({"kv_dtype": "fp8"}, f"vllm serve {MODEL}", "in every run, with its KV cache at fp8, against your 16-bit one; "),
+    ({"quant": "fp8", "kv_dtype": "fp8"}, f"vllm serve {MODEL} --quantization fp8",
+     "in every run, with its KV cache at fp8, against your 16-bit one; "),
+    ({}, f"vllm serve {MODEL} --quantization fp8 --kv-cache-dtype fp8", "in every run. "),
+])
+def test_a_lower_precision_is_named_beside_the_rivals(world, settings, against, said):
+    gpu = {"name": "NVIDIA H100 80GB HBM3", "compute_capability": (9, 0)}
+    world.hw.gpus = [world.hw.gpus[0].model_copy(update=gpu)]
+    world.speeds = {"rigtune": [1136.0, 1140.0, 1138.0], "other": [651.0, 655.0, 653.0]}
+    got = _measured(world, against, repeats=3, settings=settings,
+                    hardware={"gpu_name": gpu["name"], "compute_capability": [9, 0]})
+    assert got.won and said in got.said
+    assert "ts answers were not graded: rigtune compare --check-answers does that" in got.said
+    assert (" at fp8" in got.said) is bool(settings)
+
+
+def test_precisions_are_ordered_by_their_bits():
+    by_bits = {16: ["bf16", "fp16", "auto"], 8: ["fp8", "fp8_e5m2", "int8_per_token_head", "w8a8", "ckpt-fp8", "Q8_0"],
+               4: ["awq", "gptq", "ckpt-nvfp4", "ckpt-mxfp4", "ckpt-w4a16", "Q4_K_M"], 32: ["fp32"]}
+    assert [(q, b) for b, qs in by_bits.items() for q in qs if pulled._bits(q) != b] == []
+
+
 def test_a_level_rigtune_doubts_is_said_with_the_numbers(world):
     world.more["other"] = {"client_bound": True}
     said = _measured(world).said

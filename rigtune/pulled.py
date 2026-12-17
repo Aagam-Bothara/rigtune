@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import re
 import shlex
 import sys
 import time
@@ -397,6 +398,26 @@ def _ahead(v: vd.RowVerdict) -> bool:
     return vd.WIN in (v.outcome, v.lean)
 
 
+def _bits(precision: str) -> int:
+    """Bits a value of a weight or KV-cache precision, by its name: 16 for the model's own, 4 for a method that names
+    none (AWQ, GPTQ)."""
+    if precision == "auto":
+        return 16
+    found = re.search(r"\d+", precision.lower())
+    return int(found.group()) if found else 4
+
+
+def _lower_precision(pick: Config, rival: Config, whose: str) -> str:
+    """Where the pick computes at fewer bits than its rival, which can cost answers as it gains speed; "" if nowhere."""
+    out = []
+    if _bits(pick.quant) < _bits(rival.quant):
+        out.append(f"at {pick.quant}, against {whose} {rival.quant}")
+    if _bits(pick.kv_dtype) < _bits(rival.kv_dtype):
+        theirs = "16-bit" if rival.kv_dtype == "auto" else rival.kv_dtype
+        out.append(f"with its KV cache at {pick.kv_dtype}, against {whose} {theirs} one")
+    return ", and ".join(out)
+
+
 def outcome(ready: Ready, result: ComparisonResult, repeats: int) -> Tuple[bool, List[str]]:
     """(whether the pick is recommended, what to tell the user), by `rigtune verdict`'s rule at BAR: runs that met the
     limits, medians, every round and the ranges of the runs. Stricter in one thing: each of the pick's runs must have
@@ -419,7 +440,9 @@ def outcome(ready: Ready, result: ComparisonResult, repeats: int) -> Tuple[bool,
     mine, theirs = _gpus(pick), _gpus(rival)
     each = (f"{vd.median(list(vd.counted(pick).values())) / mine:.1f} tok/s a GPU on {mine} GPUs against "
             f"{v.median_tok_s / theirs:.1f} on {theirs}" if met and v.median_tok_s and mine > theirs else "")
-    graded = ". Its answers were not graded: rigtune compare --check-answers does that"
+    lower = _lower_precision(pick.config, rival.config, "your" if ready.rival is not None else f"{name}'s")
+    graded = f", {lower}; its" if lower else ". Its"
+    graded += " answers were not graded: rigtune compare --check-answers does that"
     if not any(r.ok for r in pick.run_records):
         why = f"the pick did not run here: {_first_line(pick.error)}"
     elif met < repeats:
@@ -431,8 +454,8 @@ def outcome(ready: Ready, result: ComparisonResult, repeats: int) -> Tuple[bool,
                               f"nothing to compare the pick with. The pick met your limits in every run{graded}"]
     elif lost := sum(not r.ok for r in rival.run_records):
         error = _first_line(next(r.error for r in rival.run_records if not r.ok))
-        why = (f"{name} failed {lost} of its {repeats} runs ({error}), so its speed is not settled: run this again with "
-               f"--repeats {max(3, repeats + 1)}")
+        why = (f"{name} failed {lost} of its {repeats} runs ({error}), so its speed is not settled: run this again "
+               f"with --repeats {max(3, repeats + 1)}")
     elif not v.counted_runs:
         cards = f", on {mine} GPUs against {theirs}" if mine > theirs else ""
         return True, lines + [f"recommended: the pick is the only one that meets your limits: {name} missed them in "
