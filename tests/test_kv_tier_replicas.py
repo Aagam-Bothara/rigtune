@@ -122,6 +122,9 @@ class _Proc:
     def alive(self):
         return not self.stopped
 
+    def tail_log(self, lines=40):
+        return ""
+
     def stop(self):
         self.stopped = True
 

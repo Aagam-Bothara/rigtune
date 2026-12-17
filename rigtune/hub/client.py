@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import itertools
 import json
 import re
 from dataclasses import dataclass, field
@@ -34,6 +35,8 @@ from rigtune.hub.entry import (
 MAX_INDEX_BYTES = 512 * 1024  # 512 KiB cap before parsing index.json (comfortably fits 200 max-length picks)
 MAX_PICKS_PER_REPO = 200
 MAX_CARD_TAGS = 15
+MAX_COMMIT_HISTORY_PAGES = 10  # cap paginated commit history fetches (~500 commits)
+MAX_COMMIT_HISTORY_ITEMS = 500
 
 TAG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _SLUG_BAD_RE = re.compile(r"[^a-z0-9._-]+")
@@ -47,6 +50,10 @@ class HubNotFoundError(HubError):
 
 class HubConflictError(HubError):
     """A Hub push conflicted with a newer commit on the remote branch (412)."""
+
+
+class HubSizeError(HubError):
+    """A Hub file exceeded the allowed byte limit."""
 
 
 # --------------------------------------------------------------------------- tags, slugs, index, card
@@ -405,12 +412,21 @@ class FakeHub:
         state = self.repos.get(repo_id)
         return state.private if state is not None else None
 
-    def commit_on_main(self, repo_id: str, commit_sha: str, *, repo_type: str = "model") -> bool:
-        sha = _require_commit_sha(commit_sha)
+    def main_commits(self, repo_id: str, *, repo_type: str = "model") -> Set[str]:
+        try:
+            _check_hub_repo(repo_id, "repo_id")
+        except ValueError as exc:
+            raise HubError(str(exc)) from None
         if repo_type == "dataset":
             state = self.repos.get(repo_id)
-            return state is not None and sha in state.main_history
-        return sha in self.model_commits.get(repo_id.lower(), set())
+            if state is None:
+                return set()
+            return set(state.main_history[-MAX_COMMIT_HISTORY_ITEMS:])
+        return set(self.model_commits.get(repo_id.lower(), set()))
+
+    def commit_on_main(self, repo_id: str, commit_sha: str, *, repo_type: str = "model") -> bool:
+        sha = _require_commit_sha(commit_sha)
+        return sha in self.main_commits(repo_id, repo_type=repo_type)
 
     def resolve_commit(self, repo_id: str, revision: str = "main") -> str:
         state = self.repos.get(repo_id)
@@ -453,7 +469,7 @@ class FakeHub:
             raise HubNotFoundError(f"file {clean_path!r} was not found in {repo_id}@{sha[:12]}")
         data = tree[clean_path]
         if len(data) > max_bytes:
-            raise HubError(
+            raise HubSizeError(
                 f"refused {repo_id}:{clean_path}: size {len(data)} bytes exceeds {max_bytes}-byte limit"
             )
         return data
@@ -577,10 +593,12 @@ class HFHub:
         token: Optional[str] = None,
         api: Any = None,
         download_fn: Optional[Callable[..., str]] = None,
+        session_fn: Optional[Callable[[], Any]] = None,
     ) -> None:
         self._token = token
         self._api = api
         self._download_fn = download_fn
+        self._session_fn = session_fn
 
     def _get_api(self) -> Any:
         if self._api is None:
@@ -645,18 +663,78 @@ class HFHub:
             raise HubError(f"Hugging Face Hub did not report visibility for {repo_id}")
         return bool(priv)
 
-    def commit_on_main(self, repo_id: str, commit_sha: str, *, repo_type: str = "model") -> bool:
-        sha = _require_commit_sha(commit_sha)
+    def _uses_paginated_history(self, api: Any) -> bool:
+        if self._session_fn is not None:
+            return True
+        if not (hasattr(api, "endpoint") and hasattr(api, "_build_hf_headers")):
+            return False
+        try:
+            from huggingface_hub import HfApi
+
+            return isinstance(api, HfApi) and type(api).list_repo_commits is HfApi.list_repo_commits
+        except Exception:
+            return False
+
+    def main_commits(self, repo_id: str, *, repo_type: str = "model") -> Set[str]:
+        """Return up to `MAX_COMMIT_HISTORY_PAGES` pages of commit SHAs on `repo_id`'s `main` branch."""
         try:
             _check_hub_repo(repo_id, "repo_id")
         except ValueError as exc:
             raise HubError(str(exc)) from None
         api = self._get_api()
+        shas: Set[str] = set()
+        if self._uses_paginated_history(api):
+            try:
+                if self._session_fn is not None:
+                    session = self._session_fn()
+                else:
+                    from huggingface_hub.utils import get_session
+
+                    session = get_session()
+                try:
+                    from huggingface_hub.utils import hf_raise_for_status as _raise_for_status
+                except Exception:
+                    _raise_for_status = None
+
+                headers = api._build_hf_headers(token=self._token)
+                url: Optional[str] = f"{api.endpoint}/api/{repo_type}s/{repo_id}/commits/main"
+                for _ in range(MAX_COMMIT_HISTORY_PAGES):
+                    if not url or len(shas) >= MAX_COMMIT_HISTORY_ITEMS:
+                        break
+                    resp = session.get(url, headers=headers)
+                    if _raise_for_status is not None:
+                        _raise_for_status(resp)
+                    else:
+                        resp.raise_for_status()
+                    items = resp.json()
+                    if not isinstance(items, list) or not items:
+                        break
+                    for item in items:
+                        cid = item.get("id") if isinstance(item, dict) else None
+                        if isinstance(cid, str) and _HEX40_RE.fullmatch(cid):
+                            shas.add(cid)
+                            if len(shas) >= MAX_COMMIT_HISTORY_ITEMS:
+                                break
+                    links = getattr(resp, "links", None) or {}
+                    next_info = links.get("next") if isinstance(links, dict) else None
+                    url = next_info.get("url") if isinstance(next_info, dict) else None
+            except Exception as exc:
+                raise _translate_hf_error(f"checking commit history of {repo_id}", exc) from None
+            return shas
+
         try:
             commits = api.list_repo_commits(repo_id=repo_id, repo_type=repo_type, revision="main")
+            for c in itertools.islice(commits, MAX_COMMIT_HISTORY_ITEMS):
+                cid = getattr(c, "commit_id", None)
+                if isinstance(cid, str) and _HEX40_RE.fullmatch(cid):
+                    shas.add(cid)
         except Exception as exc:
             raise _translate_hf_error(f"checking commit history of {repo_id}", exc) from None
-        return any(getattr(c, "commit_id", None) == sha for c in commits)
+        return shas
+
+    def commit_on_main(self, repo_id: str, commit_sha: str, *, repo_type: str = "model") -> bool:
+        sha = _require_commit_sha(commit_sha)
+        return sha in self.main_commits(repo_id, repo_type=repo_type)
 
     def resolve_commit(self, repo_id: str, revision: str = "main") -> str:
         api = self._get_api()
@@ -695,7 +773,7 @@ class HFHub:
                 raise HubNotFoundError(f"file {clean_path!r} was not found in {repo_id}@{sha[:12]}")
             size = getattr(infos[0], "size", None)
             if isinstance(size, int) and size > max_bytes:
-                raise HubError(
+                raise HubSizeError(
                     f"refused {repo_id}:{clean_path}: size {size} bytes exceeds {max_bytes}-byte limit"
                 )
         dl = self._get_download_fn()
@@ -715,7 +793,7 @@ class HFHub:
         except OSError as exc:
             raise HubError(f"could not read downloaded file for {repo_id}:{clean_path}: {exc}") from None
         if len(data) > max_bytes:
-            raise HubError(
+            raise HubSizeError(
                 f"refused {repo_id}:{clean_path}: size exceeds {max_bytes}-byte limit"
             )
         return data

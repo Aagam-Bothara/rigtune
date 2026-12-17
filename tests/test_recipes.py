@@ -1138,7 +1138,7 @@ def test_the_command_end_to_end(stub, monkeypatch, hw_cpu):
     _prompts(stub)
     base = "python -m sglang.launch_server --model-path MODEL --port 30000 --api-key s3cret"
     file = _file(stub, {"bulk": {"prompts": "bulk.jsonl", "users": [2, 4]}},
-                 {"slow": base + " --delay 0.15", "fast": base + " --delay 0.0", "broken": base + " --broken"})
+                 {"slow": base + " --delay 0.5", "fast": base + " --delay 0.0", "broken": base + " --broken"})
     out = stub / "out.json"
     r = CliRunner().invoke(app, ["recipes", "run", str(file), "org/nothing", "--repeats", "2", "--out", str(out)])
     assert r.exit_code == 0, r.output
@@ -1193,7 +1193,7 @@ def _improving(stub, monkeypatch, hw_cpu, improve, *more, recipes=None):
     monkeypatch.setattr(R, "improve", improve)
     _prompts(stub)
     base = "python -m sglang.launch_server --model-path MODEL"
-    file = _file(stub, recipes=recipes or {"slow": base + " --delay 0.3 --says 4", "mine": base + " --delay 0.12 --says 4"})
+    file = _file(stub, recipes=recipes or {"slow": base + " --delay 0.8 --says 4", "mine": base + " --delay 0.12 --says 4"})
     out = stub / "o.json"
     r = CliRunner().invoke(app, ["recipes", "run", str(file), "org/nothing", "--repeats", "1", "--out", str(out),
                                  "--improve", "bulk", "--improve-budget", "5m", *more])

@@ -65,13 +65,14 @@ on `Profile`. Every field on `Config` is either carried explicitly (including `g
   supported cleanly.
 
 Before uploading, `push` builds all files (`picks/<tag>.json`, `index.json`, `README.md`), prints
-the target visibility, warns when overwriting an existing tag or dropping unreadable tags via
-`--drop-unreadable`, prints the exact bytes of every file, requires interactive confirmation (there
-is no `--yes` bypass), and uploads those exact bytes. Unreadable existing picks are never dropped
-silently; if multiple picks are corrupt, pass `--drop-unreadable <tag>` for each unreadable tag to
-remove them from `index.json` and `README.md` (readable picks are never dropped). If a first push
-fails after `create_repo` runs, the error notes that nothing was uploaded and an empty repository
-may have been left on the Hub.
+the target visibility, warns when overwriting an existing tag or dropping missing/invalid tags via
+`--drop-unreadable` (with the reason printed beside each dropped tag), prints the exact bytes of
+every file, requires interactive confirmation (there is no `--yes` bypass), and uploads those exact
+bytes. Existing picks are never dropped silently, and `--drop-unreadable` only drops picks that are
+missing on the Hub or read and invalid at schema 1 — transient download errors tell the user to try
+again and newer-schema entries tell the user to update rigtune (neither can be dropped). If a first
+push fails after `create_repo` runs, the error notes that nothing was uploaded and an empty
+repository may have been left on the Hub.
 
 ## Security model
 
@@ -81,36 +82,40 @@ Every file pulled from the Hub is treated as hostile input:
    `extra={}`. Kernel values starting with `-` (e.g. `attn=--trust-remote-code`) and out-of-bounds
    integer kernel settings (`cgmax`/`cgpmax`/`tcmax`/`cgsizes` > `65536`, `O` > `3`) are refused.
 2. **Every commit pin verified on `main`:** `pull()` resolves a 40-character commit SHA before
-   downloading any file (preventing TOCTOU swaps on floating `main`), verifies that the pick
-   repository's own dataset commit is on its `main` branch history (once per commit), requires
-   non-null 40-character commits for the target model and every second-model drafter (refusing
-   conflicting commits for the same repository), checks each against that repository's `main`
-   branch history (`HfApi.list_repo_commits`), tries every collected candidate during
-   `pull OWNER/MODEL` (not capped at `search`'s 20-row display limit) while dropping a publisher
-   for the rest of the pull after its first failed pin check (reporting which picks were passed
-   over and why), and writes the exact verified bytes when `--output` is passed so the saved file's
-   `sha256` matches the printed digest.
+   downloading any file (preventing TOCTOU swaps on floating `main`), verifies explicit `@<sha>`
+   dataset commits against the pick repository's `main` branch history (skipping redundant history
+   fetches when the commit was just resolved directly from `main`), requires non-null 40-character
+   commits for the target model and every second-model drafter (refusing conflicting commits for
+   the same repository), checks each against that repository's `main` branch history (caching each
+   repository's history for the whole pull and capping paginated history reads at 10 pages / 500
+   commits), tries every collected candidate during `pull OWNER/MODEL` (not capped at `search`'s
+   20-row display limit) while ignoring transient network errors and dropping a publisher after 3
+   invalid/unpinned picks (reporting which picks were passed over and why), and writes the exact
+   verified bytes when `--output` is passed so the saved file's `sha256` matches the printed
+   digest.
 3. **Third-party draft refusal:** A pick naming a second-model drafter whose owner is neither the
    target model's owner nor listed in `rigtune.speculative` (`candidates_for` / `eagle3_heads_for`)
    is refused unless the user passes `--allow-third-party-draft`.
 4. **Strict parsing:** Size caps are enforced both before download (`get_paths_info`) and after
-   reading from disk (`64 KiB` entry, `512 KiB` index); duplicate JSON keys, `NaN`/`Infinity`, deep
-   nesting, unknown fields (`extra="forbid"`), non-ASCII/invalid dates, lone surrogates, C0/C1
-   control chars, format/BiDi chars, and line/paragraph separators (`Cc`, `Cf`, `Cs`, `Zl`, `Zp`)
-   are all rejected. Validation errors escape and shorten echoed keys and text.
+   reading from disk (`64 KiB` entry, `128 KiB` index during `search`, `512 KiB` index on `push`
+   and direct `@<sha>` pull); duplicate JSON keys, `NaN`/`Infinity`, deep nesting, unknown fields
+   (`extra="forbid"`), non-ASCII/invalid dates, lone surrogates, C0/C1 control chars, format/BiDi
+   chars, and line/paragraph separators (`Cc`, `Cf`, `Cs`, `Zl`, `Zp`) are all rejected.
+   Validation errors escape and shorten echoed keys and text.
 5. **Terminal & Markdown safety:** Every Hub-supplied string, fit reason, and error message is
    escaped with `rich.markup.escape` (or printed as plain `Text`) before reaching the terminal;
    generated `README.md` table cells escape backslashes, HTML brackets, Markdown links, pipes, and
    backticks.
 6. **Fair anti-spam search & attribution:** `search()` queries `HfApi.list_datasets(filter=...)`
    (including a GPU-tagged query when local hardware has a GPU), interleaves repositories
-   round-robin across publishers (`<= 3` repos/author), reads `index.json` first and uses its GPU,
-   engine, and engine-version metadata to choose which `picks/<tag>.json` files to download
-   round-robin across publishers (`<= 12` downloads/author, `<= 60` repos scanned, `<= 120`
-   downloads, separate byte budgets of `2 MiB` for indexes / `2 MiB` for picks and `512 KiB` /
-   `256 KiB` per publisher), isolates bad repositories without confusing download errors with
-   invalid picks (reporting when the Hub could not be reached), never ranks by self-reported
-   `tok/s`, and reports when a search was cut short by any cap (including per-publisher caps).
+   round-robin across publishers (`<= 3` repos/author), reads `index.json` first (`<= 128 KiB` per
+   index during search) and uses its GPU, engine, and engine-version metadata to choose which
+   `picks/<tag>.json` files to download round-robin across publishers (`<= 12` downloads/author,
+   `<= 60` repos scanned, `<= 120` downloads, separate byte budgets of `2 MiB` for indexes / `2 MiB`
+   for picks and `256 KiB` per publisher for each), isolates bad repositories without confusing
+   oversized/invalid files with network errors (reporting partial download errors in `search` and
+   unreachable Hub when all downloads fail), never ranks by self-reported `tok/s`, and reports when
+   a search was cut short by any cap (including per-publisher caps and passed-over `pull` errors).
    `search` prints a footer stating that all metrics are self-reported by each publisher, and
    `pull` attributes metrics explicitly as *"reported by `<author>`"*.
 7. **Always measure locally:** `rigtune` treats a pulled pick as a candidate to re-measure on the
@@ -133,13 +138,14 @@ Every file pulled from the Hub is treated as hostile input:
 - Delegates precision (`supported_quants`), KV-cache dtype (`kv_dtypes`), speculative method rules
   (`speculative.vllm_config` / `sglang_config`, including refusing checkpoint's own `dspark` on
   vLLM `<= 0.34`), kernel keys and rules (`kernels.VLLM_KEYS` / `SGLANG_KEYS` / `vllm_refusal` /
-  `kernels_refusal`), KV-tier checks (`parse_kv_tier`, refusing `tp > 1` on both vLLM and SGLang
-  and `prefix_cache=False` on SGLang, host RAM reserve + `tier_host_need`, `tier_disk_refusal`,
-  `kvtier.refusal`, `disk_tier_budget`), and known failures (`known_failure`) directly to rigtune's
-  own backend modules.
+  `kernels_refusal`), KV-tier checks (`parse_kv_tier`, refusing `tp > 1` on both vLLM and SGLang,
+  `prefix_cache=False` on SGLang, and disk tier across multiple replica engines, while multiplying
+  the tier's host RAM plus `tier_host_reserve` by replica engine count and checking
+  `tier_disk_refusal`, `kvtier.refusal`, and `disk_tier_budget`), and known failures
+  (`known_failure`) directly to rigtune's own backend modules.
 - Compares engine library versions (`torch`, `transformers`, `tokenizers`, `flashinfer`) using
   `rigtune.cache.LIBRARY_MATCH`.
-- Refuses entries requiring `dcp > 1` or `attn_dp > 1` until `Config` supports them.
+- Refuses a `dcp` or `attn_dp` split the engine cannot run; pulling checks it again with the model at hand.
 
 ## Commands
 

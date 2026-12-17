@@ -20,14 +20,16 @@ from __future__ import annotations
 import hashlib
 import logging
 from dataclasses import dataclass, replace
-from typing import Dict, List, Literal, Optional, Sequence, Tuple
+from typing import Dict, List, Literal, Optional, Sequence, Set, Tuple
 
 from rigtune.hub.client import (
+    MAX_COMMIT_HISTORY_ITEMS,
     MAX_INDEX_BYTES,
     MAX_PICKS_PER_REPO,
     Hub,
     HubNotFoundError,
     HubRepo,
+    HubSizeError,
     build_index,
     default_pick_tag,
     gpu_tag,
@@ -41,6 +43,7 @@ from rigtune.hub.entry import (
     SCHEMA,
     HubEntry,
     HubError,
+    HubSchemaVersionError,
     _check_commit,
     _check_hub_repo,
     parse,
@@ -57,10 +60,17 @@ MAX_BAD_PICKS_PER_AUTHOR = 2
 MAX_SEARCH_REPOS = 60
 MAX_SEARCH_DOWNLOADS = 120
 MAX_SEARCH_BYTES = 4 * 1024 * 1024
-MAX_INDEX_BYTES_PER_AUTHOR = 512 * 1024
+MAX_SEARCH_INDEX_BYTES = 128 * 1024
+MAX_INDEX_BYTES_PER_AUTHOR = 256 * 1024
 MAX_PICK_BYTES_PER_AUTHOR = 256 * 1024
+MAX_REASONS_SHOWN = 5  # of the picks passed over, in an error
+MAX_PIN_FAILURES_PER_AUTHOR = 3
 MAX_SEARCH_LIST_LIMIT = 1000
 _FIT_RANK = {"same": 0, "close": 1, "no": 2}
+
+
+class _HubPickRefusedError(HubError):
+    """A pick itself failed validation, fit, or commit-pin verification (not a transient network error)."""
 
 
 @dataclass(frozen=True)
@@ -417,7 +427,7 @@ def search(
         cap = min(max_bytes, remaining_phase, remaining_author)
         try:
             data = hub.download_bytes(repo_id, filename, revision=commit, max_bytes=cap)
-        except HubError:
+        except HubSizeError:
             if cap < max_bytes:
                 if remaining_phase <= remaining_author:
                     _note_cut(f"{phase} byte cap ({phase_budget} bytes) reached")
@@ -459,12 +469,15 @@ def search(
         try:
             commit = repo.sha if repo.sha else hub.resolve_commit(repo.repo_id, "main")
             idx_bytes = _download_bounded(
-                repo.repo_id, "index.json", commit, MAX_INDEX_BYTES, author_key, phase="index"
+                repo.repo_id, "index.json", commit, MAX_SEARCH_INDEX_BYTES, author_key, phase="index"
             )
             if idx_bytes is None:
                 continue
         except HubNotFoundError as exc:
             logger.debug("skipping hub repo %s without index.json: %s", repo.repo_id, exc)
+            continue
+        except HubSizeError as exc:
+            logger.debug("skipping oversized hub index %s: %s", repo.repo_id, exc)
             continue
         except Exception as exc:
             download_errors += 1
@@ -511,12 +524,14 @@ def search(
                 break
             if author_bad_picks.get(author_key, 0) >= MAX_BAD_PICKS_PER_AUTHOR:
                 continue
-            if author_downloads.get(author_key, 0) >= MAX_DOWNLOADS_PER_AUTHOR:
-                continue
-            if author_pick_bytes.get(author_key, 0) >= MAX_PICK_BYTES_PER_AUTHOR:
-                continue
             queue = pick_queues[author_key]
             if not queue:
+                continue
+            if author_downloads.get(author_key, 0) >= MAX_DOWNLOADS_PER_AUTHOR:
+                _note_cut(f"per-publisher download cap ({MAX_DOWNLOADS_PER_AUTHOR}) reached")
+                continue
+            if author_pick_bytes.get(author_key, 0) >= MAX_PICK_BYTES_PER_AUTHOR:
+                _note_cut("per-publisher pick byte cap reached")
                 continue
             _score, repo, commit, tag = queue.pop(0)
             try:
@@ -525,8 +540,8 @@ def search(
                 )
                 if raw is None:
                     continue
-            except HubNotFoundError as exc:
-                logger.debug("skipping missing pick %s:%s: %s", repo.repo_id, tag, exc)
+            except (HubNotFoundError, HubSizeError) as exc:
+                logger.debug("skipping missing or oversized pick %s:%s: %s", repo.repo_id, tag, exc)
                 author_bad_picks[author_key] = author_bad_picks.get(author_key, 0) + 1
                 if queue and author_bad_picks[author_key] < MAX_BAD_PICKS_PER_AUTHOR:
                     next_authors.append(author_key)
@@ -574,13 +589,17 @@ def search(
                 )
             )
             if queue:
-                if author_downloads.get(author_key, 0) < MAX_DOWNLOADS_PER_AUTHOR:
-                    next_authors.append(author_key)
-                else:
+                if author_downloads.get(author_key, 0) >= MAX_DOWNLOADS_PER_AUTHOR:
                     _note_cut(f"per-publisher download cap ({MAX_DOWNLOADS_PER_AUTHOR}) reached")
+                elif author_pick_bytes.get(author_key, 0) >= MAX_PICK_BYTES_PER_AUTHOR:
+                    _note_cut("per-publisher pick byte cap reached")
+                else:
+                    next_authors.append(author_key)
         active_authors = next_authors
 
     results.sort(key=lambda item: _rank_key(item, hw))
+    if len(results) > limit:
+        _note_cut(f"result limit ({limit} picks) reached ({len(results)} found)")
     return SearchResults(
         results[:limit],
         truncated=bool(truncation_reasons),
@@ -593,20 +612,52 @@ def search(
     )
 
 
+class _Histories(Dict[Tuple[str, str], Set[str]]):
+    """Each repository's main history, read once a pull, and the lookups that failed: every publisher pins the same
+    model, so one the Hub won't answer for would otherwise be asked for again by each of their picks."""
+
+    TRIES = 3
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failed: Dict[Tuple[str, str], List[HubError]] = {}
+
+    def read(self, hub: Hub, repo_type: str, repo_id: str) -> Set[str]:
+        key = (repo_type, repo_id.lower())
+        if key not in self:
+            errors = self.failed.setdefault(key, [])
+            if len(errors) >= self.TRIES:
+                raise errors[-1]
+            try:
+                self[key] = set(hub.main_commits(repo_id, repo_type=repo_type))
+            except HubError as exc:
+                errors.append(exc)
+                raise
+        return self[key]
+
+
 def _commit_on_main_cached(
     hub: Hub,
     repo_id: str,
     commit_sha: str,
     *,
     repo_type: str,
-    cache: Optional[Dict[Tuple[str, str, str], bool]] = None,
+    commit_cache: Optional[Dict[Tuple[str, str, str], bool]] = None,
+    history_cache: Optional[_Histories] = None,
 ) -> bool:
     key = (repo_type, repo_id.lower(), commit_sha)
-    if cache is not None and key in cache:
-        return cache[key]
-    ok = hub.commit_on_main(repo_id, commit_sha, repo_type=repo_type)
-    if cache is not None:
-        cache[key] = ok
+    if commit_cache is not None and key in commit_cache:
+        return commit_cache[key]
+    if (
+        history_cache is not None
+        and hasattr(hub, "main_commits")
+        and "commit_on_main" not in getattr(hub, "__dict__", {})
+    ):
+        ok = commit_sha in history_cache.read(hub, repo_type, repo_id)
+    else:
+        ok = hub.commit_on_main(repo_id, commit_sha, repo_type=repo_type)
+    if commit_cache is not None:
+        commit_cache[key] = ok
     return ok
 
 
@@ -616,11 +667,15 @@ def _verify_entry_pins(
     ref_label: str,
     *,
     commit_cache: Optional[Dict[Tuple[str, str, str], bool]] = None,
+    history_cache: Optional[_Histories] = None,
 ) -> None:
     """Require every pinned model and draft commit SHA to be in its repository's main branch history."""
     from rigtune import speculative
 
-    pins_of(entry)  # enforces no conflicting commits for the same repo
+    try:
+        pins_of(entry)  # enforces no conflicting commits for the same repo
+    except HubError as exc:
+        raise _HubPickRefusedError(str(exc)) from None
     checks: List[Tuple[str, str]] = [(entry.model.id, entry.model.revision)]
     if entry.settings.spec_decode and entry.settings.spec_revision:
         _, second, _ = speculative.parse(entry.settings.spec_decode)
@@ -632,9 +687,12 @@ def _verify_entry_pins(
         if pair in seen:
             continue
         seen.add(pair)
-        if not _commit_on_main_cached(hub, repo, sha, repo_type="model", cache=commit_cache):
-            raise HubError(
-                f"refused pick {ref_label}: commit {sha} for {repo} is not in its main branch history"
+        if not _commit_on_main_cached(
+            hub, repo, sha, repo_type="model", commit_cache=commit_cache, history_cache=history_cache
+        ):
+            raise _HubPickRefusedError(
+                f"refused pick {ref_label}: commit {sha} for {repo} is not in its main branch history "
+                f"(the newest {MAX_COMMIT_HISTORY_ITEMS} commits)"
             )
 
 
@@ -644,11 +702,15 @@ def _verify_dataset_commit(
     hub: Hub,
     *,
     commit_cache: Optional[Dict[Tuple[str, str, str], bool]] = None,
+    history_cache: Optional[_Histories] = None,
 ) -> None:
     """Require the pick repository's own commit SHA to be in its main branch history."""
-    if not _commit_on_main_cached(hub, repo_id, commit, repo_type="dataset", cache=commit_cache):
-        raise HubError(
-            f"refused pick from {repo_id}@{commit}: commit {commit} is not in {repo_id}'s main branch history"
+    if not _commit_on_main_cached(
+        hub, repo_id, commit, repo_type="dataset", commit_cache=commit_cache, history_cache=history_cache
+    ):
+        raise _HubPickRefusedError(
+            f"refused pick from {repo_id}@{commit}: commit {commit} is not in {repo_id}'s main branch history "
+            f"(the newest {MAX_COMMIT_HISTORY_ITEMS} commits)"
         )
 
 
@@ -662,16 +724,33 @@ def _pull_exact_tag(
     versions: Dict[str, str],
     allow_third_party_draft: bool,
     commit_cache: Optional[Dict[Tuple[str, str, str], bool]] = None,
+    history_cache: Optional[_Histories] = None,
+    verify_dataset_commit: bool = True,
 ) -> Pulled:
-    _verify_dataset_commit(repo_id, commit, hub, commit_cache=commit_cache)
-    raw = hub.download_bytes(repo_id, f"picks/{tag}.json", revision=commit, max_bytes=MAX_ENTRY_BYTES)
-    entry = parse(raw)
+    if verify_dataset_commit:
+        _verify_dataset_commit(
+            repo_id, commit, hub, commit_cache=commit_cache, history_cache=history_cache
+        )
+    try:
+        raw = hub.download_bytes(repo_id, f"picks/{tag}.json", revision=commit, max_bytes=MAX_ENTRY_BYTES)
+    except (HubNotFoundError, HubSizeError) as exc:
+        raise _HubPickRefusedError(str(exc)) from None
+    try:
+        entry = parse(raw)
+    except HubError as exc:
+        raise _HubPickRefusedError(str(exc)) from None
     digest = hashlib.sha256(raw).hexdigest()
     entry_fit = fit(entry, hw, versions, allow_third_party_draft=allow_third_party_draft)
     if entry_fit.level == "no":
         reasons = "; ".join(entry_fit.reasons) or "incompatible hardware or engine"
-        raise HubError(f"refused pick {repo_id}:{tag}@{commit[:12]}: {reasons}")
-    _verify_entry_pins(entry, hub, f"{repo_id}:{tag}@{commit[:12]}", commit_cache=commit_cache)
+        raise _HubPickRefusedError(f"refused pick {repo_id}:{tag}@{commit[:12]}: {reasons}")
+    _verify_entry_pins(
+        entry,
+        hub,
+        f"{repo_id}:{tag}@{commit[:12]}",
+        commit_cache=commit_cache,
+        history_cache=history_cache,
+    )
     return Pulled(
         entry=entry,
         repo=repo_id,
@@ -724,24 +803,28 @@ def pull(
         if not usable:
             best = matches[0]
             reasons = "; ".join(best.fit.reasons) if best.fit else "no compatible pick"
+            dl_errs = getattr(matches, "download_errors", 0)
             cut_note = (
                 f"; search was cut short ({'; '.join(matches.truncation_reasons)})"
                 if getattr(matches, "truncated", False)
                 else ""
             )
+            dl_note = f"; {dl_errs} download error(s) during search" if dl_errs > 0 else ""
             raise HubError(
                 f"found {len(matches)} pick(s) for {parsed.repo}, but none fits this machine "
-                f"(closest {best.ref}: {reasons}){cut_note}"
+                f"(closest {best.ref}: {reasons}){cut_note}{dl_note}"
             )
         skipped: List[Tuple[str, str]] = []
-        failed_authors: set[str] = set()
+        author_failures: Dict[str, int] = {}
         commit_cache: Dict[Tuple[str, str, str], bool] = {}
+        history_cache = _Histories()
         for chosen in usable:
             author_key = chosen.author.lower()
-            if author_key in failed_authors:
+            if author_failures.get(author_key, 0) >= MAX_PIN_FAILURES_PER_AUTHOR:
                 continue
             ref_label = f"{chosen.repo}:{chosen.tag}@{chosen.commit}"
             try:
+                # `chosen.commit` came directly from search()'s `main` resolution, so skip dataset history check.
                 pulled = _pull_exact_tag(
                     chosen.repo,
                     chosen.tag,
@@ -751,22 +834,57 @@ def pull(
                     versions=ver_map,
                     allow_third_party_draft=allow_third_party_draft,
                     commit_cache=commit_cache,
+                    history_cache=history_cache,
+                    verify_dataset_commit=False,
                 )
-            except HubError as exc:
-                logger.info("passing over hub pick %s (dropping remaining picks from %s): %s", ref_label, chosen.author, exc)
+            except _HubPickRefusedError as exc:
+                fails = author_failures.get(author_key, 0) + 1
+                author_failures[author_key] = fails
+                logger.info(
+                    "passing over hub pick %s (%d/%d failures for %s): %s",
+                    ref_label,
+                    fails,
+                    MAX_PIN_FAILURES_PER_AUTHOR,
+                    chosen.author,
+                    exc,
+                )
                 skipped.append((ref_label, str(exc)))
-                failed_authors.add(author_key)
+                continue
+            except HubError as exc:
+                # Transient network/Hub errors do not penalize the publisher's other picks.
+                logger.info("passing over hub pick %s after Hub error: %s", ref_label, exc)
+                skipped.append((ref_label, str(exc)))
                 continue
             return replace(pulled, skipped=tuple(skipped))
-        summary = "; ".join(f"{r}: {why}" for r, why in skipped)
+        summary = "; ".join(f"{r}: {why}" for r, why in skipped[:MAX_REASONS_SHOWN])
+        if len(skipped) > MAX_REASONS_SHOWN:
+            summary += f"; and {len(skipped) - MAX_REASONS_SHOWN} more"
+        dl_errs = getattr(matches, "download_errors", 0)
+        cut_note = (
+            f"; search was cut short ({'; '.join(matches.truncation_reasons)})"
+            if getattr(matches, "truncated", False)
+            else ""
+        )
+        dl_note = f"; {dl_errs} download error(s) during search" if dl_errs > 0 else ""
         raise HubError(
-            f"found {len(usable)} compatible pick(s) for {parsed.repo}, but all were passed over ({summary})"
+            f"found {len(usable)} compatible pick(s) for {parsed.repo}, but all were passed over "
+            f"({summary}){cut_note}{dl_note}"
         )
 
     # Specific pick reference: resolve commit SHA FIRST so every download is immutable (anti-TOCTOU).
     commit = hub.resolve_commit(parsed.repo, parsed.revision or "main")
     ref_commit_cache: Dict[Tuple[str, str, str], bool] = {}
-    _verify_dataset_commit(parsed.repo, commit, hub, commit_cache=ref_commit_cache)
+    ref_history_cache = _Histories()
+    # Only verify dataset history when the caller supplied an explicit revision (could be an unmerged PR commit);
+    # when resolved directly from "main" above, the commit is already known to be on main.
+    if parsed.revision is not None:
+        _verify_dataset_commit(
+            parsed.repo,
+            commit,
+            hub,
+            commit_cache=ref_commit_cache,
+            history_cache=ref_history_cache,
+        )
     if parsed.tag is not None:
         return _pull_exact_tag(
             parsed.repo,
@@ -777,6 +895,8 @@ def pull(
             versions=ver_map,
             allow_third_party_draft=allow_third_party_draft,
             commit_cache=ref_commit_cache,
+            history_cache=ref_history_cache,
+            verify_dataset_commit=False,
         )
 
     # Commit-only reference (`owner/repo@<sha>`): read index.json at that commit and pick best fit.
@@ -810,7 +930,13 @@ def pull(
         assert chosen.fit is not None
         ref_label = f"{parsed.repo}:{chosen.tag}@{commit}"
         try:
-            _verify_entry_pins(chosen.entry, hub, ref_label, commit_cache=ref_commit_cache)
+            _verify_entry_pins(
+                chosen.entry,
+                hub,
+                ref_label,
+                commit_cache=ref_commit_cache,
+                history_cache=ref_history_cache,
+            )
         except HubError as exc:
             logger.info("passing over hub pick %s: %s", ref_label, exc)
             skipped_at.append((ref_label, str(exc)))
@@ -864,6 +990,7 @@ class PreparedPush:
     files: Dict[str, bytes]
     message: str
     dropped_tags: Tuple[str, ...] = ()
+    dropped_reasons: Tuple[Tuple[str, str], ...] = ()
     overwrites_existing_tag: bool = False
 
 
@@ -903,6 +1030,7 @@ def prepare_push(
 
     existing_picks: Dict[str, HubEntry] = {}
     dropped_tags: List[str] = []
+    dropped_reasons: List[Tuple[str, str]] = []
     overwrites_existing_tag = False
     try:
         prev_sha = hub.resolve_commit(repo_id, "main")
@@ -940,6 +1068,8 @@ def prepare_push(
                     f"not listed in {repo_id} index.json"
                 )
             unreadable: List[Tuple[str, str]] = []
+            network_errors: List[Tuple[str, str]] = []
+            newer_schema: List[Tuple[str, str]] = []
             for old_tag in sorted(idx["picks"]):
                 if old_tag == tag:
                     continue
@@ -947,36 +1077,75 @@ def prepare_push(
                     old_raw = hub.download_bytes(
                         repo_id, f"picks/{old_tag}.json", revision=prev_sha, max_bytes=MAX_ENTRY_BYTES
                     )
-                    parsed_old = parse(old_raw)
-                except HubError as exc:
+                except HubNotFoundError:
+                    reason = "missing on Hub"
                     if old_tag in drop_set:
                         dropped_tags.append(old_tag)
+                        dropped_reasons.append((old_tag, reason))
                     else:
-                        unreadable.append((old_tag, str(exc)))
+                        unreadable.append((old_tag, reason))
+                    continue
+                except HubSizeError as exc:
+                    reason = f"invalid ({exc})"
+                    if old_tag in drop_set:
+                        dropped_tags.append(old_tag)
+                        dropped_reasons.append((old_tag, reason))
+                    else:
+                        unreadable.append((old_tag, reason))
+                    continue
+                except HubError as exc:
+                    # Transient network/Hub errors must NEVER be droppable via --drop-unreadable.
+                    network_errors.append((old_tag, str(exc)))
+                    continue
+                try:
+                    parsed_old = parse(old_raw)
+                except HubSchemaVersionError as exc:
+                    # Newer-schema picks written by a newer rigtune must NEVER be droppable.
+                    newer_schema.append((old_tag, str(exc)))
+                    continue
+                except HubError as exc:
+                    reason = f"invalid ({exc})"
+                    if old_tag in drop_set:
+                        dropped_tags.append(old_tag)
+                        dropped_reasons.append((old_tag, reason))
+                    else:
+                        unreadable.append((old_tag, reason))
                     continue
                 if old_tag in drop_set:
                     raise HubError(
                         f"refusing to drop readable pick {old_tag!r} in {repo_id}: "
-                        "only unreadable picks can be removed with --drop-unreadable"
+                        "only missing or invalid picks can be removed with --drop-unreadable"
                     )
                 existing_picks[old_tag] = parsed_old
 
+            if network_errors:
+                details = "; ".join(f"{t!r} (picks/{t}.json: {why})" for t, why in network_errors)
+                raise HubError(
+                    f"cannot update {repo_id}: could not download {len(network_errors)} existing pick(s) "
+                    f"({details}); try again when the Hugging Face Hub is reachable"
+                )
+            if newer_schema:
+                details = "; ".join(f"{t!r} (picks/{t}.json: {why})" for t, why in newer_schema)
+                raise HubError(
+                    f"cannot update {repo_id}: {len(newer_schema)} existing pick(s) use a newer schema "
+                    f"({details}); update rigtune before pushing to this repository"
+                )
             if unreadable:
                 details = "; ".join(f"{t!r} (picks/{t}.json: {why})" for t, why in unreadable)
                 drop_flags = " ".join(f"--drop-unreadable {t}" for t, _ in unreadable)
                 if len(unreadable) == 1:
                     only_tag = unreadable[0][0]
                     hint = (
-                        f"retry if transient, overwrite {repo_id}:{only_tag} to repair it, "
+                        f"overwrite {repo_id}:{only_tag} to repair it, "
                         f"pass `{drop_flags}` to drop it from index.json, or push to a new repository"
                     )
                 else:
                     hint = (
-                        f"retry if transient, pass `{drop_flags}` to drop them from index.json, "
+                        f"pass `{drop_flags}` to drop them from index.json, "
                         "or push to a new repository"
                     )
                 raise HubError(
-                    f"cannot update {repo_id}: {len(unreadable)} existing pick(s) could not be read "
+                    f"cannot update {repo_id}: {len(unreadable)} existing pick(s) are missing or invalid "
                     f"({details}); {hint}"
                 )
     elif drop_set:
@@ -1004,6 +1173,7 @@ def prepare_push(
         files=files,
         message=f"Add rigtune pick {tag} for {entry.model.id}",
         dropped_tags=tuple(dropped_tags),
+        dropped_reasons=tuple(dropped_reasons),
         overwrites_existing_tag=overwrites_existing_tag,
     )
 

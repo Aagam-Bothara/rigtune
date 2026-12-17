@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import replace
 
@@ -123,13 +124,35 @@ def test_one_precision_that_fits_does_not_stop_another_from_trying_batch_8(hw_a1
 
 # ---- what the engine says of its cache
 
+LOAD = threading.Event()  # set while a level's requests run
+
+
+class _Script:
+    """What an engine says, reading by reading: the first until the requests start, however often it is asked, then each
+    of the others in turn, and the last from then on. Each is said twice: a reading under way as the requests start
+    counts for neither side of it."""
+
+    def __init__(self, readings):
+        self.first, self.rest, self.said = readings[0], [r for r in readings[1:] or readings for _ in range(2)], 0
+
+    def next(self):
+        if not LOAD.is_set():
+            return self.first
+        self.said += 1
+        return self.rest[min(self.said, len(self.rest)) - 1]
+
+    def done(self):
+        return self.said > len(self.rest)
+
+
 def _vllm(readings):
-    """A vLLM whose /metrics walks through `readings` (cache, waiting, preempted) and then repeats the last."""
-    app, left = FastAPI(), list(readings)
+    """A vLLM whose /metrics follows a script of (cache, waiting, preempted)."""
+    app = FastAPI()
+    app.state.script = script = _Script(readings)
 
     @app.get("/metrics")
     def metrics():
-        cache, waiting, preempted = left.pop(0) if len(left) > 1 else left[0]
+        cache, waiting, preempted = script.next()
         return PlainTextResponse("\n".join([
             "# HELP vllm:num_preemptions_total x",
             'vllm:num_requests_running{engine="0"} 4.0', f'vllm:num_requests_waiting{{engine="0"}} {waiting}',
@@ -145,11 +168,15 @@ def _watch(app, path, seconds=0.3, after=lambda: None):
         w = P.CacheWatch(s.url, path)
         w.start()
         t0 = time.perf_counter()
+        LOAD.set()
         time.sleep(seconds)
+        while (script := getattr(app.state, "script", None)) and not script.done() and time.perf_counter() - t0 < 10:
+            time.sleep(0.01)
         window = (t0, time.perf_counter())
         after()
         w.stop()
         w.stop()
+        LOAD.clear()
     return w.summary([window])
 
 
@@ -161,12 +188,13 @@ def test_vllms_fullest_cache_longest_queue_and_preemptions_are_read(monkeypatch)
 
 def test_sglang_is_read_without_a_launch_flag(monkeypatch):
     monkeypatch.setattr(P, "POLL_S", 0.02)
-    app, left = FastAPI(), [(0.2, 1), (0.9, 7), (0.3, 0)]
+    app = FastAPI()
+    app.state.script = script = _Script([(0.2, 1), (0.9, 7), (0.3, 0)])
 
     @app.get("/v1/loads")
     def loads(include: str = ""):
         assert include == "core"
-        use, waiting = left.pop(0) if len(left) > 1 else left[0]
+        use, waiting = script.next()
         return {"loads": [{"dp_rank": 0, "token_usage": use, "num_waiting_reqs": waiting},
                           {"dp_rank": 1, "token_usage": 0.95, "num_waiting_reqs": 2}]}
 
@@ -201,13 +229,13 @@ def test_an_engine_without_the_readings_gives_none(path):
 
 
 def _scrapes(*readings, **always):
-    """A vLLM whose /metrics serves `readings` in turn and then repeats the last: {series: value, or the text of one}."""
-    app, left = FastAPI(), [{**always, **r} for r in readings]
+    """A vLLM whose /metrics follows a script of {series: value}, each with `always`."""
+    app = FastAPI()
+    app.state.script = script = _Script([{**always, **r} for r in readings])
 
     @app.get("/metrics")
     def metrics():
-        now = left.pop(0) if len(left) > 1 else left[0]
-        named = {k if "{" in k else k + '{engine="0"}': v for k, v in now.items()}
+        named = {k if "{" in k else k + '{engine="0"}': v for k, v in script.next().items()}
         return PlainTextResponse("\n".join(f"vllm:{k} {v}" for k, v in named.items()))
 
     return app
@@ -223,6 +251,7 @@ RUN, WAIT, KV, PRE = "num_requests_running", "num_requests_waiting", "kv_cache_u
     ([{WAIT: 2, KV: 0.5, PRE: 1}, {WAIT: 2, KV: "NaN", PRE: 1}, {WAIT: 2, KV: 0.5, PRE: 1}],
      {"waiting_peak": 2, "preempted": 0}),
     ([{KV: 0.5}], {"cache_peak": 0.5}),  # one figure alone is still a figure
+    ([{"gpu_cache_usage_perc": 0.5}], {"cache_peak": 0.5}),  # as older releases name it
     ([{"num_requests_waiting_by_reason": 7, KV: 0.5}], {"cache_peak": 0.5}),  # another series
     # a second engine of one server whose count only appears later was not at 0 before
     ([{PRE: 1, KV: 0.5}, {PRE: 1, 'num_preemptions_total{engine="1"}': 40, KV: 0.5}], {"cache_peak": 0.5}),
@@ -282,6 +311,18 @@ def test_only_readings_taken_while_the_requests_ran_say_what_they_did(during, sa
         assert w.summary([(10, 20)]) == {"cache_peak": 0.4, "waiting_peak": 2}
     else:
         assert w.summary([(10, 20)]) == (dict(cache_peak=said[0], waiting_peak=said[1], preempted=4) if said else {})
+
+
+def test_preemptions_are_counted_only_from_before_the_requests_to_after_them():
+    w = P.CacheWatch("http://x", None)
+    before = [_at(1, 2, 0, 0, 3), _at(5, 6, 0, 0, 5)]  # the last before them, and the first after, are the nearest
+    during = [_at(12, 13, 0.4, 2, 6), _at(14, 15, 0.4, 2, 7)]
+    after = [_at(30, 31, 0, 0, 9), _at(50, 51, 0, 0, 20)]
+    peaks = {"cache_peak": 0.4, "waiting_peak": 2}
+    for readings, known in ((before + during + after, {**peaks, "preempted": 4}), (during + after, peaks),
+                            (before + during, peaks)):
+        w._readings = readings
+        assert w.summary([(10, 20)]) == known
 
 
 def test_each_run_of_requests_in_a_level_needs_a_reading():

@@ -1689,8 +1689,7 @@ class _Level:
 def _request_window(outcomes: List[RequestOutcome]) -> Optional[Tuple[float, float]]:
     """When a run's requests were under way, from the first sent to the last answered, whichever process sent them
     (perf_counter is one clock for a machine's processes). None when no request says."""
-    sent = [(o.started_s, o.started_s + o.duration_s) for o in outcomes
-            if o.skipped is None and o.started_s is not None]
+    sent = [(o.started_s, o.started_s + o.duration_s) for o in outcomes if o.started_s is not None]
     return (min(s for s, _ in sent), max(e for _, e in sent)) if sent else None
 
 
