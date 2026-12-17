@@ -192,7 +192,9 @@ def test_a_hybrid_model_is_sized_in_the_pools_own_units(engines, spec):
     assert [c.kv_tier for c in out] == [f"host:{int(1.25 * w // GiB)}"]
 
 
-def test_sglang_counts_a_second_models_host_pool(engines, spec, prepared_vllm):
+def test_sglang_counts_a_second_models_host_pool(engines, spec, prepared_vllm, monkeypatch):
+    # A second model as wide as the target: its cache takes as much again.
+    monkeypatch.setattr(sg, "second_model_config", lambda repo, model: SAME_WIDTH)
     hw = make_hw("rtx4090")
     pm = prepared_vllm.model_copy(update={"backend": "sglang"})
     fn = _fn(hw, spec, pm, "sglang")
@@ -212,6 +214,10 @@ def test_combinations_cannot_carry_a_tier_past_the_host(engines, spec, prepared_
     assert not fits(base.model_copy(update={"kv_tier": "host:200"}))  # 35 GiB free for a tier
     assert not fits(base.model_copy(update={"kv_tier": "host:20", "tp": 2}))  # the engine's own rule
     assert not fits(base.model_copy(update={"kv_tier": "host:20+disk:40"}))  # vLLM's disk tier is not offered
+
+
+SAME_WIDTH = {"model_type": "llama", "num_hidden_layers": 28, "num_attention_heads": 24, "num_key_value_heads": 8,
+              "head_dim": 128}
 
 
 class TierRunner:

@@ -3,8 +3,10 @@ the engines of the machine together. Fakes only: no engine, no GPU."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
+import threading
 import time
 from types import SimpleNamespace
 
@@ -27,6 +29,7 @@ from rigtune.memlog import MeasuredMemory
 from rigtune.memory import host_tier_budget
 from rigtune.models import Config, GiB, MemoryObservation, StartupCost, TrialMetrics, TrialResult
 from rigtune.pipeline import tier_variants_fn
+from tests.test_kv_tier_gate import SAME_WIDTH
 from tests.test_layout_by_level import _LevelRunner, _metrics, _with_reference
 from tests.test_session_replay import _Server, gated_engine
 from tests.test_tpxdp import _gpus
@@ -88,7 +91,8 @@ def test_dev_shm_holds_every_vllm_engines_tier(engines, prepared_vllm, monkeypat
                    "its CPU tier, is free")
 
 
-def test_sglangs_second_pool_is_counted_on_every_engine(engines, prepared_vllm):
+def test_sglangs_second_pool_is_counted_on_every_engine(engines, prepared_vllm, monkeypatch):
+    monkeypatch.setattr(sg, "second_model_config", lambda repo, model: SAME_WIDTH)
     hw = _machine(400)
     eagle = {"spec_decode": "eagle3:lmsys/sglang-EAGLE3-LLaMA3.1-Instruct-8B:3"}
     room = host_tier_budget(hw, 4 * 10 * GiB)
@@ -108,10 +112,12 @@ def test_replicas_get_no_disk_tier(engines, prepared_vllm):
 
 class _Proc:
     def __init__(self, port):
-        self.port, self.pid, self.stopped = port, 4242, False
+        self.port, self.pid, self.stopped, self.ready = port, 4242, False, True
 
     def wait_ready(self, timeout=0):
-        return True
+        while not self.ready and not self.stopped:
+            time.sleep(0.005)
+        return not self.stopped
 
     def alive(self):
         return not self.stopped
@@ -122,23 +128,35 @@ class _Proc:
 
 @pytest.fixture
 def served(engines, monkeypatch):
-    """Engines launched as stand-ins that take their tier's RAM (and /dev/shm) while they run, on a machine with
-    `ram["free"]` GiB free to begin with; `ram["probed"]` counts the looks at it."""
+    """Engines launched as stand-ins that take their tier's RAM (and /dev/shm) once ready and until they have stopped
+    and the kernel let go of it (`ram["late"]` more looks at the host), on a machine with `ram["free"]` GiB free, and
+    `ram["shm"]` of /dev/shm, to begin with. `ram["probed"]` counts the looks at it; engines start at once unless
+    `ram["slow"]`."""
     import rigtune.hardware as hwmod
     import rigtune.serve.supervisor as sup
     from rigtune.models import CPUInfo
 
-    ram, launched = {"free": 200, "probed": 0}, []
+    ram, launched = {"free": 200, "shm": 2000, "probed": 0, "late": 0, "slow": False}, []
 
     def flag(args, name):
         return args[args.index(name) + 1] if name in args else None
 
+    def holds(p):
+        if p.alive():
+            return p.ready
+        p.gone = getattr(p, "gone", None) or ram["probed"]  # the look that first found it stopped
+        return ram["probed"] < p.gone + ram["late"]
+
     def held():
-        return sum(gib for gib, p in launched if p is not None and p.alive())
+        return sum(gib for gib, p in launched if holds(p))
 
     def probe():
         ram["probed"] += 1
-        return CPUInfo(ram_total_bytes=1000 * GiB, ram_free_bytes=(ram["free"] - held()) * GiB)
+        return CPUInfo(ram_total_bytes=1000 * GiB, ram_free_bytes=int(max(0, ram["free"] - held()) * GiB))
+
+    monkeypatch.setattr(vl, "_shm_free", lambda: int(max(0, ram["shm"] - held()) * GiB))
+    monkeypatch.setattr(sup, "TIER_RELEASE_WAIT_S", 0.3, raising=False)
+    monkeypatch.setattr(sup, "TIER_RELEASE_POLL_S", 0.01, raising=False)
 
     class Process(_Proc):
         def __init__(self, spec, port, url, log_path=None):
@@ -147,6 +165,7 @@ def served(engines, monkeypatch):
             transfer = flag(spec.args, "--kv-transfer-config")
             gib = (json.loads(transfer)["kv_connector_extra_config"]["cpu_bytes_to_use"] / GiB if transfer
                    else int(flag(spec.args, "--hicache-size") or 0) * 1e9 / GiB)
+            self.ready = not ram["slow"]
             launched.append((gib, self))
 
         def start(self):
@@ -202,19 +221,180 @@ def test_tiers_that_no_longer_fit_together_are_left_out_of_every_engine(served, 
     sup.stop()
 
 
-def test_an_engine_that_restarts_keeps_its_tier_whatever_ram_its_siblings_hold(served, prepared_vllm):
+def _until(what):
+    for _ in range(1000):
+        if what():
+            return
+        time.sleep(0.01)
+    raise AssertionError("timed out")
+
+
+@pytest.mark.parametrize("free, shm, kept", [
+    (170, 2000, True),  # 170 - 3 x 30 running: its own 30 and 8 GiB beside it fit, though four more would not
+    (100, 2000, False),  # the review's case: 10 GiB left, where 30 were calibrated
+    (200, 95, False)])  # and 5 GiB of /dev/shm
+def test_an_engine_that_restarts_looks_at_what_is_free_now(served, prepared_vllm, free, shm, kept):
     ram, launched = served
     sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"))
     sup.start()
-    ram["free"] = 60  # checked now, as if for one engine or for all, the tier would not fit
+    ram.update(free=free, shm=shm)
     launched[1][1].stopped = True  # the second engine dies
-    for _ in range(500):
-        if len(launched) == 5:
-            break
-        time.sleep(0.02)
-    assert len(launched) == 5 and launched[4][0] == 30 and launched[4][1].port == launched[1][1].port
-    assert ram["probed"] == 1 and all(s.cfg.kv_tier == "host:30" for s in sup.supervisors)
+    _until(lambda: len(launched) == 5 and sup.supervisors[1].status()["ready"])
+    assert launched[4][0] == (30 if kept else 0) and launched[4][1].port == launched[1][1].port
+    replicas = [r["kv_tier"] for r in sup.status()["replicas"]]
+    untouched = {"tier": "host:30", "warning": None}
+    assert [replicas[i] for i in (0, 2, 3)] == [untouched] * 3  # that replica alone
+    if kept:
+        assert replicas[1] == untouched
+    else:
+        assert replicas[1]["tier"] is None
+        assert replicas[1]["warning"].startswith("serving without the host:30 KV-cache tier calibrated: the tier takes "
+                                                 "30 GiB of host RAM")
     sup.stop()
+
+
+def _dead(sup, launched, *which):
+    """Replicas that died and were cleaned up, before they look for room again. Their watches are kept out of it."""
+    for i in which:
+        launched[i][1].stopped = True
+    return [sup.supervisors[i] for i in which]
+
+
+@pytest.fixture
+def unwatched(served, monkeypatch):
+    import rigtune.serve.supervisor as sup
+
+    monkeypatch.setattr(sup.Supervisor, "_watch", lambda self: None)
+    return served
+
+
+def test_the_old_processs_memory_is_waited_for_and_not_for_ever(unwatched, prepared_vllm):
+    ram, launched = unwatched
+    sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"))
+    sup.start()
+    ram.update(free=150, late=5)  # the kernel gives a killed engine's memory back late: five looks from now
+    [two] = _dead(sup, launched, 1)
+    two._claim_tier()
+    assert two.cfg.kv_tier == "host:30" and 5 <= ram["probed"] <= 8
+    ram["late"] = 10**9  # and here never
+    [three] = _dead(sup, launched, 2)
+    started = time.monotonic()
+    three._claim_tier()
+    assert three.cfg.kv_tier is None and 0.3 <= time.monotonic() - started < 5
+    sup.stop()
+
+
+def test_engines_that_restart_together_do_not_both_count_the_same_ram(unwatched, prepared_vllm, monkeypatch):
+    import rigtune.hardware as hwmod
+
+    ram, launched = unwatched
+    sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"))
+    sup.start()
+    ram.update(free=130, slow=True)  # 70 GiB beside the two that run: one tier of 30 with its 8 GiB, not two
+    two, three = _dead(sup, launched, 1, 2)
+    both, probe = threading.Barrier(2), hwmod.probe_cpu
+
+    def look():  # held until both look at once, which the lock never lets them
+        cpu = probe()
+        with contextlib.suppress(threading.BrokenBarrierError):
+            both.wait(0.2)
+        return cpu
+
+    monkeypatch.setattr(hwmod, "probe_cpu", look)
+    claims = [threading.Thread(daemon=True, target=s._claim_tier) for s in (two, three)]
+    for c in claims:
+        c.start()
+    for c in claims:
+        c.join(10)
+    assert sorted([two.cfg.kv_tier or "", three.cfg.kv_tier or ""]) == ["", "host:30"]
+    out = two if two.cfg.kv_tier is None else three
+    assert "the tiers of 2 engines take 60 GiB" in out.tier_warning
+    sup.stop()
+
+
+def test_engines_that_restart_together_both_keep_tiers_that_fit(unwatched, prepared_vllm):
+    ram, launched = unwatched
+    sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"))
+    sup.start()
+    ram["free"] = 170
+    for s in _dead(sup, launched, 1, 2):  # the first to ask holds nothing yet when the second does
+        s._claim_tier()
+        assert s.cfg.kv_tier == "host:30"
+    sup.stop()
+
+
+def test_ram_a_restart_claimed_is_free_for_the_next_once_it_is_ready_or_has_failed(unwatched, prepared_vllm):
+    ram, launched = unwatched
+    sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"))
+    sup.start()
+    ram["free"] = 170
+    [two] = _dead(sup, launched, 1)
+    two._claim_tier()
+    assert two._launch() and launched[-1][0] == 30
+    [three] = _dead(sup, launched, 2)  # 80 GiB free: 30 and 8 for it, and the second engine's are no longer ahead of it
+    ram["free"] = 140
+    three._claim_tier()
+    assert three.cfg.kv_tier == "host:30"
+    ram["slow"] = True
+    failing = threading.Thread(daemon=True, target=lambda: pytest.raises(RuntimeError, three._launch))
+    failing.start()
+    _until(lambda: len(launched) == 6)
+    launched[-1][1].stopped = True  # dies while starting
+    failing.join(10)
+    ram["slow"] = False
+    [four] = _dead(sup, launched, 3)
+    four._claim_tier()
+    assert four.cfg.kv_tier == "host:30"
+    sup.stop()
+
+
+def test_a_restart_during_the_first_start_leaves_room_for_the_engines_still_to_come(unwatched, prepared_vllm):
+    ram, launched = unwatched
+    sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"))
+    ram["slow"] = True
+    starting = threading.Thread(daemon=True, target=sup.start)
+    starting.start()
+    _until(lambda: len(launched) == 1)
+    launched[0][1].ready = True
+    _until(lambda: len(launched) == 2)  # the second loads; two more come after it
+    ram["free"] = 120  # a tier of 30 and its 8 GiB would fit now; with the three to come it does not
+    [one] = _dead(sup, launched, 0)
+    one._claim_tier()
+    assert one.cfg.kv_tier is None and "the tiers of 4 engines take 120 GiB" in one.tier_warning
+    ram["slow"] = False
+    while starting.is_alive():
+        for _, p in list(launched):
+            p.ready = True
+        time.sleep(0.01)
+    assert [gib for gib, _ in launched] == [30] * 4
+    sup.stop()
+
+
+def test_stopping_the_server_ends_the_wait_for_memory(unwatched, prepared_vllm, monkeypatch):
+    import rigtune.serve.supervisor as supmod
+
+    monkeypatch.setattr(supmod, "TIER_RELEASE_WAIT_S", 60.0)
+    monkeypatch.setattr(supmod, "TIER_RELEASE_POLL_S", 30.0)
+    ram, launched = unwatched
+    sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"))
+    sup.start()
+    ram["free"] = 0
+    [two] = _dead(sup, launched, 1)
+    waiting = threading.Thread(daemon=True, target=two._claim_tier)
+    waiting.start()
+    _until(lambda: ram["probed"] >= 2)
+    sup.stop()
+    waiting.join(5)
+    assert not waiting.is_alive() and not two._launch()
+
+
+def test_one_engine_restarts_as_it_started(served, prepared_vllm):
+    """Not a replica: nothing else on the machine was given a tier beside it, and its restart is as it was."""
+    from rigtune.serve.supervisor import Supervisor
+
+    s = Supervisor(get_backend("vllm"), _cfg(kv_tier="host:30"), prepared_vllm)
+    s._claim_tier()
+    assert served[0]["probed"] == 0 and s.cfg.kv_tier == "host:30"
 
 
 def test_replicas_without_a_tier_never_look_at_the_host(served, prepared_vllm):
@@ -240,7 +420,7 @@ class _Balancer:
         pass
 
 
-def _layout_trial(monkeypatch, pm, cfg, gpus=(0, 1, 2, 3), logs=(), **kw):
+def _layout_trial(monkeypatch, pm, cfg, gpus=(0, 1, 2, 3), logs=(), tail=None, **kw):
     """One replicas trial whose engines logged `logs`: (its result, the hooks it was measured with)."""
     import rigtune.layout as layout
     from rigtune.calibrate.workload import get_workload
@@ -253,7 +433,7 @@ def _layout_trial(monkeypatch, pm, cfg, gpus=(0, 1, 2, 3), logs=(), **kw):
             self.log = log
 
         def tail_log(self, lines):
-            return self.log
+            return self.log if tail is None else tail(self, lines)
 
     def launch(backend, cfg, model, used, log_dir, timeout):
         return layout.ReplicaSet([Engine(8000 + g, logs[g] if logs else "") for g in used]), None
@@ -366,6 +546,7 @@ def test_a_tier_is_never_under_one_and_a_fifth_of_the_pool(engines, prepared_vll
 def test_sglangs_second_pool_is_counted_in_the_size_and_in_what_it_would_take(engines, prepared_vllm, monkeypatch):
     pm = prepared_vllm.model_copy(update={"backend": "sglang"})
     cfg = _cfg("sglang", spec_decode="eagle3:lmsys/sglang-EAGLE3-LLaMA3.1-Instruct-8B:3")
+    monkeypatch.setattr(sg, "second_model_config", lambda repo, model: SAME_WIDTH)
     monkeypatch.setattr(memmod, "host_tier_budget", lambda hw, reserve=0: 176 * GiB)
     tier, note = _tier(_machine(400), pm, _leader(800_000, cfg=cfg))
     assert tier == "host:22" and "(host:22 on each, 176 GiB in all)" in note
@@ -405,7 +586,8 @@ def test_the_whole_levels_sessions_are_counted_from_one_load_generators(tmp_path
                                            clients=2 * GENERATORS_PER_REPLICA)
     sent = [o for o in out if o.skipped is None]
     m = measure._metrics_from(out, wall, 5)
-    assert m.working_set_tokens == max(o.working_set for o in sent) and m.effective_pool <= 5
+    assert m.working_set_tokens == max(o.working_set for o in sent) > 0 and m.effective_pool <= 5
+    assert m.working_set_sessions == max((o.working_set, o.holding) for o in sent)[1] > 0  # from the processes too
     assert max(o.live for o in sent) == 5  # 13 live sessions dealt to four processes of 2, 1, 1 and 1 users
     assert 5 * all_generators(wl, 5, replicas=2) == pytest.approx(13)
 
@@ -663,3 +845,26 @@ def test_bench_asks_the_layout_stage_for_the_tier_too(engines, monkeypatch, four
     else:  # cached under the name `rigtune serve --kv-tier auto` looks it up by
         assert asked == {"single": "off", "layout": "auto"} and not warned and saved[0].options["tier"] == "auto"
         assert "--kv-tier auto was not tried under --layout replicas" in saved[0].notes[-1]  # the stub said nothing
+
+
+@pytest.mark.parametrize("broken", [KeyboardInterrupt, OSError])
+def test_engines_never_outlive_a_pool_that_could_not_be_read(engines, prepared_vllm, monkeypatch, broken):
+    import rigtune.layout as layout
+
+    stopped, read = [], []
+    monkeypatch.setattr(layout.ReplicaSet, "stop", lambda self: stopped.append(len(self.processes)))
+
+    def tail(self, lines):
+        read.append(self.port)
+        raise broken
+
+    with pytest.raises(KeyboardInterrupt) if broken is KeyboardInterrupt else contextlib.nullcontext():
+        res, _ = _layout_trial(monkeypatch, prepared_vllm, _cfg(), read_pools=True, tail=tail)
+        assert res.ok and res.memory is None  # the trial is measured; only the pool is not known
+    assert read and stopped == [4]
+
+
+def test_a_pool_the_log_garbles_is_not_known(engines, prepared_vllm, monkeypatch):
+    logs = ["Available KV cache memory: 1.2.3 GiB", *["Available KV cache memory: 18.0 GiB"] * 3]
+    res, _ = _layout_trial(monkeypatch, prepared_vllm, _cfg(), logs=logs, read_pools=True)
+    assert res.ok and res.memory.measured.kv_mb == 18 * 1024  # the others', as where one engine logged none

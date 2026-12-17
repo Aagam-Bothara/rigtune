@@ -653,6 +653,32 @@ def drafter_kv_by_heads(config: Dict[str, Any]) -> Optional[Dict[int, int]]:
     return {kv_heads: 2 * kv_heads * head_dim * layers}
 
 
+# Second models of these types hold an ordinary K and V per token on every layer, and where their config leaves the head
+# size out it is hidden size / heads (the first three; transformers gives qwen3 a default of its own).
+PLAIN_TYPES = ("llama", "qwen2", "mistral", "qwen3")
+
+
+def plain_kv_elements(config: Optional[Dict[str, Any]]) -> Tuple[Optional[int], str]:
+    """(KV elements a second model holds per token, "") where its config.json settles it: one of PLAIN_TYPES with every
+    layer full attention. Else (None, why): a size that is only likely is not enough to budget host RAM by."""
+    from rigtune.heads import is_speculators
+
+    if not isinstance(config, dict):
+        return None, "its config could not be read"
+    layer = config.get("transformer_layer_config") if is_speculators(config) else config
+    layer = layer if isinstance(layer, dict) else {}
+    types = layer.get("layer_types") or []
+    if (layer.get("model_type") not in PLAIN_TYPES or layer.get("kv_lora_rank")
+            or any(t != "full_attention" for t in types)):
+        return None, "its layers are not all full attention of a kind rigtune knows"
+    head_dim = layer.get("head_dim")
+    if (not layer.get("num_key_value_heads") or layer.get("v_head_dim") not in (None, head_dim)
+            or (not head_dim and layer["model_type"] not in PLAIN_TYPES[:3])):
+        return None, "its config does not say how wide its attention heads are"
+    elements = drafter_kv_elements(config)
+    return elements, "" if elements else "its config does not say how wide its attention heads are"
+
+
 # DFlash drafters vLLM v0.33.0 runs on Model Runner V2 only (config/vllm.py _is_dflash_candidate_draft, lines
 # 769-784, refused at 3133-3137).
 VLLM_V2_ONLY_DRAFTERS = frozenset({"DFlash2DraftModel", "DFlash2BeamDraftModel", "LiLiCorrDraftModel"})

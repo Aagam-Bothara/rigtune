@@ -144,10 +144,10 @@ GENERATORS_PER_REPLICA = 2
 
 
 def all_generators(workload: Workload, users: int, replicas: int) -> float:
-    """What to multiply a replicas trial's `working_set_tokens` and `effective_pool` by at a level of `users`, for all
-    the level's sessions. Its load generators each replay sessions of their own (calibrate/measure.py _drive_clients),
-    and the level records the largest working set any one of them saw and the sessions live in one of them: all the
-    sessions live over the most in one. The peaks of the processes need not fall together, so it can overstate."""
+    """What to multiply a replicas trial's `working_set_tokens` and `working_set_sessions` by at a level of `users`, for
+    all the level's sessions. Its load generators each replay sessions of their own (calibrate/measure.py _drive_clients),
+    and the level records the largest working set any one of them saw and the sessions behind it: all the sessions live
+    over the most in one. The peaks of the processes need not fall together, so it can overstate."""
     from rigtune.calibrate.measure import _apportion, _split_level
 
     dealt = _split_level(list(range(workload.level_requests(users))), GENERATORS_PER_REPLICA * replicas, users,
@@ -183,10 +183,17 @@ class LayoutTrialRunner:
         self.sleep: Callable[[float], None] = time.sleep
 
     def _pool(self, rs: ReplicaSet) -> Optional[MemoryObservation]:
-        """The GPU cache pool of the engine that logged the smallest; None when none did. Without a prediction, so
-        it is no observation of the memory planner's (memcal.observations_from_trials)."""
-        logged = [parse_log(self.backend.name, p.tail_log(1_000_000)).kv_mb for p in rs.processes]
-        known = [mb for mb in logged if mb]
+        """The GPU cache pool of the engine that logged the smallest, over those whose log gives one; None when none
+        does. Without a prediction, so it is no observation of the memory planner's (memcal.observations_from_trials)."""
+        known: List[float] = []
+        for p in rs.processes:
+            try:
+                mb = parse_log(self.backend.name, p.tail_log(1_000_000)).kv_mb
+            except Exception as exc:  # a log that cannot be read costs the figure, never the trial
+                logger.warning("an engine's cache pool was not read from its log: %s", type(exc).__name__)
+                continue
+            if mb:
+                known.append(mb)
         return MemoryObservation(measured=MeasuredMemory(kv_mb=min(known))) if known else None
 
     def run_replicas(self, cfg: Config, gpus: List[int], stage: str) -> TrialResult:
@@ -199,9 +206,9 @@ class LayoutTrialRunner:
         if err:
             return TrialResult(config=cfg, stage=stage, metrics=TrialMetrics(), launched=False, error=err,
                                replicas=len(groups))
-        memory = self._pool(rs) if self.read_pools else None  # now, before requests fill the logs
         lb = None
         try:
+            memory = self._pool(rs) if self.read_pools else None  # now, before requests fill the logs
             lb = ProcessServer("lb", rs.urls, request_timeout=self.request_timeout,
                                log_path=(self.log_dir / f"{int(time.time())}_router.log") if self.log_dir else None
                                ).start()
@@ -237,16 +244,17 @@ class ReplicaSupervisor:
 
     def __init__(self, backend: BaseBackend, cfg: Config, model: PreparedModel, gpus: List[int],
                  log_dir: Optional[Path] = None, startup_timeout: float = 900.0, health_interval: float = 5.0):
-        from rigtune.serve.supervisor import Supervisor
+        from rigtune.serve.supervisor import Supervisor, TierRoom
 
         cfg = _replica_cfg(cfg)
+        self.tier_room = TierRoom() if cfg.kv_tier is not None else None
         self.groups = gpu_groups(gpus, cfg.tp)
         self.gpus = [g for group in self.groups for g in group]
         self.supervisors = [
             Supervisor(backend, cfg, model,
                        log_path=(log_dir / f"serve-replica{'-'.join(map(str, group))}.log") if log_dir else None,
                        startup_timeout=startup_timeout, health_interval=health_interval,
-                       gpu_index=group[0] if len(group) == 1 else group)
+                       gpu_index=group[0] if len(group) == 1 else group, tier_room=self.tier_room)
             for group in self.groups
         ]
 
@@ -263,6 +271,8 @@ class ReplicaSupervisor:
             if warning:
                 for s in self.supervisors:
                     s.drop_tier(warning)
+            else:  # none has taken its own yet
+                self.tier_room.starting.update(self.supervisors)
         started = []
         try:
             for s in self.supervisors:

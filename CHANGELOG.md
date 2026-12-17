@@ -5,8 +5,14 @@
 - **`--kv-tier auto` works with several engines:** with `--layout replicas` or `auto`, rigtune can give each engine a RAM
   cache for conversations its GPU has no room for. It tries one, once, only when the live conversations outgrow the GPU
   caches and the RAM can hold all of them for every engine together; otherwise a note says why, and how much RAM it would
-  take. It is served only if it measures better, and the total is checked again before serving. Until now every
+  take. It is served only if it measures better, and the total is checked again before serving, and an engine that restarts checks its own. Until now every
   multi-GPU layout went without. Not yet run on a GPU.
+- **A garbled size in an engine's log no longer costs the trial:** it is treated as not logged, and no total is made
+  without it.
+- **SGLang's RAM cache with a draft model is budgeted at the draft's own size:** SGLang keeps a second cache in RAM for
+  the draft's keys and values, and rigtune counted it as large as the model's. A draft with more attention heads takes
+  several times that, and the engine then refuses to start. Where the draft's size cannot be read for certain, no RAM
+  cache is tried, and the note says why.
 - **`rigtune recipes run FILE MODEL`: which of your setups wins which of your jobs.** One JSON file holds the jobs
   (prompts, users, a goal) and the server commands you already use. Each command is started once, as written, and runs
   every job at every load; the table shows the winner of each job, ties within the noise between runs, where more users

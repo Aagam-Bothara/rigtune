@@ -577,8 +577,9 @@ class BaseBackend:
         """Host RAM the tier must leave free: the planner's reserve, or more where the engine checks it."""
         return HOST_TIER_RESERVE
 
-    def tier_host_need(self, cfg: Config, host_bytes: int) -> int:
-        """Host RAM a tier of `host_bytes` takes with `cfg`: more than that where the engine adds pools."""
+    def tier_host_need(self, cfg: Config, model: PreparedModel, host_bytes: int) -> int:
+        """Host RAM a tier of `host_bytes` takes with `cfg`: more than that where the engine adds pools. Asked only
+        where tier_refusal has nothing against it."""
         return host_bytes
 
     def tier_details_field(self) -> Optional[str]:
