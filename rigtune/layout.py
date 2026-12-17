@@ -244,16 +244,17 @@ class ReplicaSupervisor:
 
     def __init__(self, backend: BaseBackend, cfg: Config, model: PreparedModel, gpus: List[int],
                  log_dir: Optional[Path] = None, startup_timeout: float = 900.0, health_interval: float = 5.0):
-        from rigtune.serve.supervisor import Supervisor
+        from rigtune.serve.supervisor import Supervisor, TierRoom
 
         cfg = _replica_cfg(cfg)
+        self.tier_room = TierRoom() if cfg.kv_tier is not None else None
         self.groups = gpu_groups(gpus, cfg.tp)
         self.gpus = [g for group in self.groups for g in group]
         self.supervisors = [
             Supervisor(backend, cfg, model,
                        log_path=(log_dir / f"serve-replica{'-'.join(map(str, group))}.log") if log_dir else None,
                        startup_timeout=startup_timeout, health_interval=health_interval,
-                       gpu_index=group[0] if len(group) == 1 else group)
+                       gpu_index=group[0] if len(group) == 1 else group, tier_room=self.tier_room)
             for group in self.groups
         ]
 
@@ -270,6 +271,8 @@ class ReplicaSupervisor:
             if warning:
                 for s in self.supervisors:
                     s.drop_tier(warning)
+            else:  # none has taken its own yet
+                self.tier_room.starting.update(self.supervisors)
         started = []
         try:
             for s in self.supervisors:

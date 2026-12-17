@@ -5,7 +5,7 @@
 - **`--kv-tier auto` works with several engines:** with `--layout replicas` or `auto`, rigtune can give each engine a RAM
   cache for conversations its GPU has no room for. It tries one, once, only when the live conversations outgrow the GPU
   caches and the RAM can hold all of them for every engine together; otherwise a note says why, and how much RAM it would
-  take. It is served only if it measures better, and the total is checked again before serving. Until now every
+  take. It is served only if it measures better, and the total is checked again before serving, and an engine that restarts checks its own. Until now every
   multi-GPU layout went without. Not yet run on a GPU.
 - **A garbled size in an engine's log no longer costs the trial:** it is treated as not logged, and no total is made
   without it.
