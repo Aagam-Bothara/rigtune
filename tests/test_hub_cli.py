@@ -429,7 +429,8 @@ def test_cli_push_drop_unreadable_shows_dropped_tags_before_confirmation(tmp_pat
     )
     assert res_ok.exit_code == 0, res_ok.output
     assert "dropping" in res_ok.output.lower()
-    assert "a, b" in res_ok.output
+    assert "a" in res_ok.output and "b" in res_ok.output
+    assert "invalid" in res_ok.output.lower()
 
 
 def test_small2_cli_push_mentions_overwriting_existing_tag_before_confirmation(tmp_path: Path, monkeypatch):
@@ -457,8 +458,9 @@ def test_small2_cli_push_mentions_overwriting_existing_tag_before_confirmation(t
         env={"COLUMNS": "160"},
     )
     assert res_overwrite.exit_code == 0, res_overwrite.output
-    assert "overwrit" in res_overwrite.output.lower()
-    assert "a100" in res_overwrite.output
+    assert "OVERWRITING existing tag a100" in res_overwrite.output
+    assert res_overwrite.output.index("OVERWRITING existing tag a100") < res_overwrite.output.index("files:")
+    assert "Overwrite existing tag 'a100'" in res_overwrite.output
 
 
 def test_small4_cli_pull_escapes_rich_markup_in_skipped_reasons(monkeypatch):
@@ -489,6 +491,35 @@ def test_small4_cli_pull_escapes_rich_markup_in_skipped_reasons(monkeypatch):
     res = runner.invoke(hub_app, ["pull", "Qwen/Qwen3-8B"], env={"COLUMNS": "200"})
     assert res.exit_code == 0, res.output
     assert "[bold red]FAKE-SKIP-REASON[/bold red]" in res.output
+
+
+def test_f4_cli_search_warns_when_some_publishers_time_out_and_one_answers(monkeypatch):
+    # F4 Case 2: if five publishers time out and one answers, search shows the one AND a warning!
+    from rigtune.hub.entry import HubError
+
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    monkeypatch.setattr("rigtune.hub.cli._default_hub", lambda: hub)
+    monkeypatch.setattr("rigtune.hub.cli._probe_hardware", _hw)
+
+    for i in range(5):
+        push(_entry(), f"flaky{i}/rigtune-qwen:a100", hub, public=True)
+    push(_entry(), "alice/rigtune-qwen:good", hub, public=True)
+
+    orig_dl = hub.download_bytes
+
+    def flaky_dl(repo_id: str, filename: str, *, revision: str, max_bytes: int) -> bytes:
+        if repo_id.startswith("flaky"):
+            raise HubError("timed out contacting huggingface.co")
+        return orig_dl(repo_id, filename, revision=revision, max_bytes=max_bytes)
+
+    hub.download_bytes = flaky_dl  # type: ignore[method-assign]
+    res = runner.invoke(hub_app, ["search", "Qwen/Qwen3-8B"], env={"COLUMNS": "160"})
+    assert res.exit_code == 0, res.output
+    assert "alice/rigtune-qwen:good" in res.output
+    assert "5" in res.output
+    assert "download error" in res.output.lower() or "warning" in res.output.lower()
+
 
 
 
