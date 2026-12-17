@@ -370,7 +370,7 @@ def test_a_pick_for_more_gpus_is_passed_over_for_one_that_fits(world):
     """The one for two GPUs ranks first in every other way. Chosen, it could only be refused."""
     world.publish("alice/rigtune-qwen:two", settings={"replicas": 2}, hardware={"gpu_count": 2})
     world.hub.set_stats("alice/rigtune-qwen", downloads=10_000)
-    world.publish("bob/rigtune-qwen:one")
+    world.publish("bob/rigtune-qwen:one", engine={"version": "0.32.0"})  # close, as one for two GPUs used to be
     assert world.hw.gpus[1:] == [] and pull(MODEL, world.hw, world.hub).repo == "bob/rigtune-qwen"
 
 
@@ -510,11 +510,19 @@ def _second_run_dies(world, monkeypatch, row: str) -> None:
     monkeypatch.setattr(world, "trial", flaky)
 
 
-@pytest.mark.parametrize("against, name", [(None, "the stock vLLM set-up"), (f"vllm serve {MODEL}", "your command")])
-def test_a_pick_whose_rival_does_not_run_here_is_recommended_with_nothing_to_compare(world, against, name):
+def test_a_command_that_does_not_run_recommends_nothing(world):
+    """A mistyped flag is passed to the engine, which refuses it: that says nothing of the pick."""
+    world.speeds["other"] = "\x1b[2Junrecognized arguments: --gpu-memory-utilisation\nmore"
+    got = _measured(world, f"vllm serve {MODEL}")
+    assert not got.won and "not recommended: your command did not run here (" in got.said
+    assert "--gpu-memory-utilisation), so there" in got.said and "correct the command" in got.said
+    assert "Nothing was saved" in got.said and "\x1b" not in got.said
+
+
+def test_a_pick_whose_stock_rival_does_not_run_here_is_recommended_with_nothing_to_compare(world):
     world.speeds["other"] = "\x1b[2Jcould not bind\nmore"
-    got = _measured(world, against)
-    assert got.won and f"recommended: {name} did not run here (" in got.said
+    got = _measured(world)
+    assert got.won and "recommended: the stock vLLM set-up did not run here (" in got.said
     assert "could not bind), so there was nothing to compare the pick with" in got.said
     assert "\x1b" not in got.said and "keep" not in got.said
     saved = _saved(got)

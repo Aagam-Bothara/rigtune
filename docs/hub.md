@@ -170,7 +170,8 @@ rigtune push alice/rigtune-qwen3-8b:a100-vllm --profile ./profile.json   # shows
    and the limits `rigtune serve` takes), in turn, twice each (`--repeats`), through `rigtune compare`;
 4. recommends the pick only if each of its runs met the limits and it was faster by more than the noise: the rule of
    `rigtune verdict`, with a bar of 2%. On more GPUs than the rival, it must be faster per GPU too. It is also
-   recommended when the rival did not run here at all, or ran and met the limits in no run, and the reason is said; a
+   recommended when the stock set-up did not run here at all, or the rival met the limits in no run, and the
+   reason is said; if your own `--against` command did not run, nothing is recommended; a
    rival that failed only some of its runs settles nothing. The pick's answers must not have changed in length or begun
    to loop against the rival's, but they are not graded: `rigtune compare --check-answers` does that, and a weight or
    KV-cache precision lower than the rival's is named. Otherwise it says which was better and saves nothing, with exit

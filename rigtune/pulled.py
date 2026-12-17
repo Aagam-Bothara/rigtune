@@ -178,7 +178,7 @@ def check(pulled: Pulled, hw: HardwareDescriptor, workload: Workload, objective:
 
 # What an engine reads of a repository beside its weights. Everything else stays on the Hub: code, pickled weights,
 # copies for other frameworks, and folders, which hold such copies (an engine fetches one its index names).
-READ_WITH_WEIGHTS = (".json", ".jinja", ".txt", ".model", ".tiktoken")
+READ_WITH_WEIGHTS = (".json", ".jinja", ".txt", ".model", ".model.v3", ".tiktoken", ".bpe")
 
 
 def _wanted_files(repo: str, sha: str, engines: List[str]) -> List[str]:
@@ -455,8 +455,9 @@ def outcome(ready: Ready, result: ComparisonResult, repeats: int) -> Tuple[bool,
     """(whether the pick is recommended, what to tell the user), by `rigtune verdict`'s rule at BAR: runs that met the
     limits, medians, every round and the ranges of the runs. Stricter in one thing: each of the pick's runs must have
     met the limits. Too few runs for a firm verdict still count, and it is said. A pick on more GPUs than its rival
-    must also be faster per GPU, by the same rule. One whose rival cannot serve here, or only over the limits, is
-    recommended for that, and the reason is said."""
+    must also be faster per GPU, by the same rule. One whose rival meets the limits in no run, or is a stock set-up that
+    does not run here, is recommended for that, and the reason is said. A command of the user's own that does not run
+    settles nothing: a mistyped flag, or their server still on the GPU, would recommend any pick."""
     judged = result.model_copy(deep=True)
     pick, rival, name = judged.rigtune_row, _rival_row(judged), ready.rival_name
     assert pick is not None
@@ -482,6 +483,10 @@ def outcome(ready: Ready, result: ComparisonResult, repeats: int) -> Tuple[bool,
         why = f"the pick met your limits in {met} of {repeats} runs"
     elif changed == vd.CHANGED:
         why = f"the pick's answers changed on the workload {how}".replace(rival.label, name)
+    elif ready.rival is not None and not any(r.ok for r in rival.run_records):
+        return False, lines + [f"not recommended: your command did not run here ({_first_line(rival.error)}), so there "
+                               "was nothing to compare the pick with. Nothing was saved; correct the command, stop any "
+                               "server still using the GPU, or leave out --against to compare with the stock set-up"]
     elif not any(r.ok for r in rival.run_records):
         return True, lines + [f"recommended: {name} did not run here ({_first_line(rival.error)}), so there was "
                               f"nothing to compare the pick with. The pick met your limits in every run{graded}"]
