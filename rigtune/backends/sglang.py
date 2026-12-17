@@ -26,7 +26,7 @@ from rigtune.hfconfig import dtype_bytes, kv_element_bytes, load_arch
 from rigtune.memory import HOST_TIER_RESERVE, MIN_SAFETY_MARGIN, HybridKV, MemoryModel, estimate
 from rigtune.models import ArchInfo, Config, GiB, HardwareDescriptor, ModelSpec, PreparedModel
 from rigtune.hardware import engine_gpu_indices, nvlink_between, nvlink_on_any_gpu, sglang_python
-from rigtune.quantized import INT4_METHODS, PREQUANTIZED, as_stored, hf_weight_options, is_stored, stored_quant
+from rigtune.quantized import INT4_METHODS, INT8_METHODS, as_stored, hf_weight_options, is_stored, stored_quant
 
 logger = logging.getLogger(__name__)
 
@@ -651,24 +651,78 @@ def sglang_tier_launch(cfg: Config, port: int) -> Tuple[List[str], dict]:
     return args, env
 
 
-def second_model_config(repo: str, model: PreparedModel) -> Optional[Dict[str, Any]]:
-    """config.json of the second model a launch names, at the commit it names: from its own folder or the Hub's local
-    cache (where calibration's launch, or an earlier serve, left it), else from the Hub unless that is off. None when
-    it cannot be read."""
+def checkpoint_config(repo: str, revision: Optional[str], hub_off: bool,
+                      path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """config.json of a checkpoint a launch names, at the commit it names: from its own folder (`path`, or `repo` when
+    that is one) or the Hub's local cache (where calibration's launch, or an earlier serve, left it), else from the Hub
+    unless that is off. None when it cannot be read."""
     from rigtune import hfconfig
 
-    path = model.spec_paths.get(repo)
-    if path is None and repo.startswith("local/"):  # a private folder's alias, not attached here
-        return None
-    spec = ModelSpec(hf_id=path or repo, revision=model.spec_revisions.get(repo))
+    spec = ModelSpec(hf_id=path or repo, revision=revision)
     try:
         kept = hfconfig.snapshot_dir(spec)
-        if kept is None and path is None and model.hub_off:
+        if kept is None and path is None and hub_off and not Path(repo).is_dir():
             return None
         return hfconfig.fetch_config(ModelSpec(hf_id=str(kept)) if kept is not None else spec)
     except Exception as exc:
-        logger.debug("no config for a second model: %s", type(exc).__name__)
+        logger.debug("no config for a checkpoint: %s", type(exc).__name__)
         return None
+
+
+def second_model_config(repo: str, model: PreparedModel) -> Optional[Dict[str, Any]]:
+    """config.json of the second model a launch names (checkpoint_config), or None when it cannot be read."""
+    path = model.spec_paths.get(repo)
+    if path is None and repo.startswith("local/"):  # a private folder's alias, not attached here
+        return None
+    return checkpoint_config(repo, model.spec_revisions.get(repo), model.hub_off, path)
+
+
+def declares_fp8_kv(config: Optional[Dict[str, Any]]) -> Optional[bool]:
+    """Whether SGLang 0.5.23 gives a checkpoint with this config.json an fp8 KV cache under --kv-cache-dtype auto, or
+    None where rigtune cannot tell. It does where the quantization config it loaded says kv_cache_quant_algo "FP8"
+    (srt/mem_cache/kv_cache_dtype.py lines 47-58), which it takes from the first of the config's own
+    quantization_config, its text model's and compression_config (model_loader/checkpoint_quantization.py 53-72):
+
+    - compressed-tensors: where kv_cache_scheme is a static, symmetric, per-tensor 8-bit float one
+      (layers/quantization/compressed_tensors/compressed_tensors.py 142-151, 1276-1285);
+    - fp8: where kv_cache_quant_algo says so (layers/quantization/fp8.py 366-368).
+
+    Other methods (ModelOpt's, which also read hf_quant_config.json; MiniMax's; Inkling's) are not read here."""
+    if not isinstance(config, dict):
+        return None
+    text = config.get("text_config")
+    q = next((s for s in (config.get("quantization_config"), text.get("quantization_config") if isinstance(text, dict)
+                          else None, config.get("compression_config")) if s is not None), None)
+    if not isinstance(q, dict):
+        return None
+    method = str(q.get("quant_method") or "").lower().replace("_", "-")
+    if method == "compressed-tensors":
+        scheme = q.get("kv_cache_scheme")
+        if scheme is None:
+            return False
+        if not isinstance(scheme, dict):
+            return None
+        return bool(scheme.get("type") == "float" and scheme.get("num_bits") == 8 and scheme.get("strategy") == "tensor"
+                    and scheme.get("symmetric", True) and not scheme.get("dynamic", False))
+    if method == "fp8":
+        algo = q.get("kv_cache_quant_algo")
+        return isinstance(algo, str) and algo.upper() == "FP8"
+    return None
+
+
+def sglang_auto_kv_bytes(cfg: Config, model: PreparedModel) -> int:
+    """Bytes an element of the target's KV cache takes under --kv-cache-dtype auto: 1 where the checkpoint that is
+    launched makes SGLang take fp8 (declares_fp8_kv), or may; else its weights' own 2. None can for plain weights
+    (bf16, fp16: no quantization config is loaded), for fp8 made at launch (the config built for it has the field
+    unset: model_loader/weight_utils.py line 373) or for AWQ and GPTQ (their configs have no such field:
+    layers/quantization/awq/awq.py, gptq/gptq.py). A W8A8 repository and a checkpoint served as stored say in their
+    own config.json; where that cannot be read or is not understood, the smaller element is counted, since it holds
+    more tokens."""
+    if cfg.quant not in INT8_METHODS and not is_stored(cfg.quant):
+        return 2
+    repo = model.hf_paths.get(cfg.quant) or model.hf_path or model.spec.hf_id  # as launch_spec names it
+    fp8 = declares_fp8_kv(checkpoint_config(repo, model.spec.revision, model.hub_off))
+    return 2 if fp8 is False else 1
 
 
 def sglang_draft_share(cfg: Config, model: PreparedModel) -> Tuple[float, Optional[str]]:
@@ -702,9 +756,8 @@ def sglang_draft_share(cfg: Config, model: PreparedModel) -> Tuple[float, Option
     if not elements:
         return 0.0, f"its size per token is not known: {why}"
     auto = cfg.kv_dtype == "auto"
-    # A checkpoint served as stored (ckpt-*, or pre-quantized like w8a8 compressed-tensors) can ask for an fp8 cache
-    # itself (kv_cache_dtype.py 52-63, compressed_tensors.py 142-151): more, narrower tokens.
-    target = (1 if is_stored(cfg.quant) or cfg.quant in PREQUANTIZED else 2) if auto else kv_element_bytes(cfg.kv_dtype)
+    # Narrower elements are more tokens in the tier, and so in the second model's pool.
+    target = sglang_auto_kv_bytes(cfg, model) if auto else kv_element_bytes(cfg.kv_dtype)
     draft = 2 if auto or kind in speculative.BLOCK_DRAFTERS else kv_element_bytes(cfg.kv_dtype)
     row = arch.full_kv_bytes_per_token(target) if arch.is_hybrid else arch.kv_bytes_per_token(target)
     return (elements * draft / row, None) if row else (0.0, "this model's own cache per token is not known")
