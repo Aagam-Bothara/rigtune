@@ -402,3 +402,11 @@ def iter_profiles() -> Iterator[Tuple[Path, Profile]]:
 
 def list_profiles() -> List[Tuple[Path, Profile]]:
     return list(iter_profiles())
+
+
+def pulled_from(profile: Profile) -> Optional[str]:
+    """Where a profile `rigtune pull` saved came from, as its own note says it; None for one calibrated here. It holds
+    somebody else's settings and two measurements, not a search, so it never stands in for a calibrated one."""
+    if "pulled" not in profile.options:
+        return None
+    return next((n for n in profile.notes if n.startswith("pulled from ")), "pulled from the Hugging Face Hub")

@@ -247,18 +247,30 @@ def _check_portable(profile: Profile, own_trusting: bool = False) -> None:
         raise typer.Exit(2)
 
 
-def _find_profile(which: str) -> Profile:
-    """A path to a profile JSON, or part of a cached profile's model id."""
+def _profiles_named(which: str) -> List[tuple]:
+    """(path, profile) of every calibrated profile in the cache whose model id holds `which`. One `rigtune pull` saved
+    is somebody else's set-up with two measurements behind it: it is used only where its file is given."""
     from rigtune import cache as profile_cache
 
+    matches = [(path, pr) for path, pr in profile_cache.list_profiles() if which.lower() in pr.model_id.lower()]
+    calibrated = [(path, pr) for path, pr in matches if profile_cache.pulled_from(pr) is None]
+    if matches and not calibrated:
+        path, pr = matches[0]
+        err.print(f"the only cached profile matching {which} was not calibrated here: {profile_cache.pulled_from(pr)}. "
+                  f"To use it all the same, give its file: {path}", style="red", markup=False, soft_wrap=True)
+        raise typer.Exit(2)
+    if not calibrated:
+        err.print(f"no cached profile matching {which}", style="red", markup=False)
+        raise typer.Exit(2)
+    return calibrated
+
+
+def _find_profile(which: str) -> Profile:
+    """A path to a profile JSON, or part of a calibrated cached profile's model id."""
     path = Path(which)
     if path.is_file():
         return Profile.model_validate_json(path.read_text(encoding="utf-8"))
-    matches = [pr for _, pr in profile_cache.list_profiles() if which.lower() in pr.model_id.lower()]
-    if not matches:
-        err.print(f"[red]no cached profile matching {which}[/]")
-        raise typer.Exit(2)
-    return matches[0]
+    return _profiles_named(which)[0][1]
 
 
 def _print_tradeoffs(profile: Profile, objective: str, cons) -> None:
@@ -1934,7 +1946,8 @@ def profiles(
     import datetime as dt
 
     for path, p in rows:
-        t.add_row(p.hardware_hash, p.model_id, p.objective, p.workload, f"{p.backend} {p.backend_version or ''}",
+        kind = " (pulled)" if profile_cache.pulled_from(p) else ""
+        t.add_row(p.hardware_hash, p.model_id, p.objective + kind, p.workload, f"{p.backend} {p.backend_version or ''}",
                   p.config.key(), str(len(p.calibration_table)),
                   dt.datetime.fromtimestamp(p.created_at).strftime("%Y-%m-%d %H:%M"))
     console.print(t)
@@ -1951,15 +1964,10 @@ def explain(
     from rigtune.explain import explain as explain_lines
     from rigtune.explain import explain_layout
 
-    from rigtune import cache as profile_cache
-
     if Path(which).is_file():
         found = [(Path(which), _find_profile(which))]
     else:  # a model may have several cached profiles: one calibrated from a command, then one with layouts
-        found = [(path, pr) for path, pr in profile_cache.list_profiles() if which.lower() in pr.model_id.lower()]
-        if not found:
-            err.print(f"no cached profile matching {which}", style="red", markup=False)
-            raise typer.Exit(2)
+        found = _profiles_named(which)
     mix = _traffic_mix(traffic_mix)
     told = [(path, pr, explain_lines(pr), explain_layout(pr, mix)) for path, pr in found]
     path, p, lines, layouts = next((t for t in told if t[2]), None) or next((t for t in told if t[3]), told[0])
@@ -1971,7 +1979,9 @@ def explain(
                    + (f" --traffic-mix {shlex.quote(traffic_mix)}" if traffic_mix else "")]
     elif not layouts and mix is not None:  # say why nothing is weighed, as serve does
         layouts = [f"traffic mix {traffic_mix}: this profile measured no layout (--layout) to weigh over it"]
-    doctors = [n for n in p.notes if n.startswith(("doctor: ", "doctor ("))]  # what the machine did to its measurements
+    # what the machine did to its measurements; for a pulled profile, where it came from and what it was beside
+    doctors = [n for n in p.notes if n.startswith(("doctor: ", "doctor (", "pulled from ",
+                                                   "measured on this machine "))]
     if not lines and not layouts and not doctors:
         err.print("[yellow]that profile was not calibrated from a command (rigtune vllm serve ..., or --seed), "
                   "measured no multi-GPU layout (--layout), and the doctor found nothing[/]")
@@ -2422,8 +2432,12 @@ def bundle_export(
     to one file, with a manifest of what it is for and every file's sha256. Compiled caches can hold this machine's
     paths: a bundle is meant for machines you control."""
     from rigtune import bundle as bd
+    from rigtune import cache
 
     profile = _find_profile(which)
+    if source := cache.pulled_from(profile):
+        err.print(f"this pick is somebody else's published set-up, {source}; the bundle carries it as it is",
+                  style="yellow", markup=False, soft_wrap=True)
     try:
         manifest = bd.export(profile, out)
     except (bd.BundleError, OSError) as exc:

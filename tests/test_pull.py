@@ -483,6 +483,72 @@ def test_a_saved_pull_never_takes_a_calibrated_profiles_place(world):
         assert cache.load(world.hw, ModelSpec(hf_id=MODEL, revision=revision), "balanced", options=options) is None
 
 
+NAMED = [["profiles", "--trace", "qwen3-8b"], ["tradeoffs", "qwen3-8b"], ["explain", "qwen3-8b"],
+         ["ledger", "verify", "qwen3-8b"], ["bundle", "export", "qwen3-8b", "--out", "OUT"]]
+
+
+@pytest.fixture
+def two_profiles(world):
+    """A pulled profile, and a calibrated one that sorts after it."""
+    got = _measured(world)
+    path = pulled.save(got.ready, got.result, got.cons, 2, 60.0)
+    other = got.ready.profile.model_copy(deep=True)
+    other.options, other.notes = {"ttft": "p95"}, ["doctor: calibrated here"]
+    other.calibration_table = [TrialResult(config=other.config, stage="grid", metrics=_level(8, 700))]
+    return SimpleNamespace(pulled=path, calibrated=cache.save(other))
+
+
+@pytest.mark.parametrize("args", NAMED, ids=lambda a: a[0])
+def test_a_pulled_profile_is_never_found_by_name_beside_a_calibrated_one(two_profiles, tmp_path, monkeypatch, args):
+    import rigtune.bundle as bundle
+    import rigtune.explain as explain
+    import rigtune.ledger as ledger
+    import rigtune.searchview as searchview
+    import rigtune.tradeoff as tradeoff
+
+    used = []
+
+    def took(p, *a, **k):
+        used.append(p)
+        raise ValueError("seen")
+
+    assert two_profiles.pulled.name < two_profiles.calibrated.name
+    monkeypatch.setattr(bundle, "export", took)
+    monkeypatch.setattr(explain, "explain", took)
+    monkeypatch.setattr(ledger, "verify", took)
+    monkeypatch.setattr(cli, "_ledger_root", lambda: tmp_path)
+    monkeypatch.setattr(tradeoff, "profile_constraints", took)
+    monkeypatch.setattr(searchview.SearchView, "from_trials", lambda table, *a, **k: took(SimpleNamespace(
+        options={t.stage: t for t in table})))
+    res = runner.invoke(cli.app, [str(tmp_path / "x.tar") if a == "OUT" else a for a in args], env=WIDE)
+    assert str(res.exception) == "seen", res.output
+    assert len(used) == 1 and not {"pulled", "pull"} & set(used[0].options)
+
+
+@pytest.mark.parametrize("args", NAMED, ids=lambda a: a[0])
+def test_a_pulled_profile_alone_is_named_by_its_file_only(two_profiles, tmp_path, args):
+    two_profiles.calibrated.unlink()
+    res = runner.invoke(cli.app, [str(tmp_path / "x.tar") if a == "OUT" else a for a in args], env=WIDE)
+    said = res.output.replace("\n", "")
+    assert res.exit_code == 2 and not (tmp_path / "x.tar").exists()
+    assert f"was not calibrated here: pulled from {REPO}:a100@" in said and str(two_profiles.pulled) in said
+
+
+def test_exporting_a_pulled_pick_by_its_file_says_whose_it_is(two_profiles, tmp_path):
+    for path, theirs in ((two_profiles.pulled, True), (two_profiles.calibrated, False)):
+        out = str(tmp_path / f"{theirs}.tar")
+        res = runner.invoke(cli.app, ["bundle", "export", str(path), "--out", out], env=WIDE)
+        assert res.exit_code == 0, res.output
+        assert (f"somebody else's published set-up, pulled from {REPO}:a100@" in res.output) is theirs
+
+
+def test_pulled_profiles_are_told_apart_where_they_are_listed_and_explained(two_profiles):
+    res = runner.invoke(cli.app, ["profiles"], env=WIDE)
+    assert res.output.count("balanced (pulled)") == 1
+    res = runner.invoke(cli.app, ["explain", str(two_profiles.pulled)], env=WIDE)
+    assert res.exit_code == 0 and f"pulled from {REPO}:a100@" in res.output and "651.0" in res.output
+
+
 # --------------------------------------------------------------------------- the commands
 
 
