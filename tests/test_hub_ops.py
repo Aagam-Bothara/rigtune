@@ -836,9 +836,9 @@ def test_m1_hostile_accounts_with_many_off_main_picks_cannot_block_pull(num_host
     pulled = pull("Qwen/Qwen3-8B", _hw(), hub)
     assert pulled.repo == "honest/rigtune-qwen"
     assert pulled.tag == "good"
-    # Each hostile publisher is dropped after 1 failed pin check (at most 2-3 commit_on_main calls per publisher,
-    # NOT 22+ per publisher!).
-    assert commit_checks["count"] <= num_hostile * 3 + 3
+    # Each hostile publisher is dropped after MAX_PIN_FAILURES_PER_AUTHOR (3) failed pin checks
+    # (at most 4 commit_on_main calls per publisher, NOT 12+ per publisher!).
+    assert commit_checks["count"] <= num_hostile * 4 + 3
 
 
 def test_m2_large_padded_indexes_and_padded_picks_cannot_starve_honest_publishers():
@@ -1128,6 +1128,71 @@ def test_f1_drop_unreadable_refuses_timeout_and_newer_schema_allows_missing_and_
     reasons = dict(prepared.dropped_reasons)
     assert "missing" in reasons["missing-tag"].lower()
     assert "invalid" in reasons["bad-json"].lower()
+
+
+def test_f2_one_timeout_or_squashed_pin_does_not_drop_honest_publisher():
+    # F2: (1) a network timeout during commit_on_main must NOT count as a publisher failure;
+    # (2) 1 or 2 old squashed pins from an honest publisher must NOT drop their good next pick!
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+
+    # Case 1: publisher has 3 picks; the first 2 hit a transient timeout during commit_on_main,
+    # the 3rd succeeds -> pull MUST succeed (network errors never count against publisher).
+    e_good = _entry(model_id="Qwen/Qwen3-8B", admitted=True, title="good")
+    e_t1 = _entry(model_id="Qwen/Qwen3-8B", admitted=True, title="t1")
+    e_t2 = _entry(model_id="Qwen/Qwen3-8B", admitted=True, title="t2")
+    picks_net = {"a-t1": e_t1, "b-t2": e_t2, "c-good": e_good}
+    hub.commit_files(
+        "alice/rigtune-qwen",
+        {
+            **{f"picks/{t}.json": e.to_json() for t, e in picks_net.items()},
+            "index.json": build_index("Qwen/Qwen3-8B", picks_net),
+            "README.md": render_card_readme("alice/rigtune-qwen", "Qwen/Qwen3-8B", picks_net),
+        },
+        message="three picks",
+        public=True,
+    )
+    orig_check = hub.commit_on_main
+    calls = {"n": 0}
+
+    def flaky_check(repo_id: str, commit_sha: str, *, repo_type: str = "model") -> bool:
+        if repo_type == "model":
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                raise HubError("timed out checking commit history")
+        return orig_check(repo_id, commit_sha, repo_type=repo_type)
+
+    hub.commit_on_main = flaky_check  # type: ignore[method-assign]
+    pulled_net = pull("Qwen/Qwen3-8B", _hw(), hub)
+    assert pulled_net.repo == "alice/rigtune-qwen"
+    assert pulled_net.tag == "c-good"
+
+    # Case 2: publisher has 2 old squashed pins (off-main commits) + 1 valid pick -> MUST succeed!
+    hub2 = FakeHub()
+    hub2.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    d1 = json.loads(_entry(model_id="Qwen/Qwen3-8B", admitted=True, title="old1").to_json().decode("utf-8"))
+    d1["model"]["revision"] = "1" * 40
+    d2 = json.loads(_entry(model_id="Qwen/Qwen3-8B", admitted=True, title="old2").to_json().decode("utf-8"))
+    d2["model"]["revision"] = "2" * 40
+    picks_sq = {
+        "a-old1": parse(json.dumps(d1).encode("utf-8")),
+        "b-old2": parse(json.dumps(d2).encode("utf-8")),
+        "c-fresh": _entry(model_id="Qwen/Qwen3-8B", admitted=None, title="fresh"),
+    }
+    hub2.commit_files(
+        "bob/rigtune-qwen",
+        {
+            **{f"picks/{t}.json": e.to_json() for t, e in picks_sq.items()},
+            "index.json": build_index("Qwen/Qwen3-8B", picks_sq),
+            "README.md": render_card_readme("bob/rigtune-qwen", "Qwen/Qwen3-8B", picks_sq),
+        },
+        message="two squashed plus fresh",
+        public=True,
+    )
+    pulled_sq = pull("Qwen/Qwen3-8B", _hw(), hub2)
+    assert pulled_sq.repo == "bob/rigtune-qwen"
+    assert pulled_sq.tag == "c-fresh"
+
 
 
 

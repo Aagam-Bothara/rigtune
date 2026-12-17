@@ -61,8 +61,13 @@ MAX_SEARCH_DOWNLOADS = 120
 MAX_SEARCH_BYTES = 4 * 1024 * 1024
 MAX_INDEX_BYTES_PER_AUTHOR = 512 * 1024
 MAX_PICK_BYTES_PER_AUTHOR = 256 * 1024
+MAX_PIN_FAILURES_PER_AUTHOR = 3
 MAX_SEARCH_LIST_LIMIT = 1000
 _FIT_RANK = {"same": 0, "close": 1, "no": 2}
+
+
+class _HubPickRefusedError(HubError):
+    """A pick itself failed validation, fit, or commit-pin verification (not a transient network error)."""
 
 
 @dataclass(frozen=True)
@@ -622,7 +627,10 @@ def _verify_entry_pins(
     """Require every pinned model and draft commit SHA to be in its repository's main branch history."""
     from rigtune import speculative
 
-    pins_of(entry)  # enforces no conflicting commits for the same repo
+    try:
+        pins_of(entry)  # enforces no conflicting commits for the same repo
+    except HubError as exc:
+        raise _HubPickRefusedError(str(exc)) from None
     checks: List[Tuple[str, str]] = [(entry.model.id, entry.model.revision)]
     if entry.settings.spec_decode and entry.settings.spec_revision:
         _, second, _ = speculative.parse(entry.settings.spec_decode)
@@ -635,7 +643,7 @@ def _verify_entry_pins(
             continue
         seen.add(pair)
         if not _commit_on_main_cached(hub, repo, sha, repo_type="model", cache=commit_cache):
-            raise HubError(
+            raise _HubPickRefusedError(
                 f"refused pick {ref_label}: commit {sha} for {repo} is not in its main branch history"
             )
 
@@ -649,7 +657,7 @@ def _verify_dataset_commit(
 ) -> None:
     """Require the pick repository's own commit SHA to be in its main branch history."""
     if not _commit_on_main_cached(hub, repo_id, commit, repo_type="dataset", cache=commit_cache):
-        raise HubError(
+        raise _HubPickRefusedError(
             f"refused pick from {repo_id}@{commit}: commit {commit} is not in {repo_id}'s main branch history"
         )
 
@@ -666,13 +674,19 @@ def _pull_exact_tag(
     commit_cache: Optional[Dict[Tuple[str, str, str], bool]] = None,
 ) -> Pulled:
     _verify_dataset_commit(repo_id, commit, hub, commit_cache=commit_cache)
-    raw = hub.download_bytes(repo_id, f"picks/{tag}.json", revision=commit, max_bytes=MAX_ENTRY_BYTES)
-    entry = parse(raw)
+    try:
+        raw = hub.download_bytes(repo_id, f"picks/{tag}.json", revision=commit, max_bytes=MAX_ENTRY_BYTES)
+    except (HubNotFoundError, HubSizeError) as exc:
+        raise _HubPickRefusedError(str(exc)) from None
+    try:
+        entry = parse(raw)
+    except HubError as exc:
+        raise _HubPickRefusedError(str(exc)) from None
     digest = hashlib.sha256(raw).hexdigest()
     entry_fit = fit(entry, hw, versions, allow_third_party_draft=allow_third_party_draft)
     if entry_fit.level == "no":
         reasons = "; ".join(entry_fit.reasons) or "incompatible hardware or engine"
-        raise HubError(f"refused pick {repo_id}:{tag}@{commit[:12]}: {reasons}")
+        raise _HubPickRefusedError(f"refused pick {repo_id}:{tag}@{commit[:12]}: {reasons}")
     _verify_entry_pins(entry, hub, f"{repo_id}:{tag}@{commit[:12]}", commit_cache=commit_cache)
     return Pulled(
         entry=entry,
@@ -736,11 +750,11 @@ def pull(
                 f"(closest {best.ref}: {reasons}){cut_note}"
             )
         skipped: List[Tuple[str, str]] = []
-        failed_authors: set[str] = set()
+        author_failures: Dict[str, int] = {}
         commit_cache: Dict[Tuple[str, str, str], bool] = {}
         for chosen in usable:
             author_key = chosen.author.lower()
-            if author_key in failed_authors:
+            if author_failures.get(author_key, 0) >= MAX_PIN_FAILURES_PER_AUTHOR:
                 continue
             ref_label = f"{chosen.repo}:{chosen.tag}@{chosen.commit}"
             try:
@@ -754,10 +768,23 @@ def pull(
                     allow_third_party_draft=allow_third_party_draft,
                     commit_cache=commit_cache,
                 )
-            except HubError as exc:
-                logger.info("passing over hub pick %s (dropping remaining picks from %s): %s", ref_label, chosen.author, exc)
+            except _HubPickRefusedError as exc:
+                fails = author_failures.get(author_key, 0) + 1
+                author_failures[author_key] = fails
+                logger.info(
+                    "passing over hub pick %s (%d/%d failures for %s): %s",
+                    ref_label,
+                    fails,
+                    MAX_PIN_FAILURES_PER_AUTHOR,
+                    chosen.author,
+                    exc,
+                )
                 skipped.append((ref_label, str(exc)))
-                failed_authors.add(author_key)
+                continue
+            except HubError as exc:
+                # Transient network/Hub errors do not penalize the publisher's other picks.
+                logger.info("passing over hub pick %s after Hub error: %s", ref_label, exc)
+                skipped.append((ref_label, str(exc)))
                 continue
             return replace(pulled, skipped=tuple(skipped))
         summary = "; ".join(f"{r}: {why}" for r, why in skipped)
