@@ -21,7 +21,7 @@ from rigtune.calibrate.workload import Workload, get_workload
 from rigtune.models import Config, Profile, TrialMetrics, TrialResult
 from tests.conftest import make_hw
 from tests.test_measure_and_proxy import _Server
-from tests.test_overload import KV, PRE, _scrapes, _vllm
+from tests.test_overload import KV, LOAD, PRE, _scrapes, _vllm
 
 CFG = Config(backend="fake", quant="none", ctx=128, batch=1)
 
@@ -58,7 +58,8 @@ def _hanging(release):
 
 def _level(monkeypatch, apps, metrics_path, readings=4, seconds=0.0, release=None):
     """One level of a trial whose engines are `apps`, and how long the trial took beyond the level itself. The level
-    lasts until each engine has been asked `readings` times (those never read again after the first: 1 s)."""
+    lasts until each engine has been asked `readings` times during it and has said its script to the end (1 s at most
+    for those that are not read again after the first time, 10 s for a script)."""
     asked, level_s = {}, []
     real = P.CacheWatch._read
 
@@ -68,8 +69,12 @@ def _level(monkeypatch, apps, metrics_path, readings=4, seconds=0.0, release=Non
 
     async def drive(*a, **k):
         t0 = time.perf_counter()
+        LOAD.set()
+        asked.clear()
         await asyncio.sleep(seconds)
         while min(asked.get(u, 0) for u in urls) < readings and time.perf_counter() - t0 < 1.0:
+            await asyncio.sleep(0.01)
+        while readable and not all(x.done() for x in scripts) and time.perf_counter() - t0 < 10.0:
             await asyncio.sleep(0.01)
         level_s.append(time.perf_counter() - t0)
         return [M.RequestOutcome(ok=True, ttft_s=0.01, duration_s=level_s[0], tokens=4, token_source="usage",
@@ -79,11 +84,15 @@ def _level(monkeypatch, apps, metrics_path, readings=4, seconds=0.0, release=Non
     monkeypatch.setattr(P.CacheWatch, "_read", read)
     hooks = LlmtraceHooks(metrics_path=metrics_path, headers={"Authorization": "Bearer k"})
     wl = replace(get_workload("chat"), concurrencies=(4,))
+    scripts = [a.state.script for a in apps if hasattr(a, "state") and hasattr(a.state, "script")]
+    readable = len(scripts) == len(apps)
+    LOAD.clear()
     with ExitStack() as stack:
         urls = [a if isinstance(a, str) else stack.enter_context(_Server(a)).url for a in apps]
         t0 = time.perf_counter()
         m = M.run_trial("http://127.0.0.1:9", hooks, wl, warmup=False, counter=TokenCounter(), watch=urls)
         wall = time.perf_counter() - t0 - level_s[0]
+        LOAD.clear()
         if release is not None:
             release.set()  # before the servers are asked to stop
     assert m.ok and m.cache_pressure == {}  # kept per level, like the rest of what a level did
@@ -134,14 +143,14 @@ def test_an_engine_that_misses_readings_under_load_is_unknown_not_idle(monkeypat
     @app.get("/v1/loads")
     def loads():
         n.append(1)
-        return {"loads": [{"token_usage": 0.0, "num_waiting_reqs": 0}]} if len(n) not in (2, 3) else {}
+        return {"loads": [{"token_usage": 0.0, "num_waiting_reqs": 0}]} if not LOAD.is_set() or len(n) % 2 else {}
 
     assert _level(monkeypatch, [_sglang(0.4, 2), app], None)[0] == {} and len(n) > 4
 
 
 def test_a_level_too_short_to_be_read_while_it_runs_is_unknown_not_idle(monkeypatch):
     monkeypatch.setattr(P, "POLL_S", 60.0)
-    assert _level(monkeypatch, [_sglang(0.0, 0)], None, readings=1)[0] == {}
+    assert _level(monkeypatch, [_sglang(0.0, 0)], None, readings=0, seconds=0.2)[0] == {}
 
 
 # ---- a watch never costs the trial
