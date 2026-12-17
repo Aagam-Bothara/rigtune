@@ -482,7 +482,8 @@ def test_parallel_dropin_announces_one_trial_instead_of_search(command):
 
 
 @pytest.mark.usefixtures("no_network")
-def test_failed_dropin_keeps_original_command(monkeypatch, spec):
+@pytest.mark.parametrize("strict", [False, True])
+def test_failed_dropin_keeps_original_command(monkeypatch, spec, strict):
     from rigtune import cli, pipeline
     from rigtune.backends.vllm import VllmBackend
     from rigtune.models import TrialMetrics, TrialResult
@@ -512,6 +513,11 @@ def test_failed_dropin_keeps_original_command(monkeypatch, spec):
     monkeypatch.setattr(VllmBackend, "materialize", lambda self, model, quants: model)
     monkeypatch.setattr(cli, "_print_profile", stop)
     command = f"vllm serve {spec.hf_id} -tp 2 -dp 2 --max-num-seqs 17".split()
+    if strict:
+        with pytest.raises(RuntimeError, match="benchmark timed out"):
+            cli.main(["--strict-constraints", "--ttft-ceiling", "1", *command])
+        assert len(calls) == 1 and not served
+        return
     with pytest.raises(SystemExit) as stopped:
         cli.main(command)
     assert len(calls) == 1
@@ -521,3 +527,44 @@ def test_failed_dropin_keeps_original_command(monkeypatch, spec):
     for flag, value in [("--tensor-parallel-size", "2"), ("--data-parallel-size", "2"), ("--max-num-seqs", "17")]:
         assert args.count(flag) == 1 and args[args.index(flag) + 1] == value
     assert "uncalibrated" in str(served[0].notes).lower()
+
+
+@pytest.mark.usefixtures("no_network")
+@pytest.mark.parametrize("flags,attention,warn", [
+    ("--dcp-size 2", "ordinary", True),
+    ("--decode-context-parallel-size=4", "ordinary", True),
+    ("--dcp-size 2 --decode-context-parallel-size 1", "ordinary", False),
+    ("--dcp-size 2", "mla", False),
+    ("--dcp-size 2", "unknown_mla", False),
+])
+def test_sglang_explicit_dcp_warning_before_launch(hw_a100, prepared_vllm, caplog, flags, attention, warn):
+    from rigtune.backends import get_backend
+    from rigtune.seed import parse_command, seed_config
+
+    model = prepared_vllm
+    model.backend = "sglang"
+    if attention == "mla":
+        model.arch.mla_head_dim = 576
+    if attention == "unknown_mla":
+        model.arch.mla_unknown = "unknown cache format"
+    command = f"sglang serve --model-path {model.spec.hf_id} --tp-size 4 {flags}"
+    cfg, notes = seed_config(parse_command(command), hw_a100, model, ["bf16"])
+    backend = get_backend("sglang")
+    caplog.clear()
+    args = backend.launch_spec(cfg, model, 30100).args
+    if cfg.fixed_parallel:
+        for flag, value in (("--tp-size", "4"), tuple(flags.replace("=", " ").split())):
+            assert args.count(flag) == 1 and args[args.index(flag) + 1] == value
+    for text in (caplog.text, " ".join(notes)):
+        assert ("may hang" in text and "non-MLA" in text and "SGLang" in text) == warn
+
+
+def test_raw_recipe_warns_conditionally_without_reading_the_checkpoint():
+    from rigtune.recipes import read_command
+
+    command = "sglang serve --model-path m --tp-size 4 --dcp-size 2"
+    setup = read_command("custom", command)
+    assert setup.args[-2:] == ("--dcp-size", "2")
+    assert any("may hang" in note and "non-MLA" in note for note in setup.notes)
+    reset = read_command("default", command + " --decode-context-parallel-size=1")
+    assert not any("may hang" in note for note in reset.notes)

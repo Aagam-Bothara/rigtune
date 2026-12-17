@@ -80,6 +80,21 @@ PARALLEL_SIZES = ("decode-context-parallel-size", "dcp-size", "data-parallel-siz
                   "attention-data-parallel-size", "dp-size")
 
 
+def sglang_dcp_warning(extra: Mapping, arch: Optional[ArchInfo] = None) -> Optional[str]:
+    """Warn before starting a user command. Raw recipes do not inspect the checkpoint."""
+    if arch and (arch.mla_head_dim is not None or arch.mla_unknown):
+        return None
+    try:
+        size = int(extra.get("dcp_size", extra.get("decode_context_parallel_size", 1)))
+    except (TypeError, ValueError, OverflowError):
+        return None  # leave invalid raw flags for the engine to diagnose
+    if size > 1:
+        # 0.5.23 flashinfer_backend.py:1400 writes the cache without DCP handling.
+        return ("SGLang --dcp-size above 1 may hang on non-MLA models with the default attention kernels. "
+                "Keeping your command as given.")
+    return None
+
+
 def explicit_parallel_flags(keys: Iterable[str]) -> bool:
     """The legacy SGLang switch takes its degree from dp-size, which also defaults to one."""
     for key in keys:

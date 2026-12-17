@@ -992,6 +992,11 @@ class SglangBackend(BaseBackend):
             "--port", str(port),
         ]
         fixed = cfg.fixed_parallel
+        if port and cfg.extra:  # a hung engine will never return the profile notes
+            from rigtune.parallel import sglang_dcp_warning
+
+            if warning := sglang_dcp_warning(cfg.extra, model.arch):
+                logger.warning(warning)
         if not fixed:
             args += ["--context-length", str(cfg.ctx), "--max-running-requests", str(cfg.batch)]
             if cfg.gpu_memory_utilization is not None:
