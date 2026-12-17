@@ -43,3 +43,28 @@ rigtune report                   # writes benchmarks/RESULTS.md + benchmarks/thr
 - **`<backend>-default`**: the backend launched as its docs launch it, no flags beyond the model: `vllm serve <model>`, `sglang.launch_server --model-path`, `llama-server -m <Q4_K_M.gguf>`.
 - **`ollama-default`**: the real `ollama serve` with `ollama pull <tag>`, Ollama's own quant and settings.
 - **SLO**: whether the row's TTFT at its scored concurrency is under the workload's ceiling. `rigtune report` compares rigtune against the *best default that meets the SLO*; defaults that miss it are shown but do not count as the baseline.
+
+
+## Timed replay on a CPU
+
+Run `python -m benchmarks.timed_replay` from the checkout for the two December drop-in ledgers and four HC logs.
+Pass paths to inspect other single-GPU ledgers or a matching `calibrate.log`. For example,
+
+```
+python -m benchmarks.timed_replay --budget 1200 benchmarks/sessions/2026-12/dropin-qwen9b-a100/ledger.jsonl
+```
+
+The first check fixes event order, uses the search's admission rule and re-derives the pick from the complete
+table. The second runs today's staged search with a virtual clock and stops at the first different request.
+A budget override tests how far the recorded decisions still hold. It cannot supply missing measurements.
+An incomplete historical check returns a nonzero exit status. Divergence of today's search is reported separately.
+
+- Runner seconds include failed starts and each fresh confirmation. The ledger rounds them to milliseconds.
+  The clock excludes time between calls. Original slack uses the full recorded calibration wall time and can
+  be negative. A missing timer prints as `?`.
+- A stage's peak is eligible output tokens per second at that load, even for a different scoring objective.
+  Parentheses show improvements to the running maximum at that same load. Confirmation scores stand alone.
+  Legacy HC logs show only printed levels and rounded elapsed time. They cannot reconstruct a timed schedule.
+- Startup totals omit overlapping engine init and teardown. Initial profiling is a proxy for kernel warm-up.
+  A compile-cache hit is matched only to an earlier miss of the same configuration in the same run.
+  Repeated starts may also benefit from other caches. These observations do not isolate a causal speedup.

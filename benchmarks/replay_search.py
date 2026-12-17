@@ -28,7 +28,7 @@ BASELINE. The predictor and any memory fit made with
 `rigtune memory-report --apply` are left out (they live on the machine that calibrated, not in the profile).
 The quality probe is off: it records drift without changing the pick, but a profile recorded under the drift
 gate that was later withdrawn (`quality` set to a threshold) is at best inconclusive. Budgeted profiles are not
-replayed: their stages were cut by wall-clock time, which a replay does not have.
+replayed here. For a ledger with timed trials run python -m benchmarks.timed_replay instead.
 """
 
 from __future__ import annotations
