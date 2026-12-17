@@ -24,7 +24,7 @@ from rigtune.backends.base import BaseBackend
 from rigtune.bench import verdict as vd
 from rigtune.bench.compare import ComparisonResult, ComparisonRow, RunRecord, compare, workload_provenance
 from rigtune.bench.rows import ExtraRow
-from rigtune.calibrate.objectives import CUSTOM, Constraints, capacity_level, resolve_goal
+from rigtune.calibrate.objectives import CUSTOM, Constraints, capacity_level, parse_goal, resolve_goal
 from rigtune.calibrate.workload import Workload
 from rigtune.disagg import nvidia_gpus
 from rigtune.hub.entry import _safe_error_text, config_of, pins_of
@@ -69,6 +69,43 @@ class Ready:
 
 def _engine(name: str) -> str:
     return pipeline.ENGINE_NAMES.get(name, name)
+
+
+def facts(pulled: Pulled) -> List[str]:
+    """What was pulled, as `rigtune.hub.cli` words it: the publisher's numbers are marked as theirs. Plain text, to be
+    printed as it is and never read as markup."""
+    e, (cfg, replicas), pins = pulled.entry, config_of(pulled.entry), pins_of(pulled.entry)
+    out = [f"pick:     {pulled.pinned_ref}", f"sha256:   {pulled.sha256}"]
+    if e.title:
+        out.append(f"title:    {e.title}")
+    out += [f"model:    {e.model.id}", f"fit:      {pulled.fit.level}"]
+    out += [f"           - {reason}" for reason in pulled.fit.reasons]
+    if pulled.skipped:
+        out.append(f"skipped:  {len(pulled.skipped)} higher-ranked pick(s) passed over:")
+        out += [f"           - {ref}: {why}" for ref, why in pulled.skipped]
+    out.append(f"config:   {cfg.key()}" + (f" x{replicas}" if replicas > 1 else ""))
+    out.append("pins:     " + ", ".join(f"{repo}@{sha}" for repo, sha in sorted(pins.items())))
+    m, delta = e.metrics, ""
+    if m.baseline_tok_s:
+        delta = f" vs {m.baseline_tok_s:.1f} baseline ({(m.tok_s / m.baseline_tok_s - 1) * 100:+.0f}%)"
+    out.append(f"metrics:  {m.tok_s:.1f} tok/s{delta} at {m.served_concurrency} users ({m.requests} reqs, {m.failed} "
+               f"failed) — reported by {pulled.author}")
+    if e.accuracy is not None:
+        a = e.accuracy
+        out.append(f"accuracy: {a.eval_name} {a.correct}/{a.items} (admitted={a.admitted}) — reported by "
+                   f"{pulled.author}")
+    return out
+
+
+def goal_problem(objective: str, constraints: Constraints) -> Optional[str]:
+    """Why this goal cannot decide a pull: the verdict weighs tokens per second within the limits, and no other
+    metric (`rigtune compare --verdict` says the same of a custom goal)."""
+    metric = (parse_goal(constraints.goal).optimise if constraints.goal is not None
+              else "tok_s" if objective in ("throughput", "balanced") else objective)
+    if metric == "tok_s":
+        return None
+    return (f"a pull is decided on tokens per second within your limits, and this goal is {metric}: use throughput or "
+            "balanced, with the latency you need as a --limit")
 
 
 def against_problem(command: str) -> Optional[str]:
@@ -314,8 +351,8 @@ def _row_line(name: str, row: ComparisonRow) -> str:
         return "-" if x is None else f"{x:.{nd}f}"
 
     return (f"{name}: {ms(row.scored_tok_s, 1)} tok/s at {row.scored_concurrency} users, first token p95 "
-            f"{ms(row.scored_ttft_p95_ms)} ms, {ms(row.scored_tpot_ms, 1)} ms a token, on {_gpus(row)} GPU(s); tok/s of "
-            f"each run: {', '.join(map(_run_text, row.run_records))}")
+            f"{ms(row.scored_ttft_p95_ms)} ms, {ms(row.scored_tpot_ms, 1)} ms a token, on {_gpus(row)} GPU(s); "
+            f"tok/s of each run: {', '.join(map(_run_text, row.run_records))}")
 
 
 def _first_line(error: Optional[str]) -> str:
@@ -353,8 +390,8 @@ def outcome(ready: Ready, result: ComparisonResult, repeats: int) -> Tuple[bool,
         mine, theirs = _gpus(pick), _gpus(rival)
         cards = f", on {mine} GPUs against {theirs}" if mine > theirs else ""
         return True, lines + [f"recommended: the pick was faster than {name} ({v.gain * 100:+.1f}%{cards}) by more "
-                              f"than the noise between runs, and met your limits in every run{few}. Its answers were not "
-                              "graded: rigtune compare --check-answers does that"]
+                              f"than the noise between runs, and met your limits in every run{few}. Its answers were "
+                              "not graded: rigtune compare --check-answers does that"]
     elif v.gain is not None and v.gain < 0:
         why = f"{name} was faster: the pick gave {v.gain * 100:+.1f}% tok/s" + (", within the noise" if v.overlap
                                                                                      else "")

@@ -2717,6 +2717,127 @@ def _print_recipes(cells, jobs, repeats: int, answers=None) -> None:
         console.print("one run each says nothing of the noise between runs; --repeats 3 does")
 
 
+# --------------------------------------------------------------------------- set-ups shared on the Hugging Face Hub
+
+# search and push are rigtune.hub.cli's own commands, given every argument as typed (--help too). They are loaded when
+# run: importing the hub here would add a second to every other command.
+_HUB_ARGS = {"allow_extra_args": True, "ignore_unknown_options": True, "allow_interspersed_args": False}
+
+
+@app.command(context_settings=_HUB_ARGS, add_help_option=False)
+def search(ctx: typer.Context) -> None:
+    """Search the Hugging Face Hub for measured rigtune picks."""
+    from rigtune.hub.cli import hub_app
+
+    hub_app(["search", *ctx.args], prog_name="rigtune")
+
+
+@app.command(context_settings=_HUB_ARGS, add_help_option=False)
+def push(ctx: typer.Context) -> None:
+    """Share a local measured profile on the Hugging Face Hub, after showing every byte and asking."""
+    from rigtune.hub.cli import hub_app
+
+    hub_app(["push", *ctx.args], prog_name="rigtune")
+
+
+@app.command()
+def pull(
+    ref: str = typer.Argument(..., help="Model id (owner/model) for the best match to this machine, or a pick "
+                                        "(owner/repo:tag or owner/repo@commit)"),
+    against: Optional[str] = typer.Option(
+        None, "--against",
+        help="The command you serve with now, such as \"vllm serve MODEL --max-model-len 32768\": the pick is measured "
+             "beside it. Without it, beside the engine's stock set-up"),
+    check_only: bool = typer.Option(False, "--check-only",
+                                    help="Say whether the pick could run here, and start nothing"),
+    repeats: int = typer.Option(2, "--repeats", min=2, help="Runs of each, interleaved"),
+    workload: str = WORKLOAD_OPT,
+    workload_file: Optional[Path] = WORKLOAD_FILE_OPT,
+    sessions: bool = SESSIONS_OPT,
+    session_pool: Optional[int] = SESSION_POOL_OPT,
+    session_turns: Optional[int] = SESSION_TURNS_OPT,
+    history: Optional[str] = HISTORY_OPT,
+    session_system: Optional[Path] = SESSION_SYSTEM_OPT,
+    max_prompt_tokens: Optional[int] = MAX_PROMPT_OPT,
+    objective: Optional[str] = typer.Option(None, "--objective", callback=_objective, help=OBJECTIVE_HELP),
+    optimise: Optional[str] = OPTIMISE_OPT,
+    limit: Optional[List[str]] = LIMIT_OPT,
+    ttft_ceiling: Optional[float] = TTFT_OPT,
+    ttft_percentile: int = TTFT_PCT_OPT,
+    tpot_ceiling: Optional[float] = TPOT_OPT,
+    allow_third_party_draft: bool = typer.Option(
+        False, "--allow-third-party-draft",
+        help="Accept a pick whose speculative draft model comes from an unknown third-party publisher"),
+    output: Optional[Path] = typer.Option(None, "--output", "-o",
+                                          help="Also save the published entry as it was pulled"),
+) -> None:
+    """Measure a set-up somebody published beside your own command, and keep it only if it wins here.
+
+    Nothing is served and nothing is uploaded. Exit status 1 when the pick is refused or not recommended."""
+    from rich.text import Text
+
+    from rigtune import hardware
+    from rigtune import pulled as pl
+    from rigtune.hub import cli as hub_cli
+    from rigtune.hub import ops
+    from rigtune.hub.entry import HubError
+    from rigtune.pipeline import SearchOptions, check_goal_measurable
+
+    def say(line: str, style: str = "") -> None:  # an entry's words are text, never markup, and never wrapped
+        console.print(Text(line, style=style), soft_wrap=True)
+
+    def fail(why: str) -> None:
+        err.print(Text(why, style="red"), soft_wrap=True)
+        raise typer.Exit(1)
+
+    wl = _workload(workload, workload_file, sessions, session_pool, session_turns, history, session_system,
+                   max_prompt_tokens)
+    objective, cons, _, _ = _goal(objective, optimise, limit, ttft_ceiling, ttft_percentile, None, tpot_ceiling, wl,
+                                  None, False)
+    if why := pl.goal_problem(objective, cons):
+        raise typer.BadParameter(why, param_hint="--objective/--optimise")
+    if against and (why := pl.against_problem(against)):
+        raise typer.BadParameter(why, param_hint="--against")
+    hw = hardware.probe()
+    try:
+        check_goal_measurable(objective, cons, SearchOptions(), hw)
+        found = ops.pull(ref, hw, hub_cli._default_hub(), allow_third_party_draft=allow_third_party_draft)
+        for line in pl.facts(found):
+            say(line)
+        if output is not None:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(found.raw_bytes)
+            say(f"saved:    {output}")
+        ready = pl.check(found, hw, wl, objective, against)
+        for note in ready.notes:
+            say(f"your command: {note}", "dim")
+        if check_only:
+            say("The pick passed every check a launch here would make. Nothing was started; leave out --check-only to "
+                "measure it.")
+            return
+        say(f"measuring the pick beside {ready.rival_name} on workload {wl.name}: {pl.estimate_line(ready, repeats)}")
+        pl.download(ready)
+        started = time.monotonic()
+
+        def progress(label: str, row) -> None:
+            if row is None:
+                err.print(Text(f"measuring {'the pick' if label == 'rigtune' else ready.rival_name} ...", style="dim"))
+
+        result = pl.measure(ready, cons, repeats, progress)
+        won, said = pl.outcome(ready, result, repeats)
+    except pl.PullRefused as exc:
+        fail(f"not measured here: {exc}")
+    except (HubError, ValueError) as exc:
+        fail(f"error: {exc}")
+    for line in said:
+        say(line)
+    if not won:
+        raise typer.Exit(1)
+    path = pl.save(ready, result, cons, repeats, time.monotonic() - started)
+    say(f"saved {path}; nothing is served until you run")
+    say(f"  {pl.serve_command(ready.profile, path)}")
+
+
 ledger_app = typer.Typer(help="The trial ledger: every calibration trial, kept under rigtune's home.",
                          no_args_is_help=True)
 app.add_typer(ledger_app, name="ledger")

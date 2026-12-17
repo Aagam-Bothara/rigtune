@@ -3,8 +3,10 @@ GPU, no Hugging Face account."""
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import json
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +15,7 @@ from typer.testing import CliRunner
 from rigtune import cache, cli, hardware, pairing, pulled
 from rigtune.calibrate.workload import get_workload
 from rigtune.hub import FakeHub, config_of, pull, push
+from rigtune.hub.cli import hub_app
 from rigtune.models import AnswerStats, Profile, TrialMetrics, TrialResult
 from tests.test_hub_cli import SHA_DRAFT, SHA_MODEL, _entry, _hw
 
@@ -428,3 +431,150 @@ def test_a_saved_pull_never_takes_a_calibrated_profiles_place(world):
         assert found is not None and found.notes == ["calibrated"]
         kept.unlink()
         assert cache.load(world.hw, ModelSpec(hf_id=MODEL, revision=revision), "balanced", options=options) is None
+
+
+# --------------------------------------------------------------------------- the commands
+
+
+@pytest.mark.parametrize("args, stdin", [
+    (["search", MODEL], None), (["search", "--limit", "1", "--all-hardware", MODEL], None),
+    (["search", "--help"], None), (["search", "no/such"], None), (["search"], None), (["push", "--help"], None),
+    (["push", "alice/mine:a100", "--profile", "PROFILE", "--title", "a title"], "n\n"),
+    (["push", "alice/mine:a100", "--profile", "PROFILE", "--title=a title"], "y\n"),
+    (["push", "alice/mine:a100", "--profile", "missing.json"], None)])
+def test_search_and_push_are_the_hubs_own_commands(world, tmp_path, args, stdin):
+    from tests.test_hub_cli import _profile
+
+    world.publish()
+    (tmp_path / "p.json").write_text(_profile().model_dump_json(), encoding="utf-8")
+    args = [str(tmp_path / "p.json") if a == "PROFILE" else a for a in args]
+    seen = []
+    for app in (hub_app, cli.app):
+        world.hub.sealed = args[0] == "search"
+        world.hub.repos.pop("alice/mine", None)
+        res = runner.invoke(app, args, input=stdin, env=WIDE, prog_name="rigtune")
+        seen.append((res.exit_code, re.sub(r"commit/\w+", "commit/X", res.output), list(world.hub.repos)))
+    assert seen[0] == seen[1]
+
+
+def test_a_winning_pull_says_what_it_measured_saves_it_and_how_to_serve_it(world):
+    res = world.invoke(world.publish())
+    assert res.exit_code == 0, res.output
+    path = next((cache.profiles_dir()).glob("*/*/*.json"))
+    flat = res.output.replace("\n", "")
+    assert flat.index("reported by alice") < flat.index("4 runs, each an engine start") < flat.index("recommended:")
+    assert f"rigtune serve {MODEL} --profile" in flat and str(path) in flat
+    assert "nothing is served until you run" in flat
+    assert world.downloads == [(MODEL, SHA_MODEL)] and "pulled-" in path.name
+    assert world.hub.sealed  # and nothing was uploaded
+
+
+def test_the_saved_pick_is_what_rigtune_serve_takes(world, monkeypatch):
+    import rigtune.serve as serve
+
+    world.invoke(world.publish())
+    path = next((cache.profiles_dir()).glob("*/*/*.json"))
+    served = []
+
+    class Stop(Exception):
+        pass
+
+    def supervisor(be, cfg, pm, **kw):
+        served.append((cfg, pm.spec.revision))
+        raise Stop
+
+    monkeypatch.setattr(serve, "Supervisor", supervisor)
+    res = runner.invoke(cli.app, ["serve", MODEL, "--profile", str(path)], env=WIDE)
+    assert isinstance(res.exception, Stop), res.output
+    assert served == [(world.launched[0], SHA_MODEL)] and "not served here" not in res.output
+
+
+def test_a_losing_pull_saves_nothing_and_keeps_the_users_command(world):
+    world.speeds = {"rigtune": [500.0, 505.0], "other": [651.0, 655.0]}
+    res = world.invoke(world.publish(), "--against", f"vllm serve {MODEL} --max-model-len 16384 --hf-token hf_hunter2")
+    assert res.exit_code == 1
+    assert "not recommended: your command was faster" in res.output and "keep your command" in res.output
+    assert not list(cache.profiles_dir().glob("*/*/*.json")) and "rigtune serve" not in res.output
+    assert "hunter2" not in res.output
+
+
+def test_a_refused_pull_launches_and_downloads_nothing(world):
+    res = world.invoke(world.publish(settings={"replicas": 2}, hardware={"gpu_count": 2}))
+    assert res.exit_code == 1 and "not measured here: it runs 2 engines" in res.output
+    assert not world.stages and not world.downloads
+
+
+def test_check_only_stops_before_any_download_or_launch(world):
+    res = world.invoke(world.publish(), "--check-only")
+    assert res.exit_code == 0 and "passed every check" in res.output
+    assert not world.stages and not world.downloads and not list(cache.profiles_dir().glob("*/*/*.json"))
+
+
+def test_the_facts_are_those_the_hubs_own_pull_prints(world, monkeypatch, tmp_path):
+    _draft_files(monkeypatch)
+    world.publish(f"{REPO}:old", engine={"version": "0.32.0"})
+    ref = world.publish(title="fast [bold]one[/bold]", settings={
+        "spec_decode": f"draft:{DRAFT}:4", "spec_revision": SHA_DRAFT})
+    for asked in (ref, MODEL):
+        theirs = runner.invoke(hub_app, ["pull", asked, "--output", str(tmp_path / "a.json")], env=WIDE)
+        mine = world.invoke(asked, "--check-only", "--output", str(tmp_path / "a.json"))
+        assert theirs.exit_code == mine.exit_code == 0, mine.output
+        *said, note = theirs.output.splitlines()
+        assert note.startswith("Note: rigtune never serves") and said == mine.output.splitlines()[:len(said)]
+    assert "fast [bold]one[/bold]" in mine.output
+
+
+def test_picks_passed_over_are_said_as_the_hub_says_them(world):
+    world.publish("mallory/rigtune-qwen:a100")
+    world.publish("alice/rigtune-qwen:b200")
+    found = pull(MODEL, world.hw, world.hub)
+    said = pulled.facts(dataclasses.replace(found, skipped=(("x/y:z@1", "[red]not[/red] on main"),)))
+    assert "skipped:  1 higher-ranked pick(s) passed over:" in said
+    assert "           - x/y:z@1: [red]not[/red] on main" in said
+
+
+@pytest.mark.parametrize("args, said", [
+    (["--objective", "latency"], "decided on tokens per second"),
+    (["--optimise", "ttft_p95_ms"], "decided on tokens per second"),
+    (["--against", f"vllm serve {MODEL} --trust-remote-code"], "never runs a model repository's own code"),
+    (["--repeats", "1"], "--repeats"),
+    (["--workload", "nope"], "workload must be one of"),
+])
+def test_options_that_cannot_decide_a_pull_fail_before_the_hub_is_asked(world, monkeypatch, args, said):
+    monkeypatch.setattr("rigtune.hub.cli._default_hub", lambda: pytest.fail("the Hub was asked"))
+    res = world.invoke(f"{REPO}:a100", *args)
+    assert res.exit_code == 2 and said in re.sub(r"[│\n ]+", " ", res.output)
+
+
+def test_the_users_limits_decide_who_met_them(world):
+    res = world.invoke(world.publish(), "--limit", "ttft_p95_ms<=100")
+    assert res.exit_code == 1 and "the pick met your limits in 0 of 2 runs" in res.output
+
+
+def test_the_users_prompts_are_what_both_are_sent(world, tmp_path):
+    prompts = tmp_path / "p.jsonl"
+    prompts.write_text("".join(json.dumps({"prompt": f"question {i}"}) + "\n" for i in range(64)), encoding="utf-8")
+    res = world.invoke(world.publish(), "--workload-file", str(prompts), "--repeats", "3")
+    assert res.exit_code == 0, res.output
+    assert world.built[0]["workload"].source.endswith("p.jsonl") and len(world.stages) == 6
+    assert "--repeats 3 is firmer" not in res.output
+
+
+def test_an_engines_words_are_shown_without_control_codes_or_markup(world):
+    world.speeds["rigtune"] = "\x1b[2Jpwned [bold]loud[/bold]"
+    res = world.invoke(world.publish())
+    assert "\x1b" not in res.output and "pwned [bold]loud[/bold]" in res.output
+
+
+def test_a_hub_error_is_one_plain_line(world):
+    res = world.invoke("nobody/none:tag")
+    assert res.exit_code == 1 and "Traceback" not in res.output and "was not found" in res.output
+
+
+def test_rigtune_starts_without_loading_the_hub():
+    import subprocess
+    import sys
+
+    out = subprocess.run([sys.executable, "-c", "import sys, rigtune.cli; print('rigtune.hub' in sys.modules)"],
+                         capture_output=True, text=True, check=True).stdout
+    assert out.strip() == "False"
