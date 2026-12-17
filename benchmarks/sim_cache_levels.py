@@ -73,16 +73,20 @@ class Step:
 
     __slots__ = ("prompt", "held", "tokens", "out", "think", "digest")
 
-    def __init__(self, prompt: Tuple[int, ...], held: Tuple[int, ...], tokens: int, out: int, think: float):
+    def __init__(self, prompt: Tuple[int, ...], held: Tuple[int, ...], tokens: int, out: int, think: float,
+                 ends: Tuple[bytes, ...] = ()):
         self.prompt, self.held, self.tokens, self.out, self.think = prompt, held, tokens, out, think
-        self.digest = Prompt(tuple(_name(b) for b in prompt[:DIRECTORY_BLOCKS]), tokens)
+        self.digest = Prompt(tuple(_name(b) for b in prompt[:DIRECTORY_BLOCKS]), tokens, ends)
 
 
+COPY = 1 << 40  # a copy's own blocks are numbered from here, past any that `Chains` numbers
 _NAMES: List[bytes] = []
 
 
 def _name(b: int) -> bytes:
     """Block b's digest, one object however many prompts hold it."""
+    if b >= COPY:
+        return b.to_bytes(8, "big")
     while len(_NAMES) <= b:
         _NAMES.append(len(_NAMES).to_bytes(8, "big"))
     return _NAMES[b]
@@ -94,6 +98,14 @@ class Chains:
 
     def __init__(self) -> None:
         self.ids: Dict[Any, int] = {}
+
+    def ends(self, pieces: Iterable[Tuple[Any, int]]) -> Tuple[bytes, ...]:
+        """A digest of the prompt up to and with each piece, as the balancer takes one at each message."""
+        out, parent = [], -1
+        for piece in pieces:
+            parent = self.ids.setdefault(("end", parent, piece), len(self.ids))
+            out.append(_name(parent))
+        return tuple(out)
 
     def blocks(self, pieces: Iterable[Tuple[Any, int]]) -> Tuple[int, ...]:
         out: List[int] = []
@@ -134,7 +146,8 @@ def coding_session(rng: random.Random, name: str, chains: Chains) -> List[Step]:
         out = max(20, min(2000, round(rng.lognormvariate(5.2, 0.8))))
         answer = ((name, "answer", i), out)
         think = _person_wait(rng) if rng.random() < 1 / 8 else _tool_wait(rng)
-        steps.append(Step(chains.blocks(pieces), chains.blocks([*pieces, answer]), tokens, out, think))
+        steps.append(Step(chains.blocks(pieces), chains.blocks([*pieces, answer]), tokens, out, think,
+                          chains.ends(pieces)))
         if rng.random() < 1 / 12:
             continue  # thrown away: the next step starts from the same history
         pieces += [answer, ((name, "tool", i), max(20, min(8000, round(rng.lognormvariate(6.3, 1.1)))))]
@@ -165,7 +178,8 @@ def memory_sessions(n: int, seed: int, chains: Chains) -> List[List[Step]]:
             answer = _pieces([{"role": "assistant", "content": after or f"last {line['session']}"}], approx_tokens)
             chained = i + 1 < len(reqs) and reqs[i + 1].get("chain")
             steps.append(Step(chains.blocks(pieces), chains.blocks(pieces + answer), sum(k for _, k in pieces),
-                              max(20, sum(k for _, k in answer)), _tool_wait(rng) if chained else _person_wait(rng)))
+                              max(20, sum(k for _, k in answer)), _tool_wait(rng) if chained else _person_wait(rng),
+                              chains.ends(pieces)))
         out.append(steps)
     return out
 
@@ -191,7 +205,7 @@ def chat_sessions(n: int, seed: int, chains: Chains, path: Path) -> List[List[St
             prompt, held = _pieces(messages[:i + 1], tokens), _pieces(messages[:i + 2], tokens)
             total = sum(k for _, k in prompt)
             steps.append(Step(chains.blocks(prompt), chains.blocks(held), total,
-                              max(1, sum(k for _, k in held) - total), _person_wait(rng)))
+                              max(1, sum(k for _, k in held) - total), _person_wait(rng), chains.ends(prompt)))
         out.append(steps)
         if len(out) == n:
             return out
@@ -302,9 +316,30 @@ class Engine:
         self.prefill_at = self.load_at = 0.0
 
 
+def shared_blocks(sessions: List[List[Step]]) -> Set[int]:
+    """The blocks more than one conversation holds: system prompts, tools, a project's files."""
+    once: Set[int] = set()
+    more: Set[int] = set()
+    for s in sessions:
+        mine = {b for step in s for b in step.held}
+        more |= mine & once
+        once |= mine
+    return more
+
+
+def copied(session: List[Step], copy: int, shared: Set[int]) -> List[Step]:
+    """The same conversation in other words: its own blocks are new, so no cache holds them."""
+    def new(blocks: Sequence[int]) -> Tuple[int, ...]:
+        return tuple(b if b in shared else copy * COPY + b for b in blocks)
+
+    return [Step(new(t.prompt), new(t.held), t.tokens, t.out, t.think,
+                 tuple(copy.to_bytes(4, "big") + e for e in t.digest.ends)) for t in session]
+
+
 def simulate(setup: str, sessions: List[List[Step]], users: int, rounds: int, l1: int, l2: int, a: Dict[str, Any],
              seed: int) -> Dict[str, Any]:
-    """Run `users` users over `sessions` (user u has u, u + users, ...; after them, copies nobody else reads)."""
+    """Run `users` users over `sessions` (user u has u, u + users, ...; after them, copies in other words: a user who
+    keeps the load up while others finish must not find its conversation cached)."""
     policy, pooled, pull, router = SETUPS[setup]
     random.seed(seed)
     clock = [0.0]
@@ -333,6 +368,9 @@ def simulate(setup: str, sessions: List[List[Step]], users: int, rounds: int, l1
     tasks: List[float] = []
     waits: List[float] = []
     began: Dict[int, float] = {}
+    shared = shared_blocks(sessions)
+    live: Dict[int, List[Step]] = {}  # each user's conversation now
+    first = 0.0  # when the first counted request came
     polled = -1.0
 
     def counted(u: int) -> bool:
@@ -394,7 +432,12 @@ def simulate(setup: str, sessions: List[List[Step]], users: int, rounds: int, l1
         if kind == "arrive":
             u = what
             s, k = where[u]
-            step = sessions[s % len(sessions)][k]
+            if u not in live:
+                copy, at = divmod(s, len(sessions))
+                live[u] = copied(sessions[at], copy, shared) if copy else sessions[at]
+            step = live[u][k]
+            if counted(u) and not stat["requests"] and not first:
+                first = now
             if k == 0 or u not in began:
                 began[u] = now
             if now - polled >= 1.0:
@@ -425,7 +468,7 @@ def simulate(setup: str, sessions: List[List[Step]], users: int, rounds: int, l1
         lb.release(i)
         lb.answered(i, step.digest, lb.epoch(i))
         s, k = where[u]
-        chain = sessions[s % len(sessions)]
+        chain = live[u]
         last = k + 1 == len(chain)
         back = now + (0.0 if a.get("no_think") else step.think)
         if e.l2 is not None:
@@ -437,6 +480,7 @@ def simulate(setup: str, sessions: List[List[Step]], users: int, rounds: int, l1
                 tasks.append(now - began[u])
                 left -= 1
             where[u] = [s + users, 0]
+            del live[u]
         else:
             where[u][1] = k + 1
         heapq.heappush(events, (back, next(order), "arrive", u))
@@ -449,7 +493,7 @@ def simulate(setup: str, sessions: List[List[Step]], users: int, rounds: int, l1
             "moved": stat["moved"] / max(1, stat["requests"]), "requests": stat["requests"],
             "task_s": statistics.fmean(tasks), "task_p95_s": tasks[int(0.95 * (len(tasks) - 1))],
             "first_token_s": statistics.median(waits), "first_token_p95_s": waits[int(0.95 * (len(waits) - 1))],
-            "requests_per_s": stat["requests"] / clock[0]}
+            "requests_per_s": stat["requests"] / (clock[0] - first)}
 
 
 def make(work: str, n: int, seed: int, sharegpt: Optional[Path]) -> List[List[Step]]:

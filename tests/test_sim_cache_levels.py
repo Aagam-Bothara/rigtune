@@ -85,3 +85,39 @@ def test_the_tree_never_holds_more_than_its_size_and_agrees_with_itself(choice):
         c.left(u, blocks if rng.random() < 0.8 else [], k + rng.random() * 9)
         kept = set(c.dead) | set(c.shared) | {b for d in c.private.values() for b in d}
         assert len(c.owner) <= 50 and kept == set(c.owner)
+
+
+def test_users_who_keep_the_load_up_never_meet_their_own_cache():
+    """The review's case: one user's counted conversation is long, the other's are short, and go on until it ends. With
+    few conversations supplied or many, a RAM cache must not help work that nobody has sent before."""
+    a = dict(A, engines=1, prefill=64, beta=0, no_think=True)
+    for n in (8, 800):
+        ss = [[sim.Step((i,), (i,), 65, 1, 0)] * (25 if i % 8 == 3 else 1) for i in range(n)]
+        rows = [sim.simulate(setup, ss, 2, 2, 3, 32, a, 0) for setup in ("gpu", "l2-lru", "l2-sticky")]
+        assert [r["requests"] for r in rows] == [26] * 3, n
+        assert [r["task_s"] for r in rows] == pytest.approx([14.40625] * 3), n
+
+
+def test_a_copy_shares_what_conversations_share_and_nothing_else(sessions):
+    shared = sim.shared_blocks(sessions)
+    copy = sim.copied(sessions[3], 2, shared)
+    old, new = ({b for t in s for b in t.held} for s in (sessions[3], copy))
+    assert old & new == old & shared and shared and len(old) == len(new)
+    assert [(t.tokens, t.out, len(t.prompt)) for t in copy] == [(t.tokens, t.out, len(t.prompt)) for t in sessions[3]]
+    assert not {e for t in copy for e in t.digest.ends} & {e for t in sessions[3] for e in t.digest.ends}
+
+
+def test_the_rate_counts_from_the_first_counted_request():
+    a = dict(A, engines=1, prefill=100, tpot=0.0, no_think=True)
+    r = sim.simulate("gpu", [[sim.Step((), (), 50, 1, 0)]] * 2, 1, 2, 10, 10, a, 11)
+    assert r["requests"] == 1 and r["task_s"] == pytest.approx(0.5) and r["requests_per_s"] == pytest.approx(2.0)
+
+
+def test_a_conversation_coming_back_is_one_to_the_router(sessions):
+    d = sim.PrefixDirectory(1)
+    went_on = 0
+    for before, after in zip(sessions[0], sessions[0][1:]):
+        d.record(0, before.digest)
+        went_on += d.continued(after.digest)[0] == before.digest.ends[-1]
+    assert went_on >= 0.7 * (len(sessions[0]) - 1)  # all but the steps tried again
+    assert d.continued(sessions[1][0].digest) == [None]
