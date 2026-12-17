@@ -435,6 +435,29 @@ def test_launching_sibling_that_already_allocated_is_not_double_counted(unwatche
     sup.stop()
 
 
+@pytest.mark.parametrize("stopped_by", [KeyboardInterrupt, RuntimeError])
+def test_an_engine_interrupted_while_it_starts_is_stopped_too(served, prepared_vllm, monkeypatch, stopped_by):
+    """Ctrl+C mostly arrives while an engine loads, which takes minutes: that engine's process is running, and its
+    supervisor has not come back from start()."""
+    ram, launched = served
+    ram["slow"] = True
+    sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"), gpus=(0, 1, 2))
+    waited = []
+
+    def wait_ready(self, timeout=0):
+        waited.append(self)
+        if len(waited) == 2:  # the first is up; the second is loading
+            raise stopped_by("while the second engine loads")
+        return True
+
+    monkeypatch.setattr(_Proc, "wait_ready", wait_ready)
+    with pytest.raises(stopped_by):
+        sup.start()
+    assert len(launched) == 2 and all(p.stopped for _, p in launched)  # the third never began
+    assert not sup.tier_room.starting and not sup.tier_room.launching
+    assert all(s._stop.is_set() for s in sup.supervisors)  # none of them restarts anything later
+
+
 def test_replica_supervisor_stops_started_engines_on_keyboard_interrupt(served, prepared_vllm, monkeypatch):
     ram, launched = served
     sup = _supervisor(prepared_vllm, _cfg(kv_tier="host:30"), gpus=(0, 1))
