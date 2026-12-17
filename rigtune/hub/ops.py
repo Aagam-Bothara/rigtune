@@ -59,7 +59,8 @@ MAX_BAD_PICKS_PER_AUTHOR = 2
 MAX_SEARCH_REPOS = 60
 MAX_SEARCH_DOWNLOADS = 120
 MAX_SEARCH_BYTES = 4 * 1024 * 1024
-MAX_INDEX_BYTES_PER_AUTHOR = 512 * 1024
+MAX_SEARCH_INDEX_BYTES = 128 * 1024
+MAX_INDEX_BYTES_PER_AUTHOR = 256 * 1024
 MAX_PICK_BYTES_PER_AUTHOR = 256 * 1024
 MAX_PIN_FAILURES_PER_AUTHOR = 3
 MAX_SEARCH_LIST_LIMIT = 1000
@@ -466,12 +467,15 @@ def search(
         try:
             commit = repo.sha if repo.sha else hub.resolve_commit(repo.repo_id, "main")
             idx_bytes = _download_bounded(
-                repo.repo_id, "index.json", commit, MAX_INDEX_BYTES, author_key, phase="index"
+                repo.repo_id, "index.json", commit, MAX_SEARCH_INDEX_BYTES, author_key, phase="index"
             )
             if idx_bytes is None:
                 continue
         except HubNotFoundError as exc:
             logger.debug("skipping hub repo %s without index.json: %s", repo.repo_id, exc)
+            continue
+        except HubSizeError as exc:
+            logger.debug("skipping oversized hub index %s: %s", repo.repo_id, exc)
             continue
         except Exception as exc:
             download_errors += 1

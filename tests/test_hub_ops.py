@@ -872,12 +872,13 @@ def test_m2_large_padded_indexes_and_padded_picks_cannot_starve_honest_publisher
     assert "honest0/rigtune-qwen" in repos1
     assert "honest1/rigtune-qwen" in repos1
 
-    # M2 Case 2 (harder mix): 10 hostile accounts with HIGHER downloads and ~480 KiB padded indexes,
-    # while 2 honest publishers have the LOWEST downloads and normal 1 KiB indexes.
+    # M2 Case 2 (harder mix): 20 hostile accounts with HIGHER downloads and ~120 KiB padded indexes
+    # (just under the 128 KiB per-index search limit, totaling > 2 MiB), while 2 honest publishers
+    # have the LOWEST downloads and normal ~1 KiB indexes.
     hub2 = FakeHub()
     hub2.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
-    huge_idx = build_index("Qwen/Qwen3-8B", {"p": e_ok}) + (b" " * (480 * 1024))
-    for a in range(10):
+    huge_idx = build_index("Qwen/Qwen3-8B", {"p": e_ok}) + (b" " * (120 * 1024))
+    for a in range(20):
         rid = f"bloated{a:02d}/rigtune-qwen"
         hub2.commit_files(
             rid,
@@ -1192,6 +1193,50 @@ def test_f2_one_timeout_or_squashed_pin_does_not_drop_honest_publisher():
     pulled_sq = pull("Qwen/Qwen3-8B", _hw(), hub2)
     assert pulled_sq.repo == "bob/rigtune-qwen"
     assert pulled_sq.tag == "c-fresh"
+
+
+def test_f3_search_caps_single_index_at_128_kib_while_push_keeps_512_kib():
+    # F3: four hostile accounts with ~511 KiB indexes (valid under push's 512 KiB MAX_INDEX_BYTES)
+    # must NOT consume the 2 MiB search index byte budget; search caps each index at 128 KiB,
+    # while push still supports existing indexes up to MAX_INDEX_BYTES (512 KiB).
+    hub = FakeHub()
+    hub.register_model_commit("Qwen/Qwen3-8B", SHA_MODEL)
+    e_ok = _entry(model_id="Qwen/Qwen3-8B", title="honest")
+    base_idx = build_index("Qwen/Qwen3-8B", {"p": e_ok})
+    padded_511k = base_idx + (b" " * (511 * 1024 - len(base_idx)))
+    readme = render_card_readme("hostile/x", "Qwen/Qwen3-8B", {"p": e_ok})
+
+    for a in range(4):
+        rid = f"fatidx{a}/rigtune-qwen"
+        hub.commit_files(
+            rid,
+            {"index.json": padded_511k, "picks/p.json": e_ok.to_json(), "README.md": readme},
+            message="511k index",
+            public=True,
+        )
+        hub.set_stats(rid, downloads=90_000 - a)
+
+    push(e_ok, "honest/rigtune-qwen:ok", hub, public=True)
+    hub.set_stats("honest/rigtune-qwen", downloads=1)
+
+    res = search("Qwen/Qwen3-8B", _hw(), hub, limit=20)
+    assert any(f.repo == "honest/rigtune-qwen" for f in res)
+    # The four 511 KiB indexes must NOT be downloaded during search!
+    assert res.bytes_downloaded < 32 * 1024
+
+    # Meanwhile, pushing to a repository that already has a 300 KiB valid index (> 128 KiB, <= 512 KiB)
+    # still succeeds because push keeps MAX_INDEX_BYTES (512 KiB).
+    hub_push = FakeHub()
+    padded_300k = base_idx + (b" " * (300 * 1024 - len(base_idx)))
+    hub_push.commit_files(
+        "alice/big-index",
+        {"index.json": padded_300k, "picks/p.json": e_ok.to_json(), "README.md": readme},
+        message="300k index",
+        public=False,
+    )
+    url = push(_entry(model_id="Qwen/Qwen3-8B", title="second"), "alice/big-index:p2", hub_push, public=False)
+    assert "alice/big-index" in url
+
 
 
 
