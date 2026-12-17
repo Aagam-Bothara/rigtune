@@ -4,10 +4,8 @@ Share and reuse measured serving picks on the Hugging Face Hub (`rigtune.hub`: s
 
 > **Status (not yet proven on live infrastructure):** All hub code and security defenses are verified
 > by unit tests against an in-memory `FakeHub` and a signature-checked mock of `HfApi`. Nothing in
-> this document has been run against the live Hugging Face Hub or measured on real GPUs yet.
->
-> **CLI wiring status:** `rigtune.hub.cli.hub_app` is not mounted on the top-level `rigtune` CLI yet;
-> it will be wired into `rigtune` after the merge.
+> this document has been run against the live Hugging Face Hub or measured on real GPUs yet, `rigtune pull`'s
+> measuring included.
 
 ## Repository layout
 
@@ -143,21 +141,32 @@ Every file pulled from the Hub is treated as hostile input:
   `rigtune.cache.LIBRARY_MATCH`.
 - Refuses entries requiring `dcp > 1` or `attn_dp > 1` until `Config` supports them.
 
-## CLI usage (unmounted until merge)
-
-`rigtune.hub.cli.hub_app` is not mounted on the top-level `rigtune` command yet. Until Claude wires
-it into `rigtune/cli.py`, invoke the Typer app directly via Python:
+## Commands
 
 ```bash
-# Search public picks for a model (ranked for local hardware)
-python -c "from rigtune.hub.cli import hub_app; hub_app()" search Qwen/Qwen3-8B
-
-# Pull the best-fitting pick for a model or an exact commit-pinned pick
-python -c "from rigtune.hub.cli import hub_app; hub_app()" pull Qwen/Qwen3-8B
-python -c "from rigtune.hub.cli import hub_app; hub_app()" pull alice/rigtune-qwen3-8b:a100-vllm
-python -c "from rigtune.hub.cli import hub_app; hub_app()" pull alice/rigtune-qwen3-8b:a100-vllm@<40-char-sha>
-
-# Preview all files and push a local measured profile (private by default; always confirms)
-python -c "from rigtune.hub.cli import hub_app; hub_app()" push alice/rigtune-qwen3-8b:a100-vllm --profile ./profile.json
-python -c "from rigtune.hub.cli import hub_app; hub_app()" push alice/rigtune-qwen3-8b:a100-vllm --model Qwen/Qwen3-8B --public
+rigtune search Qwen/Qwen3-8B                                  # published picks, the best fit for this machine first
+rigtune pull Qwen/Qwen3-8B --check-only                       # could the best match run here? Starts nothing
+rigtune pull alice/rigtune-qwen3-8b:a100-vllm --against "vllm serve Qwen/Qwen3-8B --max-model-len 32768"
+rigtune push alice/rigtune-qwen3-8b:a100-vllm --profile ./profile.json   # shows every byte, asks, private by default
 ```
+
+`rigtune pull` never serves what it pulls. It:
+
+1. resolves, downloads and checks the pick, and prints what it is, with the publisher's numbers marked as theirs;
+2. reads the model and any draft at the pinned commits, and refuses, before any launch, what a launch here would meet:
+   the engine's own refusals, the memory plan on each GPU, the RAM caches of all its engines together, DCP and
+   attention DP, and the GPUs present. A llama.cpp pick is refused, since its GGUF file has no pinned commit, and so is
+   a model the engine cannot run without the repository's own code. `--check-only` stops here;
+3. downloads the weights and measures the pick beside one rival: the command given with `--against`, or the engine's
+   stock set-up. Both run on the same commit of the model and get the same prompts (`--workload`, `--workload-file`,
+   and the limits `rigtune serve` takes), in turn, twice each (`--repeats`), through `rigtune compare`;
+4. recommends the pick only if each of its runs met the limits and it was faster by more than the noise: the rule of
+   `rigtune verdict`, with a bar of 2%. Its answers must not have changed in length or begun to loop against the
+   rival's, but they are not graded: `rigtune compare --check-answers` does that. Otherwise it says which was better
+   and saves nothing, with exit status 1;
+5. saves a pick that won as a profile of this machine, with what was measured here and the repository, commit and
+   sha256 it came from, and prints the `rigtune serve MODEL --profile FILE` that serves it. It has a file name of its
+   own in the profile cache, so it never replaces a calibrated profile, and `rigtune serve MODEL` alone never picks it.
+
+The goal must be tokens per second (`throughput`, `balanced`, or `--optimise tok_s`), with any latency you need as a
+limit.

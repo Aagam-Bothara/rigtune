@@ -287,6 +287,18 @@ Each command is started once and runs every job, because starting an engine is m
 
 Not yet run on a GPU.
 
+### Set-ups other people published
+
+`rigtune search MODEL` lists set-ups published on the Hugging Face Hub, and `rigtune push` shares one of yours. `rigtune pull` measures a published one on your machine before anyone serves it:
+
+```bash
+rigtune search Qwen/Qwen3-8B
+rigtune pull Qwen/Qwen3-8B --check-only        # could the best match run here? Starts nothing
+rigtune pull Qwen/Qwen3-8B --against "vllm serve Qwen/Qwen3-8B --max-model-len 32768" --workload chat
+```
+
+It runs beside your command (without `--against`, the engine's stock set-up) on the same prompts. If it wins by more than the noise and meets your limits, rigtune saves it as a profile and prints the command that serves it; otherwise it says which was better and you keep your command. Nothing is served or uploaded. [Details](hub.md#commands). Not yet run on a GPU or against the real Hub.
+
 ### How many agent tasks finish on time?
 
 ```sh

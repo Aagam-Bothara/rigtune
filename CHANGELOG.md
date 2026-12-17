@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **`rigtune search`, `rigtune pull` and `rigtune push`: set-ups shared on the Hugging Face Hub.** `pull` takes a
+  published set-up and measures it on your machine beside the command you serve with now (`--against`, or the engine's
+  stock set-up). It is recommended only if it meets your limits and is faster by more than the noise; then it is saved as
+  a profile, never over a calibrated one, with the command that serves it. Before anything starts, the model and any
+  draft are pinned to the published commits, and a set-up this machine cannot run is refused with the reason
+  (`--check-only` stops there). Nothing is served or uploaded, and no setting of a published file becomes a flag, a
+  path or remote code. Not yet run on a GPU or against the real Hub.
+- **A model pinned to a commit is measured with that commit's tokenizer:** the load generator read it from the
+  repository's main branch.
 - **`--kv-tier auto` works with several engines:** with `--layout replicas` or `auto`, rigtune can give each engine a RAM
   cache for conversations its GPU has no room for. It tries one, once, only when the live conversations outgrow the GPU
   caches and the RAM can hold all of them for every engine together; otherwise a note says why, and how much RAM it would
