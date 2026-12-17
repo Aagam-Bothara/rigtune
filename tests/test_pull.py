@@ -588,6 +588,14 @@ def test_the_users_limits_decide_who_met_them(world):
     assert res.exit_code == 1 and "the pick met your limits in 0 of 2 runs" in res.output
 
 
+@pytest.mark.parametrize("args, ceiling", [(["--ttft-ceiling", "800"], 800),
+                                           (["--optimise", "tok_s", "--limit", "tok_s>=10"], None)])
+def test_the_saved_profile_holds_the_limits_it_won_under(world, args, ceiling):
+    assert world.invoke(world.publish(), *args).exit_code == 0
+    saved = Profile.model_validate_json(next(cache.profiles_dir().glob("*/*/*.json")).read_text(encoding="utf-8"))
+    assert saved.workload_spec["ttft_ceiling_ms"] == ceiling and saved.calibration_constraints
+
+
 def test_the_users_prompts_are_what_both_are_sent(world, tmp_path):
     prompts = tmp_path / "p.jsonl"
     prompts.write_text("".join(json.dumps({"prompt": f"question {i}"}) + "\n" for i in range(64)), encoding="utf-8")
