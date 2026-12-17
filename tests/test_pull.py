@@ -720,8 +720,9 @@ def test_the_users_prompts_are_what_both_are_sent(world, tmp_path):
     assert "--repeats 3 is firmer" not in res.output
 
 
-def test_an_engines_words_are_shown_without_control_codes_or_markup(world):
-    world.speeds["rigtune"] = "\x1b[2Jpwned [bold]loud[/bold]"
+@pytest.mark.parametrize("row", ["rigtune", "other"])
+def test_an_engines_words_are_shown_without_control_codes_or_markup(world, row):
+    world.speeds[row] = "\x1b[2Jpwned [bold]loud[/bold]"
     res = world.invoke(world.publish())
     assert "\x1b" not in res.output and "pwned [bold]loud[/bold]" in res.output
 

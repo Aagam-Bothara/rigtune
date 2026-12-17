@@ -425,7 +425,8 @@ def outcome(ready: Ready, result: ComparisonResult, repeats: int) -> Tuple[bool,
     elif changed == vd.CHANGED:
         why = f"the pick's answers changed on the workload {how}".replace(rival.label, name)
     elif not v.counted_runs:
-        why = f"the pick met your limits and {name} did not ({v.reason}), so there is no speed to compare it with"
+        reason = v.reason if rival.ok else f"could not start or failed: {_first_line(rival.error)}"
+        why = f"the pick met your limits and {name} did not ({reason}), so there is no speed to compare it with"
     elif _ahead(v) and each and not _ahead(_judge(pick, rival, theirs / mine)):
         why = f"the pick was faster than {name} ({v.gain * 100:+.1f}%) only because it uses more GPUs: {each}"
     elif _ahead(v):
