@@ -28,23 +28,25 @@ def _trace(path, long_words, short_cap, long_cap, n=8):
             {"messages": [sys_msg, big], "max_tokens": long_cap},
             {"messages": [sys_msg, big, {"role": "assistant", "content": "ok"}, small], "max_tokens": 64},
             {"messages": [sys_msg, small], "max_tokens": short_cap}]})
-    path.write_text("".join(json.dumps(x) + "\n" for x in lines), encoding="utf-8")
+    # Bytes, not text: written as text, Windows would end each line with \r\n and the file's hash, which names the
+    # workload, would differ from Linux's.
+    path.write_bytes("".join(json.dumps(x) + "\n" for x in lines).encode("utf-8"))
     datasets.pool.cache_clear()
     return path
 
 
 def test_a_0_7_agent_trace_plans_names_and_fingerprints_exactly_as_at_c12f847(tmp_path):
-    # Measured with c12f847's code on this very file.
+    # Measured with c12f847's code on these very bytes.
     wl = workload_from_file(_trace(tmp_path / "trace07.jsonl", 2000, 300, 400))
-    assert wl.name == "file-trace07-63d80903-sessions-explicit"
-    assert workload_summary(wl)["fingerprint"] == "7f0df9088e1ff301661b7561d8d853b452cd0b07614560c7ca10ae72ba4cd368"
+    assert wl.name == "file-trace07-f9ce4806-sessions-explicit"
+    assert workload_summary(wl)["fingerprint"] == "b93d23c07dabb4fb8c81a992ccbe13ab37c0275465ec95cd1257bddd044a11b6"
     assert (wl.min_ctx, wl.decode_tokens, wl.prefill_tokens) == (3904, 512, 3328)
 
 
 def test_a_long_prompt_and_a_short_request_with_a_large_cap_still_fit_a_40k_model(tmp_path):
     # c12f847 planned 29,504; adding the longest prompt to the largest cap asked for 45,376, past Qwen3-8B's 40,960.
     wl = workload_from_file(_trace(tmp_path / "qwen.jsonl", 19000, 16384, 1024))
-    assert wl.name == "file-qwen-632ce799-sessions-explicit" and wl.decode_tokens == 512
+    assert wl.name == "file-qwen-bf0df8c3-sessions-explicit" and wl.decode_tokens == 512
     # The long first request's own prompt, 28,695 tokens at 4 characters a token, plus its own cap of 1,024: more than
     # the room c12f847 planned (28,928 + 512), so that is the plan; the short request's 16,384 never adds to it.
     assert wl.min_ctx == 28695 + 1024 + CTX_HEADROOM == 29783 < QWEN3_8B_MAX
