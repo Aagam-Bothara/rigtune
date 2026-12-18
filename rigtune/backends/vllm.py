@@ -765,14 +765,57 @@ FEATURE_CHECKS: Dict[str, Tuple[Callable[[Any], Any], Callable[[], Any]]] = {
 }
 
 
+def _active_seqs_flag() -> bool:
+    """vLLM 0.33.0 engine/arg_utils.py:1760-1763. Look for registration, not a config field."""
+    root = _vllm_package()
+    if root is None:
+        return False
+    try:
+        source = (root / "engine" / "arg_utils.py").read_text("utf-8")
+    except (OSError, UnicodeError):
+        return False
+    return bool(re.search(r'^\s*scheduler_group\.add_argument\(\s*"--max-num-active-seqs"\s*,', source, re.M))
+
+
 def feature_answer(name: str) -> Tuple[Any, str]:
     """(a feature check's answer, where it came from): the engine probe's (FEATURE_CHECKS), else the source's. The
     second part is for a refusal's text: "(read from its source)" as before the probe, or what the probe asked."""
-    probed, from_source = FEATURE_CHECKS[name]
+    if name == "max_num_active_seqs":  # optional experiment, outside the automatic search's checks
+        probed, from_source = (lambda f: f.has_flag("--max-num-active-seqs")), _active_seqs_flag
+    else:
+        probed, from_source = FEATURE_CHECKS[name]
     answer = probe_answer(probed)
     if answer is None:
         return from_source(), "(read from its source)"
     return answer, "(asked in its own Python)"
+
+
+def active_seqs_refusal(cfg: Config, *, experiment: bool = True) -> Optional[str]:
+    """Check a vLLM admission cap without changing runner capacity or a user's explicit settings."""
+    flag = "--max-num-active-seqs"
+    if cfg.backend != "vllm" or (experiment and (cfg.tp != 1 or cfg.fixed_parallel)):
+        return f"the {flag} experiment requires single-GPU vLLM"
+    # vLLM 0.33.0 config/vllm.py:2378-2396 can silently lower the requested cap for these drafters.
+    if experiment and (cfg.spec_decode or "").partition(":")[0] in speculative.BLOCK_DRAFTERS:
+        return f"DFlash or DSpark can override {flag}"
+    supported, origin = feature_answer("max_num_active_seqs")
+    if not supported:
+        return f"could not verify {flag} in the installed vLLM {origin}"
+    if "max_num_active_seqs" not in cfg.extra:
+        return None  # checking support before proposing a cap
+    value = cfg.extra["max_num_active_seqs"]
+    # vLLM's optional_type accepts an explicit reset (engine/arg_utils.py:173-179).
+    if not experiment and value in ("", "None"):
+        return None
+    # Fixed parallel commands pass only flags the user supplied. cfg.batch can be an estimate.
+    limit = cfg.extra.get("max_num_seqs") if cfg.fixed_parallel else cfg.batch
+    try:
+        count = int(str(value))
+        if count < 1 or (limit is not None and count > int(str(limit))):
+            return f"{flag} must be at least 1 and no greater than --max-num-seqs"
+    except ValueError:
+        return f"{flag} and --max-num-seqs require whole numbers"
+    return None
 
 
 def feature(name: str) -> Any:
@@ -1227,6 +1270,9 @@ class VllmBackend(BaseBackend):
         return speculative.MTP_KEY in model.spec_repos and cfg.quant not in PREQUANTIZED
 
     def config_refusal(self, cfg: Config, model: PreparedModel) -> Optional[str]:
+        if "max_num_active_seqs" in cfg.extra:
+            if reason := active_seqs_refusal(cfg, experiment=False):
+                return reason
         if model.arch.architecture.startswith("Inkling2") and not inkling2_rule_applies(cfg, model.arch):
             return ("Inkling 2's cache on vLLM main is planned only as it was measured: one GPU with a bf16 KV cache "
                     "(its conv states do not shrink with tensor parallelism, and a quantized cache changes its pages)")
