@@ -625,7 +625,7 @@ def _opts(quant: str, kv_quant: str, speculative: str, prefix_cache: str, combin
           arrival_rate: Optional[float] = None, rate_check: str = "on",
           confirm_rounds: int = 1, min_requests: Optional[int] = None, eval_attempts: int = 3,
           drafts: str = "table", draft: Optional[str] = None, hub: str = "on",
-          kernel: Optional[str] = None, keep: Optional[str] = None):
+          kernel: Optional[str] = None, keep: Optional[str] = None, fast: bool = False):
     from rigtune.pipeline import SearchOptions
 
     if eval_set:
@@ -644,7 +644,7 @@ def _opts(quant: str, kv_quant: str, speculative: str, prefix_cache: str, combin
         kv_tier=kv_tier, seed=_seed(seed),
         arrival_rate=arrival_rate, rate_check=rate_check == "on",
         confirm_rounds=confirm_rounds, min_requests=min_requests, eval_attempts=eval_attempts,
-        drafts=drafts, draft=draft, hub=hub, kernel=kernel, keep=_keep(keep, seed),
+        drafts=drafts, draft=draft, hub=hub, kernel=kernel, keep=_keep(keep, seed), fast=fast,
     )
 
 
@@ -805,6 +805,8 @@ EXPLORE_OPT = typer.Option("off", "--explore", callback=_on_off,
 ALL_LEVELS_OPT = typer.Option(False, "--all-levels",
                               help="Measure every concurrency level of every trial instead of stopping at the busiest "
                                    "level that meets the objective; slower, for checking that shortcut")
+FAST_OPT = typer.Option(False, "--fast", help="Try the experimental single-GPU search with fresh confirmation. "
+                                             "Uses its own cached picks and respects --budget.")
 BUDGET_OPT = typer.Option(None, "--budget", callback=_duration,
                           help="Stop calibrating after about this long (90s, 10m, 1h). Stages run in a fixed order "
                                "(precision, memory, batch, then variations and combinations); later trials are "
@@ -1313,6 +1315,7 @@ def bench(
     all_levels: bool = ALL_LEVELS_OPT,
     explore: str = EXPLORE_OPT,
     budget: Optional[str] = BUDGET_OPT,
+    fast: bool = FAST_OPT,
     quality_probe: str = QUALITY_OPT,
     report_reuse: bool = REPORT_REUSE_OPT,
     kv_tier: str = KV_TIER_OPT,
@@ -1332,6 +1335,7 @@ def bench(
     from rigtune.pipeline import (
         calibrate,
         check_distributed_options,
+        check_fast_options,
         check_goal_measurable,
         prepare_and_plan,
         select,
@@ -1361,8 +1365,9 @@ def bench(
                  eval_attempts=eval_attempts,
                  report_reuse=report_reuse, kv_tier=kv_tier, seed=seed, keep=keep, arrival_rate=arrival_rate, rate_check=rate_check,
                  confirm_rounds=confirm_rounds, min_requests=min_requests, drafts=drafts, draft=draft, hub=hub,
-                 kernel=kernel)
+                 kernel=kernel, fast=fast)
     try:  # as resolve_profile does: refused before the weights download and the search runs
+        check_fast_options(opts, hw, power, layout=layout, phases=phases, constraints=cons, backend=candidates[0])
         check_distributed_options(opts, hw, layout, phases)
         check_goal_measurable(objective, cons, opts, hw, layout, phases)
     except ValueError as exc:
@@ -1448,6 +1453,7 @@ def recalibrate(
     all_levels: bool = ALL_LEVELS_OPT,
     explore: str = EXPLORE_OPT,
     budget: Optional[str] = BUDGET_OPT,
+    fast: bool = FAST_OPT,
     quality_probe: str = QUALITY_OPT,
     report_reuse: bool = REPORT_REUSE_OPT,
     kv_tier: str = KV_TIER_OPT,
@@ -1485,7 +1491,7 @@ def recalibrate(
                  eval_attempts=eval_attempts,
                  report_reuse=report_reuse, kv_tier=kv_tier, seed=seed, keep=keep, arrival_rate=arrival_rate, rate_check=rate_check,
                  confirm_rounds=confirm_rounds, min_requests=min_requests, drafts=drafts, draft=draft, hub=hub,
-                 kernel=kernel), layout=layout)
+                 kernel=kernel, fast=fast), layout=layout)
     view.stop()
     console.print(_trial_table(profile.calibration_table, winner=_winner_key(profile)))
     _print_profile(profile)
@@ -1588,6 +1594,7 @@ def compare(
     all_levels: bool = ALL_LEVELS_OPT,
     explore: str = EXPLORE_OPT,
     budget: Optional[str] = BUDGET_OPT,
+    fast: bool = FAST_OPT,
     quality_probe: str = QUALITY_OPT,
     report_reuse: bool = REPORT_REUSE_OPT,
     kv_tier: str = KV_TIER_OPT,
@@ -1685,7 +1692,7 @@ def compare(
                  eval_attempts=eval_attempts,
                  report_reuse=report_reuse, kv_tier=kv_tier, seed=seed, keep=keep, arrival_rate=arrival_rate, rate_check=rate_check,
                  confirm_rounds=confirm_rounds, min_requests=min_requests, drafts=drafts, draft=draft, hub=hub,
-                 kernel=kernel), layout=layout)
+                 kernel=kernel, fast=fast), layout=layout)
     view.stop()
     _prepare_replay(profile, hw)
     _print_profile(profile)
@@ -2100,6 +2107,7 @@ def serve(
     all_levels: bool = ALL_LEVELS_OPT,
     explore: str = EXPLORE_OPT,
     budget: Optional[str] = BUDGET_OPT,
+    fast: bool = FAST_OPT,
     quality_probe: str = QUALITY_OPT,
     report_reuse: bool = REPORT_REUSE_OPT,
     kv_tier: str = KV_TIER_OPT,
@@ -2192,6 +2200,8 @@ def serve(
     from rigtune.serve import Supervisor, create_app
     from rigtune.serve.limits import ServingLimits, ServingMiddleware, measured_in_flight
 
+    if fast and profile_file is not None:
+        raise typer.BadParameter("--profile bypasses calibration. Leave out --fast", param_hint="--fast")
     spillover_target = None
     if spillover_endpoint:
         from rigtune.serve.hybrid import parse_body_edits, parse_spillover
@@ -2276,7 +2286,7 @@ def serve(
                                              report_reuse=report_reuse, kv_tier=kv_tier, seed=seed, keep=keep, arrival_rate=arrival_rate,
                                              rate_check=rate_check, confirm_rounds=confirm_rounds,
                                              min_requests=min_requests, drafts=drafts, draft=draft, hub=hub,
-                                             kernel=kernel), layout=layout)
+                                             kernel=kernel, fast=fast), layout=layout)
         view.stop()
     if mix is not None:
         profile = _for_traffic_mix(profile, mix)

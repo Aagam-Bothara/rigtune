@@ -154,6 +154,7 @@ class SearchOptions:
     arrival_rate: Optional[float] = None
     # --rate-check: with an arrival rate, re-measure the pick once with Poisson arrivals at it (search.py).
     rate_check: bool = True
+    fast: bool = False  # --fast changes the search order and verification policy, never the requested budget
 
     def key(self, objective: Optional[str] = None, constraints: Optional[Constraints] = None,
             workload: Optional[Workload] = None) -> Dict[str, str]:
@@ -169,6 +170,8 @@ class SearchOptions:
         A custom goal (objective "custom") names what it optimises; its limits are in that fingerprint, which covers
         the goal's text. The text itself never goes into a file name: `<` and `>` are not allowed there on Windows."""
         out: Dict[str, str] = {}
+        if self.fast:
+            out["fast"] = "on"
         if self.drafts != "table" or self.draft:
             out["drafts"] = "verified"
         if self.draft:
@@ -1436,6 +1439,9 @@ def calibrate(
     unless RIGTUNE_LEDGER=off, and one given a runner records nothing, since it measures nothing new."""
     opts = options or SearchOptions()
     workload = workload or get_workload("default")
+    check_fast_options(opts, hw, power_mode, constraints=constraints)
+    if opts.fast and power_points:
+        raise OptionRefused("--fast cannot tune power settings")
     if opts.confirm_rounds < 1:
         raise ValueError("--confirm-rounds must be at least 1")
     workload = with_minimum_requests(workload, opts.min_requests)
@@ -1452,6 +1458,10 @@ def calibrate(
         workload = dataclasses.replace(workload, arrival_rate_rps=opts.arrival_rate)
     seed_cfg, seed_notes = seed_for(hw, spec, plan, reg, opts.seed, opts)
     fixed = seed_cfg is not None and explicit_parallel(seed_cfg)
+    if opts.fast:  # Also validate resolved recipes, candidate grids and direct API calls.
+        configs = plan.all_feasible + ([seed_cfg] if seed_cfg is not None else [])
+        if any(c.backend.endswith("-cpu") or c.tp != 1 or c.fixed_parallel or explicit_parallel(c) for c in configs):
+            raise OptionRefused("--fast needs single-GPU configurations without parallel groups")
     if fixed:
         if opts.eval_set or opts.confirm_rounds != 1:
             raise OptionRefused("an explicit parallel command runs once. Leave out --eval-set and --confirm-rounds")
@@ -1580,7 +1590,7 @@ def calibrate(
                           block_failed_pairs=opts.drafts == "verified" or bool(opts.draft),
                           predictor=Predictor(hw), models=plan.prepared, workload=workload,
                           power_points=points, variant_stages=stages, combine=opts.combine,
-                          budget_s=opts.budget_s, confirm_top=3 if opts.confirm else 0,
+                          fast=opts.fast, budget_s=opts.budget_s, confirm_top=3 if opts.confirm else 0,
                           confirm_rounds=opts.confirm_rounds, final_attempts=opts.eval_attempts,
                           feasible_fn=fits if keeps is None else (lambda c: fits(c) and keeps(c)),
                           quality=probe, gate=gate,
@@ -1704,6 +1714,34 @@ class OptionRefused(ValueError):
     """Options a calibration could not carry out, refused before it starts."""
 
 
+def check_fast_options(opts: SearchOptions, hw: HardwareDescriptor, power_mode: str, *,
+                       layout: str = "single", phases: str = "unified", skip_calibration: bool = False,
+                       constraints: Optional[Constraints] = None, backend: Optional[str] = None) -> None:
+    """Reject incompatible requests before a cache hit or model download, including drop-in seeds."""
+    if not opts.fast:
+        return
+    if skip_calibration or not opts.confirm or opts.confirm_rounds < 1:
+        raise OptionRefused("--fast needs calibration with fresh confirmation. Use --confirm on")
+    if (not hw.gpu or hw.gpu.vendor != "nvidia" or (backend and backend.endswith("-cpu"))
+            or layout != "single" or phases != "unified"):
+        raise OptionRefused("--fast needs a GPU backend, --layout single and --phases unified")
+    if power_mode != "off":
+        raise OptionRefused("--fast cannot tune power settings. Use --power off")
+    if opts.rate_check and (opts.arrival_rate is not None or
+                            (constraints is not None and constraints.arrival_rate is not None)):
+        raise OptionRefused("--fast cannot run the open-loop arrival test. Use --rate-check off")
+    if opts.seed:
+        from rigtune.seed import RECIPE, parse_command
+
+        if opts.seed != RECIPE:
+            try:
+                seed = parse_command(opts.seed)
+            except ValueError as exc:
+                raise OptionRefused(f"--seed: {exc}") from None
+            if seed.fixed_args is not None or seed.fields.get("tp", 1) != 1:
+                raise OptionRefused("--fast needs a single-GPU seed without parallel groups")
+
+
 def check_distributed_options(opts: SearchOptions, hw: HardwareDescriptor, layout: str = "single",
                               phases: str = "unified") -> None:
     """Refuse, before any calibration, options the multi-GPU searches do not carry out."""
@@ -1798,6 +1836,9 @@ def resolve_profile(
     say("probe")
     hw = hw or probe()
     opts = options or SearchOptions()
+    check_fast_options(opts, hw, power_mode, layout=layout if layout != "single" else plan_layout,
+                       phases=phases, skip_calibration=skip_calibration, constraints=constraints,
+                       backend=force_backend)
     if phases != "unified" and layout != "single":
         raise RuntimeError("choose either --phases (disaggregated prefill/decode) or --layout (replicas, tp), not both")
     if opts.kernel and (phases != "unified" or layout != "single"):
@@ -1827,6 +1868,8 @@ def resolve_profile(
     candidates, reg = select(hw, spec, force=force_backend, workload=workload, report_reuse=opts.report_reuse)
     if not candidates:
         raise RuntimeError("no backend supports this machine/model; run `rigtune probe` for details")
+    if opts.fast and any(name.endswith("-cpu") for name in candidates):
+        raise OptionRefused("--fast needs a GPU backend")
     say("prepare + plan")
     plan = prepare_and_plan(hw, spec, candidates, reg, materialize=not skip_calibration, workload=workload,
                             quants=opts.search_quants(), speculative_all=opts.speculative_all,
