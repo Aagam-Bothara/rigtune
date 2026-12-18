@@ -155,6 +155,8 @@ ENV_SETTLE_S = 10.0  # what a launch the machine killed waits before it runs aga
 _CAUSE_KINDS = {MM_PROFILING_FAILED: "mm_profiling", LOAD_FAILED: "load_failure", SUFFIX_FAILED: "suffix_unusable",
                 ARCTIC_PLUGIN_FAILED: "arctic_plugin", SUFFIX_TRIAL_ERROR: "startup_other",
                 QUANT_REFUSED: "quant_refused"}
+_START_FAILURES = {*_CAUSE_KINDS.values(), "oom_startup", "draft_refused", "draft_unavailable",
+                   "kernel_refused", "drafter_refused"}
 BUDGET_SKIPPED = "skipped: calibration budget reached"
 KERNEL_REFUSED = "the engine refused a kernel setting"
 
@@ -765,12 +767,16 @@ class SubprocessTrialRunner:
                 status = "overridden"
             if name == "drain" and not (timing.group_exited and timing.released):
                 status = "unverified"
-            if not timing.healthy and not result.ok:
+            if result.failure_kind in _START_FAILURES:
                 # A treated launch cannot establish an OOM, precision or kernel refusal.
                 result.error = f"startup experiment failed: {name}"
                 result.failure_kind = "startup_experiment"
+            elif status == "failed" and not timing.healthy:
+                # Host kills and deadlines say nothing about the experiment. Keep the
+                # original error and the normal retry policy for the next attempt.
+                status = "unverified"
             result.startup_experiment = StartupExperiment(name=name, status=status)
-            if status != "measured":
+            if status in ("failed", "overridden") or (name == "drain" and status == "unverified"):
                 self._experiment_failed = True
         if self._stamps is not None:  # an engine process was started for this trial, ready or not
             started, ready, log, stopped = self._stamps

@@ -149,3 +149,44 @@ def test_engine_override_is_not_counted_as_a_fork_measurement(setup, monkeypatch
     assert result.model_dump()["startup_experiment"] == {"name": "fork", "status": "overridden"}
     assert "PRIVATE" not in result.model_dump_json()
     assert runner.run(cfg, "batch").startup_experiment is None
+
+
+@pytest.mark.parametrize("cause", ["env_killed", "deadline"])
+def test_external_start_failure_preserves_retry_and_experiment(setup, monkeypatch, cause):
+    from contextlib import nullcontext
+
+    from rigtune.backends import startup_policy as policy
+    from rigtune.calibrate import deadline
+
+    build, seen = setup
+    monkeypatch.setattr(policy, "linux", lambda: True)
+    monkeypatch.setattr(policy, "apply_prefetch", lambda spec, *a: spec.args.append("P"))
+    runner, cfg = build("vllm", "prefetch")
+
+    def interrupted(self, timeout):
+        if cause == "deadline":
+            raise deadline.TrialExpired()
+        return False
+
+    monkeypatch.setattr(_Live, "wait_ready", interrupted)
+    monkeypatch.setattr(doctor, "oom_kills_between", lambda *a: 1)
+    monkeypatch.setattr(deadline, "trial_deadline", lambda _: nullcontext())
+    if cause == "deadline":
+        runner.deadline = 100
+        runner.require_load = True
+    result = runner.run(cfg, "batch")
+    assert not result.ok
+    if cause == "env_killed":
+        assert search.failure_kind(result) == "env_killed" and result.error.startswith(search.ENV_KILLED)
+    else:
+        assert search.failure_kind(result) == "crashed" and "deadline expired" in result.error
+    assert result.startup_experiment.status == "unverified"
+    monkeypatch.setattr(_Live, "wait_ready", lambda self, timeout: True)
+    if cause == "env_killed":
+        staged = search.StagedSearch("throughput", runner, sleep=lambda _: None)
+        assert staged._once_more(cfg, "batch", result).ok
+    else:
+        runner.deadline = None
+        runner.require_load = False
+        assert runner.run(cfg, "batch").ok
+    assert [spec.args for spec in seen] == [["engine", "P"], ["engine", "P"]]
