@@ -503,6 +503,30 @@ When it is not launched, a note in the profile says which of these applied. An e
 start-up is recorded with the failure kind `kernel_refused`. `--kernel` is not tried under `--layout` or `--phases`.
 The setting is part of the profile's cache key, so serve the profile with the same `--kernel`.
 
+#### Fused-MoE kernel tables (`moecfg`, `--tune-kernels`)
+
+vLLM picks the tile sizes of its Triton fused-MoE kernel from a table named after the expert count, the expert width,
+the card and the weight type. With no table for the card it logs "Using default MoE config. Performance might be
+sub-optimal!" and uses a generic default: Gemma 4 26B FP8 did on all 22 starts on an RTX PRO 6000 Blackwell Server
+Edition, for which vLLM 0.33 ships no table while it ships one for the Workstation Edition of the same chip.
+
+- **`--kernel auto`** reads that line from the leader's start-up log. When rigtune lists a sibling card (one chip
+  under two names: today only the RTX PRO 6000 Blackwell Server and Workstation Editions) whose table vLLM ships, it
+  stages that table under the missing name in a private folder (`VLLM_TUNED_CONFIG_FOLDER`) and tries it as one more
+  candidate, beside the leader. Nothing is written to vLLM's own folder.
+- **`--tune-kernels N`** (with `--kernel auto`, vLLM 0.33) also tunes a table for the exact shape on this card, for
+  up to N minutes (1 to 10, inside `--budget`), while no engine holds the GPU. It works over vLLM's benchmark grid of
+  batch sizes, never the number of users; each row keeps its control (the sibling's row, else vLLM's default) unless
+  a candidate gave the same output and was more than 3% faster. The tuned table is a third candidate; it is cached
+  and reused for the same model, revision, engine, card, shape and software.
+
+A table counts only when the engine's log says it loaded it from the staged folder; otherwise the trial fails as
+`kernel_refused`. Each candidate is kept only if it wins on the objective, like any other setting. The pick names the
+table set by its digest (`moecfg=<16 hex digits>`, in `~/.rigtune/moe-tables/`), `serve` warns when vLLM does not load
+it, and `rigtune bundle` carries it to another machine (a shipped table by name and digest, rebuilt from that
+machine's own vLLM; a tuned one as checked rows). The Hub does not carry tables. If you set
+`VLLM_TUNED_CONFIG_FOLDER` yourself, rigtune leaves it alone and tries no table. **None of this has run on hardware.**
+
 Every launched trial's start-up cost is recorded in the trial ledger beside the trial: seconds from launch to the
 first healthy answer, and for vLLM the CUDA-graph capture time and size, the seconds spent compiling, whether the
 compile cache was hit, the seconds of the first forward's profiling and warm-up run (where Triton compiles and
