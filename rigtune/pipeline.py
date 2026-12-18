@@ -591,6 +591,37 @@ def gpu_pool_bytes(leader: TrialResult, hw: HardwareDescriptor, pm: PreparedMode
 MAX_AUTO_KERNELS = 4  # cap auto kernel search trials per engine so calibration stays bounded
 
 
+def moe_table_variant(leader: TrialResult, be: BaseBackend, pm: PreparedModel) -> Tuple[Optional[Config], Optional[str]]:
+    """(one config staging a sibling card's shipped MoE tables, a note), when vLLM fell back to its default MoE kernel
+    config on `leader` (StartupCost.moe_default) and rigtune.moe_tables lists a sibling card whose table vLLM ships;
+    (None, a note saying why not) when it fell back without one; (None, None) when it did not fall back. The variant
+    is `leader`'s config with `moecfg` added, so it costs one launch and no tuning."""
+    import os
+
+    from rigtune import kernels, moe_tables
+
+    c = leader.config
+    missing = leader.startup.moe_default if leader.startup is not None else None
+    if c.backend != "vllm" or not missing:
+        return None, None
+    settings = kernels.parse(c.kernels) if c.kernels else {}
+    if "moecfg" in settings:
+        return None, None
+    lead = "MoE kernel table not tried: vLLM ran its default MoE kernel config"
+    if os.environ.get(moe_tables.ENV):
+        return None, f"{lead}, and {moe_tables.ENV} is set here, so vLLM would read that folder, not a staged table"
+    files, sources, why = moe_tables.sibling_tables(missing)
+    if not files:
+        return None, f"{lead}; " + ("; ".join(why) if why else "it looked outside vLLM's own configs/ folder")
+    dig = moe_tables.save(files, sources)
+    variant = c.model_copy(update={"kernels": kernels.format_settings({**settings, "moecfg": dig})})
+    refusal = be.config_refusal(variant, pm)
+    if refusal:
+        return None, f"{lead}; the staged table was refused: {refusal}"
+    tried = "; ".join(f"{name} from {sources[name].split(':', 1)[1]}" for name in sorted(files))
+    return variant, f"MoE kernel table: vLLM ran its default MoE kernel config, so trying set {dig} ({tried})"
+
+
 def kernel_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: "PlanResult", setting: str,
                        workload: Optional[Workload] = None):
     """--kernel: (leader trial) -> (leader configs with kernel setting(s), optional note).
@@ -615,6 +646,7 @@ def kernel_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan
                                                busiest_users=busiest, capability=cap)
             admitted: List[Config] = []
             skipped: List[str] = []
+            moe, moe_note = moe_table_variant(leader, be, pm)  # one launch beside the cap, tried first
             for item in proposed:
                 if len(admitted) >= MAX_AUTO_KERNELS:
                     break
@@ -631,11 +663,14 @@ def kernel_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan
                     skipped.append(f"{item} (does not fit in memory)")
                     continue
                 admitted.append(variant)
+            notes = [moe_note] if moe_note else []
+            if moe is not None:
+                admitted.insert(0, moe)
             if not admitted:
                 why = "; ".join(skipped[:3]) if skipped else "no candidates generated"
-                return [], f"kernel auto offered nothing on {c.backend}: {why}"
+                return [], "; ".join([f"kernel auto offered nothing on {c.backend}: {why}", *notes])
             tried = ", ".join(v.kernels or "" for v in admitted)
-            return admitted, f"kernel auto on {c.backend}: trying {tried}"
+            return admitted, "; ".join([f"kernel auto on {c.backend}: trying {tried}", *notes])
 
         return auto_fn
 
