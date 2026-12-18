@@ -10,9 +10,11 @@ import socket
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Protocol, Sequence, Tuple, Union, runtime_checkable
+from typing import Callable, ContextManager, Dict, List, Optional, Protocol, Sequence, Tuple, Union, runtime_checkable
 
 import httpx
 
@@ -73,6 +75,10 @@ class LaunchSpec:
     shown: Optional[str] = None  # the command as a log may print it, when its arguments hold a secret (recipes.py)
 
 
+# An optional trial guard must own the private group even if interrupted during launch.
+_trial_launch: ContextVar[Callable[[Process], ContextManager]] = ContextVar("trial_launch", default=nullcontext)
+
+
 class Process:
     """A launched backend server: subprocess + readiness probe + logs."""
 
@@ -117,19 +123,18 @@ class Process:
         if sys.platform != "win32":
             kwargs["start_new_session"] = True  # own process group so we can kill children
         try:
-            self._proc = subprocess.Popen(
-                self.spec.args,
-                env=env,
-                cwd=self.spec.cwd,
-                stdout=stdout,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                **kwargs,
-            )
-        except Exception:
-            if self._log_fh is not None:
-                self._log_fh.close()
-                self._log_fh = None
+            with _trial_launch.get()(self):
+                self._proc = subprocess.Popen(
+                    self.spec.args,
+                    env=env,
+                    cwd=self.spec.cwd,
+                    stdout=stdout,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    **kwargs,
+                )
+        except BaseException:
+            self.close_log()
             raise
         self._reaped = False
         self.started_at = time.monotonic()
@@ -213,10 +218,13 @@ class Process:
                     pass
             self._reaped = True
         finally:
-            fh = self._log_fh
-            self._log_fh = None
-            if fh is not None:
-                fh.close()
+            self.close_log()
+
+    def close_log(self) -> None:
+        fh = self._log_fh
+        self._log_fh = None
+        if fh is not None:
+            fh.close()
 
     def log_size(self) -> int:
         """Bytes in the log so far: where log_since starts reading the lines written after this point."""
