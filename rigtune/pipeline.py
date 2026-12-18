@@ -730,7 +730,7 @@ def moe_tuned_variant(leader: TrialResult, be: BaseBackend, pm: PreparedModel, m
                     return moe_tune.nearest_row(sibling, m) if sibling else (defaults or {}).get(m)
                 block = tuple(spec["block_shape"]) if spec["block_shape"] else None
                 res = moe_tune.tune(worker.measure, control, deadline, block_shape=block,  # type: ignore[arg-type]
-                                    interrupted=(moe_tune.WorkerError,))
+                                    interrupted=(moe_tune.WorkerDeadline,))
             finally:
                 worker.close()
             if not res.table:
@@ -738,7 +738,9 @@ def moe_tuned_variant(leader: TrialResult, be: BaseBackend, pm: PreparedModel, m
             notes.append(f"{name}: {res.note}")
             files[name] = res.table
             moe_tune.remember(key, moe_tables.save({name: res.table}, {name: "tuned"}))
-    except (moe_tune.WorkerError, ValueError, OSError) as exc:
+    except moe_tune.WorkerError as exc:  # refused or failed: nothing is kept, nothing remembered
+        return None, f"MoE kernel tuning failed and was discarded: {exc} ({time.monotonic() - start:.0f} s spent)"
+    except (ValueError, OSError) as exc:
         return None, f"{lead}: {exc} ({time.monotonic() - start:.0f} s spent)"
     dig = moe_tables.save(files, {name: "tuned" for name in files})
     settings = {k: v for k, v in (kernels.parse(c.kernels) if c.kernels else {}).items() if k != "moecfg"}

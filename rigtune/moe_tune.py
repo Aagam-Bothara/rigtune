@@ -190,6 +190,11 @@ class WorkerError(RuntimeError):
     """The worker refused, failed, or did not answer by the deadline; it has been stopped."""
 
 
+class WorkerDeadline(WorkerError):
+    """The tuning deadline passed while the worker was measuring; it has been stopped. Only this ends a tuning run
+    early with the rows already tuned kept: any other WorkerError is a failure, and the run is discarded."""
+
+
 class WorkerClient:
     """rigtune.moe_tune_worker in `python`, answering one request at a time, stopped on any error and at the
     deadline (time.monotonic): nothing it starts outlives a request it did not answer in time."""
@@ -240,7 +245,7 @@ class WorkerClient:
             left = self.deadline - time.monotonic()
             if left <= 0:
                 self.close()
-                raise WorkerError("the tuning deadline passed")
+                raise WorkerDeadline("the tuning deadline passed")
             try:
                 line = self._lines.get(timeout=left)
             except queue.Empty:

@@ -61,7 +61,7 @@ def test_a_refusal_is_an_error_and_the_worker_is_stopped(tmp_path):
 def test_a_hanging_worker_is_stopped_at_the_deadline(tmp_path):
     script = _script(tmp_path, "sys.stdin.readline(); time.sleep(120)\n")
     started = time.monotonic()
-    with pytest.raises(tu.WorkerError, match="deadline"):
+    with pytest.raises(tu.WorkerDeadline, match="deadline"):
         tu.WorkerClient(sys.executable, SPEC, time.monotonic() + 2, script=script)
     assert time.monotonic() - started < 20
 
@@ -69,8 +69,9 @@ def test_a_hanging_worker_is_stopped_at_the_deadline(tmp_path):
 def test_a_malformed_row_answer_stops_it(tmp_path):
     bad = GOOD.replace('[5e-4] + [None] * (n - 1)', '[5e-4]')
     w = tu.WorkerClient(sys.executable, SPEC, time.monotonic() + 60, script=_script(tmp_path, bad))
-    with pytest.raises(tu.WorkerError, match="answered row"):
+    with pytest.raises(tu.WorkerError, match="answered row") as exc:
         w.measure(4, ROW, [ROW, ROW])
+    assert not isinstance(exc.value, tu.WorkerDeadline)  # a bad answer is a failure, not the deadline
     assert w._proc.poll() is not None
 
 

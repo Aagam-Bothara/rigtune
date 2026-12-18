@@ -172,7 +172,7 @@ def test_a_worker_stopped_at_the_deadline_keeps_what_it_tuned(setup, monkeypatch
         def measure(self, m, control, candidates):
             Stops.calls += 1
             if Stops.calls == 3:
-                raise tu.WorkerError("the tuning deadline passed")
+                raise tu.WorkerDeadline("the tuning deadline passed")
             times = [1.0] * len(candidates)
             times[0] = 0.5
             return 1.0, times
@@ -227,3 +227,24 @@ def test_groups_that_do_not_say_which_the_experts_use_are_refused(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps({**GEMMA_TEXT, "quantization_config": groups}))
     with pytest.raises(ValueError, match="experts"):
         moe_shape(str(tmp_path), SERVER)
+
+
+@pytest.mark.parametrize("crash_on", [1, 2])
+def test_a_worker_that_crashes_discards_the_run_and_says_so(setup, monkeypatch, crash_on):
+    fn, leader, _ = setup
+
+    class Crashes(FakeWorker):
+        calls = 0
+
+        def measure(self, m, control, candidates):
+            Crashes.calls += 1
+            if Crashes.calls == crash_on:
+                raise tu.WorkerError("the worker exited")
+            times = [1.0] * len(candidates)
+            times[0] = 0.5
+            return 1.0, times
+    monkeypatch.setattr(tu, "WorkerClient", Crashes)
+    admitted, note = fn()(leader)
+    assert len(_tables(admitted)) == 1  # the sibling's table only
+    assert "worker exited" in note and "deadline" not in note and "no candidate beat" not in note
+    assert not (mt.store_dir() / "tuned-index.json").exists()  # nothing remembered for a later calibration
