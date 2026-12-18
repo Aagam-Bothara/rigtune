@@ -1,0 +1,163 @@
+"""The 0.8 base pilot rehearsed offline: the whole flow against stand-in engines, the pass rules, and each failure the
+runbook lists. No GPU, Modal or network."""
+
+import json
+import time
+
+import pytest
+
+from benchmarks import gpu08
+from benchmarks import modal_pilot08 as mp
+
+
+def _job(tmp_path, fault=None, seconds=7500):
+    out = tmp_path / "results"
+    out.mkdir(exist_ok=True)
+    env = {"RIGTUNE_HOME": str(out / "home")}
+    return gpu08.Job("pilot", True, out, time.monotonic() + seconds, env, fault)
+
+
+def test_the_dry_run_passes_end_to_end_and_records_every_proof(tmp_path):
+    report = mp.run(_job(tmp_path))
+    assert report["status"] == "PASS", report["summary"]
+    s, v = report["searches"], report["validation"]
+    assert set(s["order"]) == {"default", "fast"} and s["default"]["wall_s"] > s["fast"]["wall_s"] > 0
+    labels = [x["label"] for x in v["launches"]]
+    assert labels[0] == "stock" and sorted(labels[1:]) == ["default-1", "default-2", "default-3",
+                                                           "fast-1", "fast-2", "fast-3"]
+    for launch in v["launches"]:
+        assert launch["ok"] and launch["users"] == 64 and launch["req_s"] > 0 and launch["valid_labels_s"] > 0
+        assert launch["ttft_p95_ms"] > 0 and launch["prefix_reuse"] is not None and launch["cold_pass"]
+        assert launch["overlap"] is not None
+    assert len(v["pairs"]) == 3 and all(p["valid_labels_ratio"] > 0 for p in v["pairs"])
+    assert v["agreement"]["default"]["share"] >= .97 and v["agreement"]["fast"]["share"] >= .97
+    assert v["gsm8k"]["default"]["certified"] and v["gsm8k"]["fast"]["certified"]
+    assert report["workload"]["holdout_lines"] == mp.HOLDOUT and report["workload"]["search_lines"] > 0
+    assert report["pin"]["revision"] == mp.REVISION
+
+
+def test_searches_run_from_one_command_with_text_only_and_req_s_and_no_kernel_work(tmp_path):
+    report = mp.run(_job(tmp_path))
+    for arm, budget in (("default", "30m"), ("fast", "15m")):
+        argv = report["searches"][arm]["argv"]
+        assert argv[:3] == ["rigtune", "bench", mp.MODEL] and argv[argv.index("--seed") + 1] == mp.SEED
+        assert "--text-only" in argv and argv[argv.index("--optimise") + 1] == "req_s"
+        assert argv[argv.index("--budget") + 1] == budget and ("--fast" in argv) == (arm == "fast")
+        assert "--kernel" not in argv and "--tune-kernels" not in argv  # G-I stay off in the base pilot
+        assert argv[argv.index("--workload") + 1] == "classify-shared"
+
+
+def test_each_search_starts_from_its_own_empty_home(tmp_path):
+    report = mp.run(_job(tmp_path))
+    homes = [report["searches"][arm]["home"] for arm in ("default", "fast")]
+    assert homes[0] != homes[1] and all(h.endswith(("home-default", "home-fast")) for h in homes)
+
+
+def test_picks_are_frozen_before_the_held_out_reports_exist(tmp_path):
+    report = mp.run(_job(tmp_path))
+    events = report["events"]
+    assert events.index("picks frozen") < events.index("held-out file written")
+    for arm in ("default", "fast"):
+        assert len(report["searches"][arm]["profile_sha256"]) == 64
+
+
+def test_telemetry_that_is_missing_stays_unknown_and_is_never_made_up(tmp_path):
+    report = mp.run(_job(tmp_path, "telemetry"))
+    for launch in report["validation"]["launches"]:
+        assert launch["prefix_reuse"] is None and launch["overlap"] is None and not launch["cold_pass"]
+    assert "unknown" in report["summary"]
+    assert report["status"] == "PASS"  # missing diagnostics do not decide the claims; they are reported missing
+
+
+def test_a_level_that_times_out_is_inconclusive_and_the_rest_is_kept(tmp_path):
+    report = mp.run(_job(tmp_path, "timeout"))
+    assert report["status"] == "INCONCLUSIVE"
+    bad = [x for x in report["validation"]["launches"] if not x["ok"]]
+    assert len(bad) == 1 and "timed out" in bad[0]["error"]
+    assert len(report["validation"]["launches"]) == 7  # the others still ran and were saved
+    assert "timed out" in report["summary"]
+
+
+def test_an_engine_that_fails_to_start_is_inconclusive_not_a_loss(tmp_path):
+    report = mp.run(_job(tmp_path, "start"))
+    assert report["status"] == "INCONCLUSIVE"
+    assert any("did not start" in (x["error"] or "") for x in report["validation"]["launches"])
+
+
+def test_too_little_time_left_stops_cleanly_with_saved_progress(tmp_path):
+    job = _job(tmp_path, seconds=60)
+    report = mp.run(job)
+    assert report["status"] == "INCONCLUSIVE" and "time" in report["summary"]
+    assert json.loads((job.out / "progress.json").read_text())["stage"]
+
+
+def _complete(**over):
+    v = {"launches": [{"label": "stock", "ok": True}] + [{"label": f"{a}-{i}", "ok": True}
+                                                        for i in (1, 2, 3) for a in ("default", "fast")],
+         "pairs": [{"valid_labels_ratio": 1.0}] * 3,
+         "agreement": {"default": {"share": .99}, "fast": {"share": .99}},
+         "gsm8k": {"default": {"certified": True}, "fast": {"certified": True}}}
+    s = {"default": {"wall_s": 1800.0, "pick": "a"}, "fast": {"wall_s": 900.0, "pick": "b"}}
+    report = {"searches": s, "validation": v, "pin": {"same": True}}
+    for key, value in over.items():
+        target, name = key.split("__")
+        (s if target == "s" else v)[name] = value
+    return report
+
+
+def test_the_pass_rules_hold_and_each_one_alone_can_fail_the_pilot():
+    assert mp.verdict(_complete())["status"] == "PASS"
+    slow = _complete()
+    slow["searches"]["fast"]["wall_s"] = 0.56 * 1800
+    assert mp.verdict(slow)["status"] == "FAIL"
+    assert mp.verdict(_complete(v__pairs=[{"valid_labels_ratio": .96}] * 2 + [{"valid_labels_ratio": 1.2}]))[
+        "status"] == "FAIL"
+    disagree = _complete()
+    disagree["validation"]["agreement"]["fast"]["share"] = .96
+    assert mp.verdict(disagree)["status"] == "FAIL"
+    worse = _complete()
+    worse["validation"]["gsm8k"]["default"]["certified"] = False
+    assert mp.verdict(worse)["status"] == "FAIL"
+
+
+def test_the_wall_time_rule_is_at_most_fifty_five_percent_inclusive():
+    edge = _complete()
+    edge["searches"]["fast"]["wall_s"] = 0.55 * 1800
+    assert mp.verdict(edge)["status"] == "PASS"
+
+
+@pytest.mark.parametrize("change", ["missing launch", "no pick", "moved revision", "short pairs"])
+def test_anything_incomplete_is_inconclusive_never_a_pass_or_a_loss(change):
+    r = _complete()
+    if change == "missing launch":
+        r["validation"]["launches"][3]["ok"] = False
+    elif change == "no pick":
+        r["searches"]["fast"]["pick"] = None
+    elif change == "moved revision":
+        r["pin"]["same"] = False
+    else:
+        r["validation"]["pairs"] = r["validation"]["pairs"][:2]
+    assert mp.verdict(r)["status"] == "INCONCLUSIVE"
+
+
+def test_the_matched_ratio_uses_valid_labels_so_invalid_answers_cannot_raise_it():
+    stock = {"valid_labels_s": 10.0, "req_s": 10.0}
+    fast_but_wrong = {"valid_labels_s": 5.0, "req_s": 20.0}
+    pair = mp.pair_ratio({"valid_labels_s": 10.0, "req_s": 10.0}, fast_but_wrong)
+    assert pair["valid_labels_ratio"] == .5 and pair["req_s_ratio"] == 2.0
+    assert mp.pair_ratio(stock, {"valid_labels_s": None, "req_s": 9.0})["valid_labels_ratio"] is None
+
+
+def test_agreement_counts_only_items_stock_answered_validly():
+    stock = ["A", "B", None, "C"]
+    pick = ["A", "C", "A", None]
+    got = mp.agreement(stock, pick)
+    assert got == {"share": 1 / 3, "agreed": 1, "judged": 3}
+
+
+def test_the_summary_names_the_claims_and_never_a_report_text(tmp_path):
+    report = mp.run(_job(tmp_path))
+    text = report["summary"]
+    assert "fast wall" in text and "valid labels/s" in text and "agreement" in text and "GSM8K" in text
+    saved = json.dumps(report)
+    assert mp.pl.PREFACE.strip() not in saved and mp.pl.QUESTION.strip() not in saved

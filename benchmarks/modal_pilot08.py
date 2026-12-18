@@ -1,0 +1,574 @@
+"""The 0.8 base pilot (PLAN-0.8.md, "Paid pilot proposal", items 1 and 2). Not yet run on a GPU.
+
+One RTX PRO 6000 Blackwell Server Edition serves RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic (pinned) as a classifier:
+a 10k-token shared system prompt, 2.5k tokens of a US government report, one topic letter capped at 2 tokens, 64
+users (benchmarks/pilot08_labels.py). Within a 125-minute cap:
+
+1. Setup and startup controls (10 min): check the card and engine, pin the model, cache its weights, build the
+   report lines, and time the stock command's start to healthy with spawn and, where rigtune's fork policy calls
+   it safe, with fork, in a random order. An effect that cannot be isolated is reported unknown.
+2. Two searches from the same command (`SEED`), in a random order, each from an empty rigtune home: the default
+   search for 30 minutes and `--fast` for 15, both `--text-only --optimise req_s` on the search lines. Kernel
+   tables, tuning, long-prefill and admission work (parts G to I) stay off. Each pick is frozen (hashed) before the
+   held-out lines are written.
+3. Validation (70 min): stock, then three fresh pairs of the default and fast picks in alternating order, each a
+   fresh launch on the held-out lines at 64 users. On its warm engine each launch answers every held-out line once
+   for label agreement, and stock and each pick's first launch answer GSM8K (stock twice, for its own noise).
+
+The pass rules (verdict): the fast search's actual wall time at most 55% of the default's; the median, over the
+three pairs, of the fast pick's valid labels/s over the default pick's at least 0.97 (valid labels/s, so invalid,
+missing or late answers cannot raise it); each pick's labels agree with stock's valid labels on at least 97% of the
+held-out lines; and each pick's GSM8K score is certified within 3 points of stock's (calibrate/paired.py). A missing
+or incomplete measurement is INCONCLUSIVE, never a pass or a loss. Agreement is not accuracy; one model on one card
+cannot make --fast the default.
+
+    python -m benchmarks.modal_pilot08 --dry-run [--fault telemetry|timeout|start]
+    python -m benchmarks.modal_pilot08 --execute      # paid, needs approval; see benchmarks/GPU-0.8.md
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import random
+import shutil
+import statistics
+import subprocess
+import time
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from benchmarks import pilot08_labels as pl
+
+MODEL = "RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic"
+REVISION = "24225d6fc3613bb4367d1b48953d2c35722c9135"  # resolved from the Hub on 17 December 2026
+GPU = "RTX PRO 6000 Blackwell Server Edition"
+SEED = f"vllm serve {MODEL} --language-model-only --max-model-len 16384"
+USERS, HOLDOUT = 64, 300
+BUDGETS = {"default": "30m", "fast": "15m"}
+CAPS = {"setup": 600, "default": 1800, "fast": 900, "validate": 4200}  # seconds, as the plan reserves them
+SEARCH_SLACK = 300  # a search may overrun its budget by this much before it is stopped
+LAUNCH_S = 540  # a validation launch needs about this long: start, 256 requests, agreement, cleanup
+GSM8K_S = 240  # and this much more when it is graded
+WALL_RATIO, MATCHED, AGREE, TOLERANCE = .55, .97, .97, .03
+
+
+class Failed(Exception):
+    """A fixed, safe message for the report."""
+
+
+# ------------------------------------------------------------------------------------------------ the pass rules
+def pair_ratio(default: Dict[str, Any], fast: Dict[str, Any]) -> Dict[str, Optional[float]]:
+    """Fast over default for one pair, on valid labels/s (the claim) and requests/s (shown beside it)."""
+
+    def ratio(key):
+        a, b = default.get(key), fast.get(key)
+        return b / a if a and b is not None and a > 0 else None
+
+    return {"valid_labels_ratio": ratio("valid_labels_s"), "req_s_ratio": ratio("req_s")}
+
+
+def agreement(stock: List[Optional[str]], pick: List[Optional[str]]) -> Dict[str, Any]:
+    """The share of held-out lines stock answered with a valid label on which the pick gave the same label."""
+    judged = [(s, p) for s, p in zip(stock, pick) if s is not None]
+    agreed = sum(1 for s, p in judged if p == s)
+    return {"share": agreed / len(judged) if judged else None, "agreed": agreed, "judged": len(judged)}
+
+
+def verdict(report: Dict[str, Any]) -> Dict[str, Any]:
+    """PASS only when every rule is met on complete measurements; FAIL when one is missed on complete ones;
+    INCONCLUSIVE when anything is missing."""
+    s, v = report.get("searches", {}), report.get("validation", {})
+    missing = []
+    if not report.get("pin", {}).get("same"):
+        missing.append("the model revision the searches used is not the pinned one")
+    for arm in ("default", "fast"):
+        if not s.get(arm, {}).get("pick") or not s.get(arm, {}).get("wall_s"):
+            missing.append(f"no {arm} pick")
+    launches = v.get("launches", [])
+    if len(launches) != 7 or not all(x.get("ok") for x in launches):
+        missing.append("not every validation launch completed")
+    pairs = [p.get("valid_labels_ratio") for p in v.get("pairs", [])]
+    if len(pairs) != 3 or any(r is None for r in pairs):
+        missing.append("not three complete pairs")
+    agree = {arm: v.get("agreement", {}).get(arm, {}).get("share") for arm in ("default", "fast")}
+    gsm = {arm: v.get("gsm8k", {}).get(arm, {}).get("certified") for arm in ("default", "fast")}
+    if None in agree.values():
+        missing.append("label agreement not measured")
+    if None in gsm.values():
+        missing.append("GSM8K not graded")
+    if missing:
+        return {"status": "INCONCLUSIVE", "reasons": missing}
+    wall = s["fast"]["wall_s"] / s["default"]["wall_s"]
+    median = statistics.median(pairs)
+    rules = {"fast wall at most 55% of default": wall <= WALL_RATIO + 1e-9,
+             "median matched valid labels/s at least 0.97": median >= MATCHED,
+             "label agreement at least 97% for both picks": all(a >= AGREE for a in agree.values()),
+             "GSM8K certified within 3 points for both picks": all(gsm.values())}
+    failed = [name for name, ok in rules.items() if not ok]
+    return {"status": "FAIL" if failed else "PASS", "wall_ratio": wall, "median_ratio": median,
+            "rules": rules, "reasons": failed}
+
+
+# ------------------------------------------------------------------------------------------------ the flow
+def _left(job, reserve: float = 0.0) -> float:
+    left = job.left() - reserve
+    if left <= 0:
+        raise TimeoutError
+    return left
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _search_argv(arm: str, search_file: Path) -> List[str]:
+    argv = ["rigtune", "bench", MODEL, "--seed", SEED, "--text-only", "--optimise", "req_s",
+            "--workload", "classify-shared", "--workload-file", str(search_file), "--budget", BUDGETS[arm], "--save"]
+    return argv + ["--fast"] if arm == "fast" else argv
+
+
+def _launch_row(label: str, result) -> Dict[str, Any]:
+    """What one validation launch measured, at 64 users. Diagnostics the engine did not give stay None."""
+    m = result.metrics
+    level = m.by_concurrency.get(str(USERS), m) if m.by_concurrency else m
+    done = level.requests - level.failed
+    timing = getattr(result, "timing", None)
+    return {"label": label, "ok": bool(result.ok and level.concurrency == USERS and done > 0),
+            "error": result.error, "users": level.concurrency, "requests": level.requests,
+            "failed": level.failed, "req_s": done / level.duration_s if level.duration_s > 0 else None,
+            "valid_labels_s": level.valid_labels_s, "valid_labels": level.valid_labels,
+            "ttft_p95_ms": level.ttft_p95_ms, "prefix_reuse": level.prefix_reuse,
+            "reuse_source": level.reuse_source, "cold_pass": dict(m.cold_pass or {}),
+            "overlap": (timing.levels if timing is not None and timing.levels else None)}
+
+
+def _pairs_order(rng: random.Random) -> List[str]:
+    order = []
+    first = rng.choice(("default", "fast"))
+    for i in (1, 2, 3):
+        a, b = (first, "fast" if first == "default" else "default")
+        if i == 2:
+            a, b = b, a
+        order += [f"{a}-{i}", f"{b}-{i}"]
+    return order
+
+
+def _run(job, lab, report: Dict[str, Any]) -> None:
+    rng = random.Random(lab.seed())
+    say = report.setdefault("events", []).append
+    folder = Path(job.out) / "prompts"  # never snapshotted to the volume (gpu08.snapshot skips "prompts")
+    folder.mkdir(parents=True, exist_ok=True)
+
+    # 1. setup and startup controls
+    report["stage"] = "setup"
+    job.save(report)
+    setup_end = time.monotonic() + min(CAPS["setup"], _left(job))
+    hw = lab.hardware()
+    report["pin"] = {"revision": REVISION, "hub_now": lab.hub_revision()}
+    docs, tokenizer = lab.reports()
+    system = pl.SYSTEM_FILE.read_text(encoding="utf-8")
+    search, holdout = pl.build_lines(docs, tokenizer, system, holdout=HOLDOUT)
+    report["workload"] = {"search_lines": len(search), "holdout_lines": len(holdout),
+                          "system_tokens": len(tokenizer.encode(system, add_special_tokens=False).ids),
+                          "excerpt_tokens": pl.EXCERPT_TOKENS, "labels": pl.LABELS, "users": USERS}
+    search_file = folder / "search.jsonl"
+    pl.write_lines(search_file, search)
+    be, pm, stock = lab.prepare(hw)
+    controls = {"order": rng.sample(["spawn", "fork"], 2)}
+    for method in controls["order"]:
+        if time.monotonic() > setup_end:
+            controls[method] = {"seconds": None, "note": "not run: the setup allowance was spent"}
+            continue
+        controls[method] = lab.startup(method, be, pm, stock)
+    report["startup"] = controls
+    job.save(report)
+
+    # 2. the two searches, random order, each from an empty home, then frozen
+    report["searches"] = searches = {"order": rng.sample(["default", "fast"], 2)}
+    for i, arm in enumerate(searches["order"]):
+        report["stage"] = f"{arm} search"
+        job.save(report)
+        later = sum(CAPS[a] for a in searches["order"][i + 1:]) + LAUNCH_S * 7 + GSM8K_S * 3
+        timeout = min(CAPS[arm] + SEARCH_SLACK, _left(job, later))
+        home = Path(job.out) / f"home-{arm}"
+        argv = _search_argv(arm, search_file)
+        row = {"argv": argv, "budget": BUDGETS[arm], "home": str(home), "pick": None}
+        searches[arm] = row
+        row.update(lab.search(arm, argv, home, timeout))
+        job.save(report)
+    for arm in ("default", "fast"):
+        path = searches[arm].pop("profile", None)
+        if path:
+            frozen = Path(job.out) / f"pick-{arm}.json"
+            shutil.copyfile(path, frozen)
+            searches[arm]["profile_sha256"] = _sha(frozen)
+            searches[arm]["frozen"] = str(frozen.name)
+    say("picks frozen")
+    picks = {arm: lab.load_pick(Path(job.out) / f"pick-{arm}.json") for arm in ("default", "fast")
+             if searches[arm].get("profile_sha256")}
+    revisions = {p.model_revision for p in picks.values()}
+    report["pin"]["same"] = bool(picks) and revisions <= {REVISION}
+    for arm, p in picks.items():
+        searches[arm]["pick"] = p.config.key()
+
+    # 3. validation on the held-out lines, written only now
+    holdout_file = folder / "holdout.jsonl"
+    pl.write_lines(holdout_file, holdout)
+    say("held-out file written")
+    report["stage"] = "validation"
+    v = report["validation"] = {"launches": [], "order": ["stock"] + _pairs_order(rng)}
+    job.save(report)
+    labels: Dict[str, List[Optional[str]]] = {}
+    grades: Dict[str, str] = {}
+    for label in v["order"]:
+        arm = label.split("-")[0]
+        cfg, model = (stock, pm) if arm == "stock" else (picks[arm].config, picks[arm].prepared or pm) \
+            if arm in picks else (None, None)
+        graded = arm == "stock" or label.endswith("-1")
+        need = LAUNCH_S + (GSM8K_S * (2 if arm == "stock" else 1) if graded else 0)
+        if cfg is None:
+            v["launches"].append({"label": label, "ok": False, "error": "no pick to launch"})
+            continue
+        if job.left() < need:
+            v["launches"].append({"label": label, "ok": False, "error": "not run: too little time left"})
+            continue
+        result, said, outcomes, again = lab.validate(label, be, hw, cfg, model, holdout_file, graded)
+        row = _launch_row(label, result)
+        v["launches"].append(row)
+        if label in ("stock", "default-1", "fast-1") and said is not None:
+            labels[arm] = said
+        if outcomes is not None:
+            grades[arm] = outcomes
+        if again is not None:
+            grades["stock-again"] = again
+        job.save(report)
+    rows = {x["label"]: x for x in v["launches"]}
+    v["pairs"] = [pair_ratio(rows.get(f"default-{i}", {}), rows.get(f"fast-{i}", {}))
+                  for i in (1, 2, 3) if rows.get(f"default-{i}", {}).get("ok") and rows.get(f"fast-{i}", {}).get("ok")]
+    v["agreement"] = {arm: agreement(labels["stock"], labels[arm]) for arm in ("default", "fast")
+                      if "stock" in labels and arm in labels}
+    v["gsm8k"] = {arm: _gsm8k(grades.get("stock"), grades.get(arm), grades.get("stock-again"))
+                  for arm in ("default", "fast")}
+
+
+def _gsm8k(ref: Optional[str], pick: Optional[str], again: Optional[str]) -> Dict[str, Any]:
+    """The existing paired gate (bench/answers.py's rule): the 95% lower bound of pick minus stock above -3 points."""
+    from rigtune.accuracy_gate import _counts
+    from rigtune.calibrate.paired import certifies, score_bounds
+
+    if not ref or not pick:
+        return {"certified": None}
+    lost, gained, n = _counts(ref, pick)
+    out = {"certified": certifies(lost, gained, n, TOLERANCE), "lost": lost, "gained": gained, "n": n,
+           "lower_bound": round(score_bounds(lost, gained, n)[0], 4),
+           "stock_correct": ref.count("1"), "pick_correct": pick.count("1")}
+    if again:
+        flips = _counts(ref, again)
+        out["stock_noise_flips"] = flips[0] + flips[1]
+    return out
+
+
+def _summary(report: Dict[str, Any]) -> str:
+    verdict_ = report.get("verdict", {})
+    parts = []
+    s = report.get("searches", {})
+    if s.get("default", {}).get("wall_s") and s.get("fast", {}).get("wall_s"):
+        parts.append(f"fast wall {s['fast']['wall_s'] / 60:.1f} min vs default {s['default']['wall_s'] / 60:.1f} "
+                     f"({s['fast']['wall_s'] / s['default']['wall_s']:.0%}, needs <=55%)")
+    v = report.get("validation", {})
+    ratios = [p["valid_labels_ratio"] for p in v.get("pairs", []) if p.get("valid_labels_ratio") is not None]
+    if ratios:
+        parts.append(f"fast/default valid labels/s {'/'.join(f'{r:.3f}' for r in ratios)} "
+                     f"(median {statistics.median(ratios):.3f}, needs >=0.97)")
+    for arm, a in v.get("agreement", {}).items():
+        if a.get("share") is not None:
+            parts.append(f"{arm} label agreement with stock {a['share']:.1%} of {a['judged']}")
+    for arm, g in v.get("gsm8k", {}).items():
+        if g.get("certified") is not None:
+            parts.append(f"{arm} GSM8K {g['pick_correct']} vs stock {g['stock_correct']} of {g['n']} "
+                         f"(bound {g['lower_bound'] * 100:+.1f} pts, {'certified' if g['certified'] else 'NOT'})")
+    gaps = [x["label"] for x in v.get("launches", []) if x.get("ok") and
+            (x.get("prefix_reuse") is None or x.get("overlap") is None or not x.get("cold_pass"))]
+    if gaps:
+        parts.append(f"prefix hits, overlap or cold pass unknown on {len(gaps)} launch(es)")
+    bad = [f"{x['label']} {x['error']}" for x in v.get("launches", []) if not x.get("ok")]
+    if bad:
+        parts.append("failed launches: " + "; ".join(bad))
+    if report.get("error"):
+        parts.append(f"{report.get('stage')} stopped: {report['error']}")
+    reasons = verdict_.get("reasons") or []
+    if reasons:
+        parts.insert(0, ("Missed: " if verdict_.get("status") == "FAIL" else "Not decided: ") + "; ".join(reasons))
+    return ". ".join(parts) + "."
+
+
+def run(job) -> Dict[str, Any]:
+    report: Dict[str, Any] = {"stage": "start", "status": "INCONCLUSIVE"}
+    lab = StandIn(job) if job.dry else Real(job)
+    try:
+        _left(job)
+        _run(job, lab, report)
+        report["verdict"] = verdict(report)
+        report["status"] = report["verdict"]["status"]
+    except TimeoutError:
+        report["error"] = "too little time left"
+    except Failed as exc:
+        report.update(status="FAIL", error=str(exc))
+    except Exception as exc:  # never echo an exception's text: it can carry a command or a path
+        report.update(status="INCONCLUSIVE", error=type(exc).__name__)
+    report["summary"] = _summary(report)
+    job.save(report)
+    return report
+
+
+# ------------------------------------------------------------------------------------------------ the real lab
+class Real:
+    """What runs on the card: rigtune's own CLI and trial runner, vLLM 0.33.0 and the pinned checkpoint."""
+
+    def __init__(self, job):
+        self.job = job
+        self.token = job.env.get("HF_TOKEN") or None
+        for key in ("HF_TOKEN", "HF_ACCOUNT"):  # downloads only: rigtune and the engines never see it
+            os.environ.pop(key, None)
+
+    def seed(self) -> int:
+        return int.from_bytes(os.urandom(4), "big")
+
+    def hardware(self):
+        from rigtune import hardware
+
+        hw = hardware.probe()
+        if not (len(hw.gpus) == 1 and GPU in hw.gpu.name and hw.backend_version("vllm") == "0.33.0"):
+            raise Failed("expected one RTX PRO 6000 Blackwell Server Edition and vLLM 0.33.0")
+        return hw
+
+    def hub_revision(self) -> Optional[str]:
+        from huggingface_hub import HfApi, snapshot_download
+
+        from rigtune import pulled
+
+        now = HfApi(token=self.token).model_info(MODEL).sha
+        # The weights, outside every clock: the files vLLM loads, not every file in the repository.
+        snapshot_download(MODEL, revision=REVISION, token=self.token,
+                          allow_patterns=pulled._wanted_files(MODEL, REVISION, ["vllm"]))
+        return now
+
+    def reports(self):
+        from huggingface_hub import hf_hub_download
+        from tokenizers import Tokenizer
+
+        tok = Tokenizer.from_file(hf_hub_download(MODEL, "tokenizer.json", revision=REVISION, token=self.token))
+        return pl.load_documents(os.environ.get("HF_HUB_CACHE", ""), token=self.token), tok
+
+    def prepare(self, hw):
+        from rigtune import pulled, seed
+        from rigtune.backends import get_backend
+        from rigtune.models import ModelSpec
+
+        be = get_backend("vllm")
+        pm = pulled._prepare(be, ModelSpec(hf_id=MODEL, revision=REVISION), hw, "ckpt-fp8")
+        cfg, _ = seed.seed_config(seed.parse_command(SEED), hw, pm, be.precisions(hw))
+        return be, pm, cfg
+
+    def startup(self, method, be, pm, cfg) -> Dict[str, Any]:
+        from rigtune.backends import Process, free_port
+        from rigtune.backends.fork_policy import apply_fork
+
+        port = free_port()
+        spec = be.launch_spec(cfg, pm, port)
+        if method == "fork":
+            apply_fork(spec, cfg, pm, be)
+            if spec.runtime_env.get("VLLM_WORKER_MULTIPROC_METHOD") != "fork":
+                return {"seconds": None, "note": "unknown: rigtune's fork policy does not call fork safe here"}
+        log = self.job.out / "engine-logs" / f"startup-{method}.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        proc = Process(spec, port, f"http://127.0.0.1:{port}/health", log_path=log)
+        started = time.monotonic()
+        try:
+            proc.start()
+            ok = proc.wait_ready(timeout=min(400, _left(self.job)))
+            seconds = time.monotonic() - started if ok else None
+        finally:
+            proc.stop()
+        overridden = "Overriding VLLM_WORKER_MULTIPROC_METHOD" in log.read_text(encoding="utf-8", errors="replace")
+        note = "vLLM switched fork back to spawn: not a fork observation" if method == "fork" and overridden else ""
+        return {"seconds": None if overridden and method == "fork" else seconds, "note": note or None}
+
+    def search(self, arm, argv, home, timeout) -> Dict[str, Any]:
+        home.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ, RIGTUNE_HOME=str(home))
+        env.pop("RIGTUNE_STARTUP_TRIAL", None)  # part B's experiments stay off: both arms start the same way
+        started = time.monotonic()
+        with (self.job.out / f"search-{arm}.log").open("w", encoding="utf-8") as log:
+            try:
+                rc = subprocess.run(argv, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=timeout).returncode
+            except subprocess.TimeoutExpired:
+                rc = None
+        wall = time.monotonic() - started
+        profiles = sorted((home / "profiles").glob("*.json"), key=lambda p: p.stat().st_mtime)
+        return {"rc": rc, "wall_s": wall if rc == 0 else None, "timed_out": rc is None,
+                "profile": str(profiles[-1]) if rc == 0 and profiles else None}
+
+    def load_pick(self, path):
+        from rigtune.models import Profile
+
+        return Profile.model_validate_json(path.read_text(encoding="utf-8"))
+
+    def validate(self, label, be, hw, cfg, model, holdout_file, graded):
+        from rigtune.calibrate.search import SubprocessTrialRunner
+        from rigtune.calibrate.workload import get_workload, workload_from_file
+
+        template = replace(get_workload("classify-shared"), concurrencies=(USERS,))
+        workload = workload_from_file(holdout_file, template=template)
+        gate = _Gate(self, holdout_file, graded, twice=label == "stock")
+        os.environ["RIGTUNE_TRIAL_TIMING"] = "1"  # overlap and valid-load evidence on every launch alike
+        runner = SubprocessTrialRunner(backends={"vllm": be}, models={"vllm": model}, hw=hw, workload=workload,
+                                       log_dir=self.job.out / "engine-logs", gate=gate)
+        result = runner.run(cfg, f"validate {label}")
+        return result, gate.labels, gate.outcomes, gate.again
+
+
+class _Gate:
+    """Runs on each validation launch's warm engine, after its measurement: every held-out line once for its label,
+    and GSM8K for stock and each pick's first launch."""
+
+    def __init__(self, real, holdout_file: Path, graded: bool, twice: bool):
+        self.real, self.file, self.graded, self.twice = real, holdout_file, graded, twice
+        self.labels: Optional[List[Optional[str]]] = None
+        self.outcomes: Optional[str] = None
+        self.again: Optional[str] = None
+
+    def record(self, base_url: str, model: Optional[str], cfg) -> None:
+        lines = [json.loads(x) for x in self.file.read_text(encoding="utf-8").splitlines()]
+        self.labels = asyncio.run(_answer_labels(base_url, model, lines))
+        if self.graded:
+            from rigtune.bench.answers import RowGrader
+            from rigtune.evalset import load_eval_set
+
+            asked = load_eval_set("gsm8k", 300)
+            grader = RowGrader(items=asked.items, set_name=asked.name, sha256=asked.sha256)
+            if self.twice:
+                grader.twice.add("row")
+            grader.record(base_url, model, cfg, key="row")
+            self.outcomes, self.again = grader.grades.get("row"), grader.again.get("row")
+
+
+async def _answer_labels(base_url: str, model: Optional[str], lines: List[dict]) -> List[Optional[str]]:
+    """Each line's answer, judged as rigtune judges labels: the label it matched, or None."""
+    import httpx
+
+    from rigtune.calibrate.measure import label_matches
+
+    sem = asyncio.Semaphore(USERS)
+
+    async def one(client, line):
+        async with sem:
+            try:
+                r = await client.post("/v1/chat/completions", json={
+                    "model": model or MODEL, "messages": line["messages"], "max_tokens": line["max_tokens"],
+                    "temperature": 0})
+                text = r.json()["choices"][0]["message"]["content"] or ""
+            except Exception:
+                return None
+        return next((label for label in line["labels"] if label_matches(text, [label])), None)
+
+    async with httpx.AsyncClient(base_url=base_url, timeout=120, trust_env=False) as client:
+        return list(await asyncio.gather(*(one(client, line) for line in lines)))
+
+
+# ------------------------------------------------------------------------------------------------ stand-ins
+class StandIn:
+    """Offline: synthetic reports, a character tokenizer and stand-in engines and searches. Everything else is the
+    flow above and rigtune's own parsing of the files it writes. `job.fault` rehearses one failure."""
+
+    def __init__(self, job):
+        self.job = job
+
+    def seed(self) -> int:
+        return 8
+
+    def hardware(self):
+        return "stand-in card"
+
+    def hub_revision(self):
+        return REVISION
+
+    def reports(self):
+        class Tok:
+            class Enc:
+                def __init__(self, text):
+                    self.ids = range(len(text) // 5)
+                    self.offsets = [(5 * i, 5 * i + 5) for i in range(len(text) // 5)]
+
+            def encode(self, text, add_special_tokens=False):
+                return Tok.Enc(text)
+
+        docs = [f"Stand-in report {i}. " + "Words about a program and its findings. " * 400 for i in range(700)]
+        return docs, Tok()
+
+    def prepare(self, hw):
+        from rigtune.models import Config
+
+        return "vllm", None, Config(backend="vllm", quant="ckpt-fp8", ctx=16384, text_only=True)
+
+    def startup(self, method, be, pm, cfg):
+        return {"seconds": {"spawn": 95.0, "fork": 66.0}[method], "note": None}
+
+    def search(self, arm, argv, home, timeout):
+        from rigtune.calibrate.workload import workload_from_file
+        from rigtune.models import Config
+
+        home.mkdir(parents=True, exist_ok=True)
+        workload_from_file(Path(argv[argv.index("--workload-file") + 1]))  # rigtune must read what we wrote
+        batch = 128 if arm == "default" else 96
+        cfg = Config(backend="vllm", quant="ckpt-fp8", ctx=16384, text_only=True, batch=batch)
+        path = home / "profiles" / f"{arm}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"model_revision": REVISION, "config": cfg.model_dump(mode="json")}),
+                        encoding="utf-8")
+        return {"rc": 0, "wall_s": {"default": 1800.0, "fast": 900.0}[arm], "timed_out": False,
+                "profile": str(path)}
+
+    def load_pick(self, path):
+        from types import SimpleNamespace
+
+        from rigtune.models import Config
+
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return SimpleNamespace(model_revision=data["model_revision"], prepared=None,
+                               config=Config.model_validate(data["config"]))
+
+    def validate(self, label, be, hw, cfg, model, holdout_file, graded):
+        from types import SimpleNamespace
+
+        from rigtune.models import TrialMetrics
+
+        lines = holdout_file.read_text(encoding="utf-8").splitlines()
+        fault = self.job.fault
+        if fault == "timeout" and label == "fast-2":
+            return SimpleNamespace(ok=False, error="the trial's deadline expired: timed out mid-level",
+                                   metrics=TrialMetrics(concurrency=USERS), timing=None), None, None, None
+        if fault == "start" and label == "default-2":
+            return SimpleNamespace(ok=False, error="engine did not start", metrics=TrialMetrics(concurrency=USERS),
+                                   timing=None), None, None, None
+        speed = {"stock": 5.0, "default": 9.0, "fast": 8.9}[label.split("-")[0]]
+        telemetry = fault != "telemetry"
+        metrics = TrialMetrics(concurrency=USERS, requests=256, failed=0, duration_s=256 / speed,
+                               ttft_p95_ms=4100.0, valid_labels=250, valid_labels_s=250 / (256 / speed),
+                               prefix_reuse=.8 if telemetry else None, reuse_source="metrics" if telemetry else "none",
+                               cold_pass={"requests": 64, "seconds": 30.0} if telemetry else {})
+        timing = SimpleNamespace(levels={"64": {"overlap": 64}} if telemetry else None)
+        said = [pl.LABELS[i % 8] for i in range(len(lines))]
+        outcomes = ("1" * 270 + "0" * 30) if graded else None
+        again = ("1" * 269 + "0" * 31) if graded and label == "stock" else None
+        return SimpleNamespace(ok=True, error=None, metrics=metrics, timing=timing), said, outcomes, again
+
+
+if __name__ == "__main__":
+    from benchmarks import gpu08
+
+    raise SystemExit(gpu08.main("pilot", run))
