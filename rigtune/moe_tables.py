@@ -68,7 +68,7 @@ class TableName:
 
 def parse_name(name: str) -> Optional[TableName]:
     """The parts of a table's file name, or None when it is not one vLLM builds."""
-    m = _NAME.match(name)
+    m = _NAME.fullmatch(name)  # `$` alone would let a trailing newline through
     if not m:
         return None
     block = (int(m.group(5)), int(m.group(6))) if m.group(5) else None

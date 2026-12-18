@@ -192,3 +192,7 @@ def test_a_shipped_entry_must_name_a_listed_sibling(shipped):
         mt.check_record(r)
     with pytest.raises(ValueError, match="sibling"):
         mt.check_transport(r, None)
+
+
+def test_a_name_with_a_trailing_newline_is_not_a_table_name():
+    assert mt.parse_name(SERVER + "\n") is None and mt.sibling_name(SERVER + "\n") is None
