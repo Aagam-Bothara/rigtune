@@ -262,6 +262,7 @@ def propose_long_prefill_trial(
     observations: Sequence[PrefillObservation],
     objective: str,
     ttft_limit_ms: Optional[float] = None,
+    goal_metrics: Sequence[str] = (),
     effective_budget: Optional[int] = None,
     block_size: int = DEFAULT_BLOCK_SIZE,
     duration_s: Optional[float] = None,
@@ -291,9 +292,14 @@ def propose_long_prefill_trial(
     ):
         return PrefillLimitProposal(None, "long-prefill threshold is already set or locked by user flags")
 
-    has_ttft_goal = (ttft_limit_ms is not None and ttft_limit_ms > 0) or objective in ("latency", "balanced")
-    if not has_ttft_goal:
-        return PrefillLimitProposal(None, f"objective={objective!r} has no explicit first-token limit or goal")
+    has_ttft_limit = (ttft_limit_ms is not None and ttft_limit_ms > 0) or any(
+        str(m).startswith("ttft_") for m in goal_metrics
+    )
+    if not has_ttft_limit:
+        return PrefillLimitProposal(
+            None,
+            f"objective={objective!r} has no explicit first-token limit (requires ttft_limit_ms or a ttft_* goal)",
+        )
     if concurrency < 2:
         return PrefillLimitProposal(None, f"concurrency={concurrency} has no competing concurrent requests")
 

@@ -337,11 +337,24 @@ def test_propose_long_prefill_trial_skips_ineligible_workloads():
     )
     assert p_ambig.candidate is None
 
-    # 4. No first-token objective or limit (throughput without ttft_limit_ms).
-    p_tput = propose_long_prefill_trial(
-        base, concurrency=8, observations=mixed, objective="throughput", ttft_limit_ms=None, flags_supported=True
+    # 4. No explicit first-token limit: throughput, balanced (CLI default), and latency without ttft_limit_ms all skip.
+    for obj in ("throughput", "balanced", "latency"):
+        p_no_limit = propose_long_prefill_trial(
+            base, concurrency=8, observations=mixed, objective=obj, ttft_limit_ms=None, flags_supported=True
+        )
+        assert p_no_limit.candidate is None, f"expected skip for objective={obj!r} without explicit TTFT limit"
+
+    # Explicit custom goal naming a ttft_* metric passes even when ttft_limit_ms is None.
+    p_goal_ttft = propose_long_prefill_trial(
+        base,
+        concurrency=8,
+        observations=mixed,
+        objective="custom",
+        ttft_limit_ms=None,
+        goal_metrics=("ttft_p95_ms",),
+        flags_supported=True,
     )
-    assert p_tput.candidate is None
+    assert p_goal_ttft.candidate is not None
 
     # 5. User lock in Config.extra.
     locked = base.model_copy(update={"extra": {"long_prefill_token_threshold": 512}})
