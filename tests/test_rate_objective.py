@@ -130,7 +130,8 @@ def test_rates_parse_in_the_units_people_use():
     assert _opts("auto", "on", "on", "on").arrival_rate is None
 
 
-def test_a_rate_is_refused_under_other_objectives():
+@pytest.mark.parametrize("seed", [None, "vllm serve some/model --language-model-only"])
+def test_a_rate_is_refused_under_other_objectives(seed):
     _check_rate("efficiency", 0.5)
     _check_rate("balanced", None)
     with pytest.raises(typer.BadParameter):
@@ -138,7 +139,7 @@ def test_a_rate_is_refused_under_other_objectives():
     result = CliRunner().invoke(app, ["bench", "some/model", "--objective", "balanced", "--arrival-rate", "0.5"])
     assert result.exit_code == 2  # refused before anything is probed or launched
     with pytest.raises(RuntimeError, match="efficiency only"):
-        calibrate(None, None, "latency", None, {}, options=SearchOptions(arrival_rate=0.5))
+        calibrate(None, None, "latency", None, {}, options=SearchOptions(arrival_rate=0.5, seed=seed))
 
 
 def test_every_calibrating_command_takes_the_flag():

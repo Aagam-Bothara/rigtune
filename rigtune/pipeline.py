@@ -1501,15 +1501,6 @@ def calibrate(
     opts = options or SearchOptions()
     workload = workload or get_workload("default")
     check_fast_options(opts, hw, power_mode, constraints=constraints)
-    pm = plan.prepared.get("vllm")
-    if not opts.text_only and pm and pm.arch.multimodal_arch and _single_language_seed(opts.seed):
-        opts = dataclasses.replace(opts, text_only=True)
-    if opts.text_only:
-        _check_text_seed(opts.seed)
-        _text_backend(plan.candidates, reg)
-        _text_model(plan.prepared.get("vllm"))
-        plan = dataclasses.replace(plan, candidates=["vllm"], prepared={"vllm": plan.prepared["vllm"]},
-                                   feasible={"vllm": plan.feasible.get("vllm", [])})
     if opts.fast and power_points:
         raise OptionRefused("--fast cannot tune power settings")
     if opts.confirm_rounds < 1:
@@ -1526,6 +1517,16 @@ def calibrate(
         # it so the server can compare live traffic against it.
         constraints = dataclasses.replace(constraints, arrival_rate=opts.arrival_rate)
         workload = dataclasses.replace(workload, arrival_rate_rps=opts.arrival_rate)
+    if not opts.text_only and _single_language_seed(opts.seed):
+        pm = plan.prepared.get("vllm")
+        if pm and pm.arch.multimodal_arch:
+            opts = dataclasses.replace(opts, text_only=True)
+    if opts.text_only:
+        _check_text_seed(opts.seed)
+        _text_backend(plan.candidates, reg)
+        _text_model(plan.prepared.get("vllm"))
+        plan = dataclasses.replace(plan, candidates=["vllm"], prepared={"vllm": plan.prepared["vllm"]},
+                                   feasible={"vllm": plan.feasible.get("vllm", [])})
     seed_cfg, seed_notes = seed_for(hw, spec, plan, reg, opts.seed, opts)
     fixed = seed_cfg is not None and explicit_parallel(seed_cfg)
     if opts.fast:  # Also validate resolved recipes, candidate grids and direct API calls.
