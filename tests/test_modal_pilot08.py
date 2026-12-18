@@ -31,7 +31,7 @@ def test_the_dry_run_passes_end_to_end_and_records_every_proof(tmp_path):
         assert launch["overlap"] is not None
     assert len(v["pairs"]) == 3 and all(p["valid_labels_ratio"] > 0 for p in v["pairs"])
     assert v["agreement"]["default"]["share"] >= .97 and v["agreement"]["fast"]["share"] >= .97
-    assert v["gsm8k"]["default"]["certified"] and v["gsm8k"]["fast"]["certified"]
+    assert v["gsm8k"]["default"]["verdict"] == v["gsm8k"]["fast"]["verdict"] == "certified"
     assert report["workload"]["holdout_lines"] == mp.HOLDOUT and report["workload"]["search_lines"] > 0
     assert report["pin"]["revision"] == mp.REVISION
 
@@ -96,7 +96,7 @@ def _complete(**over):
                                                         for i in (1, 2, 3) for a in ("default", "fast")],
          "pairs": [{"valid_labels_ratio": 1.0}] * 3,
          "agreement": {"default": {"share": .99}, "fast": {"share": .99}},
-         "gsm8k": {"default": {"certified": True}, "fast": {"certified": True}}}
+         "gsm8k": {"default": {"verdict": "certified"}, "fast": {"verdict": "certified"}}}
     s = {"default": {"wall_s": 1800.0, "pick": "a"}, "fast": {"wall_s": 900.0, "pick": "b"}}
     report = {"searches": s, "validation": v, "pin": {"same": True}}
     for key, value in over.items():
@@ -116,7 +116,7 @@ def test_the_pass_rules_hold_and_each_one_alone_can_fail_the_pilot():
     disagree["validation"]["agreement"]["fast"]["share"] = .96
     assert mp.verdict(disagree)["status"] == "FAIL"
     worse = _complete()
-    worse["validation"]["gsm8k"]["default"]["certified"] = False
+    worse["validation"]["gsm8k"]["default"]["verdict"] = "worse"
     assert mp.verdict(worse)["status"] == "FAIL"
 
 
@@ -307,3 +307,18 @@ def test_the_fetch_refuses_a_moved_revision_so_the_gpu_never_starts(monkeypatch)
     monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda *a, **k: pytest.fail("downloaded"))
     out = mp.prefetch("unused")
     assert out["status"] == "INCONCLUSIVE" and "pinned" in out["summary"]
+
+
+def test_gsm8k_that_cannot_be_settled_at_this_many_items_is_inconclusive_not_a_loss():
+    unsure = _complete()
+    unsure["validation"]["gsm8k"]["fast"]["verdict"] = "unsure"
+    assert mp.verdict(unsure)["status"] == "INCONCLUSIVE"
+
+
+@pytest.mark.parametrize("lost,gained,expected", [(2, 0, "certified"), (4, 0, "unsure"), (12, 2, "worse")])
+def test_gsm8k_is_worse_only_when_the_point_estimate_is_past_three_points(lost, gained, expected):
+    ref = "1" * 300
+    pick = "0" * lost + "1" * (300 - lost)
+    ref = "0" * gained + ref[gained:] if gained else ref
+    pick = "1" * gained + pick[gained:] if gained else pick
+    assert mp._gsm8k(ref, pick, None)["verdict"] == expected

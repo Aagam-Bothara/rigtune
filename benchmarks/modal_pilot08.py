@@ -18,7 +18,8 @@ users (benchmarks/pilot08_labels.py). Within a 125-minute cap:
 The pass rules (verdict): the fast search's actual wall time at most 55% of the default's; the median, over the
 three pairs, of the fast pick's valid labels/s over the default pick's at least 0.97 (valid labels/s, so invalid,
 missing or late answers cannot raise it); each pick's labels agree with stock's valid labels on at least 97% of the
-held-out lines; and each pick's GSM8K score is certified within 3 points of stock's (calibrate/paired.py). A missing
+held-out lines; and neither pick's GSM8K score is worse than stock's by more than 3 points (calibrate/paired.py:
+certified passes, a point estimate past -3 fails, a bound this many items cannot settle is INCONCLUSIVE). A missing
 or incomplete measurement is INCONCLUSIVE, never a pass or a loss. Agreement is not accuracy; one model on one card
 cannot make --fast the default.
 
@@ -121,11 +122,13 @@ def verdict(report: Dict[str, Any]) -> Dict[str, Any]:
     if len(pairs) != 3 or any(r is None for r in pairs):
         missing.append("not three complete pairs")
     agree = {arm: v.get("agreement", {}).get(arm, {}).get("share") for arm in ("default", "fast")}
-    gsm = {arm: v.get("gsm8k", {}).get(arm, {}).get("certified") for arm in ("default", "fast")}
+    gsm = {arm: v.get("gsm8k", {}).get(arm, {}).get("verdict") for arm in ("default", "fast")}
     if None in agree.values():
         missing.append("label agreement not measured")
     if None in gsm.values():
         missing.append("GSM8K not graded")
+    elif "unsure" in gsm.values() and "worse" not in gsm.values():
+        missing.append("GSM8K neither certified within 3 points nor shown worse at this many items")
     if missing:
         return {"status": "INCONCLUSIVE", "reasons": missing}
     wall = s["fast"]["wall_s"] / s["default"]["wall_s"]
@@ -133,7 +136,7 @@ def verdict(report: Dict[str, Any]) -> Dict[str, Any]:
     rules = {"fast wall at most 55% of default": wall <= WALL_RATIO + 1e-9,
              "median matched valid labels/s at least 0.97": median >= MATCHED,
              "label agreement at least 97% for both picks": all(a >= AGREE for a in agree.values()),
-             "GSM8K certified within 3 points for both picks": all(gsm.values())}
+             "GSM8K no worse than 3 points below stock for both picks": "worse" not in gsm.values()}
     failed = [name for name, ok in rules.items() if not ok]
     return {"status": "FAIL" if failed else "PASS", "wall_ratio": wall, "median_ratio": median,
             "rules": rules, "reasons": failed}
@@ -343,14 +346,19 @@ def _run(job, lab, report: Dict[str, Any]) -> None:
 
 
 def _gsm8k(ref: Optional[str], pick: Optional[str], again: Optional[str]) -> Dict[str, Any]:
-    """The existing paired gate (bench/answers.py's rule): the 95% lower bound of pick minus stock above -3 points."""
+    """The existing paired gate (bench/answers.py's rule): the 95% lower bound of pick minus stock above -3 points
+    certifies it. Not certified is a loss only when the point estimate itself is past -3 points ("worse"); a bound
+    that this many items cannot lift above -3 is "unsure", which is INCONCLUSIVE, not a loss."""
     from rigtune.accuracy_gate import _counts
     from rigtune.calibrate.paired import certifies, score_bounds
 
     if not ref or not pick:
-        return {"certified": None}
+        return {"certified": None, "verdict": None}
     lost, gained, n = _counts(ref, pick)
-    out = {"certified": certifies(lost, gained, n, TOLERANCE), "lost": lost, "gained": gained, "n": n,
+    certified = certifies(lost, gained, n, TOLERANCE)
+    worse = n > 0 and (gained - lost) / n < -TOLERANCE
+    out = {"certified": certified, "verdict": "certified" if certified else "worse" if worse else "unsure",
+           "lost": lost, "gained": gained, "n": n,
            "lower_bound": round(score_bounds(lost, gained, n)[0], 4),
            "stock_correct": ref.count("1"), "pick_correct": pick.count("1")}
     if again:
@@ -377,7 +385,7 @@ def _summary(report: Dict[str, Any]) -> str:
     for arm, g in v.get("gsm8k", {}).items():
         if g.get("certified") is not None:
             parts.append(f"{arm} GSM8K {g['pick_correct']} vs stock {g['stock_correct']} of {g['n']} "
-                         f"(bound {g['lower_bound'] * 100:+.1f} pts, {'certified' if g['certified'] else 'NOT'})")
+                         f"(bound {g['lower_bound'] * 100:+.1f} pts, {g['verdict']})")
     gaps = [x["label"] for x in v.get("launches", []) if x.get("ok") and
             (x.get("prefix_reuse") is None or x.get("overlap") is None or not x.get("cold_pass"))]
     if gaps:
