@@ -374,7 +374,8 @@ round compares the supplied seed when valid, the displaced leader and the new ch
 distinct configuration once. A failed or incomplete check blocks promotion. This can return no verified pick.
 
 A time cap applies from search entry, excluding planning and the final serving start. Capped fast runs
-require a Linux main thread with an unused alarm. They reserve five seconds for cleanup and protect fresh
+require a Linux main thread with an unused alarm, default SIGCHLD handling and sole responsibility
+for reaping engine processes. They reserve five seconds for cleanup and protect fresh
 rechecks from optional workers. A stuck native call can delay return. The launch limit and time estimates
 are experimental. They cannot guarantee a particular speedup or the same winner as a longer calibration.
 Leave `--fast` off for ordinary search, power sweeps, multi-GPU layouts and open-loop verification.

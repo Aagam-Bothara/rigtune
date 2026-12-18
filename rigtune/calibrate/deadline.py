@@ -25,6 +25,8 @@ def deadline_supported() -> bool:
     """Never borrow an alarm from a caller, another trial or a grading library."""
     return (sys.platform == "linux" and threading.current_thread() is threading.main_thread()
             and signal.getsignal(signal.SIGALRM) == signal.SIG_DFL
+            # WNOWAIT can only pin our child while no other handler reaps it.
+            and signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL
             and signal.getitimer(signal.ITIMER_REAL) == (0, 0)
             and signal.SIGALRM not in signal.pthread_sigmask(signal.SIG_BLOCK, set()))
 
@@ -130,7 +132,8 @@ def trial_deadline(absolute_deadline: float | None) -> Iterator[None]:
         yield
         return
     if not deadline_supported():
-        raise TrialExpired("capped trials require the Linux main thread with a free, unblocked SIGALRM")
+        raise TrialExpired("capped trials require the Linux main thread with a free, unblocked SIGALRM "
+                           "and default SIGCHLD handling")
     guard = _Guard(absolute_deadline)
     delay = guard.cutoff - time.monotonic()
     if not math.isfinite(delay) or delay <= 0:

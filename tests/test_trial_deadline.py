@@ -16,7 +16,7 @@ from rigtune.calibrate import deadline
 def alarm(monkeypatch):
     class Signals:
         SIGALRM, ITIMER_REAL, SIG_DFL, SIG_BLOCK = 14, 0, 0, 0
-        SIGKILL, SIG_UNBLOCK = 9, 1
+        SIGKILL, SIG_UNBLOCK, SIGCHLD = 9, 1, 17
         handler = SIG_DFL
         timer = (0, 0)
         blocked = set()
@@ -119,6 +119,15 @@ def test_guard_kills_orphans_before_the_leader_can_be_reaped(monkeypatch, alarm)
         proc._proc.poll = lambda: events.append("reap") or -9
         assert not proc.alive()
         assert events == ["kill", "reap"]
+
+
+def test_guard_refuses_a_caller_that_can_reap_the_leader_early(alarm, monkeypatch):
+    for disposition in (1, object()):  # SIG_IGN or a custom child handler
+        monkeypatch.setattr(alarm, "getsignal", lambda sig: disposition if sig == 17 else alarm.handler)
+        assert not deadline.deadline_supported()
+        with pytest.raises(deadline.TrialExpired):
+            with deadline.trial_deadline(115):
+                pytest.fail("auto-reaping can release the leader's PID while the watchdog still owns it")
 
 
 def test_unused_deadline_never_takes_a_timer(alarm):
