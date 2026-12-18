@@ -154,6 +154,11 @@ class Workload:
     # the file's, as before. Never written to a profile: it is the file's own text (the ledger's fingerprint holds
     # its hash, and only when set, so every other workload's fingerprint is as before). None for any other workload.
     shared_system: Optional[str] = None
+    # The context a --workload-file request needs with its own answer cap: the largest, over requests whose line or
+    # request caps its answer, of that request's own prompt plus that cap, when it is more than prefill_tokens +
+    # decode_tokens (min_ctx). decode_tokens stays the cap of a request without one. None otherwise, so every other
+    # workload plans, and is fingerprinted, as before.
+    answer_room: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.shared_prefix_tokens and not self.prefix_text:
@@ -242,7 +247,7 @@ class Workload:
     @property
     def min_ctx(self) -> int:
         """Smallest per-request context a config must offer to run this workload."""
-        return self.prefill_tokens + self.decode_tokens + CTX_HEADROOM
+        return max(self.prefill_tokens + self.decode_tokens, self.answer_room or 0) + CTX_HEADROOM
 
     def _words(self, i: int, n_words: int) -> List[str]:
         rng = random.Random(self.seed * 100_003 + i)
@@ -562,9 +567,8 @@ def workload_from_file(path, template: Optional[Workload] = None, session_pool: 
     prompts = [line.text for line in items]
     digest = hashlib.sha256(p.read_bytes()).hexdigest()[:8]
     # 0.7 ignored a line's "max_tokens", "labels" and "deadline_ms": a file that uses any is named apart, so a profile
-    # 0.7 cached for it is never served. Its answers may run to its largest cap, so the context is planned for that.
+    # 0.7 cached for it is never served.
     new_keys = any(getattr(line, k) is not None for line in items for k in datasets.NEW_KEYS)
-    largest_cap = max((line.max_tokens for line in items if line.max_tokens is not None), default=0)
     stem = re.sub(r"[^A-Za-z0-9_.-]+", "-", p.stem)[:40] or "prompts"
     t = template or get_workload("default")
     per_slot = t.requests_per_slot or 4
@@ -591,14 +595,19 @@ def workload_from_file(path, template: Optional[Workload] = None, session_pool: 
         else:
             left_out.append(line + " and are cut there, keeping their start; --max-prompt-tokens N sends longer ones")
             logger.warning("%s: %s", p.name, left_out[0])
+    decode = max(t.decode_tokens, 512)
+    # A capped line needs its own prompt (at most the room planned for prompts) and its own cap; never the longest
+    # prompt of another line plus this line's cap.
+    need = max((min(cap, len(line.text) // CHARS_PER_TOKEN + 1) + line.max_tokens for line in items
+                if line.max_tokens is not None), default=0)
     return replace(t, name=f"file-{stem}-{digest}" + (f"-p{max_prompt_tokens}" if max_prompt_tokens else "")
                    + (datasets.FORMAT_SUFFIX if new_keys else ""),
                    shared_system=datasets.common_system(p) or None,
                    source=FILE_PREFIX + str(p), natural_stop=True, n_prompts=per_level, prefill_tokens=cap,
                    left_out=left_out, max_prompt_tokens=max_prompt_tokens,
                    longest_prompt=longest if max_prompt_tokens else None,
-                   decode_tokens=max(t.decode_tokens, 512, largest_cap), shared_prefix_tokens=0, prefix_text="",
-                   prefix_fixed=False,
+                   decode_tokens=decode, answer_room=need if need > cap + decode else None,
+                   shared_prefix_tokens=0, prefix_text="", prefix_fixed=False,
                    prompts=[], fitted=False, requests_per_slot=per_slot, sample_offset=0)
 
 
@@ -676,8 +685,7 @@ def _session_workload(p: Path, sessions: List[Session], t: Workload, session_poo
     steps = [st for s in sessions for st in s.steps]
     if any(st.labels is not None or st.deadline_ms is not None for st in steps):  # keys 0.7 ignored on a request
         name += datasets.FORMAT_SUFFIX
-    # A request's own cap can exceed the workload's: the context is planned for the largest.
-    decode = max(t.decode_tokens, 512, max((st.max_tokens or 0 for st in steps), default=0))
+    decode = max(t.decode_tokens, 512)
 
     # An explicit file may say how many characters its text runs per token (a generated one does: about 6, so sizing
     # it at 4 declared a 6000-token window as 9472 and dropped every 8k context). The smallest ratio any session gives
@@ -741,6 +749,10 @@ def _session_workload(p: Path, sessions: List[Session], t: Workload, session_poo
                        "the prefix cache can make later levels look faster", p.name)
     sizes = [longest(s) for s in capped]
     prefill = max_prompt_tokens or min(MAX_FILE_PREFILL, -(-max(sizes) // 256) * 256)
+    # An explicit request with its own cap needs its own prompt (at most the room planned) plus that cap: the largest
+    # over requests, never the longest prompt of one plus the cap of another.
+    need = max((min(prefill, sum(tokens(c) + TURN_OVERHEAD for _, c in st.messages)) + st.max_tokens
+                for st in steps if st.explicit and st.max_tokens), default=0)
     left_out = []
     over = sum(n > prefill for n in sizes)
     if over:
@@ -755,6 +767,7 @@ def _session_workload(p: Path, sessions: List[Session], t: Workload, session_poo
         logger.warning("%s: %s", p.name, line)
     return replace(t, name=name, source=FILE_PREFIX + str(p), natural_stop=True, n_prompts=per_level,
                    prefill_tokens=prefill, decode_tokens=decode, left_out=left_out,
+                   answer_room=need if need > prefill + decode else None,
                    shared_prefix_tokens=0, prefix_text="", prefix_fixed=False, prompts=[], fitted=False,
                    requests_per_slot=0, sample_offset=0, sessions=True, force_sessions=forced, turns_cap=cap,
                    history=hist, session_pool=pool, turns_per_slot=per_slot, session_system=system,

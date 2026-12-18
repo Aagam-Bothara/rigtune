@@ -74,11 +74,14 @@ def test_a_whole_number_cap_written_as_a_float_is_a_cap(tmp_path):
 
 
 def test_the_context_is_planned_for_the_largest_answer_any_line_allows(tmp_path):
+    from rigtune.calibrate.workload import CTX_HEADROOM
+
     lines = _flat()
     lines[3]["max_tokens"] = 4000
     wl = workload_from_file(_write(tmp_path / "big.jsonl", lines))
-    assert wl.decode_tokens == 4000 and wl.min_ctx >= wl.prefill_tokens + 4000
+    assert wl.decode_tokens == 512  # what a line without a cap is sent with, as before
+    assert wl.min_ctx >= 4000 + CTX_HEADROOM  # room for the capped line's own prompt and answer
     small = workload_from_file(_write(tmp_path / "small.jsonl", _flat(max_tokens=2)))
-    assert small.decode_tokens == 512  # never below the cap a line without one gets
+    assert small.decode_tokens == 512 and small.answer_room is None
     session = workload_from_file(_write(tmp_path / "s.jsonl", [_session(k, max_tokens=3000) for k in range(6)]))
-    assert session.decode_tokens >= 3000
+    assert session.decode_tokens == 512 and session.min_ctx >= 3000 + CTX_HEADROOM
