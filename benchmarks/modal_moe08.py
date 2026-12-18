@@ -47,6 +47,7 @@ def _row(label: str, cfg, result) -> Dict[str, Any]:
     done = level.requests - level.failed
     startup = result.startup
     return {"label": label, "config": cfg.key(), "ok": bool(result.ok and done > 0), "error": result.error,
+            "requests": level.requests,
             "req_s": done / level.duration_s if result.ok and level.duration_s > 0 else None,
             "valid_labels_s": level.valid_labels_s, "ttft_p95_ms": level.ttft_p95_ms,
             "moe_default": list(startup.moe_default or []) if startup else None,
@@ -190,7 +191,8 @@ class Real(mp.Real):
         from rigtune.calibrate.search import SubprocessTrialRunner
 
         runner = SubprocessTrialRunner(backends={"vllm": be}, models={"vllm": pm}, hw=hw,
-                                       workload=mp.validation_workload(holdout), log_dir=self.job.out / "engine-logs")
+                                       workload=mp.validation_workload(holdout), log_dir=self.job.out / "engine-logs",
+                                       remeasure=False)
         return runner.run(cfg, f"moe {label}")
 
     def sibling(self, leader, be, pm):
@@ -287,9 +289,9 @@ class StandIn:
         kind = label.removeprefix("fresh-")
         gain = 1.0 if kind == "control" else (self.fresh_gain if label.startswith("fresh-") else self.gains[kind])
         speed = 8.0 * gain
-        metrics = TrialMetrics(concurrency=mp.USERS, requests=256, output_tokens=256, duration_s=256 / speed,
-                               valid_labels=250,
-                               valid_labels_s=250 / (256 / speed), ttft_p95_ms=4000.0)
+        sent = mp.level_requests(mp.validation_workload(holdout)) if holdout.exists() else 300
+        metrics = TrialMetrics(concurrency=mp.USERS, requests=sent, output_tokens=sent, duration_s=sent / speed,
+                               valid_labels=sent - 6, valid_labels_s=(sent - 6) / (sent / speed), ttft_p95_ms=4000.0)
         startup = StartupCost(moe_default=[f"/vllm/configs/{self.NAME}"] if self.fallback and not dig else None,
                               moe_loaded=loaded)
         return TrialResult(config=cfg, stage=label, metrics=metrics, startup=startup, launched=True)

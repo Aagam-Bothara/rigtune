@@ -279,3 +279,8 @@ def test_each_startup_control_compiles_from_its_own_empty_cache(tmp_path):
     assert c["spawn"]["cold"] and c["fork"]["cold"]  # neither found the other's compiled kernels
     assert c["spawn"]["home"] != c["fork"]["home"]
     assert c["fork"]["seconds"] < c["spawn"]["seconds"]
+
+
+def test_every_validation_launch_measures_every_held_out_line_with_no_re_measure(tmp_path):
+    report = mp.run(_job(tmp_path))
+    assert {x["requests"] for x in report["validation"]["launches"]} == {mp.HOLDOUT}

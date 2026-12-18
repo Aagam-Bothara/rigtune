@@ -98,3 +98,31 @@ def test_a_card_that_stays_full_stops_the_block_inconclusive(tmp_path, monkeypat
     monkeypatch.setattr(mm.StandIn, "reap", lambda self: {"killed": 0, "used_mib": 90000, "free": False})
     report = mm.run(_job(tmp_path))
     assert report["status"] == "INCONCLUSIVE" and "not free" in report["summary"]
+
+
+def test_every_moe_trial_sends_the_same_whole_block_of_lines(tmp_path, monkeypatch):
+    from benchmarks import modal_pilot08 as mp
+
+    monkeypatch.setattr(mm.StandIn, "lines", lambda self, folder: _holdout(folder))
+    report = mm.run(_job(tmp_path))
+    assert report["status"] == "PASS" and len({t.get("requests") for t in report["trials"]}) == 1
+    assert report["trials"][0]["requests"] == mp.HOLDOUT
+
+
+def _holdout(folder):
+    from benchmarks import pilot08_labels as pl
+
+    class Tok:
+        class Enc:
+            def __init__(self, t):
+                self.ids = range(len(t) // 6)
+                self.offsets = [(6 * i, 6 * i + 6) for i in range(len(t) // 6)]
+
+        def encode(self, t, add_special_tokens=False):
+            return Tok.Enc(t)
+
+    folder.mkdir(parents=True, exist_ok=True)
+    _, hold = pl.build_lines(["x" * 20000 for _ in range(320)], Tok(), pl.system_prompt(), holdout=300)
+    path = folder / "holdout.jsonl"
+    pl.write_lines(path, hold)
+    return path

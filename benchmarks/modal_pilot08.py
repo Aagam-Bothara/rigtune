@@ -174,12 +174,22 @@ def _launch_row(label: str, result) -> Dict[str, Any]:
 
 
 def validation_workload(path: Path):
-    """The held-out lines as every validation launch and MoE trial sends them, with the prompt bound the searches
-    were given."""
+    """The held-out lines as every validation launch and MoE trial sends them: one level of 64 users that takes every
+    line (a session each). workload_from_file deals each level and its re-measure sessions of their own, which would
+    leave the level half the lines; validation runs with no re-measure (SubprocessTrialRunner(remeasure=False)), so
+    the level takes them all. The prompt bound is the one the searches were given."""
     from rigtune.calibrate.workload import get_workload, workload_from_file
 
+    lines = sum(1 for line in path.read_text(encoding="utf-8").splitlines() if line.strip())
     template = replace(get_workload("classify-shared"), concurrencies=(USERS,))
-    return workload_from_file(path, template=template, max_prompt_tokens=MAX_PROMPT)
+    return replace(workload_from_file(path, template=template, max_prompt_tokens=MAX_PROMPT), n_prompts=lines)
+
+
+def level_requests(workload) -> int:
+    """How many requests one level of `workload` sends: its sessions, up to its turn budget."""
+    from rigtune.calibrate.workload import turn_budget
+
+    return min(workload.n_prompts, turn_budget(USERS, workload.turns_per_slot))
 
 
 @contextmanager
@@ -546,7 +556,7 @@ class Real:
         gate = _Gate(self, holdout_file, graded, twice=label == "stock")
         os.environ["RIGTUNE_TRIAL_TIMING"] = "1"  # overlap and valid-load evidence on every launch alike
         runner = SubprocessTrialRunner(backends={"vllm": be}, models={"vllm": model}, hw=hw, workload=workload,
-                                       log_dir=self.job.out / "engine-logs", gate=gate)
+                                       log_dir=self.job.out / "engine-logs", gate=gate, remeasure=False)
         result = runner.run(cfg, f"validate {label}")
         return result, gate.labels, gate.outcomes, gate.again
 
@@ -705,8 +715,10 @@ class StandIn:
         from rigtune.models import TrialMetrics
 
         self._start()
-        if validation_workload(holdout_file).min_ctx > cfg.ctx:
+        workload = validation_workload(holdout_file)
+        if workload.min_ctx > cfg.ctx:
             raise RuntimeError("the held-out prompts do not fit the pick's context")
+        sent = level_requests(workload)  # what rigtune would send, not a number of our own
         lines = holdout_file.read_text(encoding="utf-8").splitlines()
         fault = self.job.fault
         if fault == "timeout" and label == "fast-2":
@@ -717,8 +729,8 @@ class StandIn:
                                    timing=None), None, None, None
         speed = {"stock": 5.0, "default": 9.0, "fast": 8.9}[label.split("-")[0]]
         telemetry = fault != "telemetry"
-        metrics = TrialMetrics(concurrency=USERS, requests=256, failed=0, duration_s=256 / speed,
-                               ttft_p95_ms=4100.0, valid_labels=250, valid_labels_s=250 / (256 / speed),
+        metrics = TrialMetrics(concurrency=USERS, requests=sent, failed=0, duration_s=sent / speed,
+                               ttft_p95_ms=4100.0, valid_labels=sent - 6, valid_labels_s=(sent - 6) / (sent / speed),
                                prefix_reuse=.8 if telemetry else None, reuse_source="metrics" if telemetry else "none",
                                cold_pass={"requests": 64, "seconds": 30.0} if telemetry else {})
         timing = SimpleNamespace(levels={"64": {"overlap": 64}} if telemetry else None)
