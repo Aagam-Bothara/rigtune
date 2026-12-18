@@ -248,3 +248,17 @@ def test_a_worker_that_crashes_discards_the_run_and_says_so(setup, monkeypatch, 
     assert len(_tables(admitted)) == 1  # the sibling's table only
     assert "worker exited" in note and "deadline" not in note and "no candidate beat" not in note
     assert not (mt.store_dir() / "tuned-index.json").exists()  # nothing remembered for a later calibration
+
+
+def test_the_routed_experts_group_is_preferred_over_the_shared_experts(tmp_path):
+    groups = _quant(dict(CHANNEL, targets=["re:.*shared_expert.*"]), dict(TENSOR, targets=["re:.*mlp.experts.*"]))
+    (tmp_path / "config.json").write_text(json.dumps({**GEMMA_TEXT, "quantization_config": groups}))
+    shape = moe_shape(str(tmp_path), SERVER)
+    assert not shape["per_channel"] and not shape["per_token"]  # the routed experts' tensor scales
+
+
+def test_two_routed_experts_groups_are_refused(tmp_path):
+    groups = _quant(dict(CHANNEL, targets=["re:.*experts.0.*"]), dict(TENSOR, targets=["re:.*experts.1.*"]))
+    (tmp_path / "config.json").write_text(json.dumps({**GEMMA_TEXT, "quantization_config": groups}))
+    with pytest.raises(ValueError, match="experts"):
+        moe_shape(str(tmp_path), SERVER)

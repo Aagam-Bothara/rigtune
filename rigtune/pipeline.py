@@ -600,10 +600,15 @@ _TOPK_KEYS = ("num_experts_per_tok", "top_k_experts", "moe_topk", "num_experts_p
 
 
 def _experts_group(groups: List[Any]) -> Dict[str, Any]:
-    """The compressed-tensors quantization group the routed experts use: the one whose targets name experts, else
-    the only group. Raises ValueError when the groups do not say which."""
+    """The compressed-tensors quantization group the routed experts use: the one whose targets name experts and not
+    the shared ones (a shared expert is a plain MLP, not the fused-MoE kernel), else the only group. Raises
+    ValueError when the groups do not say which."""
     groups = [g for g in groups if isinstance(g, dict)]
-    named = [g for g in groups if any("expert" in str(t).lower() for t in (g.get("targets") or []))]
+
+    def routed(target: object) -> bool:
+        text = str(target).lower()
+        return "expert" in text and "shared" not in text
+    named = [g for g in groups if any(routed(t) for t in (g.get("targets") or []))]
     if len(named) == 1:
         return named[0]
     if not named and len(groups) == 1:
