@@ -515,17 +515,31 @@ Edition, for which vLLM 0.33 ships no table while it ships one for the Workstati
   stages that table under the missing name in a private folder (`VLLM_TUNED_CONFIG_FOLDER`) and tries it as one more
   candidate, beside the leader. Nothing is written to vLLM's own folder.
 - **`--tune-kernels N`** (with `--kernel auto`, vLLM 0.33) also tunes a table for the exact shape on this card, for
-  up to N minutes (1 to 10, inside `--budget`), while no engine holds the GPU. It works over vLLM's benchmark grid of
-  batch sizes, never the number of users; each row keeps its control (the sibling's row, else vLLM's default) unless
-  a candidate gave the same output and was more than 3% faster. The tuned table is a third candidate; it is cached
-  and reused for the same model, revision, engine, card, shape and software.
+  up to N minutes (1 to 10), while no engine holds the GPU. The time comes out of `--budget`, after keeping a trial
+  for each MoE candidate still to be measured. It works over vLLM's own benchmark grid of 18 batch sizes (1 to 4096),
+  not over batch sizes observed in your traffic: what one MoE forward holds (prefill chunks, speculative tokens,
+  CUDA-graph padding) is not known exactly from outside the engine, and vLLM picks the nearest row anyway. Each row
+  keeps its control (the sibling's row, else vLLM's default) unless a candidate gave the same output and was more than
+  3% faster. A row that cannot finish before the deadline is not started, and when the deadline stops the worker the
+  rows already tuned are kept. The tuned table is a third candidate; it is cached and reused for the same model,
+  revision, engine, card, shape and software.
 
 A table counts only when the engine's log says it loaded it from the staged folder; otherwise the trial fails as
 `kernel_refused`. Each candidate is kept only if it wins on the objective, like any other setting. The pick names the
-table set by its digest (`moecfg=<16 hex digits>`, in `~/.rigtune/moe-tables/`), `serve` warns when vLLM does not load
-it, and `rigtune bundle` carries it to another machine (a shipped table by name and digest, rebuilt from that
-machine's own vLLM; a tuned one as checked rows). The Hub does not carry tables. If you set
-`VLLM_TUNED_CONFIG_FOLDER` yourself, rigtune leaves it alone and tries no table. **None of this has run on hardware.**
+table set by its digest (`moecfg=<16 hex digits>`, in `~/.rigtune/moe-tables/`); the printed launch line shows its
+`VLLM_TUNED_CONFIG_FOLDER`, as the command alone would run vLLM's default kernels, and `serve` warns when vLLM does
+not load the table. If you set `VLLM_TUNED_CONFIG_FOLDER` yourself, rigtune leaves it alone and tries no table.
+
+**Carrying a table.** `rigtune bundle` carries it as checked data: a sibling card's shipped table by its name and
+sha256, rebuilt from the importing machine's own vLLM, and a tuned table as its rows (known settings in vLLM's
+ranges, at most 64 rows a table). Import checks the record (the card, the sibling rule, the set's digest) and
+refuses one it cannot use; it does not measure the pick again, and `serve` warns if vLLM does not load the table.
+On the Hub, a pick with a table is published as a schema-2 entry carrying the same record; every other pick is still
+schema 1, byte for byte, and a rigtune that reads only schema 1 refuses a schema-2 entry by asking to be updated.
+`search` marks such a pick (`+tuned MoE table`), its fit says no on another card or a vLLM other than 0.33, and
+`rigtune pull` checks the table against this card, the model's MoE shape and the engine, stores it, and measures the
+pick with it staged: a pick whose trial did not load its table is not recommended. **None of this has run on
+hardware.**
 
 Every launched trial's start-up cost is recorded in the trial ledger beside the trial: seconds from launch to the
 first healthy answer, and for vLLM the CUDA-graph capture time and size, the seconds spent compiling, whether the
