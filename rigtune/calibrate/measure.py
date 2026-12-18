@@ -838,10 +838,16 @@ async def _drive_open(base_url: str, hooks: LlmtraceHooks, workload: Workload, t
                                     "stream": True, "ignore_eos": not workload.natural_stop}
             if hooks.stream_usage:
                 body["stream_options"] = {"include_usage": True}
+            labels = workload.prompt_labels[i] if i < len(workload.prompt_labels) else None
+            deadline = workload.prompt_deadlines_ms[i] if i < len(workload.prompt_deadlines_ms) else None
             in_flight += 1
             peak = max(peak, in_flight)
             try:
-                results.append(await _one_request(client, url, body, timeout, counter))
+                texts = {"keep_text": True} if labels is not None else {}  # read only to judge a labelled answer
+                out = await _one_request(client, url, body, timeout, counter, **texts)
+                judge_label(out, labels, deadline)
+                out.text = ""
+                results.append(out)
             finally:
                 in_flight -= 1
 
