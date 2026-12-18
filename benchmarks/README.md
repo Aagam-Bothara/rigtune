@@ -49,8 +49,11 @@ rigtune report                   # writes benchmarks/RESULTS.md + benchmarks/thr
 
 Set `RIGTUNE_TRIAL_TIMING=1` for a single-GPU vLLM, SGLang or llama.cpp CUDA calibration to add a
 `timing` sibling to individual runner attempts in the local ledger. CPU, layout and compare runs are excluded.
-Off by default. vLLM and SGLang poll their local metrics during closed-loop levels. This adds no inference
-requests. Observation and the release check can affect a close cutoff.
+Fast trials enable timing automatically. For a comparison, set `RIGTUNE_TRIAL_TIMING=1` for both runs.
+Timed vLLM and SGLang trials poll local cache metrics during closed-loop levels, waiting 0.5 seconds
+between polls. This adds no inference requests. Observation and the release check can affect a close cutoff.
+The calibration notes and timed replay report whether the sampler started. A level's `cache_polling`
+marker does not guarantee a usable sample. Missing metrics or a failed start leave pressure unknown.
 
 Top-level values ending in `_s` are monotonic offsets in seconds from the start of that attempt. Subtract the start of a
 call from its end for elapsed time. Memory is the pre-launch memory-floor check including any wait. Launch is

@@ -20,6 +20,7 @@ import statistics
 import threading
 import time
 from collections import Counter
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
@@ -1766,10 +1767,21 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
         watch = LayoutWatch(engines, hooks.metrics_path, hooks.headers)
     elif workload.overload or (timing is not None and timing.poll_cache):
         watch = CacheWatch(base_url, hooks.metrics_path, hooks.headers)
+    polling = False
     try:
         if watch is not None:
             with client_cleanup():
-                watch.start()
+                try:
+                    polling = watch.start()
+                except Exception as exc:
+                    if engines:
+                        raise  # leave layout measurement unchanged
+                    # A sampler can fail after opening its client. Keep the measured work
+                    # and let deadlines and interrupts propagate through normal cleanup.
+                    logger.debug("cache polling unavailable (%s)", type(exc).__name__)
+                    with suppress(Exception):
+                        watch.stop()
+                    watch = None
         outcomes, wall = drive(level)
         own = outcomes  # the level's own prompts, the same for every configuration
         ran = [_request_window(own)]
@@ -1814,6 +1826,8 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
             "pressure": watch.paired([w for w in ran if w is not None])
             if isinstance(watch, CacheWatch) and all(ran) else {},
         }
+        if timing.poll_cache and not engines:
+            observations["cache_polling"] = bool(polling)
     if watch is not None and (engines or workload.overload):
         m.cache_pressure = watch.summary([w for w in ran if w is not None]) if all(ran) else {}
     if answers:

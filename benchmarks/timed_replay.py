@@ -19,6 +19,7 @@ from unittest.mock import patch
 from benchmarks import replay_search as rs
 from rigtune import kvtier, ledger, pipeline
 from rigtune.calibrate.objectives import rank_by_level
+from rigtune.calibrate.pressure import polling_note
 from rigtune.calibrate.search import StagedSearch
 from rigtune.models import TrialResult
 from rigtune.tradeoff import profile_constraints
@@ -350,6 +351,9 @@ def main(argv=None):
             for cal in calibrations:
                 trace = audit(cal, args.budget)
                 print(f"{path.parent.name} {cal.calibration_id[:8]}  original slack {_seconds(trace.slack)}s")
+                levels = ((row.get("timing") or {}).get("levels") or {} for row in cal.trials)
+                if polled := polling_note(level for group in levels for level in group.values()):
+                    print(f"  {polled}")
                 if trace.problem:
                     print(f"  recorded order inconclusive after {trace.consumed} events: {trace.problem}")
                     failed = True

@@ -62,3 +62,51 @@ def test_level_windows_stay_separate(monkeypatch, second, valid):
         assert polls == [True] and not level["pressure"]
     assert plain.by_concurrency["2"].cache_pressure == scored.by_concurrency["2"].cache_pressure == {}
     assert plain.requests == scored.requests == 4 + (second or 4)
+
+
+@pytest.mark.parametrize("state", ["on", "no_metrics", "failed_start"])
+def test_cache_polling_is_optional_and_records_actual_start(monkeypatch, state):
+    from types import SimpleNamespace
+
+    from rigtune.calibrate import pressure
+
+    closed = []
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        def close(self):
+            closed.append(True)
+
+    class Thread:
+        ident = None
+
+        def __init__(self, **kwargs):
+            pass
+
+        def start(self):
+            if state == "failed_start":
+                raise RuntimeError("cannot start sampler")
+            self.ident = 1
+
+        def join(self):
+            assert self.ident is not None
+
+    async def drive(*args, **kwargs):
+        return [measure.RequestOutcome(ok=True, started_s=10, duration_s=1, tokens=4, ttft_s=.1)]
+
+    monkeypatch.setattr(measure, "_drive", drive)
+    monkeypatch.setattr(pressure, "httpx", SimpleNamespace(Client=Client))
+    monkeypatch.setattr(pressure, "threading", SimpleNamespace(Thread=Thread, Event=pressure.threading.Event))
+    monkeypatch.setattr(pressure.CacheWatch, "_balancer", lambda self: False)
+    monkeypatch.setattr(pressure.CacheWatch, "_read", lambda self: {} if state == "no_metrics"
+                        else {"cache_peak": {"0": .3}})
+    trace = TrialTiming(poll_cache=True)
+    metrics = measure.run_trial("http://unused", LlmtraceHooks(), Workload(
+        n_prompts=1, prefill_tokens=64, decode_tokens=32, concurrencies=(1,)),
+        counter=TokenCounter(encode=lambda s: len(s.split()), name="words"), warmup=False, timing=trace)
+    assert metrics.requests == 1 and metrics.failed == 0
+    assert closed == [True]
+    assert trace.levels["1"]["cache_polling"] is (state == "on")
+    assert trace.levels["1"]["pressure"] == {}  # polling need not produce a complete pair

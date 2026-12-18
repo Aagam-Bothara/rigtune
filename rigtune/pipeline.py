@@ -26,7 +26,7 @@ from rigtune.calibrate.objectives import (
     resolve_goal,
     strict_refusal,
 )
-from rigtune.calibrate.pressure import NOTE as PRESSURE_NOTE, allow_overload, pressure_note
+from rigtune.calibrate.pressure import NOTE as PRESSURE_NOTE, allow_overload, polling_note, pressure_note
 from rigtune.calibrate.search import ProgressFn, StagedSearch, SubprocessTrialRunner, TrialRunner
 from rigtune.calibrate.workload import Workload, get_workload, with_minimum_requests
 from rigtune.hardware import hardware_hash, llmtrace_version, probe
@@ -1721,6 +1721,9 @@ def calibrate(
         notes.append(TEXT_ONLY_NOTE)
     trials =sum(1 for r in search.results if not r.metrics.open_loop)  # the rate check is a check, not a trial
     notes += doctor.findings([r.metrics for r in search.results])
+    timed_levels = (level for r in search.results if r.timing for level in (r.timing.levels or {}).values())
+    if polled := polling_note(timed_levels):
+        notes.append(polled)
     if workload.overload and (pressed := pressure_note(winner.metrics)):
         notes.append(pressed)
     notes.append(f"calibration took {elapsed:.0f}s over {trials} trials")

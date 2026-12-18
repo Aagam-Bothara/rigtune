@@ -121,7 +121,8 @@ class CacheWatch:
         self._thread: Optional[threading.Thread] = None
         self._client: Optional[httpx.Client] = None
 
-    def start(self) -> None:
+    def start(self) -> bool:
+        """Return whether the periodic sampler actually started."""
         # Loading the certificates takes longer (over a second on a busy machine) than all of a level's readings.
         self._client = httpx.Client(timeout=5.0, headers=self.headers, verify=self.base.startswith("https:"))
         if not self._balancer():
@@ -129,13 +130,15 @@ class CacheWatch:
         if any(r.figures for r in self._readings):
             self._thread = threading.Thread(target=self._poll, name="rigtune-cache-watch", daemon=True)
             self._thread.start()
+            return True
+        return False
 
     def stop(self) -> None:
         """End the level's readings (once: a second call does nothing)."""
         if self._stop.is_set():
             return
         self._stop.set()
-        if self._thread is not None:
+        if self._thread is not None and self._thread.ident is not None:
             self._thread.join()  # at most one request's timeout
             self._take()  # the count of requests pushed out, up to the level's last
         if self._client is not None:
@@ -306,6 +309,18 @@ def _all_set(events: Sequence[threading.Event]) -> bool:
 
 
 NOTE = "overload: "  # how a profile's note on its cache starts
+
+
+def polling_note(levels: Iterable[Dict[str, Any]]) -> Optional[str]:
+    """Only describe observed starts. Older ledgers and untimed levels carry no marker."""
+    states = {level["cache_polling"] for level in levels if "cache_polling" in level}
+    if not states:
+        return None
+    if True not in states:
+        return "doctor: cache polling was unavailable during timed levels"
+    if False in states:
+        return "doctor: cache polling was on for some timed levels and unavailable for others"
+    return "doctor: cache polling was on during timed levels"
 
 
 def pressure_note(metrics: Any) -> Optional[str]:

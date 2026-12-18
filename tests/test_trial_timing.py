@@ -174,3 +174,49 @@ def test_calibration_switch_leaves_other_runs_alone(monkeypatch, backend, width,
     runner.models[backend] = None
     result = runner.run(CFG.model_copy(update={"backend": backend, "tp": width}), stage)
     assert result.ok and result.timing is None
+
+
+@pytest.mark.parametrize("backend", ["vllm", "sglang"])
+def test_timed_default_and_fast_request_the_same_cache_polling(monkeypatch, backend):
+    mode = ["off"]
+    runner = runner_for(monkeypatch, mode)
+    runner.backends[backend] = runner.backends["vllm"]
+    runner.models[backend] = None
+    cfg = CFG.model_copy(update={"backend": backend})
+    monkeypatch.delenv("RIGTUNE_TRIAL_TIMING", raising=False)
+    assert runner.run(cfg, "batch").timing is None
+    mode[0] = "on"
+    monkeypatch.setenv("RIGTUNE_TRIAL_TIMING", "1")
+    default = runner.run(cfg, "batch")
+    monkeypatch.delenv("RIGTUNE_TRIAL_TIMING")
+    runner.require_load = True
+    fast = runner.run(cfg, "batch")
+    assert default.timing.poll_cache is fast.timing.poll_cache is True
+
+
+@pytest.mark.usefixtures("no_network")
+@pytest.mark.parametrize("starts,expected", [
+    ([], None), ([True], "cache polling was on"), ([False], "cache polling was unavailable"),
+    ([True, False], "cache polling was on for some"),
+])
+def test_polling_disclosed_in_profile_and_stage_report(capsys, hw_a100, spec, tmp_path, starts, expected):
+    from benchmarks import timed_replay
+    from rigtune.models import TrialTiming
+    from tests.test_startup_record import FakeRunner, _calibrate
+
+    class Runner(FakeRunner):
+        def run(self, cfg, stage):
+            trial = super().run(cfg, stage)
+            if starts:
+                trial.timing = TrialTiming(levels={str(i): {"cache_polling": ok} for i, ok in enumerate(starts, 1)})
+            return trial
+
+    book = _ledger(hw_a100, spec, tmp_path)
+    profile = _calibrate(hw_a100, spec, Runner(), book)
+    capsys.readouterr()
+    timed_replay.main([str(book.path)])
+    for report in (" ".join(profile.notes), capsys.readouterr().out):
+        if expected:
+            assert report.count("cache polling") == 1 and expected in report
+        else:
+            assert "cache polling" not in report
