@@ -149,6 +149,12 @@ def _launch_row(label: str, result) -> Dict[str, Any]:
             "overlap": (timing.levels if timing is not None and timing.levels else None)}
 
 
+def find_pick(home: Path) -> List[Path]:
+    """Every profile a search saved: rigtune saves one at profiles/<hardware>/<model>/<name>.json under its home
+    (cache.profile_path), so the whole tree is searched. A search counts only when it saved exactly one."""
+    return sorted((home / "profiles").rglob("*.json"))
+
+
 def search_timeout(arm: str, later: List[str], left: float) -> float:
     """The hard stop for one search: its budget plus SEARCH_SLACK, less whatever the searches after it and validation
     are owed. Raises TimeoutError when that leaves nothing."""
@@ -210,6 +216,13 @@ def _run(job, lab, report: Dict[str, Any]) -> None:
         row = {"argv": argv, "budget": BUDGETS[arm], "home": str(home), "pick": None, "timeout_s": timeout}
         searches[arm] = row
         row.update(lab.search(arm, argv, home, timeout))
+        found = find_pick(home) if row.get("rc") == 0 else []
+        row["profiles_saved"] = len(found)
+        if len(found) == 1:
+            row["profile"] = str(found[0])
+        elif row.get("rc") == 0:
+            row["wall_s"] = None
+            row["error"] = f"the search saved {len(found)} profiles, not one"
         job.save(report)
     for arm in ("default", "fast"):
         path = searches[arm].pop("profile", None)
@@ -420,9 +433,7 @@ class Real:
             except subprocess.TimeoutExpired:
                 rc = None
         wall = time.monotonic() - started
-        profiles = sorted((home / "profiles").glob("*.json"), key=lambda p: p.stat().st_mtime)
-        return {"rc": rc, "wall_s": wall if rc == 0 else None, "timed_out": rc is None,
-                "profile": str(profiles[-1]) if rc == 0 and profiles else None}
+        return {"rc": rc, "wall_s": wall if rc == 0 else None, "timed_out": rc is None}
 
     def load_pick(self, path):
         from rigtune.models import Profile
@@ -537,12 +548,19 @@ class StandIn:
         workload_from_file(Path(argv[argv.index("--workload-file") + 1]))  # rigtune must read what we wrote
         batch = 128 if arm == "default" else 96
         cfg = Config(backend="vllm", quant="ckpt-fp8", ctx=16384, text_only=True, batch=batch)
-        path = home / "profiles" / f"{arm}.json"
+        # Where `rigtune bench --save` puts it: the nested path cache.profile_path gives under that search's home.
+        from unittest.mock import patch
+
+        from rigtune import cache
+        from rigtune.models import ModelSpec
+
+        with patch.dict(os.environ, RIGTUNE_HOME=str(home)):
+            path = cache.profile_path("standin-hw", ModelSpec(hf_id=MODEL), "custom", workload="classify-shared",
+                                      options={"text_only": "on", **({"fast": "on"} if arm == "fast" else {})})
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"model_revision": REVISION, "config": cfg.model_dump(mode="json")}),
                         encoding="utf-8")
-        return {"rc": 0, "wall_s": {"default": 1800.0, "fast": 900.0}[arm], "timed_out": False,
-                "profile": str(path)}
+        return {"rc": 0, "wall_s": {"default": 1800.0, "fast": 900.0}[arm], "timed_out": False}
 
     def load_pick(self, path):
         from types import SimpleNamespace

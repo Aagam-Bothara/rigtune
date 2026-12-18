@@ -177,3 +177,28 @@ def test_neither_search_is_stopped_before_its_own_budget_even_when_setup_took_it
 def test_validation_fits_the_seventy_minutes_the_plan_reserves():
     assert 7 * mp.LAUNCH_S + 4 * mp.GSM8K_S <= mp.CAPS["validate"]
     assert sum(mp.CAPS.values()) == 7500
+
+
+def test_a_pick_is_found_where_rigtune_saves_it_and_only_when_there_is_exactly_one(tmp_path):
+    report = mp.run(_job(tmp_path))
+    for arm in ("default", "fast"):
+        row = report["searches"][arm]
+        assert row["profiles_saved"] == 1
+        nested = mp.find_pick(tmp_path / "results" / f"home-{arm}")
+        assert len(nested) == 1 and nested[0].parent.parent.parent.name == "profiles"
+
+
+def test_a_search_that_saved_two_profiles_is_not_a_pick(tmp_path, monkeypatch):
+    real = mp.StandIn.search
+
+    def twice(self, arm, argv, home, timeout):
+        out = real(self, arm, argv, home, timeout)
+        if arm == "fast":
+            extra = mp.find_pick(home)[0].with_name("another.json")
+            extra.write_text(mp.find_pick(home)[0].read_text())
+        return out
+
+    monkeypatch.setattr(mp.StandIn, "search", twice)
+    report = mp.run(_job(tmp_path))
+    assert report["searches"]["fast"]["profiles_saved"] == 2 and not report["searches"]["fast"]["pick"]
+    assert report["status"] == "INCONCLUSIVE"
