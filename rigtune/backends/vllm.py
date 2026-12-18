@@ -807,8 +807,9 @@ def active_seqs_refusal(cfg: Config, *, experiment: bool = True) -> Optional[str
     # vLLM's optional_type accepts an explicit reset (engine/arg_utils.py:173-179).
     if not experiment and value in ("", "None"):
         return None
-    # Fixed parallel commands pass only flags the user supplied. cfg.batch can be an estimate.
-    limit = cfg.extra.get("max_num_seqs") if cfg.fixed_parallel else cfg.batch
+    # For a fixed seed, seed_config fills an omitted batch from
+    # vllm_default_max_num_seqs(hw) without adding a flag to the user's command.
+    limit = cfg.extra.get("max_num_seqs", cfg.batch) if cfg.fixed_parallel else cfg.batch
     try:
         count = int(str(value))
         if count < 1 or (limit is not None and count > int(str(limit))):

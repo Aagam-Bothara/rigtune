@@ -70,17 +70,21 @@ def test_explicit_seed_cap_round_trips_without_resizing(monkeypatch, hw_a100, pr
         pack(restored)
 
 
-def test_fixed_parallel_preserves_unknown_runner_default_and_checks_explicit_limit(
-        monkeypatch, hw_a100, prepared_vllm):
+def test_fixed_parallel_honors_explicit_and_hardware_default_limits(monkeypatch, hw_a100, prepared_vllm):
     installed(monkeypatch, {FLAG: {}})
     backend = vllm.VllmBackend()
-    cmd = f"vllm serve {prepared_vllm.spec.hf_id} --data-parallel-size 2 {FLAG} 512"
-    cfg, _ = seed_config(parse_command(cmd), hw_a100, prepared_vllm, ["bf16"])
-    assert cfg.fixed_parallel and cfg.batch < 512
+    default = vllm.vllm_default_max_num_seqs(hw_a100)
+    cmd = f"vllm serve {prepared_vllm.spec.hf_id} --data-parallel-size 2 {FLAG} "
+    cfg, _ = seed_config(parse_command(cmd + str(default)), hw_a100, prepared_vllm, ["bf16"])
+    assert cfg.fixed_parallel and cfg.batch == default
+    assert backend.config_refusal(cfg, prepared_vllm) is None
     args = backend.launch_spec(cfg, prepared_vllm, 9000).args
-    assert args.count(FLAG) == 1 and args[args.index(FLAG) + 1] == "512" and "--max-num-seqs" not in args
-    small, _ = seed_config(parse_command(cmd + " --max-num-seqs 32"), hw_a100, prepared_vllm, ["bf16"])
-    assert FLAG in backend.config_refusal(small, prepared_vllm)
+    assert args.count(FLAG) == 1 and args[args.index(FLAG) + 1] == str(default) and "--max-num-seqs" not in args
+    for value in (str(default + 1), "100000", "64 --max-num-seqs 32"):
+        invalid, _ = seed_config(parse_command(cmd + value), hw_a100, prepared_vllm, ["bf16"])
+        assert FLAG in (backend.config_refusal(invalid, prepared_vllm) or "")
+    large, _ = seed_config(parse_command(cmd + "512 --max-num-seqs 512"), hw_a100, prepared_vllm, ["bf16"])
+    assert backend.config_refusal(large, prepared_vllm) is None
 
 
 @pytest.mark.parametrize("method", ["dflash:org/model:3", "dspark:org/model:3", "dspark:7"])
