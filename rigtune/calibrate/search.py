@@ -655,6 +655,7 @@ class SubprocessTrialRunner:
         self.redos: Optional[doctor.Redos] = doctor.Redos() if remeasure else None
         self.memory_floor = doctor.shared_floor()  # each GPU's lowest memory in use: a launch waits for it (doctor.py)
         self.sleep: Callable[[float], None] = time.sleep
+        self.deadline: Optional[float] = None
         self.require_load = False
         self._warmed: set = set()  # successful controls for an offline lookup experiment
         self._drafters_started: set = set()  # (engine, spec kind, repo) of drafters that started in this calibration
@@ -733,7 +734,19 @@ class SubprocessTrialRunner:
                 and cfg.backend in ("vllm", "sglang", "llamacpp-cuda")
                 and stage != "layout" and not stage.startswith("compare:")):
             timing = TrialTiming(poll_cache=cfg.backend in ("vllm", "sglang"))
-        result = self._run(cfg, stage, arrival_rate, timing, trial if timing else None)
+        if self.deadline is None:
+            result = self._run(cfg, stage, arrival_rate, timing, trial if timing else None)
+        else:
+            from rigtune.calibrate.deadline import TrialExpired, trial_deadline
+            try:
+                with trial_deadline(self.deadline):
+                    result = self._run(cfg, stage, arrival_rate, timing, trial if timing else None)
+            except TrialExpired:
+                if timing is not None:
+                    timing.exception_s = timing.elapsed()
+                result = TrialResult(config=cfg, stage=stage, metrics=TrialMetrics(), launched=False,
+                                     error="fast trial deadline expired or cleanup was unverified",
+                                     failure_kind="crashed")
         result.timing = timing
         if timing is not None and trial == "offline" and result.ok:
             self._warmed.add((cfg.backend, cfg.quant, id(self.models[cfg.backend])))
@@ -1323,7 +1336,11 @@ class StagedSearch:
             return False
         if self.budget_s is None:
             return True
-        remaining = self._started + self.budget_s - self.clock() - CLEANUP_S
+        end = self._started + self.budget_s
+        inner = getattr(self.runner, "inner", self.runner)
+        if isinstance(inner, SubprocessTrialRunner):
+            inner.deadline = end
+        remaining = end - self.clock() - CLEANUP_S
         if remaining <= 0:
             return False
         if stage in ("quant", "seed"):
@@ -1344,7 +1361,10 @@ class StagedSearch:
         if not all(checks):
             return False
         # Each ungraded configuration may need its own labelled grading pass. Time it separately.
-        return remaining >= cost + sum(checks) * max(1, self.confirm_rounds) + self._costs.grading * len(checks)
+        reserved = sum(checks) * max(1, self.confirm_rounds) + self._costs.grading * len(checks)
+        if isinstance(inner, SubprocessTrialRunner):
+            inner.deadline = end - reserved
+        return remaining >= cost + reserved
 
     def _over_budget(self) -> bool:
         """Whether a typical trial started now would end past the budget. The first always runs.
@@ -2509,13 +2529,25 @@ class StagedSearch:
         return seed.model_dump(exclude=tuned) == _baseline(feasible).model_dump(exclude=tuned)
 
     def run(self, feasible: Sequence[Config]) -> Tuple[Optional[TrialResult], List[str]]:
+        if not self.fast:
+            return self._search(feasible)
+        self._started = self.clock()
+        inner = getattr(self.runner, "inner", self.runner)
+        if not isinstance(inner, SubprocessTrialRunner):
+            return self._search(feasible)
+        from rigtune.calibrate.deadline import deadline_supported
+        if self.budget_s is not None and not deadline_supported():
+            return None, ["capped --fast needs the Linux main thread and a free alarm for worker cleanup"]
+        before = inner.require_load, inner.deadline
+        try:
+            inner.require_load = True
+            return self._search(feasible)
+        finally:
+            inner.require_load, inner.deadline = before
+
+    def _search(self, feasible: Sequence[Config]) -> Tuple[Optional[TrialResult], List[str]]:
         if not feasible and self.seed is None:
             return None, ["memory planner left no feasible configuration"]
-        if self.fast:
-            self._started = self.clock()
-            inner = getattr(self.runner, "inner", self.runner)
-            if isinstance(inner, SubprocessTrialRunner):
-                inner.require_load = True
         first = self._run(self.seed, "seed") if self._can_anchor(feasible) else None
         anchored = (first is not None and first.ok and first.config == self.seed
                     and any(x.feasible for x in rank([first], self.objective, self.constraints)))
