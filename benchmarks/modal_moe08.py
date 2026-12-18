@@ -57,7 +57,9 @@ def _row(label: str, cfg, result) -> Dict[str, Any]:
 
 
 def _beats(row: Dict[str, Any], control: Dict[str, Any]) -> bool:
-    return bool(row.get("ok") and control.get("ok") and row["req_s"] > control["req_s"] * (1 + TIE))
+    """On valid labels/s, the base pilot's useful throughput: a table that answers faster but worse cannot win."""
+    a, b = control.get("valid_labels_s"), row.get("valid_labels_s")
+    return bool(row.get("ok") and control.get("ok") and a and b is not None and b > a * (1 + TIE))
 
 
 def _run(job, lab, report: Dict[str, Any]) -> None:
@@ -106,7 +108,7 @@ def _run(job, lab, report: Dict[str, Any]) -> None:
         report["reason"] = "neither table could be tried"
         return
     winners = {k: r for k, r in candidates.items() if _beats(r, control)}
-    report["finalist"] = max(winners, key=lambda k: winners[k]["req_s"]) if winners else None
+    report["finalist"] = max(winners, key=lambda k: winners[k]["valid_labels_s"]) if winners else None
     if report["finalist"] is None:
         report["measured_no"] = True
         return
@@ -129,13 +131,14 @@ def _summary(report: Dict[str, Any]) -> str:
     rows = {t["label"]: t for t in report.get("trials", [])}
     parts = []
     c = rows.get("control", {})
-    if c.get("req_s"):
-        parts.append(f"control (vLLM's default MoE config) {c['req_s']:.2f} req/s")
+    if c.get("valid_labels_s"):
+        parts.append(f"control (vLLM's default MoE config) {c['valid_labels_s']:.2f} valid labels/s")
     for label in ("sibling", "tuned"):
         r = rows.get(label)
         if r:
-            parts.append(f"{label} table {r['req_s']:.2f} req/s ({r['req_s'] / c['req_s']:.3f}x)" if r.get("ok")
-                         and c.get("req_s") else f"{label} table not credited: {r.get('error')}")
+            parts.append(f"{label} table {r['valid_labels_s']:.2f} valid labels/s "
+                         f"({r['valid_labels_s'] / c['valid_labels_s']:.3f}x)" if r.get("ok") and c.get("valid_labels_s")
+                         else f"{label} table not credited: {r.get('error')}")
     if report.get("finalist"):
         parts.append(f"fresh pair {'held' if report.get('confirmed') else 'did not hold'} for the {report['finalist']}"
                      " table")
@@ -222,6 +225,7 @@ class StandIn:
     fallback = True
     gains = {"sibling": 1.06, "tuned": 1.09}
     fresh_gain = 1.08
+    invalid: Dict[str, int] = {}  # a table's invalid answers, which valid labels/s must not reward
     NAME = "E=128,N=704,device_name=NVIDIA_RTX_PRO_6000_Blackwell_Server_Edition,dtype=fp8_w8a8.json"
 
     def __init__(self, job):
@@ -291,8 +295,9 @@ class StandIn:
         gain = 1.0 if kind == "control" else (self.fresh_gain if label.startswith("fresh-") else self.gains[kind])
         speed = 8.0 * gain
         sent = mp.level_requests(mp.validation_workload(holdout)) if holdout.exists() else 300
+        valid = sent - 6 - self.invalid.get(kind, 0)
         metrics = TrialMetrics(concurrency=mp.USERS, requests=sent, output_tokens=sent, duration_s=sent / speed,
-                               valid_labels=sent - 6, valid_labels_s=(sent - 6) / (sent / speed), ttft_p95_ms=4000.0)
+                               valid_labels=valid, valid_labels_s=valid / (sent / speed), ttft_p95_ms=4000.0)
         startup = StartupCost(moe_default=[f"/vllm/configs/{self.NAME}"] if self.fallback and not dig else None,
                               moe_loaded=loaded)
         return TrialResult(config=cfg, stage=label, metrics=metrics, startup=startup, launched=True)

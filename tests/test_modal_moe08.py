@@ -126,3 +126,10 @@ def _holdout(folder):
     path = folder / "holdout.jsonl"
     pl.write_lines(path, hold)
     return path
+
+
+def test_a_table_that_answers_faster_but_worse_cannot_be_the_finalist(tmp_path, monkeypatch):
+    # The tuned table sends 9% more requests a second but a third of its answers are not valid labels.
+    monkeypatch.setattr(mm.StandIn, "invalid", {"tuned": 100})
+    report = mm.run(_job(tmp_path))
+    assert report["finalist"] == "sibling"
