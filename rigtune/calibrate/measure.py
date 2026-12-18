@@ -1736,7 +1736,9 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
             host_start[0] = doctor.read_host()
         tel = Telemetry(hooks, pid=pid)
         windows.append(tel)
-        tel.__enter__()
+        # A sampler may already be running before start() stores its handle.
+        with client_cleanup():
+            tel.__enter__()
 
     load = doctor.ClientLoad()  # what the level's load generators measured of themselves
 
@@ -1766,7 +1768,8 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
         watch = CacheWatch(base_url, hooks.metrics_path, hooks.headers)
     try:
         if watch is not None:
-            watch.start()
+            with client_cleanup():
+                watch.start()
         outcomes, wall = drive(level)
         own = outcomes  # the level's own prompts, the same for every configuration
         ran = [_request_window(own)]

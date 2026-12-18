@@ -332,3 +332,39 @@ def test_expiry_closes_sample_window_and_watch_despite_a_second_alarm(monkeypatc
         m._measure_level("http://fake", base.LlmtraceHooks(), wl, 0, 1, None, 1, 5, False,
                          None, lambda *a: False, 0, lambda *a: None, None, 0)
     assert closed == ["telemetry", "watch"]
+
+
+@pytest.mark.parametrize("interrupt", ["telemetry", "watch"])
+def test_alarm_during_sampler_start_keeps_the_shutdown_handle(monkeypatch, alarm, interrupt):
+    from rigtune.calibrate import measure as m
+    from rigtune.calibrate.workload import Workload
+
+    live = set()
+
+    class Sampler:
+        def __init__(self, name):
+            self.name = name
+            self.handle = None
+
+        def start(self):
+            live.add(self.name)
+            if self.name == interrupt:
+                alarm.fire()  # sampler started before its handle was assigned
+            self.handle = self.name
+
+        def stop(self):
+            live.discard(self.handle)
+
+        __enter__ = start
+
+        def __exit__(self, *args):
+            self.stop()
+
+    monkeypatch.setattr(m, "Telemetry", lambda *a, **k: Sampler("telemetry"))
+    monkeypatch.setattr(m, "CacheWatch", lambda *a: Sampler("watch"))
+    monkeypatch.setattr(m, "_level_workload", lambda wl, *a: wl)
+    wl = Workload(prompts=["test"], n_prompts=1, concurrencies=(1,), overload=True)
+    with pytest.raises(deadline.TrialExpired), deadline.trial_deadline(115):
+        m._measure_level("http://fake", base.LlmtraceHooks(), wl, 0, 1, None, 1, 5, False,
+                         None, lambda *a: False, 0, lambda *a: None, None, 0)
+    assert not live
