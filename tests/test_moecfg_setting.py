@@ -1,0 +1,87 @@
+"""`moecfg=<digest>`: a stored MoE table set as a kernel setting. vLLM 0.33 only; staged into a private
+VLLM_TUNED_CONFIG_FOLDER at launch (runtime_env, never recorded); refused where it cannot be measured."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from rigtune import kernels
+from rigtune import moe_tables as mt
+from rigtune.models import Config
+
+SERVER = "E=128,N=704,device_name=NVIDIA_RTX_PRO_6000_Blackwell_Server_Edition,dtype=fp8_w8a8.json"
+ROW = {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 1, "num_warps": 4,
+       "num_stages": 4}
+FACTS = SimpleNamespace(version="0.33.0", flags={"--compilation-config": {}}, kernel={
+    "pass_fields": [], "attention_backends": [], "opt_levels": [], "cudagraph_modes": [], "compilation_modes": [],
+    "compilation_fields": []})
+
+
+def test_moecfg_is_a_digest_and_no_longer_reserved():
+    assert "moecfg" not in kernels.RESERVED and "moe" in kernels.RESERVED
+    assert kernels.canonical("moecfg=0123456789abcdef") == "moecfg=0123456789abcdef"
+    for bad in ("moecfg=abc", "moecfg=0123456789ABCDEF", "moecfg=0123456789abcdeg", "moecfg=../../etc/passwd0"):
+        with pytest.raises(ValueError):
+            kernels.parse(bad)
+    cfg = Config(backend="vllm", quant="bf16", kernels="moecfg=0123456789abcdef")
+    assert cfg.key().endswith("/kern=moecfg=0123456789abcdef")
+
+
+def test_it_renders_no_argument_and_is_never_the_default():
+    settings = kernels.parse("moecfg=0123456789abcdef")
+    assert kernels.vllm_args(settings) == ([], None)
+    assert kernels.vllm_same_as_default(settings, "0.33.0") is None
+
+
+def test_only_the_vllm_release_it_was_read_in():
+    settings = kernels.parse("moecfg=0123456789abcdef")
+    assert kernels.vllm_unconfirmed(settings, FACTS) is None
+    old = SimpleNamespace(**{**FACTS.__dict__, "version": "0.29.0"})
+    assert "0.33" in kernels.vllm_unconfirmed(settings, old)
+    assert kernels.vllm_unconfirmed(settings, None) == kernels.NOT_ASKED
+    assert "SGLang has no kernel setting moecfg" in kernels.sglang_unconfirmed(settings, SimpleNamespace(flags={}))
+
+
+@pytest.fixture
+def stored(tmp_home):
+    return mt.save({SERVER: {"1": ROW}}, {SERVER: "tuned"})
+
+
+def _vllm(monkeypatch):
+    from rigtune.backends import vllm as v
+
+    monkeypatch.setattr(v, "_engine_facts", lambda: FACTS)
+    return v
+
+
+def test_refused_when_the_set_is_not_on_this_machine(monkeypatch, tmp_home, prepared_vllm):
+    v = _vllm(monkeypatch)
+    cfg = Config(backend="vllm", quant="bf16", kernels="moecfg=0123456789abcdef")
+    assert "not stored on this machine" in v.VllmBackend().config_refusal(cfg, prepared_vllm)
+
+
+def test_refused_when_the_user_points_vllm_at_their_own_folder(monkeypatch, stored, prepared_vllm):
+    v = _vllm(monkeypatch)
+    monkeypatch.setenv("VLLM_TUNED_CONFIG_FOLDER", "/opt/my-tables")
+    cfg = Config(backend="vllm", quant="bf16", kernels=f"moecfg={stored}")
+    assert "VLLM_TUNED_CONFIG_FOLDER" in v.VllmBackend().config_refusal(cfg, prepared_vllm)
+
+
+def test_launch_stages_the_set_and_records_nothing_local(monkeypatch, stored, prepared_vllm):
+    v = _vllm(monkeypatch)
+    monkeypatch.delenv("VLLM_TUNED_CONFIG_FOLDER", raising=False)
+    cfg = Config(backend="vllm", quant="bf16", kernels=f"moecfg={stored}")
+    assert v.VllmBackend().config_refusal(cfg, prepared_vllm) is None
+    spec = v.VllmBackend().launch_spec(cfg, prepared_vllm, 8000)
+    folder = spec.runtime_env[mt.ENV]
+    assert folder == str(mt.store_dir() / "staged" / stored)
+    assert [p.name for p in (mt.store_dir() / "staged" / stored).iterdir()] == [SERVER]
+    assert mt.ENV not in spec.env and not any(stored in a for a in spec.args)
+
+
+def test_a_launch_without_it_is_unchanged(monkeypatch, prepared_vllm):
+    v = _vllm(monkeypatch)
+    spec = v.VllmBackend().launch_spec(Config(backend="vllm", quant="bf16"), prepared_vllm, 8000)
+    assert mt.ENV not in spec.runtime_env and mt.ENV not in spec.env
