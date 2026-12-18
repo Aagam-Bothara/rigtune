@@ -38,6 +38,8 @@ class _Guard:
         self.protected = 0
         self.expired = False
         self.closed = False
+        self._lock = threading.RLock()
+        self._retired = False
 
     @contextmanager
     def launch(self, proc: Process) -> Iterator[None]:
@@ -45,6 +47,7 @@ class _Guard:
         if self.proc is not None or self.expired or time.monotonic() >= self.cutoff:
             raise TrialExpired("capped trial cannot launch another engine")
         self.proc = proc
+        proc.before_reap = self.retire
         self.starting = True
         try:
             yield
@@ -56,11 +59,20 @@ class _Guard:
     def kill(self) -> None:
         # Linux Process.start creates a new session. No waiting or Popen locks
         # here: the alarm can interrupt the process's own wait/stop.
-        if self.proc is not None and self.proc.pid is not None:
-            try:
-                os.killpg(self.proc.pid, signal.SIGKILL)
-            except OSError:
-                pass  # already gone, or unverified: checked at exit
+        with self._lock:
+            if not self._retired and self.proc is not None and self.proc.pid is not None:
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass  # already gone, or unverified: checked at exit
+
+    def retire(self, owned: bool) -> None:
+        # Serialize even with an in-progress watchdog. Never hold this lock
+        # across a process wait. SIGALRM can interrupt our own main thread.
+        with self._lock:
+            if owned:
+                self.kill()
+            self._retired = True
 
     def expire(self) -> None:
         if not self.closed:

@@ -70,7 +70,9 @@ def alarm(monkeypatch):
     for module in (base, deadline):
         monkeypatch.setattr(module, "sys", SimpleNamespace(platform="linux"))
         monkeypatch.setattr(module, "signal", clock)
-        monkeypatch.setattr(module, "os", SimpleNamespace(killpg=clock.killpg, environ={}))
+        os = SimpleNamespace(killpg=clock.killpg, environ={}, P_PID=1, WEXITED=2, WNOHANG=4, WNOWAIT=8,
+                             waitid=lambda *a: None if clock.alive else object())
+        monkeypatch.setattr(module, "os", os)
         monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=clock.sleep))
     monkeypatch.setattr(base, "subprocess", SimpleNamespace(Popen=clock.popen, DEVNULL=-3, STDOUT=-2))
     return clock
@@ -78,6 +80,45 @@ def alarm(monkeypatch):
 
 def engine():
     return Process(LaunchSpec(["stand-in"]), 1, "")
+
+
+@pytest.mark.parametrize("action", ["stop", "health", "returncode"])
+def test_watchdog_cannot_kill_a_reused_group_after_reaping(alarm, action):
+    with pytest.raises(deadline.TrialExpired):
+        with deadline.trial_deadline(115):
+            proc = engine().start()
+            alarm.alive = False
+            if action == "stop":
+                proc.stop()
+            elif action == "health":
+                assert not proc.alive()
+            else:
+                assert proc.returncode() == -9
+            alarm.alive = True  # unrelated process group now owns the old numeric PID
+            deadline._current.get().expire()
+            assert not alarm.killed and alarm.alive
+            alarm.alive = False
+
+
+def test_guard_kills_orphans_before_the_leader_can_be_reaped(monkeypatch, alarm):
+    events = []
+
+    def waitid(*args):
+        return object()
+
+    def killpg(pid, sig):
+        if not sig:
+            raise ProcessLookupError
+        events.append("kill")
+
+    monkeypatch.setattr(base.os, "waitid", waitid)
+    monkeypatch.setattr(base.os, "killpg", killpg)
+    monkeypatch.setattr(deadline.os, "killpg", killpg)
+    with deadline.trial_deadline(115):
+        proc = engine().start()
+        proc._proc.poll = lambda: events.append("reap") or -9
+        assert not proc.alive()
+        assert events == ["kill", "reap"]
 
 
 def test_unused_deadline_never_takes_a_timer(alarm):
