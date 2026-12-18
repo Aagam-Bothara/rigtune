@@ -625,9 +625,11 @@ def moe_shape(model_dir: str, file_name: str) -> Dict[str, Any]:
         raise ValueError("the model's config states no hidden_size")
     if topk is None:
         raise ValueError(f"the model's config states no experts' top-k ({', '.join(_TOPK_KEYS)})")
-    activation = "silu" if act == "silu" else "gelu" if act.startswith("gelu") else None
+    # vLLM's MoEActivation names (fused_moe/activation.py, v0.33.0): GELU's tanh approximation is "gelu_tanh"
+    activation = {"silu": "silu", "gelu": "gelu", "gelu_tanh": "gelu_tanh", "gelu_new": "gelu_tanh",
+                  "gelu_pytorch_tanh": "gelu_tanh"}.get(act)
     if activation is None:
-        raise ValueError(f"the model's MoE activation {act!r} is not one the tuner runs (silu, gelu)")
+        raise ValueError(f"the model's MoE activation {act!r} is not one the tuner runs (silu, gelu, gelu_tanh)")
     per_channel = per_token = False
     if name.dtype == "fp8_w8a8" and name.block_shape is None:
         quant = outer.get("quantization_config") or {}

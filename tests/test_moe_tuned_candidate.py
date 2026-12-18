@@ -83,7 +83,7 @@ def test_the_shape_comes_from_the_models_config(setup):
     _, _, snap = setup
     shape = moe_shape(str(snap), SERVER)
     assert (shape["E"], shape["N"], shape["K"], shape["topk"]) == (128, 704, 2816, 8)
-    assert shape["activation"] == "gelu" and shape["per_channel"] and shape["per_token"]
+    assert shape["activation"] == "gelu_tanh" and shape["per_channel"] and shape["per_token"]
     assert shape["dtype"] == "fp8_w8a8" and shape["block_shape"] is None
 
 
@@ -198,3 +198,10 @@ def test_time_left_reserves_the_trials_it_is_asked_for():
                      clock=lambda: 0.0)
     s._trial_seconds = [100.0]
     assert s.time_left() == 900.0 and s.time_left(2) == 800.0 and s.time_left(0) == 1000.0
+
+
+@pytest.mark.parametrize("act, want", [("silu", "silu"), ("gelu", "gelu"), ("gelu_new", "gelu_tanh"),
+                                       ("gelu_pytorch_tanh", "gelu_tanh"), ("gelu_tanh", "gelu_tanh")])
+def test_the_activation_is_vllms_name_for_it(tmp_path, act, want):
+    (tmp_path / "config.json").write_text(json.dumps(dict(GEMMA_TEXT, hidden_activation=act)))
+    assert moe_shape(str(tmp_path), SERVER)["activation"] == want
