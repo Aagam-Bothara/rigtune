@@ -37,6 +37,7 @@ from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Set,
 from rigtune import kvtier
 from rigtune.backends.base import BaseBackend, free_port
 from rigtune.calibrate import doctor
+from rigtune.calibrate.fast_budget import Costs
 from rigtune.calibrate.measure import MIN_OPEN_LOOP_RATE, run_trial, spec_counters
 from rigtune.calibrate.objectives import Constraints, pick, rank, resolve_goal, strict_refusal, variant_key
 from rigtune.calibrate.rate import compose
@@ -1229,6 +1230,7 @@ class StagedSearch:
     # second model: its check is the method's and the card's, so every other config of the precision would fail too.
     _quant_blocked: set = field(default_factory=set)
     fast: bool = False
+    _costs: Costs = field(default_factory=Costs, init=False)
     block_failed_pairs: bool = False  # verified mode only: table mode launches what it always launched
 
     # ---- predictor helpers
@@ -1312,6 +1314,38 @@ class StagedSearch:
             return cfg.model_copy(update={"text_only": True})
         return cfg
 
+    def _fast_room(self, cfg: Config, stage: str) -> bool:
+        """Protect all required controls. A budget is a ceiling, never a reason to fill spare time."""
+        from rigtune.calibrate.deadline import CLEANUP_S
+
+        optional = stage not in ("quant", "seed", "confirm")
+        if optional and self._costs.optional >= 3:
+            return False
+        if self.budget_s is None:
+            return True
+        remaining = self._started + self.budget_s - self.clock() - CLEANUP_S
+        if remaining <= 0:
+            return False
+        if stage in ("quant", "seed"):
+            return True  # required controls are bounded by the actual deadline
+        cost = self._costs.estimate(cfg)
+        if not cost:
+            return False
+        if not optional:
+            return remaining >= cost
+        leader = self._leader()
+        if not leader:
+            return False
+        controls = {leader.config.key(): leader.config}
+        seed = self._seed_result()
+        if seed and seed.ok:
+            controls[seed.config.key()] = seed.config
+        checks = [cost] + [self._costs.estimate(c) for c in controls.values()]
+        if not all(checks):
+            return False
+        # Each ungraded configuration may need its own labelled grading pass. Time it separately.
+        return remaining >= cost + sum(checks) * max(1, self.confirm_rounds) + self._costs.grading * len(checks)
+
     def _over_budget(self) -> bool:
         """Whether a typical trial started now would end past the budget. The first always runs.
 
@@ -1347,7 +1381,8 @@ class StagedSearch:
         if key in self._done:
             return self._done[key]
         # The seed is the user's own command, the floor the pick is held to: the budget never skips it.
-        if stage != "seed" and self._over_budget():
+        skip = not self._fast_room(cfg, stage) if self.fast else stage != "seed" and self._over_budget()
+        if skip:
             res = TrialResult(config=cfg, stage=stage, metrics=TrialMetrics(), launched=False,
                               error=BUDGET_SKIPPED, failure_kind="skipped_budget")
             if key not in self._budget_skipped_keys:
@@ -1399,6 +1434,9 @@ class StagedSearch:
         self._trial_seconds.append(self.clock() - t0 - (self._grading_seconds() - graded))
         if self.fast:
             _checked_load(res)
+            self._costs.observe(cfg, self._trial_seconds[-1], res.ok, self._grading_seconds() - graded)
+            if stage not in ("seed", "quant"):
+                self._costs.optional += 1
         self._done[key] = res
         if failure_kind(res) == "env_killed":  # the machine's, twice: on record, and nothing is learned from it
             self.results.append(res)
@@ -2118,7 +2156,7 @@ class StagedSearch:
     def _once_more(self, cfg: Config, stage: str, res: TrialResult) -> TrialResult:
         """A launch the machine killed (env_killed), run once more after ENV_SETTLE_S, unless the budget is spent;
         the first stays on record, as a failed launch does. Whatever the second gives is the result."""
-        if failure_kind(res) != "env_killed" or self._over_budget():
+        if self.fast or failure_kind(res) != "env_killed" or self._over_budget():
             return res
         self.notes.append(f"{cfg.key()}: the kernel killed a process for memory while the engine started; run again")
         self.results.append(res)
@@ -2130,7 +2168,8 @@ class StagedSearch:
 
     def _remeasure(self, cfg: Config) -> Optional[TrialResult]:
         """A fresh trial of a config already measured, bypassing the cache; None once the budget is spent."""
-        if self._over_budget():
+        skip = not self._fast_room(cfg, "confirm") if self.fast else self._over_budget()
+        if skip:
             self._skipped.append(f"confirm {cfg.key()}")
             self._budget_skip(cfg, "confirm")
             return None
@@ -2141,6 +2180,8 @@ class StagedSearch:
         if self.fast:
             _checked_load(res)
         self._trial_seconds.append(self.clock() - t0 - (self._grading_seconds() - graded))
+        if self.fast:
+            self._costs.observe(cfg, self._trial_seconds[-1], res.ok, self._grading_seconds() - graded)
         self.results.append(res)
         if self.progress:
             self.progress("confirm", cfg, res)
@@ -2471,6 +2512,7 @@ class StagedSearch:
         if not feasible and self.seed is None:
             return None, ["memory planner left no feasible configuration"]
         if self.fast:
+            self._started = self.clock()
             inner = getattr(self.runner, "inner", self.runner)
             if isinstance(inner, SubprocessTrialRunner):
                 inner.require_load = True
@@ -2588,7 +2630,10 @@ class StagedSearch:
                 self.notes.append(f"{engine}: {n} configuration{'s' if n != 1 else ''} with the MTP head setting "
                                   f"{setting} ({quant} weights, {kv} KV cache, tp {tp}) skipped after it failed to "
                                   "start (noted above)")
-        if self._skipped:
+        if self.fast and self._skipped:
+            self.notes.append(f"fast search skipped {len(self._skipped)} proposals to respect the launch limit "
+                              "or leave time for verification")
+        elif self._skipped:
             shown = "; ".join(self._skipped[:5]) + (f"; and {len(self._skipped) - 5} more" if len(self._skipped) > 5 else "")
             self.notes.append(f"calibration budget of {self.budget_s:.0f}s reached after {len(self.results)} trials; "
                               f"skipped {len(self._skipped)}: {shown}")
