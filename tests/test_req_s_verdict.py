@@ -37,11 +37,17 @@ STOCK = [(4.0, 2.0), (4.1, 2.05), (4.2, 2.1)]
 def test_a_req_s_goal_weighs_completed_requests_per_second():
     v = score(_result("max req_s; ttft_p95_ms<=2000", _row("rigtune", RIG), _row("vllm-default", STOCK)))
     assert v.metric == "req_s"
-    assert v.rigtune["median_tok_s"] == 3.1 and v.rigtune["range_tok_s"] == (3.0, 3.2)
+    assert v.rigtune["median_req_s"] == 3.1 and v.rigtune["range_req_s"] == (3.0, 3.2)
+    assert v.rigtune["runs_req_s"] == [3.0, 3.1, 3.2] and not {"median_tok_s", "runs_tok_s", "range_tok_s"} & set(v.rigtune)
     row = v.rows[0]
-    assert row.median_tok_s == 2.05 and row.gain == pytest.approx(3.1 / 2.05 - 1)
+    assert row.median_req_s == 2.05 and row.range_req_s == (2.0, 2.1) and row.runs_req_s == [2.0, 2.05, 2.1]
+    assert row.median_tok_s is None and row.runs_tok_s == [] and row.range_tok_s is None
+    assert row.gain == pytest.approx(3.1 / 2.05 - 1)
     assert row.overlap is False and row.worst_paired_gain == pytest.approx(3.0 / 2.0 - 1)
-    assert json.loads(v.to_json())["metric"] == "req_s"
+    data = json.loads(v.to_json())
+    assert data["metric"] == "req_s"
+    assert data["rows"][0]["median_req_s"] == 2.05 and "median_tok_s" not in data["rows"][0]
+    assert not any(k.endswith("_tok_s") for k in data["rows"][0]) and "median_tok_s" not in data["rigtune"]
     md = to_markdown(v)
     assert "median 3.10 req/s at 64 users" in md and "| Median req/s |" in md and "tok/s" not in md
 
@@ -49,7 +55,14 @@ def test_a_req_s_goal_weighs_completed_requests_per_second():
 def test_the_same_runs_under_a_tok_s_goal_put_rigtune_behind_and_read_as_before():
     v = score(_result("max tok_s; req_s>=1", _row("rigtune", RIG), _row("vllm-default", STOCK)))
     assert v.metric == "tok_s" and v.rows[0].gain < 0
-    assert "metric" not in json.loads(v.to_json())
+    data = json.loads(v.to_json())
+    assert "metric" not in data and "_req_s" not in v.to_json()
+    # The keys a tok/s verdict has always written, in their order.
+    assert list(data["rows"][0]) == ["label", "kind", "config_key", "threshold", "outcome", "reason", "median_tok_s",
+                                     "runs_tok_s", "range_tok_s", "gain", "worst_paired_gain", "overlap",
+                                     "counted_runs", "lean", "answers", "workload_answers", "graded"]
+    assert list(data["rigtune"])[:5] == ["config_key", "median_tok_s", "scored_concurrency", "counted_runs",
+                                         "runs_tok_s"]
     assert "| Median tok/s |" in to_markdown(v)
 
 
@@ -81,4 +94,5 @@ def test_a_run_that_missed_the_limits_never_counts_on_req_s():
     stock.run_records[0].meets_slo = False
     assert counted(stock, "req_s") == {2: 2.05, 3: 2.1}
     v = score(_result("max req_s", _row("rigtune", RIG), stock))
-    assert v.rows[0].counted_runs == 2 and v.rows[0].runs_tok_s == [None, 2.05, 2.1]
+    assert v.rows[0].counted_runs == 2 and v.rows[0].runs_req_s == [None, 2.05, 2.1]
+    assert "1 of 3 runs failed or missed the limits" in v.rows[0].reason
