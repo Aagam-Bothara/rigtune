@@ -1644,9 +1644,12 @@ def _level_parts(workload: Workload, clients: int, concurrency: int) -> List[Tup
              else [0] * len(parts))
     sharded = [_shard(workload, s, concurrency=concurrency, turns=turns[i], pool=pools[i])
                for i, (s, _) in enumerate(parts)]
-    if workload.prompt_caps and not workload.sessions:  # dealt by position, as the prompts were
-        caps = [c for c, _ in _split_level(workload.prompt_caps, clients, concurrency)]
-        sharded = [replace(w, prompt_caps=c) for w, c in zip(sharded, caps)]
+    if not workload.sessions:  # each prompt's own cap, labels and deadline, dealt by position as the prompts were
+        for name in ("prompt_caps", "prompt_labels", "prompt_deadlines_ms"):
+            values = getattr(workload, name)
+            if values:
+                dealt = [v for v, _ in _split_level(values, clients, concurrency)]
+                sharded = [replace(w, **{name: v}) for w, v in zip(sharded, dealt)]
     return [(w, u) for w, (_, u) in zip(sharded, parts)]
 
 

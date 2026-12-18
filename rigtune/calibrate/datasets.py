@@ -15,9 +15,10 @@ from __future__ import annotations
 
 import functools
 import json
+import math
 import random
 from dataclasses import dataclass, replace
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 EXTRACT_INSTRUCTION = ("\n\nCopy, word for word, every sentence in the article above that contains a number. "
                        "Output only those sentences, one per line.")
@@ -69,15 +70,50 @@ def read_prompt_file(path) -> List[str]:
     or {"messages": [{"role": ..., "content": ...}, ...]}. A conversation's messages are joined in order with
     blank lines; no chat template is applied, as with the built-in sources, which send raw text too. A file
     whose lines name a session is read by read_sessions instead. An object line may cap its answer with
-    "max_tokens" (read_prompt_items)."""
-    return [text for text, _ in read_prompt_items(path)]
+    "max_tokens", list the answers it allows with "labels" and say how long its caller waits with "deadline_ms"
+    (read_prompt_items)."""
+    return [line.text for line in read_prompt_items(path)]
 
 
-def read_prompt_items(path) -> List[Tuple[str, Optional[int]]]:
-    """Each line of a prompt file (read_prompt_file) with its answer cap: an object line's "max_tokens", a positive
-    whole number, or None where the line gives none and the workload's cap applies. Anything else there is refused
-    with its line, before anything is sent."""
-    out: List[Tuple[str, Optional[int]]] = []
+@dataclass(frozen=True)
+class PromptLine:
+    """One line of a prompt file: its prompt, and what the line says about the answer. Each is None where the line
+    gives none. `labels` are the answers it allows (a classifier's), `deadline_ms` how long its caller waits for the
+    whole answer: both are reported, never optimised."""
+
+    text: str
+    max_tokens: Optional[int] = None
+    labels: Optional[Tuple[str, ...]] = None
+    deadline_ms: Optional[float] = None
+
+
+EXTRAS = ("max_tokens", "labels", "deadline_ms")  # PromptLine's fields a line may give beside its prompt
+
+
+def _line_extras(item: object, where: str) -> Dict[str, Any]:
+    """A line's "max_tokens", "labels" and "deadline_ms", checked: anything malformed is refused with its line."""
+    if not isinstance(item, dict):
+        return {}
+    cap, labels, deadline = item.get("max_tokens"), item.get("labels"), item.get("deadline_ms")
+    if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or cap < 1):
+        raise ValueError(f'{where}: "max_tokens" must be a positive whole number, not {json.dumps(cap)}')
+    if labels is not None and (not isinstance(labels, list) or not labels
+                               or not all(isinstance(x, str) and x.strip() for x in labels)):
+        raise ValueError(f'{where}: "labels" must be a list of the answers allowed, each a non-empty string, not '
+                         f"{json.dumps(labels)[:80]}")
+    if deadline is not None and (isinstance(deadline, bool) or not isinstance(deadline, (int, float))
+                                 or not math.isfinite(deadline) or deadline <= 0):
+        raise ValueError(f'{where}: "deadline_ms" must be a positive number of milliseconds, not '
+                         f"{json.dumps(deadline)}")
+    return {"max_tokens": cap, "labels": tuple(labels) if labels is not None else None,
+            "deadline_ms": float(deadline) if deadline is not None else None}
+
+
+def read_prompt_items(path) -> List[PromptLine]:
+    """Each line of a prompt file (read_prompt_file) with what it says about its answer (PromptLine). A line that
+    gives none of it leaves the workload's own cap, and nothing to judge. Anything malformed is refused with its line,
+    before anything is sent."""
+    out: List[PromptLine] = []
     with open(path, encoding="utf-8") as fh:
         for n, line in enumerate(fh, 1):
             if not line.strip():
@@ -89,10 +125,7 @@ def read_prompt_items(path) -> List[Tuple[str, Optional[int]]]:
             text = _prompt_text(item)
             if not text:
                 raise ValueError(f'{path}:{n}: expected a string, or an object with "prompt", "text" or "messages"')
-            cap = item.get("max_tokens") if isinstance(item, dict) else None
-            if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or cap < 1):
-                raise ValueError(f'{path}:{n}: "max_tokens" must be a positive whole number, not {json.dumps(cap)}')
-            out.append((text, cap))
+            out.append(PromptLine(text, **_line_extras(item, f"{path}:{n}")))
     if not out:
         raise ValueError(f"{path}: no prompts")
     return out
@@ -585,22 +618,24 @@ def window(s: Session, measured: int, where: float) -> Session:
     return replace(s, steps=(replace(steps[start - 1], primer=True),) + steps[start:end])
 
 
-# A prompt file's answer caps, in its pool's shuffled order: filled by pool() as it reads the file, so the two always
-# come from one reading. Only for a file with at least one "max_tokens"; else absent.
-_CAPS: Dict[str, Tuple[Optional[int], ...]] = {}
+# A prompt file's per-line extras (EXTRAS), each in its pool's shuffled order: filled by pool() as it reads the file,
+# so they and the prompts always come from one reading. A field is absent for a file no line of which gives it.
+_EXTRAS: Dict[Tuple[str, str], Tuple[Any, ...]] = {}
 
 
 @functools.lru_cache(maxsize=None)
 def pool(source: str) -> Tuple[Tuple[str, str], ...]:
     """Every usable prompt of a source, in one fixed shuffled order."""
-    _CAPS.pop(source, None)
+    for name in EXTRAS:
+        _EXTRAS.pop((source, name), None)
     if source.startswith(FILE_PREFIX):
         read = read_prompt_items(source[len(FILE_PREFIX):])
-        if any(cap is not None for _, cap in read):
-            order = list(range(len(read)))
-            random.Random(0).shuffle(order)  # the same permutation as the prompts' below: it depends on length only
-            _CAPS[source] = tuple(read[i][1] for i in order)
-        items = [(p, "") for p, _ in read]
+        order = list(range(len(read)))
+        random.Random(0).shuffle(order)  # the same permutation as the prompts' below: it depends on length only
+        for name in EXTRAS:
+            if any(getattr(line, name) is not None for line in read):
+                _EXTRAS[(source, name)] = tuple(getattr(read[i], name) for i in order)
+        items = [(line.text, "") for line in read]
     elif source not in LOADERS:
         raise ValueError(f"unknown prompt source {source!r}; choose from {', '.join(LOADERS)} or file:<path>")
     else:
@@ -611,14 +646,19 @@ def pool(source: str) -> Tuple[Tuple[str, str], ...]:
     return tuple(items)
 
 
-def sample_caps(source: str, n: int, offset: int) -> List[Optional[int]]:
-    """The answer caps of the n prompts sample() takes from position `offset`, in its order; [] for a source without
-    any, so a workload without caps is exactly as before."""
+def sample_extra(source: str, name: str, n: int, offset: int) -> List[Any]:
+    """One per-line extra (EXTRAS: "max_tokens", "labels" or "deadline_ms") of the n prompts sample() takes from
+    position `offset`, in its order; [] for a source no line of which gives it, so such a workload is as before."""
     items = pool(source)
-    caps = _CAPS.get(source)
-    if not caps:
+    values = _EXTRAS.get((source, name))
+    if not values:
         return []
-    return [caps[(offset + j) % len(items)] for j in range(n)]
+    return [values[(offset + j) % len(items)] for j in range(n)]
+
+
+def sample_caps(source: str, n: int, offset: int) -> List[Optional[int]]:
+    """The answer caps of the n prompts sample() takes from position `offset` (sample_extra)."""
+    return sample_extra(source, "max_tokens", n, offset)
 
 
 def sample(source: str, n: int, offset: int, max_chars: int) -> List[str]:
