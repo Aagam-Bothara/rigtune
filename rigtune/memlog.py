@@ -324,7 +324,7 @@ _ENGINE_INIT = re.compile(r"init engine \(profile, create kv cache, warmup model
 # Paths may hold spaces (a home or a virtual environment under "C:/Users/Some One"), so each is anchored on the
 # fixed text around it and ends at ".json", never at a space.
 _MOE_MISS = re.compile(r"Using default MoE config\. Performance might be sub-optimal! Config file not found at "
-                       r"(.+?\.json(?:, .+?\.json)*)[ \t]*$", re.M)
+                       r"(.+?\.json(?:, .+?\.json)*)[ \t\r]*$", re.M)
 _MOE_HIT = re.compile(r"Using configuration from (.+?\.json) for MoE layer\.")
 
 
