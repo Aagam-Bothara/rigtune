@@ -80,3 +80,20 @@ def test_the_ledger_writes_them_only_when_found(tmp_path, hw_a100, spec):
     first, second = [r["startup"] for r in lg.read(ledger.path) if r["type"] == "trial"]
     assert "moe_default" not in first and "moe_loaded" not in first
     assert second["moe_default"] == [f"{CONFIGS}/{NAME}"] and "moe_loaded" not in second
+
+
+def test_paths_with_spaces_are_read_whole():
+    configs = "/opt/my venv/lib/python3.12/site-packages/vllm/model_executor/layers/fused_moe/configs"
+    staged = "C:/Users/Some One/.rigtune/moe-tables/staged/0123456789abcdef"
+    miss = ("(EngineCore pid=82) WARNING 12-17 02:31:32 [fused_moe.py:1165] Using default MoE config. Performance "
+            f"might be sub-optimal! Config file not found at {staged}/{NAME}, {configs}/{NAME}")
+    hit = (f"(EngineCore pid=82) INFO 12-17 02:31:32 [fused_moe.py:1157] Using configuration from {staged}/{NAME} for "
+           "MoE layer.")
+    got = parse_startup("vllm", _log(miss, hit))
+    assert got["moe_default"] == [f"{staged}/{NAME}", f"{configs}/{NAME}"]
+    assert got["moe_loaded"] == [f"{staged}/{NAME}"]
+
+
+def test_a_log_with_crlf_line_ends_is_read_too():
+    got = parse_startup("vllm", _log(MISS, HIT).replace("\n", "\r\n"))
+    assert got["moe_default"] == [f"{CONFIGS}/{NAME}"] and got["moe_loaded"] == [f"{STAGED}/{NAME}"]

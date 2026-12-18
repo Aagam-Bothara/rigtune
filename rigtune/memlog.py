@@ -321,9 +321,11 @@ _ENGINE_INIT = re.compile(r"init engine \(profile, create kv cache, warmup model
 #   "Using default MoE config. Performance might be sub-optimal! Config file not found at %s"
 #   "Using configuration from %s for MoE layer."
 # Table file names hold commas but no spaces (E=128,N=704,device_name=NVIDIA_RTX_PRO_6000_...,dtype=fp8_w8a8.json).
+# Paths may hold spaces (a home or a virtual environment under "C:/Users/Some One"), so each is anchored on the
+# fixed text around it and ends at ".json", never at a space.
 _MOE_MISS = re.compile(r"Using default MoE config\. Performance might be sub-optimal! Config file not found at "
-                       r"(\S+?\.json(?:, \S+?\.json)*)")
-_MOE_HIT = re.compile(r"Using configuration from (\S+?\.json) for MoE layer\.")
+                       r"(.+?\.json(?:, .+?\.json)*)[ \t]*$", re.M)
+_MOE_HIT = re.compile(r"Using configuration from (.+?\.json) for MoE layer\.")
 
 
 # SGLang's capture lines, v0.5.23 (model_runner_components/cuda_graph_setup.py and speculative/*_worker_v2.py), one
