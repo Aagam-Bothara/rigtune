@@ -73,6 +73,9 @@ class RunRecord(BaseModel):
     scored_tpot_ms: Optional[float] = None
     # Completed requests per second at the scored level, under a goal that names req_s; else left out of the file.
     scored_req_s: Optional[float] = None
+    # Valid and on-time labels per second at the scored level, when the workload's lines carry labels; else left out.
+    scored_valid_labels_s: Optional[float] = None
+    scored_on_time_labels_s: Optional[float] = None
     error: Optional[str] = None  # the first line, for a run that failed
     started_at: Optional[float] = None  # wall clock, seconds since the epoch
     ended_at: Optional[float] = None
@@ -84,8 +87,9 @@ class RunRecord(BaseModel):
     @model_serializer(mode="wrap")
     def _omit_unset_req_s(self, handler) -> Dict[str, Any]:
         data = handler(self)
-        if data.get("scored_req_s") is None:
-            data.pop("scored_req_s", None)
+        for name in ("scored_req_s", "scored_valid_labels_s", "scored_on_time_labels_s"):
+            if data.get(name) is None:
+                data.pop(name, None)
         return data
 
 
@@ -137,6 +141,10 @@ class ComparisonRow(BaseModel):
     # Completed requests per second at the scored level, under a goal that names req_s (as optimised or limited);
     # else unset and left out of the file.
     scored_req_s: Optional[float] = None
+    # Valid and on-time labels per second at the scored level (TrialMetrics.valid_labels_s), when the workload's lines
+    # carry labels; else unset and left out of the file. Reported, never weighed.
+    scored_valid_labels_s: Optional[float] = None
+    scored_on_time_labels_s: Optional[float] = None
     meets_slo: Optional[bool] = None
     calibration_seconds: float = 0.0
     calibration_trials: int = 0
@@ -156,7 +164,8 @@ class ComparisonRow(BaseModel):
     @model_serializer(mode="wrap")
     def _omit_unset_provenance(self, handler) -> Dict[str, Any]:
         data = _drop(handler(self), ("kind", "source", "run_records", "answer_check", "launch_env",
-                                     "scored_objective", "scored_req_s"))
+                                     "scored_objective", "scored_req_s", "scored_valid_labels_s",
+                                     "scored_on_time_labels_s"))
         if self.gpus == 1:  # written only for a multi-GPU row, so a one-GPU row reads as it always did
             data.pop("gpus", None)
         return data
@@ -257,6 +266,7 @@ def _score_row(row: ComparisonRow, objective: str, cons: Constraints) -> None:
     row.scored_ttft_p95_ms = m.ttft_p95_ms
     row.scored_tpot_ms = m.tpot_ms
     row.scored_joules_per_token = m.joules_per_token
+    row.scored_valid_labels_s, row.scored_on_time_labels_s = m.valid_labels_s, m.on_time_labels_s
     if objective == CUSTOM:
         goal = resolve_goal(objective, cons).for_trial(tr)
         row.scored_objective = goal.reader(goal.optimise)(m)
@@ -274,7 +284,9 @@ def run_record(row: ComparisonRow, repeat: int, position: int, started: Optional
                      scored_concurrency=row.scored_concurrency,
                      scored_tok_s=row.scored_tok_s if row.ok else None,
                      scored_ttft_p95_ms=row.scored_ttft_p95_ms, scored_tpot_ms=row.scored_tpot_ms,
-                     scored_req_s=row.scored_req_s if row.ok else None, error=error, started_at=started, ended_at=ended,
+                     scored_req_s=row.scored_req_s if row.ok else None,
+                     scored_valid_labels_s=row.scored_valid_labels_s if row.ok else None,
+                     scored_on_time_labels_s=row.scored_on_time_labels_s if row.ok else None, error=error, started_at=started, ended_at=ended,
                      answers=level.answers if level is not None else row.metrics.answers,
                      level_answers={k: m.answers for k, m in row.metrics.by_concurrency.items()
                                     if m.answers is not None})
@@ -1229,19 +1241,22 @@ def to_markdown(result: ComparisonResult) -> str:
                                        else "")
     # req/s is a column only for a goal that names it, so every other report reads exactly as before.
     req = result.goal is not None and _names_req_s(parse_goal(result.goal))
+    # Valid and on-time labels per second, likewise only when some row measured them (its lines carry labels).
+    valid = any(r.ok and r.scored_valid_labels_s is not None for r in result.rows)
+    timed = any(r.ok and r.scored_on_time_labels_s is not None for r in result.rows)
+    extra = (" req/s |" if req else "") + (" valid labels/s |" if valid else "") + (" on-time labels/s |" if timed else "")
     lines = [
         f"**{result.gpu or result.cpu}** · {result.model_id} · workload `{result.workload}` · objective "
         f"`{result.objective}` {limits}",
         "",
-        f"| runtime / config | tok/s |{' req/s |' if req else ''} TTFT p50 | TTFT p95 | TPOT | peak mem | W | J/tok "
-        "| SLO | calib |",
-        "|---|---|---|---|---|---|---|---|---|---|" + ("---|" if req else ""),
+        f"| runtime / config | tok/s |{extra} TTFT p50 | TTFT p95 | TPOT | peak mem | W | J/tok | SLO | calib |",
+        "|---|---|---|---|---|---|---|---|---|---|" + "---|" * extra.count("|"),
     ]
     for r in result.rows:
         name = f"**rigtune** → {r.config_key}" if r.label == "rigtune" else f"{r.label} ({r.config_key})"
         if not r.ok:
             lines.append(f"| {name} | failed: {(r.error or '').splitlines()[0][:60]} | | | | | | | | |"
-                         + (" |" if req else ""))
+                         + " |" * extra.count("|"))
             continue
         m = r.metrics
         calib = f"{r.calibration_seconds:.0f}s / {r.calibration_trials}" if r.label == "rigtune" else "-"
@@ -1250,7 +1265,9 @@ def to_markdown(result: ComparisonResult) -> str:
                   if r.repeats > 1 and r.tok_s_spread_pct is not None else "")
         lines.append(
             f"| {name} | {_f(r.scored_tok_s)} @c{r.scored_concurrency}{spread} | "
-            + (f"{_f(r.scored_req_s, 2)} | " if req else "") + f"{_f(r.scored_ttft_ms)} | "
+            + (f"{_f(r.scored_req_s, 2)} | " if req else "")
+            + (f"{_f(r.scored_valid_labels_s, 2)} | " if valid else "")
+            + (f"{_f(r.scored_on_time_labels_s, 2)} | " if timed else "") + f"{_f(r.scored_ttft_ms)} | "
             f"{_f(r.scored_ttft_p95_ms)} | {_f(r.scored_tpot_ms, 1)} | {mem} GB | {_f(m.power_w)} | "
             f"{_f(r.scored_joules_per_token, 3)} | {'yes' if r.meets_slo else 'no'} | {calib} |"
         )

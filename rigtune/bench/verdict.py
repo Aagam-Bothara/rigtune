@@ -569,6 +569,13 @@ def score(result: ComparisonResult, thresholds: Optional[Thresholds] = None, res
             notes.append(f"{row.label}'s counted runs were scored at different levels ({listed} users): each "
                          "run counts at the busiest level at which it met the limits")
     notes += binding_notes(result)
+    labelled = [row for row in result.rows if row.ok and row.scored_valid_labels_s is not None]
+    if labelled:
+        each = ", ".join(f"{row.label} {row.scored_valid_labels_s:.2f} valid labels/s"
+                         + (f" ({row.scored_on_time_labels_s:.2f} on time)" if row.scored_on_time_labels_s is not None
+                            else "") for row in labelled)
+        notes.append(f"labels per second at each row's scored level, its median run (answers that were one of their "
+                     f"line's labels, and of those with a deadline, within it): {each}. Reported, not weighed")
     looped = [s for s in _level_stats(rig, level) if s.mostly_loops] if level else []
     if looped:
         loops, judged = sum(s.looping_answers for s in looped), sum(s.judged_for_repetition for s in looped)
