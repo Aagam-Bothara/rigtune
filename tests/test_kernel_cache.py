@@ -336,3 +336,26 @@ def test_flashinfer_autotune_v1_inherits_managed_vllm_cache_root(prepared_vllm, 
     assert "flashinfer_autotune" not in report.uncaptured_external_roots
     assert by_name["flashinfer_autotune_v2"].scope == "external_uncaptured"
     assert "flashinfer_autotune_v2" in report.uncaptured_external_roots
+
+
+
+@pytest.mark.parametrize(
+    "loader_name,flag_val",
+    [
+        ("fastsafetensors", "fastsafetensors"),
+        ("modelexpress", "modelexpress"),
+        ("runai_streamer", "runai_streamer"),
+        ("instanttensor", "instanttensor"),
+        ("ipc_cache", "ipc_cache"),
+        ("safetensors", "safetensors"),
+    ],
+)
+def test_log_diagnostics_recognises_vllm_load_format_lines_without_progress_bar(loader_name, flag_val):
+    """Re-check #1: vLLM 0.33 names non-default loaders via engine init and non-default args lines."""
+    from rigtune.backends.startup_diag import parse_startup_diagnostics
+
+    init_line = f"Initializing a V1 LLM engine (v0.33.0) with config: model='Qwen/Qwen3-8B', load_format={flag_val}, dtype=torch.bfloat16\n"
+    args_line = f"non-default args: {{'model_tag': 'Qwen/Qwen3-8B', 'load_format': '{flag_val}'}}\n"
+
+    assert parse_startup_diagnostics("vllm", init_line).weight_loader == loader_name
+    assert parse_startup_diagnostics("vllm", args_line).weight_loader == loader_name

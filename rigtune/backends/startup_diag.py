@@ -577,20 +577,27 @@ _FI_AUTOTUNE_HIT = re.compile(r"FlashInfer\s+autotune\s+cache\s+hit\b", re.IGNOR
 _FI_AUTOTUNE_MISS = re.compile(r"FlashInfer\s+autotune\s+cache\s+miss\b", re.IGNORECASE)
 
 _LOADER_ERROR_LINE = re.compile(r"ImportError|ModuleNotFoundError|Please install|not installed", re.IGNORECASE)
+_LF = r"\bload_format['\"]?\s*[:=]\s*['\"]?"
 
 _LOADER_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     (
         "instanttensor",
         re.compile(
-            r"Loading safetensors using InstantTensor loader|InstantTensor\s+(?:backend|loader|safe_open|falling back)",
+            rf"Loading safetensors using InstantTensor loader|InstantTensor\s+(?:backend|loader|safe_open|falling back)|{_LF}instanttensor\b",
             re.IGNORECASE,
         ),
     ),
-    ("fastsafetensors", re.compile(r"(?:Using|Loading.*)\bfastsafetensors\b", re.IGNORECASE)),
-    ("runai_streamer", re.compile(r"(?:Using|Loading.*)\brunai[_ -](?:model[_ -])?streamer\b", re.IGNORECASE)),
-    ("modelexpress", re.compile(r"(?:Using|Loading.*)\bmodelexpress\b", re.IGNORECASE)),
-    ("ipc_cache", re.compile(r"(?:Using|Loaded.*|load_format=)\bipc_cache\b|weight_cache.*ipc", re.IGNORECASE)),
-    ("safetensors", re.compile(r"Loading safetensors checkpoint shards", re.IGNORECASE)),
+    ("fastsafetensors", re.compile(rf"(?:Using|Loading.*)\bfastsafetensors\b|{_LF}fastsafetensors\b", re.IGNORECASE)),
+    (
+        "runai_streamer",
+        re.compile(
+            rf"(?:Using|Loading.*)\brunai[_ -](?:model[_ -])?streamer\b|{_LF}runai_streamer(?:_sharded)?\b",
+            re.IGNORECASE,
+        ),
+    ),
+    ("modelexpress", re.compile(rf"(?:Using|Loading.*)\bmodelexpress\b|{_LF}modelexpress\b", re.IGNORECASE)),
+    ("ipc_cache", re.compile(rf"(?:Using|Loaded.*)\bipc_cache\b|{_LF}ipc_cache\b|weight_cache.*ipc", re.IGNORECASE)),
+    ("safetensors", re.compile(rf"Loading safetensors checkpoint shards|{_LF}safetensors\b", re.IGNORECASE)),
 )
 
 _IO_BUFFERED = re.compile(r"\bbuffered(?:[\s_-]+io)?\b|fallback\s+to\s+buffered|os\s+page\s+cache", re.IGNORECASE)
