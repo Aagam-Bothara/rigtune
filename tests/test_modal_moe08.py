@@ -1,0 +1,89 @@
+"""The 0.8 pilot's MoE block rehearsed offline: fallback vs the sibling card's table vs a table tuned here, on one
+locked configuration, with rigtune's own load-evidence check. No GPU, Modal or network."""
+
+import time
+
+import pytest
+
+from benchmarks import gpu08
+from benchmarks import modal_moe08 as mm
+
+
+@pytest.fixture(autouse=True)
+def private_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("RIGTUNE_HOME", str(tmp_path / "home"))
+
+
+def _job(tmp_path, fault=None, seconds=1800):
+    out = tmp_path / "results"
+    out.mkdir(exist_ok=True)
+    return gpu08.Job("moe", True, out, time.monotonic() + seconds, {}, fault)
+
+
+def test_the_dry_run_finds_the_fallback_tries_both_tables_and_confirms_the_finalist(tmp_path):
+    report = mm.run(_job(tmp_path))
+    assert report["status"] == "PASS", report["summary"]
+    trials = {t["label"]: t for t in report["trials"]}
+    assert trials["control"]["moe_default"] and trials["control"]["ok"]
+    assert trials["sibling"]["loaded"] and trials["tuned"]["loaded"]
+    assert report["finalist"] in ("sibling", "tuned")
+    fresh = [t for t in report["trials"] if t["label"].startswith("fresh-")]
+    assert sorted(t["label"] for t in fresh) == ["fresh-control", "fresh-" + report["finalist"]]
+    for t in report["trials"]:
+        assert t["config"].startswith(report["locked"])  # one locked config; only the MoE table differs
+
+
+def test_a_table_vllm_did_not_load_is_never_credited(tmp_path):
+    report = mm.run(_job(tmp_path, "table"))
+    sibling = next(t for t in report["trials"] if t["label"] == "sibling")
+    assert not sibling["loaded"] and not sibling["ok"] and "did not log loading" in sibling["error"]
+    assert report["finalist"] != "sibling"
+
+
+def test_no_fallback_means_nothing_to_compare(tmp_path, monkeypatch):
+    monkeypatch.setattr(mm.StandIn, "fallback", False)
+    report = mm.run(_job(tmp_path))
+    assert report["status"] == "INCONCLUSIVE" and "no fallback" in report["summary"]
+    assert [t["label"] for t in report["trials"]] == ["control"]
+
+
+def test_a_table_that_does_not_beat_the_control_is_a_measured_no(tmp_path, monkeypatch):
+    monkeypatch.setattr(mm.StandIn, "gains", {"sibling": 1.01, "tuned": .99})
+    report = mm.run(_job(tmp_path))
+    assert report["status"] == "FAIL" and report["finalist"] is None
+    assert "no MoE table beat the fallback" in report["summary"]
+
+
+def test_a_finalist_that_does_not_hold_on_the_fresh_pair_is_not_promoted(tmp_path, monkeypatch):
+    monkeypatch.setattr(mm.StandIn, "fresh_gain", 1.0)
+    report = mm.run(_job(tmp_path))
+    assert report["status"] == "FAIL" and not report["confirmed"]
+
+
+def test_a_control_that_fails_to_start_is_inconclusive(tmp_path):
+    report = mm.run(_job(tmp_path, "start"))
+    assert report["status"] == "INCONCLUSIVE" and "control" in report["summary"]
+
+
+def test_tuning_that_runs_out_of_time_is_skipped_with_its_reason(tmp_path):
+    report = mm.run(_job(tmp_path, "timeout"))
+    assert "tuned" not in {t["label"] for t in report["trials"]}
+    assert any("tun" in s for s in report["skipped"])
+
+
+def test_the_tuning_allowance_is_ten_minutes_and_leaves_room_for_the_trials(tmp_path):
+    job = _job(tmp_path)
+    room = mm.room_for(job)
+    assert mm.TUNE_MINUTES == 10
+    assert room(2) < room(1) <= job.left()
+
+
+def test_the_block_never_reports_anything_about_fast_search(tmp_path):
+    report = mm.run(_job(tmp_path))
+    assert "fast" not in str(report).lower()
+
+
+def test_too_little_time_is_inconclusive_and_saved(tmp_path):
+    job = _job(tmp_path, seconds=30)
+    report = mm.run(job)
+    assert report["status"] == "INCONCLUSIVE" and (job.out / "progress.json").exists()
