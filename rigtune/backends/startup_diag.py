@@ -470,15 +470,24 @@ def inspect_cache_roots(
             _add("flashinfer_jit", "FLASHINFER_WORKSPACE_BASE", "engine_default", str(Path.home() / ".cache" / "flashinfer"),
                  "FlashInfer default home cache")
 
-        # 4. FlashInfer autotune (v1 under VLLM_CACHE_ROOT vs v2 managed store outside unless overridden)
+        # 4. FlashInfer autotune:
+        #    - legacy per-rank v1 store sits under VLLM_CACHE_ROOT/flashinfer_autotune_cache
+        #      (flashinfer_autotune_cache.py:41-54), inheriting VLLM_CACHE_ROOT's scope;
+        #    - managed v2 store uses FlashInfer's default root unless VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR is set
+        #      (flashinfer_autotune_cache.py:114-123).
         if cur_env.get("VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR"):
             _add("flashinfer_autotune", "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", "user_override",
                  cur_env["VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR"],
-                 "explicit override covers both per-rank v1 and managed v2 stores")
+                 "explicit override covers legacy per-rank v1 store")
+            _add("flashinfer_autotune_v2", "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", "user_override",
+                 cur_env["VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR"],
+                 "explicit override covers managed v2 store")
         else:
             v1_path = str(Path(eff_vllm_root) / "flashinfer_autotune_cache") if eff_vllm_root else None
-            _add("flashinfer_autotune", "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", "external_uncaptured", v1_path,
-                 "v1 uses VLLM_CACHE_ROOT/flashinfer_autotune_cache; v2 managed store uses FlashInfer's default root unless overridden")
+            _add("flashinfer_autotune", "VLLM_CACHE_ROOT", vllm_scope, v1_path,
+                 "legacy per-rank v1 store under VLLM_CACHE_ROOT/flashinfer_autotune_cache")
+            _add("flashinfer_autotune_v2", "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", "external_uncaptured", None,
+                 "managed v2 store uses FlashInfer's default root unless VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR is set")
 
         # 5. DeepGEMM (utils/deep_gemm.py:281-285 defaults under VLLM_CACHE_ROOT/deep_gemm)
         if cur_env.get("DG_JIT_CACHE_DIR"):
@@ -567,12 +576,20 @@ def probe_engine_startup(
 _FI_AUTOTUNE_HIT = re.compile(r"FlashInfer\s+autotune\s+cache\s+hit\b", re.IGNORECASE)
 _FI_AUTOTUNE_MISS = re.compile(r"FlashInfer\s+autotune\s+cache\s+miss\b", re.IGNORECASE)
 
+_LOADER_ERROR_LINE = re.compile(r"ImportError|ModuleNotFoundError|Please install|not installed", re.IGNORECASE)
+
 _LOADER_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
-    ("instanttensor", re.compile(r"Loading safetensors using InstantTensor loader|\binstanttensor\b", re.IGNORECASE)),
-    ("fastsafetensors", re.compile(r"\bfastsafetensors\b", re.IGNORECASE)),
-    ("runai_streamer", re.compile(r"\brunai[_ -](?:model[_ -])?streamer\b", re.IGNORECASE)),
-    ("modelexpress", re.compile(r"\bmodelexpress\b", re.IGNORECASE)),
-    ("ipc_cache", re.compile(r"\bipc_cache\b|weight_cache.*ipc", re.IGNORECASE)),
+    (
+        "instanttensor",
+        re.compile(
+            r"Loading safetensors using InstantTensor loader|InstantTensor\s+(?:backend|loader|safe_open|falling back)",
+            re.IGNORECASE,
+        ),
+    ),
+    ("fastsafetensors", re.compile(r"(?:Using|Loading.*)\bfastsafetensors\b", re.IGNORECASE)),
+    ("runai_streamer", re.compile(r"(?:Using|Loading.*)\brunai[_ -](?:model[_ -])?streamer\b", re.IGNORECASE)),
+    ("modelexpress", re.compile(r"(?:Using|Loading.*)\bmodelexpress\b", re.IGNORECASE)),
+    ("ipc_cache", re.compile(r"(?:Using|Loaded.*|load_format=)\bipc_cache\b|weight_cache.*ipc", re.IGNORECASE)),
     ("safetensors", re.compile(r"Loading safetensors checkpoint shards", re.IGNORECASE)),
 )
 
@@ -629,8 +646,9 @@ class StartupLogDiagnostics:
 
 
 def _detect_weight_loader(text: str) -> str:
+    clean = "\n".join(ln for ln in text.splitlines() if not _LOADER_ERROR_LINE.search(ln))
     for name, pattern in _LOADER_PATTERNS:
-        if pattern.search(text):
+        if pattern.search(clean):
             return name
     return "unknown"
 

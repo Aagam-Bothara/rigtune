@@ -309,3 +309,30 @@ def test_log_diagnostics_never_marks_vllm_flashinfer_cache_banner_as_hit():
         assert diag.flashinfer_autotune == "unknown"
         assert "flashinfer_autotune" not in diag.confirmed_hits
         assert "flashinfer_autotune" in diag.unknowns
+
+
+
+def test_instanttensor_install_error_is_not_labelled_as_instanttensor_loader():
+    """Nit 8: 'Please install instanttensor...' ImportError must leave weight_loader='unknown'."""
+    from rigtune.backends.startup_diag import parse_startup_diagnostics
+
+    err_log = (
+        "ImportError: Please install instanttensor via `pip install vllm[instanttensor]`\n"
+    )
+    diag = parse_startup_diagnostics("vllm", err_log)
+    assert diag.weight_loader == "unknown"
+
+
+def test_flashinfer_autotune_v1_inherits_managed_vllm_cache_root(prepared_vllm, monkeypatch):
+    """Nit 9: legacy v1 FlashInfer autotune sits under rigtune-managed VLLM_CACHE_ROOT; v2 managed store stays external."""
+    from rigtune.backends.startup_diag import inspect_cache_roots
+
+    for var in ("VLLM_CACHE_ROOT", "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR"):
+        monkeypatch.delenv(var, raising=False)
+    spec = get_backend("vllm").launch_spec(CFG, prepared_vllm, 1)
+    report = inspect_cache_roots("vllm", env={}, launch_runtime_env=spec.runtime_env)
+    by_name = {r.name: r for r in report.roots}
+    assert by_name["flashinfer_autotune"].scope == "rigtune_managed"
+    assert "flashinfer_autotune" not in report.uncaptured_external_roots
+    assert by_name["flashinfer_autotune_v2"].scope == "external_uncaptured"
+    assert "flashinfer_autotune_v2" in report.uncaptured_external_roots
