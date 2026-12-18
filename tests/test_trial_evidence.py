@@ -126,3 +126,33 @@ def test_overload_propagates_sampler_start_errors_without_timed_polling(monkeypa
     with pytest.raises(RuntimeError, match="cache sampler failed"):
         measure.run_trial("http://unused", LlmtraceHooks(), workload, warmup=False, timing=timing,
                           counter=TokenCounter(encode=lambda s: len(s.split()), name="words"))
+
+
+def test_timed_levels_keep_each_requests_prefill_sample_in_memory_only(monkeypatch):
+    """The fast proposer's long-prefill check (part H) reads each request's prompt, cached tokens and first-token
+    time at a level: kept beside the timing while the trial runs, never written to a file."""
+    monkeypatch.setattr(measure.doctor, "read_host", lambda: measure.doctor.HostCounters(t=0))
+
+    async def drive(*args, **kwargs):
+        rows = [measure.RequestOutcome(ok=True, started_s=100 + i, duration_s=1, tokens=2, ttft_s=.25 * (i + 1),
+                                       prompt_tokens=100 * (i + 1), cached_tokens=10 * i, text="secret")
+                for i in range(3)]
+        rows.append(measure.RequestOutcome(ok=False, error="boom", started_s=104, duration_s=1))
+        rows.append(measure.RequestOutcome(ok=True, primer=True, started_s=99, duration_s=1, prompt_tokens=7))
+        return rows
+
+    monkeypatch.setattr(measure, "_drive", drive)
+
+    def run(timing=None):
+        return measure.run_trial("http://unused", LlmtraceHooks(), Workload(
+            n_prompts=4, prefill_tokens=64, decode_tokens=32, concurrencies=(2,)),
+            counter=TokenCounter(encode=lambda s: len(s.split()), name="words"),
+            warmup=False, timing=timing, close_call=lambda m: True)
+
+    trace = TrialTiming()
+    run(trace)
+    samples = trace.prefill_samples["2"]
+    assert samples[:3] == [(100, 0, 250.0, 2, True), (200, 10, 500.0, 2, True), (300, 20, 750.0, 2, True)]
+    assert samples[3][4] is False and samples[3][2] is None  # a failed request: no first-token time
+    assert all(s[0] != 7 for s in samples)  # a primer is never measured
+    assert "prefill_samples" not in trace.model_dump() and "secret" not in str(trace.model_dump())

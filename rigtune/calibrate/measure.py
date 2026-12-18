@@ -1866,6 +1866,14 @@ class _Level:
     observations: Optional[Dict[str, Any]] = None
 
 
+def _prefill_samples(outcomes: List[RequestOutcome]) -> List[Tuple[Optional[int], Optional[int], Optional[float],
+                                                                       int, bool]]:
+    """Each measured request of a level as the long-prefill check reads it (TrialTiming.prefill_samples): primers and
+    skipped steps are not measured, and a failed request has no first-token time."""
+    return [(o.prompt_tokens, o.cached_tokens, round(1000 * o.ttft_s, 3) if o.ok else None, o.tokens, o.ok)
+            for o in outcomes if not o.primer and o.skipped is None]
+
+
 def _request_window(outcomes: List[RequestOutcome]) -> Optional[Tuple[float, float]]:
     """When a run's requests were under way, from the first sent to the last answered, whichever process sent them
     (perf_counter is one clock for a machine's processes). None when no request says."""
@@ -2226,6 +2234,8 @@ def run_trial(
             if timing.levels is None:
                 timing.levels = {}
             timing.levels[str(c)] = lv.observations
+        if timing is not None:
+            timing.prefill_samples[str(c)] = _prefill_samples(lv.outcomes)
         m, s = lv.m, lv.summary
         if m.sessions_cut:
             workload.stopped_sessions()
