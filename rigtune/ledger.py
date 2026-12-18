@@ -46,7 +46,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from rigtune import __version__, paths
 from rigtune.models import HardwareDescriptor, ModelSpec, Profile, TrialResult
@@ -395,9 +395,14 @@ class LedgerRunner:
             raise AttributeError(name)
         return getattr(self.inner, name)
 
-    def run(self, cfg, stage: str, **kwargs) -> TrialResult:
+    reviews = True  # StagedSearch._call: a trial's review runs before its record is written
+
+    def run(self, cfg, stage: str, review: Optional[Callable[[TrialResult], TrialResult]] = None,
+            **kwargs) -> TrialResult:
         t0 = time.monotonic()
         res = self.inner.run(cfg, stage, **kwargs)
+        if review is not None:  # a check the search makes of the trial (its long-prefill check) is on its record
+            res = review(res)
         self.ledger.trial(res, time.monotonic() - t0)
         return res
 

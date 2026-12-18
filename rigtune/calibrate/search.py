@@ -1331,6 +1331,9 @@ class StagedSearch:
     # Part H's own check of the long-prefill trial against the leader it was proposed on, at the same users
     # (calibrate/prefill_limit.compare_prefill_trial): (keep, why). A rejected trial is kept out of the pick.
     fast_prefill_judge: Optional[Callable[[TrialResult, TrialResult, int], Tuple[bool, str]]] = None
+    # The long-prefill trial's check while it runs: applied inside the runner (ledger.LedgerRunner.run), so the trial's
+    # ledger record carries the rejection and a rebuilt table agrees with the live one.
+    _review: Optional[Callable[[TrialResult], TrialResult]] = field(default=None, init=False)
     _replaced: Optional[str] = field(default=None, init=False)
     _grid: Sequence[Config] = field(default=(), init=False)
     _costs: Costs = field(default_factory=Costs, init=False)
@@ -1556,7 +1559,7 @@ class StagedSearch:
         if self._started is None:
             self._started = t0
         graded = self._grading_seconds()
-        res = self._once_more(cfg, stage, self.runner.run(cfg, stage))
+        res = self._once_more(cfg, stage, self._call(cfg, stage))
         # Grading runs inside a trial but only once per precision, so --budget's typical trial leaves it out.
         self._trial_seconds.append(self.clock() - t0 - (self._grading_seconds() - graded))
         if self.fast:
@@ -2240,9 +2243,13 @@ class StagedSearch:
                 offer = self._replacement(leader, ran[-1], v)
                 if offer:
                     stage, candidate, reason = offer
-                    result = self._run(candidate, stage)
-                    if stage == "long-prefill" and result.ok and self.fast_prefill_judge is not None:
-                        self._judge_long_prefill(ran[-1], result)
+                    if stage == "long-prefill" and self.fast_prefill_judge is not None:
+                        baseline = ran[-1]
+                        self._review = lambda res: self._judge_long_prefill(baseline, res)
+                    try:
+                        result = self._run(candidate, stage)
+                    finally:
+                        self._review = None
                     if result.failure_kind not in ("skipped_blocked", "skipped_budget"):
                         self._replaced = v.key()
                         self._variant_log.append((stage, ran[-1].config, candidate))
@@ -2253,11 +2260,23 @@ class StagedSearch:
         if name == "spec" and self.spec_refine is not None:
             self._refine_lengths(leader, ran)
 
-    def _judge_long_prefill(self, baseline: TrialResult, trial: TrialResult) -> None:
+    def _call(self, cfg: Config, stage: str) -> TrialResult:
+        """The runner's trial, checked by the long-prefill review before anything records it: through the ledger's
+        runner, which writes the record after the review; any other runner's result is reviewed as it returns."""
+        review = self._review if stage == "long-prefill" else None
+        if review is None:
+            return self.runner.run(cfg, stage)
+        if getattr(self.runner, "reviews", False):
+            return self.runner.run(cfg, stage, review=review)
+        return review(self.runner.run(cfg, stage))
+
+    def _judge_long_prefill(self, baseline: TrialResult, trial: TrialResult) -> TrialResult:
         """Part H's check of a long-prefill trial against the leader it was proposed on: a trial it rejects (more
         errors, starved long prompts, a missed limit, less work done) is kept out of the pick, and either way the
         note says why."""
         assert self.fast_prefill_judge is not None
+        if not trial.ok:  # a trial that failed on its own keeps its own cause
+            return trial
         users = baseline.metrics.concurrency or 0
         try:
             keep, why = self.fast_prefill_judge(baseline, trial, users)
@@ -2267,6 +2286,7 @@ class StagedSearch:
             trial.error = f"long-prefill check: {why}"
             trial.failure_kind = "prefill_rejected"
         self.notes.append(f"long-prefill check {'kept' if keep else 'rejected'} the trial at {users} users: {why}")
+        return trial
 
     def _note_once(self, note: str) -> None:
         if note not in self.notes:  # a budgeted calibration runs the speculation stage twice
