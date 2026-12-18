@@ -168,6 +168,44 @@ class CacheWatch:
             out["preempted"] = int(sum(counts[-1].values()) - sum(counts[0].values()))
         return out
 
+    def paired(self, windows: Sequence[Window]) -> Dict[str, int]:
+        """Count complete single-engine polls with both high KV occupancy and queued work.
+
+        The two peaks in summary() can come from different times. Use its completeness and
+        counter-reset checks, then compare unrounded values from the same poll. A missing series,
+        an ambiguous rank or a broken counter makes the evidence unknown rather than zero.
+        """
+        summary = self.summary(windows)
+        if "cache_peak" not in summary or "waiting_peak" not in summary:
+            return {}
+        if "preempted" not in summary and any("preempted" in r.figures for r in self._readings):
+            return {}
+
+        samples = high = 0
+        for r in self._readings:
+            if not any(start <= r.sent and r.answered <= end for start, end in windows):
+                continue
+            # vLLM keys include the metric name before {model_name,engine}. SGLang keys are rank indices.
+            series = r.figures
+            if any(len(values) != 1 for values in series.values()):
+                return {}
+            labels = {key.partition("{")[2] if key.startswith("vllm:") else key
+                      for values in series.values() for key in values}
+            if len(labels) != 1:
+                return {}
+            cache = next(iter(series["cache_peak"].values()))
+            waiting = next(iter(series["waiting_peak"].values()))
+            if not 0 <= cache <= 1 or waiting < 0 or int(waiting) != waiting:
+                return {}
+            samples += 1
+            if cache >= 0.9 and waiting > 0:
+                high += 1
+
+        result = {"samples": samples, "high_and_waiting": high}
+        if "preempted" in summary:
+            result["preempted"] = int(summary["preempted"])
+        return result
+
     def _balancer(self) -> bool:
         try:
             return self._client.get(self.base + "/rigtune/cluster").status_code == 200
