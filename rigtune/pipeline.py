@@ -113,6 +113,9 @@ class SearchOptions:
     hub: str = "on"
     # --kernel: one engine kernel setting (rigtune.kernels) tried on each tuned engine's leader as a full trial.
     kernel: Optional[str] = None
+    # --tune-kernels: minutes for tuning vLLM's fused-MoE table on this card when vLLM fell back to its default
+    # (rigtune.moe_tune); needs --kernel auto. None: off.
+    tune_kernels: Optional[int] = None
     prefix_cache: bool = True  # keep prefix caching on, and tune it for shared-prefix workloads
     phase_tuning: bool = True  # the prefill-knob stage
     combine: bool = True  # combinations of the strategies that were promising on their own
@@ -181,6 +184,8 @@ class SearchOptions:
             else:
                 from rigtune.kernels import canonical
                 out["kernel"] = hashlib.sha256(canonical(self.kernel).encode()).hexdigest()[:16]
+        if self.tune_kernels:
+            out["tune_kernels"] = "on"
         if self.quants is not None:
             out["quant"] = "+".join(self.quants)
         if not self.kv_quant:
@@ -591,6 +596,143 @@ def gpu_pool_bytes(leader: TrialResult, hw: HardwareDescriptor, pm: PreparedMode
 MAX_AUTO_KERNELS = 4  # cap auto kernel search trials per engine so calibration stays bounded
 
 
+_TOPK_KEYS = ("num_experts_per_tok", "top_k_experts", "moe_topk", "num_experts_per_token")
+
+
+def moe_shape(model_dir: str, file_name: str) -> Dict[str, Any]:
+    """The tuning worker's spec for one missing MoE table (rigtune.moe_tune_worker): the expert count, width and
+    weight type from the table's name, and the hidden size, top-k, activation and fp8 scale layout from the model's
+    own config.json (a multimodal wrapper's text_config read first). Raises ValueError when any is not stated."""
+    import json as _json
+
+    from rigtune import moe_tables
+
+    name = moe_tables.parse_name(file_name)
+    if name is None:
+        raise ValueError(f"{file_name} is not an MoE table name")
+    path = Path(model_dir) / "config.json"
+    try:
+        outer = _json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"the model's config.json could not be read ({type(exc).__name__})") from None
+    cfg = dict(outer)
+    if isinstance(outer.get("text_config"), dict):
+        cfg.update(outer["text_config"])
+    hidden = cfg.get("hidden_size")
+    topk = next((cfg[k] for k in _TOPK_KEYS if type(cfg.get(k)) is int and cfg[k] > 0), None)
+    act = str(cfg.get("hidden_activation") or cfg.get("hidden_act") or "")
+    if type(hidden) is not int or hidden <= 0:
+        raise ValueError("the model's config states no hidden_size")
+    if topk is None:
+        raise ValueError(f"the model's config states no experts' top-k ({', '.join(_TOPK_KEYS)})")
+    activation = "silu" if act == "silu" else "gelu" if act.startswith("gelu") else None
+    if activation is None:
+        raise ValueError(f"the model's MoE activation {act!r} is not one the tuner runs (silu, gelu)")
+    per_channel = per_token = False
+    if name.dtype == "fp8_w8a8" and name.block_shape is None:
+        quant = outer.get("quantization_config") or {}
+        groups = quant.get("config_groups") if isinstance(quant, dict) else None
+        group = next(iter(groups.values()), {}) if isinstance(groups, dict) and groups else {}
+        weights = group.get("weights") or {}
+        acts = group.get("input_activations") or {}
+        per_channel = weights.get("strategy") == "channel"
+        per_token = acts.get("strategy") == "token" and bool(acts.get("dynamic"))
+    return {"E": name.experts, "N": name.width, "K": hidden, "topk": topk, "dtype": name.dtype,
+            "block_shape": list(name.block_shape) if name.block_shape else None, "activation": activation,
+            "per_channel": per_channel, "per_token": per_token}
+
+
+MIN_TUNE_ROOM_S = 120  # with less of the calibration budget left, --tune-kernels does not start
+
+
+def moe_tuned_variant(leader: TrialResult, be: BaseBackend, pm: PreparedModel, minutes: Optional[int],
+                      room: Optional[Callable[[], Optional[float]]] = None,
+                      engine_version: Optional[str] = None) -> Tuple[Optional[Config], Optional[str]]:
+    """--tune-kernels: (one config staging MoE tables tuned here for the leader's missing shapes, a note), when vLLM
+    fell back to its default MoE kernel config on `leader`; (None, a note saying why not and what it cost) when
+    tuning could not finish; (None, None) without the option or without a fallback. A table tuned earlier for the
+    same model, revision, engine, card, shape and software is reused once it still validates. The tuning runs while
+    no engine holds the GPU, inside the calibration budget (`room`: seconds left, None without a budget) and at most
+    `minutes` (rigtune.moe_tune.TUNE_SECONDS)."""
+    import os
+    import sys
+    import time
+
+    from rigtune import hfconfig, kernels, moe_tables, moe_tune
+    from rigtune.backends import vllm as vllm_mod
+
+    c = leader.config
+    missing = leader.startup.moe_default if leader.startup is not None else None
+    if not minutes or c.backend != "vllm" or not missing:
+        return None, None
+    names = sorted({Path(p).name for p in missing
+                    if Path(p).parent.name == "configs" and moe_tables.parse_name(Path(p).name)})
+    if not names:
+        return None, None
+    lead = "MoE kernel tuning not run"
+    if os.environ.get(moe_tables.ENV):
+        return None, f"{lead}: {moe_tables.ENV} is set here, so vLLM would read that folder, not a tuned table"
+    allowance = float(min(minutes * 60, moe_tune.TUNE_SECONDS))
+    left = room() if room is not None else None
+    if left is not None:
+        allowance = min(allowance, left)
+        if allowance < MIN_TUNE_ROOM_S:
+            return None, (f"{lead}: {max(0.0, left):.0f} s of the calibration budget is left, under the "
+                          f"{MIN_TUNE_ROOM_S} s tuning needs")
+    model_dir = pm.hf_paths.get(c.quant) or pm.hf_path
+    if not model_dir or not (Path(model_dir) / "config.json").is_file():
+        snap = hfconfig.snapshot_dir(pm.spec)
+        model_dir = str(snap) if snap is not None else None
+    if model_dir is None:
+        return None, f"{lead}: the model's config.json is not on this machine"
+    try:
+        shapes = {name: moe_shape(model_dir, name) for name in names}
+    except ValueError as exc:
+        return None, f"{lead}: {exc}"
+    python = vllm_mod._vllm_python() or sys.executable
+    start = time.monotonic()
+    deadline = start + allowance
+    files: Dict[str, Any] = {}
+    reused = 0
+    try:
+        for name in names:
+            spec = dict(shapes[name], reps=30)
+            worker = moe_tune.WorkerClient(python, spec, deadline)
+            try:
+                key = moe_tune.identity(pm.spec.hf_id, pm.spec.revision, engine_version, name, int(spec["K"]),
+                                        int(spec["topk"]), str(spec["activation"]), worker.software)
+                hit = moe_tune.cached(key)
+                if hit is not None:
+                    files[name] = moe_tables.load(hit)["files"][name]  # type: ignore[index]
+                    reused += 1
+                    continue
+                sib_files, _, _ = moe_tables.sibling_tables([p for p in missing if Path(p).name == name])
+                sibling = sib_files.get(name)
+                defaults = None if sibling else worker.defaults(moe_tune.GRID)
+
+                def control(m: int, sibling=sibling, defaults=defaults):
+                    return moe_tune.nearest_row(sibling, m) if sibling else (defaults or {}).get(m)
+                block = tuple(spec["block_shape"]) if spec["block_shape"] else None
+                res = moe_tune.tune(worker.measure, control, deadline, block_shape=block)  # type: ignore[arg-type]
+            finally:
+                worker.close()
+            if not res.table:
+                return None, f"{lead} for {name}: {res.note} ({time.monotonic() - start:.0f} s spent)"
+            files[name] = res.table
+            moe_tune.remember(key, moe_tables.save({name: res.table}, {name: "tuned"}))
+    except (moe_tune.WorkerError, ValueError, OSError) as exc:
+        return None, f"{lead}: {exc} ({time.monotonic() - start:.0f} s spent)"
+    dig = moe_tables.save(files, {name: "tuned" for name in files})
+    settings = {k: v for k, v in (kernels.parse(c.kernels) if c.kernels else {}).items() if k != "moecfg"}
+    variant = c.model_copy(update={"kernels": kernels.format_settings({**settings, "moecfg": dig})})
+    refusal = be.config_refusal(variant, pm)
+    if refusal:
+        return None, f"{lead}: the tuned table was refused: {refusal}"
+    how = "reused" if reused == len(names) else "tuned"
+    return variant, (f"MoE kernel table: {how} set {dig} for {', '.join(names)} in "
+                     f"{time.monotonic() - start:.0f} s")
+
+
 def moe_table_variant(leader: TrialResult, be: BaseBackend, pm: PreparedModel) -> Tuple[Optional[Config], Optional[str]]:
     """(one config staging a sibling card's shipped MoE tables, a note), when vLLM fell back to its default MoE kernel
     config on `leader` (StartupCost.moe_default) and rigtune.moe_tables lists a sibling card whose table vLLM ships;
@@ -623,7 +765,8 @@ def moe_table_variant(leader: TrialResult, be: BaseBackend, pm: PreparedModel) -
 
 
 def kernel_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: "PlanResult", setting: str,
-                       workload: Optional[Workload] = None):
+                       workload: Optional[Workload] = None, tune_minutes: Optional[int] = None,
+                       room: Optional[Callable[[], Optional[float]]] = None):
     """--kernel: (leader trial) -> (leader configs with kernel setting(s), optional note).
 
     When `setting == "auto"`, proposes up to MAX_AUTO_KERNELS high-signal compiler/attention/CUDA-graph settings
@@ -647,6 +790,7 @@ def kernel_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan
             admitted: List[Config] = []
             skipped: List[str] = []
             moe, moe_note = moe_table_variant(leader, be, pm)  # one launch beside the cap, tried first
+            tuned, tuned_note = moe_tuned_variant(leader, be, pm, tune_minutes, room, be.version(hw))
             for item in proposed:
                 if len(admitted) >= MAX_AUTO_KERNELS:
                     break
@@ -663,7 +807,9 @@ def kernel_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan
                     skipped.append(f"{item} (does not fit in memory)")
                     continue
                 admitted.append(variant)
-            notes = [moe_note] if moe_note else []
+            notes = [n for n in (moe_note, tuned_note) if n]
+            if tuned is not None:  # fallback (the leader), sibling and tuned: each its own candidate
+                admitted.insert(0, tuned)
             if moe is not None:
                 admitted.insert(0, moe)
             if not admitted:
@@ -1607,6 +1753,7 @@ def calibrate(
         seed_notes += [f"seed: rule {rule} not tried: it changes what --keep holds of the command"
                        for rule in held_back]
     fits = combination_fits(hw, reg, plan)
+    room_left: List[Callable[[], Optional[float]]] = []  # the search's own budget clock, once it exists
     search = StagedSearch(objective=objective, runner=runner, constraints=constraints, progress=progress, seed=seed_cfg,
                           seed_proposals=proposals,
                           block_failed_pairs=opts.drafts == "verified" or bool(opts.draft),
@@ -1624,11 +1771,14 @@ def calibrate(
                           prefill_variants=held_to((lambda c: reg[c.backend].prefill_variants(c))
                                                    if phase_tuning and opts.phase_tuning else None),
                           tier_variants=held_after(tier_fn), startup_failure=startup_failure_fn(hw, reg, plan),
-                          kernel_variants=(held_after(kernel_variants_fn(hw, reg, plan, opts.kernel, workload))
+                          kernel_variants=(held_after(kernel_variants_fn(
+                              hw, reg, plan, opts.kernel, workload, tune_minutes=opts.tune_kernels,
+                              room=lambda: room_left[0]() if room_left else None))
                                            if opts.kernel else None),
                           spec_refine=((lambda trials, done: refine_lengths(trials, done, plan.prepared))
                                        if opts.speculative_all else None),
                           on_skip=ledger.trial if ledger is not None else None)
+    room_left.append(search.time_left)
     t0 = time.monotonic()
     try:
         if fixed and seed_cfg is not None:

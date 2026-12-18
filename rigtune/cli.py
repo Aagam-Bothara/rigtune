@@ -625,8 +625,12 @@ def _opts(quant: str, kv_quant: str, speculative: str, prefix_cache: str, combin
           arrival_rate: Optional[float] = None, rate_check: str = "on",
           confirm_rounds: int = 1, min_requests: Optional[int] = None, eval_attempts: int = 3,
           drafts: str = "table", draft: Optional[str] = None, hub: str = "on",
-          kernel: Optional[str] = None, keep: Optional[str] = None):
+          kernel: Optional[str] = None, keep: Optional[str] = None, tune_kernels: Optional[int] = None):
     from rigtune.pipeline import SearchOptions
+
+    if tune_kernels is not None and kernel != "auto":
+        raise typer.BadParameter("tunes a table only for the MoE fallback --kernel auto finds; pass --kernel auto",
+                                 param_hint="--tune-kernels")
 
     if eval_set:
         from rigtune.evalset import EvalSetError, load_eval_set
@@ -644,7 +648,7 @@ def _opts(quant: str, kv_quant: str, speculative: str, prefix_cache: str, combin
         kv_tier=kv_tier, seed=_seed(seed),
         arrival_rate=arrival_rate, rate_check=rate_check == "on",
         confirm_rounds=confirm_rounds, min_requests=min_requests, eval_attempts=eval_attempts,
-        drafts=drafts, draft=draft, hub=hub, kernel=kernel, keep=_keep(keep, seed),
+        drafts=drafts, draft=draft, hub=hub, kernel=kernel, keep=_keep(keep, seed), tune_kernels=tune_kernels,
     )
 
 
@@ -703,6 +707,14 @@ KERNEL_OPT = typer.Option(
     help="Try engine kernel/compiler settings on each tuned engine's leader: 'auto' (probe-verified CUDA-graph, "
          "attention, and compile candidates) or a specific setting like cgmax=64 or attn=TRITON_ATTN. Kept only "
          "if it measurably wins.")
+
+
+TUNE_KERNELS_OPT = typer.Option(
+    None, "--tune-kernels", min=1, max=10,
+    help="With --kernel auto: when vLLM falls back to its default fused-MoE kernel config, spend up to this many "
+         "minutes (1-10, inside --budget) tuning a table for the exact MoE shape on this card, then measure it as one "
+         "more candidate beside vLLM's default and any sibling card's shipped table. Kept only if it measurably "
+         "wins; tuned tables are cached and reused on later calibrations.")
 
 
 KV_TIER_OPT = typer.Option(
@@ -1302,6 +1314,7 @@ def bench(
     drafts: str = DRAFTS_OPT,
     draft: Optional[str] = DRAFT_OPT,
     kernel: Optional[str] = KERNEL_OPT,
+    tune_kernels: Optional[int] = TUNE_KERNELS_OPT,
     hub: str = HUB_OPT,
     prefix_cache: str = PREFIX_OPT,
     layout: str = LAYOUT_OPT,
@@ -1361,7 +1374,7 @@ def bench(
                  eval_attempts=eval_attempts,
                  report_reuse=report_reuse, kv_tier=kv_tier, seed=seed, keep=keep, arrival_rate=arrival_rate, rate_check=rate_check,
                  confirm_rounds=confirm_rounds, min_requests=min_requests, drafts=drafts, draft=draft, hub=hub,
-                 kernel=kernel)
+                 kernel=kernel, tune_kernels=tune_kernels)
     try:  # as resolve_profile does: refused before the weights download and the search runs
         check_distributed_options(opts, hw, layout, phases)
         check_goal_measurable(objective, cons, opts, hw, layout, phases)
@@ -1437,6 +1450,7 @@ def recalibrate(
     drafts: str = DRAFTS_OPT,
     draft: Optional[str] = DRAFT_OPT,
     kernel: Optional[str] = KERNEL_OPT,
+    tune_kernels: Optional[int] = TUNE_KERNELS_OPT,
     hub: str = HUB_OPT,
     prefix_cache: str = PREFIX_OPT,
     layout: str = LAYOUT_OPT,
@@ -1485,7 +1499,7 @@ def recalibrate(
                  eval_attempts=eval_attempts,
                  report_reuse=report_reuse, kv_tier=kv_tier, seed=seed, keep=keep, arrival_rate=arrival_rate, rate_check=rate_check,
                  confirm_rounds=confirm_rounds, min_requests=min_requests, drafts=drafts, draft=draft, hub=hub,
-                 kernel=kernel), layout=layout)
+                 kernel=kernel, tune_kernels=tune_kernels), layout=layout)
     view.stop()
     console.print(_trial_table(profile.calibration_table, winner=_winner_key(profile)))
     _print_profile(profile)
@@ -1577,6 +1591,7 @@ def compare(
     drafts: str = DRAFTS_OPT,
     draft: Optional[str] = DRAFT_OPT,
     kernel: Optional[str] = KERNEL_OPT,
+    tune_kernels: Optional[int] = TUNE_KERNELS_OPT,
     hub: str = HUB_OPT,
     prefix_cache: str = PREFIX_OPT,
     layout: str = LAYOUT_OPT,
@@ -1685,7 +1700,7 @@ def compare(
                  eval_attempts=eval_attempts,
                  report_reuse=report_reuse, kv_tier=kv_tier, seed=seed, keep=keep, arrival_rate=arrival_rate, rate_check=rate_check,
                  confirm_rounds=confirm_rounds, min_requests=min_requests, drafts=drafts, draft=draft, hub=hub,
-                 kernel=kernel), layout=layout)
+                 kernel=kernel, tune_kernels=tune_kernels), layout=layout)
     view.stop()
     _prepare_replay(profile, hw)
     _print_profile(profile)
@@ -2089,6 +2104,7 @@ def serve(
     drafts: str = DRAFTS_OPT,
     draft: Optional[str] = DRAFT_OPT,
     kernel: Optional[str] = KERNEL_OPT,
+    tune_kernels: Optional[int] = TUNE_KERNELS_OPT,
     hub: str = HUB_OPT,
     prefix_cache: str = PREFIX_OPT,
     layout: str = LAYOUT_OPT,
@@ -2276,7 +2292,7 @@ def serve(
                                              report_reuse=report_reuse, kv_tier=kv_tier, seed=seed, keep=keep, arrival_rate=arrival_rate,
                                              rate_check=rate_check, confirm_rounds=confirm_rounds,
                                              min_requests=min_requests, drafts=drafts, draft=draft, hub=hub,
-                                             kernel=kernel), layout=layout)
+                                             kernel=kernel, tune_kernels=tune_kernels), layout=layout)
         view.stop()
     if mix is not None:
         profile = _for_traffic_mix(profile, mix)

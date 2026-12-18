@@ -1,0 +1,163 @@
+"""--tune-kernels: after vLLM fell back to its default MoE kernel config, a table tuned for the exact shape on this
+card is one more candidate, beside the leader (vLLM's fallback) and the sibling card's shipped table. The GPU worker
+is a stand-in here; the shape, top-k, activation and quantization come from the model's own config."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from rigtune import moe_tables as mt
+from rigtune import moe_tune as tu
+from rigtune.backends import facts as engine_facts
+from rigtune.backends import vllm as vllm_mod
+from rigtune.calibrate.workload import get_workload
+from rigtune.models import Config, StartupCost, TrialMetrics, TrialResult
+from rigtune.pipeline import PlanResult, kernel_variants_fn, moe_shape
+
+SERVER = "E=128,N=704,device_name=NVIDIA_RTX_PRO_6000_Blackwell_Server_Edition,dtype=fp8_w8a8.json"
+WORKSTATION = "E=128,N=704,device_name=NVIDIA_RTX_PRO_6000_Blackwell_Workstation_Edition,dtype=fp8_w8a8.json"
+ROW = {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 1, "num_warps": 4,
+       "num_stages": 4}
+FACTS = engine_facts.EngineFacts(engine="vllm", version="0.33.0", flags={"--compilation-config": {}}, kernel={
+    "attention_backends": [], "cudagraph_modes": [], "compilation_modes": [], "compilation_fields": [],
+    "opt_levels": [], "pass_fields": []})
+BASE = Config(backend="vllm", quant="ckpt-fp8", ctx=4096, batch=64, gpu_memory_utilization=0.90)
+GEMMA_TEXT = {"hidden_size": 2816, "num_experts": 128, "top_k_experts": 8, "hidden_activation": "gelu_pytorch_tanh",
+              "moe_intermediate_size": 704}
+QUANT = {"quant_method": "compressed-tensors", "config_groups": {"group_0": {
+    "weights": {"strategy": "channel", "num_bits": 8, "type": "float"},
+    "input_activations": {"strategy": "token", "dynamic": True, "num_bits": 8, "type": "float"}}}}
+
+
+class FakeWorker:
+    made = []
+
+    def __init__(self, python, spec, deadline, script=None):
+        FakeWorker.made.append(spec)
+        self.software = {"torch": "2.14", "triton": "3.5", "cuda": "13.0", "device": "RTX PRO 6000"}
+
+    def defaults(self, grid):
+        return {m: ROW for m in grid}
+
+    def measure(self, m, control, candidates):
+        times = [1.0] * len(candidates)
+        if m == 64:
+            times[0] = 0.5
+        return 1.0, times
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def setup(tmp_home, tmp_path, monkeypatch, hw_a100, spec, prepared_vllm):
+    monkeypatch.setattr(vllm_mod, "_engine_facts", lambda: FACTS)
+    monkeypatch.setattr(vllm_mod, "_vllm_python", lambda: "python")
+    monkeypatch.setattr(tu, "WorkerClient", FakeWorker)
+    monkeypatch.delenv(mt.ENV, raising=False)
+    FakeWorker.made = []
+    configs = tmp_path / "vllm" / "fused_moe" / "configs"
+    configs.mkdir(parents=True)
+    (configs / WORKSTATION).write_text(json.dumps({"1": ROW, "4096": ROW}))
+    snap = tmp_path / "snap"
+    snap.mkdir()
+    (snap / "config.json").write_text(json.dumps({"text_config": GEMMA_TEXT, "quantization_config": QUANT}))
+    pm = prepared_vllm.model_copy(update={"hf_path": str(snap)})
+    plan = PlanResult(hw=hw_a100, spec=spec, candidates=["vllm"], prepared={"vllm": pm})
+
+    def fn(minutes=10, room=None):
+        return kernel_variants_fn(hw_a100, {"vllm": vllm_mod.VllmBackend()}, plan, "auto",
+                                  workload=get_workload("high-concurrency"), tune_minutes=minutes, room=room)
+    leader = TrialResult(config=BASE, stage="batch", metrics=TrialMetrics(tok_s=500.0),
+                         startup=StartupCost(seconds=60.0, moe_default=[str(configs / SERVER)]))
+    return fn, leader, snap
+
+
+def _tables(admitted):
+    return [c.kernels for c in admitted if "moecfg" in (c.kernels or "")]
+
+
+def test_the_shape_comes_from_the_models_config(setup):
+    _, _, snap = setup
+    shape = moe_shape(str(snap), SERVER)
+    assert (shape["E"], shape["N"], shape["K"], shape["topk"]) == (128, 704, 2816, 8)
+    assert shape["activation"] == "gelu" and shape["per_channel"] and shape["per_token"]
+    assert shape["dtype"] == "fp8_w8a8" and shape["block_shape"] is None
+
+
+def test_a_config_without_a_top_k_is_not_tuned(setup, tmp_path):
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    (bare / "config.json").write_text(json.dumps({"hidden_size": 2816, "hidden_act": "silu"}))
+    with pytest.raises(ValueError, match="top-k"):
+        moe_shape(str(bare), SERVER)
+
+
+def test_tuning_adds_a_third_table_beside_the_sibling(setup):
+    fn, leader, _ = setup
+    admitted, note = fn()(leader)
+    sibling, tuned = _tables(admitted)
+    assert sibling != tuned and "tuned" in note
+    rec = mt.load(tuned.split("=")[1])
+    assert set(rec["files"][SERVER]) == {str(m) for m in tu.GRID} and rec["sources"] == {SERVER: "tuned"}
+    assert rec["files"][SERVER]["64"] != ROW  # the one row the stand-in found faster
+    assert FakeWorker.made[0]["topk"] == 8 and FakeWorker.made[0]["K"] == 2816
+
+
+def test_a_second_calibration_reuses_the_validated_table(setup):
+    fn, leader, _ = setup
+    first = _tables(fn()(leader)[0])
+    made = len(FakeWorker.made)
+    again, note = fn()(leader)
+    assert _tables(again) == first and "reused" in note and len(FakeWorker.made) == made + 1  # asked only its versions
+
+
+def test_without_the_option_nothing_is_tuned(setup):
+    fn, leader, _ = setup
+    admitted, _ = fn(minutes=None)(leader)
+    assert len(_tables(admitted)) == 1 and FakeWorker.made == []
+
+
+def test_too_little_budget_left_skips_tuning_and_says_so(setup):
+    fn, leader, _ = setup
+    admitted, note = fn(room=lambda: 30.0)(leader)
+    assert len(_tables(admitted)) == 1 and FakeWorker.made == [] and "budget" in note
+
+
+def test_a_worker_that_refuses_costs_a_note_not_the_calibration(setup, monkeypatch):
+    fn, leader, _ = setup
+
+    class Refusing(FakeWorker):
+        def __init__(self, *a, **k):
+            raise tu.WorkerError("no CUDA GPU is visible to this Python")
+    monkeypatch.setattr(tu, "WorkerClient", Refusing)
+    admitted, note = fn()(leader)
+    assert len(_tables(admitted)) == 1 and "no CUDA GPU" in note
+
+
+def test_the_option_needs_kernel_auto_and_keys_its_own_profiles():
+    import typer
+
+    from rigtune.cli import _opts
+
+    with pytest.raises(typer.BadParameter, match="--kernel auto"):
+        _opts("auto", "on", "on", "on", kernel=None, tune_kernels=5)
+    with pytest.raises(typer.BadParameter, match="--kernel auto"):
+        _opts("auto", "on", "on", "on", kernel="cg=FULL", tune_kernels=5)
+    tuned = _opts("auto", "on", "on", "on", kernel="auto", tune_kernels=5)
+    plain = _opts("auto", "on", "on", "on", kernel="auto")
+    assert tuned.tune_kernels == 5 and plain.tune_kernels is None and tuned.key() != plain.key()
+    assert "tune_kernels" not in _opts("auto", "on", "on", "on").key()
+
+
+def test_the_cli_bounds_the_minutes():
+    from typer.testing import CliRunner
+
+    from rigtune.cli import app
+
+    for command in ("bench", "recalibrate", "compare", "serve"):
+        out = CliRunner().invoke(app, [command, "org/model", "--kernel", "auto", "--tune-kernels", "11"],
+                                 env={"COLUMNS": "200"})
+        assert out.exit_code == 2 and "tune-kernels" in out.output, command
