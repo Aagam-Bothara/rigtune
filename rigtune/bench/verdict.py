@@ -249,9 +249,20 @@ def kind_of(row: ComparisonRow) -> str:
     return "stock" if row.label.endswith(("-default", "-bare")) else "tuner"
 
 
-def counted(row: ComparisonRow) -> Dict[int, float]:
+UNITS = {"tok_s": "tok/s", "req_s": "req/s"}  # what a verdict can weigh: the goal's optimised metric
+
+
+def counted(row: ComparisonRow, metric: str = "tok_s") -> Dict[int, float]:
     """{round: tok/s} of the runs that succeeded and met the limits. Without RunRecords, every successful run
-    counts when the row's median run met the limits (results written before they existed)."""
+    counts when the row's median run met the limits (results written before they existed). With metric "req_s",
+    {round: req/s} the same way; a run without its req/s (no measured window) never counts, and without RunRecords
+    only the row's own run can."""
+    if metric == "req_s":
+        if row.run_records:
+            return {r.round: r.scored_req_s for r in row.run_records
+                    if r.ok and r.meets_slo and r.scored_req_s is not None and r.scored_req_s > 0}
+        ok = row.ok and row.meets_slo and row.scored_req_s is not None and row.scored_req_s > 0
+        return {1: row.scored_req_s} if ok else {}  # type: ignore[dict-item]
     if row.run_records:
         return {r.round: r.scored_tok_s for r in row.run_records
                 if r.ok and r.meets_slo and r.scored_tok_s is not None and r.scored_tok_s > 0}
@@ -261,7 +272,11 @@ def counted(row: ComparisonRow) -> Dict[int, float]:
     return {i: v for i, v in enumerate(runs, 1) if v is not None and v > 0}
 
 
-def _every_run(row: ComparisonRow) -> List[Optional[float]]:
+def _every_run(row: ComparisonRow, metric: str = "tok_s") -> List[Optional[float]]:
+    if metric == "req_s":
+        if row.run_records:
+            return [r.scored_req_s if r.ok and r.meets_slo else None for r in row.run_records]
+        return [row.scored_req_s]
     if row.run_records:
         return [r.scored_tok_s if r.ok and r.meets_slo else None for r in row.run_records]
     return list(row.runs_tok_s) or [row.scored_tok_s]
@@ -274,13 +289,13 @@ def median(values: List[float]) -> float:
     return ordered[(len(ordered) - 1) // 2]
 
 
-def _why_not(row: ComparisonRow) -> str:
+def _why_not(row: ComparisonRow, metric: str = "tok_s") -> str:
     records = row.run_records
     if records and not any(r.ok for r in records) or not records and not row.ok:
         error = next((r.error for r in records if r.error), None) if records else row.error
         return f"could not start or failed: {(error or 'no error recorded').splitlines()[0][:120]}"
     if records and any(r.ok and r.meets_slo for r in records) or not records and row.meets_slo:
-        return "measured 0 tok/s"
+        return "measured 0 tok/s" if metric == "tok_s" else "measured no req/s: 0, or no measured window"
     return "never met the limits at any level"
 
 
@@ -288,20 +303,22 @@ def _pct(x: float) -> str:
     return f"{x * 100:+.1f}%"
 
 
-def judge(rig: ComparisonRow, row: ComparisonRow, t: Thresholds) -> RowVerdict:
+def judge(rig: ComparisonRow, row: ComparisonRow, t: Thresholds, metric: str = "tok_s") -> RowVerdict:
+    """One row against rigtune's, weighing `metric` (tok_s, or req_s under a goal that optimises it); the fields
+    named for tok/s hold that metric."""
     kind = kind_of(row)
     bar = t.for_kind(kind)
     out = RowVerdict(label=row.label, kind=kind, config_key=row.config_key, threshold=bar, outcome=NA,
-                     reason="", runs_tok_s=_every_run(row), graded=_graded(row))
-    b, r = counted(row), counted(rig)
+                     reason="", runs_tok_s=_every_run(row, metric), graded=_graded(row))
+    b, r = counted(row, metric), counted(rig, metric)
     out.counted_runs = len(b)
     if not b:
-        out.reason = _why_not(row)
+        out.reason = _why_not(row, metric)
         return out
     mb = median(list(b.values()))
     out.median_tok_s, out.range_tok_s = mb, (min(b.values()), max(b.values()))
     if not r:
-        lean = f"rigtune's row met the limits in no run ({_why_not(rig)}); this row met them in {len(b)}"
+        lean = f"rigtune's row met the limits in no run ({_why_not(rig, metric)}); this row met them in {len(b)}"
         if len(b) >= MIN_RUNS:
             out.outcome, out.reason = LOSS, lean
         else:
@@ -328,8 +345,8 @@ def judge(rig: ComparisonRow, row: ComparisonRow, t: Thresholds) -> RowVerdict:
         if len(b) >= MIN_RUNS and len(r) >= MIN_RUNS and len(paired) >= MIN_RUNS and mb - mr > spread \
                 and 2 * clear > len(paired):
             would = BEHIND_CLEAR
-            why = (f"{_pct(gain)}{worst_text}: behind by more than this row's own spread ({spread:.1f} "
-                   f"tok/s) in the median and in {clear} of {len(paired)} rounds; not a loss, {noise}")
+            why = (f"{_pct(gain)}{worst_text}: behind by more than this row's own spread ({spread:.{_nd(metric)}f} "
+                   f"{UNITS[metric]}) in the median and in {clear} of {len(paired)} rounds; not a loss, {noise}")
         else:
             would, why = BEHIND, f"{_pct(gain)}{worst_text}, {noise}"
     elif out.overlap:
@@ -371,9 +388,15 @@ class Verdict:
     notes: List[str]
     provenance: Optional[Dict[str, Any]] = None  # what the comparison ran on, as its results recorded
     results_sha256: Optional[str] = None  # of the file this verdict scored, so it can be matched to it
+    # What every median, range and gain weighs: "tok_s", or "req_s" under a goal that optimises it, when the fields
+    # named for tok/s hold req/s. Written only when it is not tok/s, so a tok/s verdict reads as before.
+    metric: str = "tok_s"
 
     def to_json(self) -> str:
-        return json.dumps(asdict(self), indent=1) + "\n"
+        data = asdict(self)
+        if data["metric"] == "tok_s":
+            del data["metric"]
+        return json.dumps(data, indent=1) + "\n"
 
 
 def _plural(n: int, word: str) -> str:
@@ -452,15 +475,16 @@ def answers_unchecked(result: ComparisonResult, row: RowVerdict) -> Optional[str
 
 def score(result: ComparisonResult, thresholds: Optional[Thresholds] = None, results: str = "") -> Verdict:
     metric = parse_goal(result.goal).optimise if result.goal is not None else "tok_s"
-    if metric != "tok_s":  # every win, tie and loss below counts scored tok/s
-        raise ValueError(f"a verdict weighs tok/s, and this comparison's goal optimises {metric} ({result.goal})")
+    if metric not in UNITS:  # every win, tie and loss below counts each run's scored tok/s, or its req/s
+        raise ValueError(f"a verdict weighs tok/s or req/s, and this comparison's goal optimises {metric} "
+                         f"({result.goal})")
     t = thresholds or Thresholds()
     rig = result.rigtune_row
     if rig is None:
         raise ValueError("nothing to score: the comparison stopped before rigtune's row was measured"
                          if result.incomplete else "the results have no rigtune row")
     others = result.other_rows()
-    rows = [judge(rig, r, t) for r in others]
+    rows = [judge(rig, r, t, metric) for r in others]
     level = rig.scored_concurrency
     mine, mine_why = workload_answers(result, rig)
     graded = any(row.answer_check is not None for row in result.rows)  # compare --check-answers ran
@@ -554,30 +578,35 @@ def score(result: ComparisonResult, thresholds: Optional[Thresholds] = None, res
     if result.incomplete:  # whatever the rows say, a comparison that did not finish settles nothing
         overall.update(outcome=INCOMPLETE, text=f"incomplete: {result.incomplete} (the rows so far: "
                                                 f"{overall['text']})")
-    r = counted(rig)
+    r = counted(rig, metric)
     return Verdict(
         results=results, model_id=result.model_id, gpu=result.gpu, workload=result.workload,
         calibrated_on=result.calibrated_on, objective=result.objective,
         ttft_ceiling_ms=result.ttft_ceiling_ms, tpot_ceiling_ms=result.tpot_ceiling_ms, thresholds=t,
         rigtune={"config_key": rig.config_key, "median_tok_s": median(list(r.values())) if r else None,
                  "scored_concurrency": rig.scored_concurrency, "counted_runs": len(r),
-                 "runs_tok_s": _every_run(rig),
+                 "runs_tok_s": _every_run(rig, metric),
                  "range_tok_s": (min(r.values()), max(r.values())) if r else None, "met_limits": bool(r),
                  "answers": answers_of(rig, level),
                  "workload_answers": f"{mine}: {mine_why}" if mine_why else mine, "graded": _graded(rig)},
-        rows=rows, overall=overall, notes=notes, provenance=result.provenance)
+        rows=rows, overall=overall, notes=notes, provenance=result.provenance, metric=metric)
 
 
-def _f(x: Optional[float]) -> str:
-    return "-" if x is None else f"{x:.1f}"
+def _nd(metric: str) -> int:
+    """Decimals a value of the metric is written with: tok/s to 0.1, req/s, a few a second, to 0.01."""
+    return 2 if metric == "req_s" else 1
+
+
+def _f(x: Optional[float], nd: int = 1) -> str:
+    return "-" if x is None else f"{x:.{nd}f}"
 
 
 def _f0(x: Optional[int]) -> str:
     return "-" if x is None else str(x)
 
 
-def _range(r: Optional[Tuple[float, float]]) -> str:
-    return "-" if r is None else f"{_f(r[0])}-{_f(r[1])}"
+def _range(r: Optional[Tuple[float, float]], nd: int = 1) -> str:
+    return "-" if r is None else f"{_f(r[0], nd)}-{_f(r[1], nd)}"
 
 
 def _provenance_lines(v: Verdict) -> List[str]:
@@ -628,6 +657,7 @@ def _provenance_lines(v: Verdict) -> List[str]:
 
 def to_markdown(v: Verdict) -> str:
     t, rg = v.thresholds, v.rigtune
+    unit, nd = UNITS[v.metric], _nd(v.metric)
     limits = f"TTFT <= {v.ttft_ceiling_ms:.0f} ms"
     if v.tpot_ceiling_ms:
         limits += f", TPOT <= {v.tpot_ceiling_ms:.0f} ms"
@@ -656,11 +686,11 @@ def to_markdown(v: Verdict) -> str:
         "noise; anything else is a tie. A row that could not start, never met the limits or was not run is "
         "not applicable.",
         "",
-        f"rigtune `{rg['config_key']}`: median {_f(rg['median_tok_s'])} tok/s{level}, runs "
-        f"{_range(rg['range_tok_s'])} ({rg['counted_runs']} of {len(rg['runs_tok_s'])} met the limits)"
+        f"rigtune `{rg['config_key']}`: median {_f(rg['median_tok_s'], nd)} {unit}{level}, runs "
+        f"{_range(rg['range_tok_s'], nd)} ({rg['counted_runs']} of {len(rg['runs_tok_s'])} met the limits)"
         f"{failed}",
         "",
-        "| Row | Kind | Needs | Median tok/s | Runs | Gain | Worst round | Ranges | Verdict |",
+        f"| Row | Kind | Needs | Median {unit} | Runs | Gain | Worst round | Ranges | Verdict |",
         "|---|---|---|---|---|---|---|---|---|",
     ]
     for r in v.rows:
@@ -668,8 +698,8 @@ def to_markdown(v: Verdict) -> str:
         gain = "-" if r.gain is None else _pct(r.gain)
         worst = "-" if r.worst_paired_gain is None else _pct(r.worst_paired_gain)
         ranges = "-" if r.overlap is None else ("overlap" if r.overlap else "apart")
-        runs = f"{_range(r.range_tok_s)} ({r.counted_runs} of {len(r.runs_tok_s)})"
-        lines.append(f"| {name} | {r.kind} | +{r.threshold * 100:.0f}% | {_f(r.median_tok_s)} | {runs} | "
+        runs = f"{_range(r.range_tok_s, nd)} ({r.counted_runs} of {len(r.runs_tok_s)})"
+        lines.append(f"| {name} | {r.kind} | +{r.threshold * 100:.0f}% | {_f(r.median_tok_s, nd)} | {runs} | "
                      f"{gain} | {worst} | {ranges} | **{r.outcome}**: {r.reason} |")
     answered = [("rigtune", rg["answers"], rg["workload_answers"])] + [
         (r.label, r.answers, r.workload_answers) for r in v.rows if r.config_key]
