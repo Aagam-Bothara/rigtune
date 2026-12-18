@@ -66,7 +66,14 @@ work. Absent markers are unknown. Never add nested intervals to runner time. Pro
 
 After stop, `release_start_s` and `release_end_s` enclose a bounded check against the prelaunch memory floor
 (with 512 MiB tolerance). `released` is true for an observed return, false for a timeout, absent if unknown.
-Even a failed health check can have these markers.
+Even a failed health check can have these markers. After a 60-second timeout, the last reading
+on a GPU still above its floor becomes that GPU's new floor. The next launch checks again
+without waiting another minute for the same rise. A lower reading still lowers the floor.
+
+The release check counts against the fast trial's wall-clock limit. A timeout alone leaves
+a valid measurement intact. If the trial reaches its cleanup reserve first, the deadline can
+interrupt the release check and disqualify that trial even after successful measurement.
+An interrupted check has no release verdict and cannot establish a new floor.
 
 For closed-loop measurements, `timing.levels[str(users)]` records the kept level only. Its `windows` separate
 the original requests from any close-call repeat. Counts include all sent traffic. Overlap counts successful

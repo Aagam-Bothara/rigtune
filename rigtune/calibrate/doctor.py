@@ -472,8 +472,9 @@ class MemoryFloor:
             waited += 1.0
 
 
-def wait_for_release(floor: Dict[int, float], sleep: Callable[[float], None]) -> Optional[bool]:
-    """Observe a return to the verified prelaunch floor. Never teach a timeout as a new floor."""
+def wait_for_release(floor: Dict[int, float], sleep: Callable[[float], None],
+                     memory_floor: MemoryFloor) -> Optional[bool]:
+    """Observe release against the original floor. Charge a persistent rise just one bounded wait."""
     deadline = time.monotonic() + MEMORY_WAIT_S
     while floor:
         now = per_gpu_used_mb(list(floor))
@@ -483,6 +484,12 @@ def wait_for_release(floor: Dict[int, float], sleep: Callable[[float], None]) ->
             return True
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            # The next launch still checks a fresh reading. Preserve a lower baseline
+            # for any GPU that did return, and never advance one on missing telemetry.
+            held = {g: now[g] for g, mb in floor.items() if now[g] > mb + MEMORY_SLACK_MB}
+            memory_floor.floors.update(held)
+            logger.warning("GPU memory did not return within %.0f s. Using %s MiB as the next launch floor",
+                           MEMORY_WAIT_S, {g: round(mb) for g, mb in held.items()})
             return False
         sleep(min(1.0, remaining))
     return None

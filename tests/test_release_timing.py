@@ -9,7 +9,7 @@ from tests.test_failure_kind import _Live, _LiveBackend
 from tests.test_startup_record import CFG, GOOD
 
 
-def trial(monkeypatch, readings, *, healthy=True, timing=True):
+def trial(monkeypatch, readings, *, healthy=True, timing=True, wait_s=2.):
     clock = [100.0]
     stopped = []
     calls = []
@@ -43,7 +43,7 @@ def trial(monkeypatch, readings, *, healthy=True, timing=True):
     monkeypatch.setattr(search, "run_trial", lambda *args, **kwargs: GOOD)
     monkeypatch.setattr(search, "device_used_mb", lambda ids: None)
     monkeypatch.setattr(doctor, "per_gpu_used_mb", memory)
-    monkeypatch.setattr(doctor, "MEMORY_WAIT_S", 2.0)
+    monkeypatch.setattr(doctor, "MEMORY_WAIT_S", wait_s)
     runner = search.SubprocessTrialRunner(
         backends={"vllm": Backend("")}, models={"vllm": None}, hw=None, workload=Workload())
     runner.memory_floor = doctor.MemoryFloor({3: 600.0})
@@ -64,14 +64,23 @@ def test_release_after_stop_including_failed_health(monkeypatch, healthy):
     assert timing.release_end_s == 8 and floors == {3: 600}
 
 
-def test_timeout_is_not_release_and_does_not_reset_floor(monkeypatch):
-    timing, floors, calls = trial(monkeypatch, [{3: 600}] + [{3: 20000}] * 3)
-    assert timing.released is False and calls == [False, True, True, True]
-    assert timing.release_end_s - timing.release_start_s == 2 and floors == {3: 600}
+def test_release_timeout_pays_once_across_consecutive_launches(monkeypatch):
+    # The last reading can differ from both the original floor and earlier polls.
+    timing, floors, calls = trial(monkeypatch, [{3: 600}] + [{3: 19000}] * 60 + [{3: 20000}], wait_s=60.)
+    assert timing.released is False and calls == [False] + [True] * 61
+    assert timing.release_end_s - timing.release_start_s == 60
+    shared = doctor.MemoryFloor(floors)
+    baseline = {}
+    waited = shared.wait([3], lambda s: None, read=lambda ids: {3: 20000}, release_floor=baseline)
+    assert waited == 0 and baseline == {3: 20000}
+    # A later real drop still reduces the floor.
+    assert shared.wait([3], lambda s: None, read=lambda ids: {3: 600}) == 0
+    assert shared.floors == {3: 600}
 
 
 def test_lost_telemetry_is_unknown(monkeypatch):
-    timing, _, calls = trial(monkeypatch, [{3: 600}, {3: 20000}, None])
+    timing, floors, calls = trial(monkeypatch, [{3: 600}, {3: 20000}, None])
+    assert floors == {3: 600}
     assert timing.released is None and calls == [False, True, True]
     assert timing.release_end_s - timing.release_start_s == 1
 

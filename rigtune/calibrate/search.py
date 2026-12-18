@@ -973,7 +973,7 @@ class SubprocessTrialRunner:
                 kvtier.clear(port)  # its files are the served prompts' KV cache: never kept (SECURITY.md)
             if proc is not None and timing is not None and release_floor:
                 timing.release_start_s = timing.elapsed()
-                timing.released = doctor.wait_for_release(release_floor, self.sleep)
+                timing.released = doctor.wait_for_release(release_floor, self.sleep, self.memory_floor)
                 timing.release_end_s = timing.elapsed()
 
     def sweep(
