@@ -1214,6 +1214,7 @@ class StagedSearch:
     # (engine, precision) whose quantization the engine refused on this GPU (quant_refused) in a trial without a
     # second model: its check is the method's and the card's, so every other config of the precision would fail too.
     _quant_blocked: set = field(default_factory=set)
+    fast: bool = False
     block_failed_pairs: bool = False  # verified mode only: table mode launches what it always launched
 
     # ---- predictor helpers
@@ -2389,13 +2390,29 @@ class StagedSearch:
 
     # ---- entry
 
+    def _can_anchor(self, feasible: Sequence[Config]) -> bool:
+        """Only a single fixed precision with no other reference duty may start at the user's command."""
+        seed = self.seed
+        if (not self.fast or seed is None or not feasible or self.quality is not None or self.gate is not None
+                or seed.backend not in ("vllm", "sglang") or seed.tp != 1 or seed.fixed_parallel or seed.extra
+                or seed.kv_dtype != "auto" or seed.spec_decode or seed.kv_tier or seed.kernels
+                or any((c.backend, c.quant, c.tp) != (seed.backend, seed.quant, 1) for c in feasible)):
+            return False
+        tuned = {"batch", "gpu_memory_utilization", "prefill_budget", "prefix_cache"}
+        return seed.model_dump(exclude=tuned) == _baseline(feasible).model_dump(exclude=tuned)
+
     def run(self, feasible: Sequence[Config]) -> Tuple[Optional[TrialResult], List[str]]:
         if not feasible and self.seed is None:
             return None, ["memory planner left no feasible configuration"]
-        kept = self.stage_quant(feasible) if feasible else []
+        first = self._run(self.seed, "seed") if self._can_anchor(feasible) else None
+        anchored = (first is not None and first.ok and first.config == self.seed
+                    and any(x.feasible for x in rank([first], self.objective, self.constraints)))
+        if anchored:
+            self.notes.append("fast search used the measured seed as the single precision anchor")
+        kept = self.stage_quant(feasible) if feasible and not anchored else []
         # The seed runs after stage 1, whose own trials the accuracy gate grades and decides on: a seed graded there
         # would stand in for its precision's baseline. It is graded, like any pick, in the final-quality stage.
-        seeded = self._run(self.seed, "seed") if self.seed is not None else None
+        seeded = first or (self._run(self.seed, "seed") if self.seed is not None else None)
         self._seed_trial = seeded  # a start-up retry's result, or a grid trial's when the grid held the same settings
         if seeded is not None and seeded.ok:
             for rule, cfg, _ in self.seed_proposals:
@@ -2419,8 +2436,15 @@ class StagedSearch:
             for base in self._contenders("the precision stage"):
                 for name, fn in pre_stages:
                     self.stage_variants(name, fn, backend=base.backend)
-        chosen = self.stage_memory(feasible, kept)
-        self.stage_batch(feasible, chosen)
+        if anchored:
+            # Regenerate around the measured command. Do not quietly reinsert the grid's memory baseline.
+            base = first.config
+            chosen = {(base.backend, base.quant): base}
+            batches = [base.model_copy(update={"batch": n}) for n in sorted({c.batch for c in feasible})]
+            self.stage_batch([c for c in batches if self.feasible_fn is None or self.feasible_fn(c)], chosen)
+        else:
+            chosen = self.stage_memory(feasible, kept)
+            self.stage_batch(feasible, chosen)
         engines = list(dict.fromkeys(b for b, _ in chosen))
         speculated = self.stage_spec_each(engines)
         contenders = self._contenders("the speculation stage" if speculated else "the batch stage")

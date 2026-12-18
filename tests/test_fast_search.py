@@ -1,0 +1,77 @@
+"""A fast calibration reserves real time for fresh matched comparisons."""
+
+from types import SimpleNamespace
+
+import pytest
+
+from rigtune.calibrate.search import StagedSearch
+from rigtune.calibrate.workload import Workload
+from rigtune.models import Config, TrialMetrics, TrialResult, TrialTiming
+
+BASE = Config(backend="vllm", quant="bf16", batch=16, gpu_memory_utilization=.9)
+SEED = BASE.model_copy(update={"batch": 8})
+
+
+class Rig:
+    def __init__(self, costs=(), scores=()):
+        self.clock = 0.
+        self.costs = iter(costs)
+        self.scores = iter(scores)
+        self.calls = []
+
+    def run(self, cfg, stage):
+        self.calls.append((stage, cfg.key()))
+        self.clock += next(self.costs, 10)
+        score = next(self.scores, 100)
+        m = TrialMetrics(tok_s=score or 100, ttft_ms=100, tpot_ms=3, output_tokens=512, requests=8, concurrency=4)
+        timing = TrialTiming(levels={"4": {"windows": [{"valid": True}], "pressure": {}}})
+        return TrialResult(config=cfg, stage=stage, metrics=m.model_copy(update={"by_concurrency": {"4": m}}),
+                           timing=timing, error=None if score else "failed")
+
+
+def search(rig, **kwargs):
+    return StagedSearch("throughput", rig, workload=Workload(n_prompts=8, concurrencies=(4,)),
+                        confirm_top=3, fast=True, clock=lambda: rig.clock, **kwargs)
+
+
+def test_fast_seed_replaces_only_a_covered_reference():
+    rig = Rig()
+    s = search(rig, seed=SEED)
+    pick, notes = s.run([BASE])
+    assert rig.calls[0] == ("seed", SEED.key())
+    assert "quant" not in [name for name, _ in rig.calls]
+    assert pick.config == SEED and pick.stage == "confirm"
+    assert any("anchor" in note for note in notes)
+
+
+@pytest.mark.parametrize("unsafe", [
+    {"ctx": 1024}, {"extra": {"--some-flag": True}}, {"fixed_parallel": True},
+    {"kv_dtype": "fp8"}, {"spec_decode": "mtp:3"}, {"quant": "fp8"},
+])
+def test_seed_does_not_erase_a_required_control(unsafe):
+    rig = Rig()
+    s = search(rig, seed=SEED.model_copy(update=unsafe))
+    s.run([BASE])
+    assert rig.calls[0] == ("quant", BASE.key())
+
+
+def test_second_precision_and_quality_probe_keep_control():
+    for extra, kw in [([BASE.model_copy(update={"quant": "fp8"})], {}), ([], {"quality": SimpleNamespace(summary=lambda: [])})]:
+        rig = Rig()
+        s = search(rig, seed=SEED, **kw)
+        s.run([BASE, *extra])
+        assert rig.calls[0] == ("quant", BASE.key())
+
+
+def test_failed_anchor_falls_back_before_variants():
+    rig = Rig(scores=[0, 100])
+    winner, _ = search(rig, seed=SEED).run([BASE])
+    assert rig.calls[:2] == [("seed", SEED.key()), ("quant", BASE.key())]
+    assert winner.config == BASE
+
+
+def test_fast_off_preserves_regular_precision_control():
+    rig = Rig()
+    s = StagedSearch("throughput", rig, seed=SEED, confirm_top=3)
+    s.run([BASE])
+    assert rig.calls[0] == ("quant", BASE.key())
