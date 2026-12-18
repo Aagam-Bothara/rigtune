@@ -1,0 +1,162 @@
+"""Offline safety checks for the 0.8 pilot's Modal orchestration. No Modal account, GPU or network needed."""
+
+import json
+import sys
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from benchmarks import gpu08 as g
+
+
+@pytest.mark.parametrize("kind,cost,seconds", [("pilot", 10.1787, 7500), ("moe", 2.442888, 1800)])
+def test_caps_and_costs_match_the_plan(kind, cost, seconds):
+    # PLAN-0.8.md: $0.000942 + 10 x $0.0000131 + 128 x $0.00000222 = $0.00135716/s; 125 min $10.18, 30 min $2.44.
+    plan = g.PLANS[kind]
+    assert plan.rate() == pytest.approx(0.00135716)
+    assert plan.cost(plan.hours) == pytest.approx(cost)
+    assert round(plan.cost(plan.hours), 2) == {"pilot": 10.18, "moe": 2.44}[kind]
+    opts = plan.options(plan.hours)
+    assert opts["timeout"] == seconds and opts["retries"] == 0 and opts["single_use_containers"]
+    assert opts["gpu"] == "RTX-PRO-6000" and opts["cpu"] == (10, 10) and opts["memory"] == (128 * 1024,) * 2
+    assert opts["max_containers"] == 1
+
+
+def test_the_whole_pilot_at_its_caps_is_twelve_dollars_sixty_two():
+    assert round(sum(p.cost(p.hours) for p in g.PLANS.values()), 2) == 12.62
+
+
+@pytest.mark.parametrize("args", [[], ["--dry-run", "--execute"], ["--execute", "--hours", "nan"],
+                                  ["--execute", "--hours", "-1"], ["--execute", "--hours", "3"],
+                                  ["--execute", "--hours", "0.001"], ["--execute", "--fault", "timeout"],
+                                  ["--dry-run", "--fault", "no-such-fault"]])
+def test_bad_limits_and_ambiguous_invocations_cannot_reach_modal(monkeypatch, args):
+    monkeypatch.setitem(sys.modules, "modal", None)
+    with pytest.raises(SystemExit) as err:
+        g.main("pilot", None, args)
+    assert err.value.code == 2
+
+
+def test_dry_run_uses_no_modal_no_secret_and_a_private_home(monkeypatch, capsys):
+    import os
+
+    monkeypatch.setitem(sys.modules, "modal", None)
+    monkeypatch.setenv("RIGTUNE_HOME", "user-home")
+    seen = []
+
+    def fake(job):
+        seen.append(job.fault)
+        assert job.dry and 0 < job.left() <= 7500
+        assert "HF_TOKEN" not in job.env and os.environ["RIGTUNE_HOME"] == str(job.out / "home")
+        assert os.environ["HF_HUB_OFFLINE"] == "1" and os.environ["RIGTUNE_ENGINE_PROBE"] == "off"
+        job.save({"a": 1})
+        assert json.loads((job.out / "progress.json").read_text()) == {"a": 1}
+        return {"status": "PASS", "summary": "stand-in"}
+
+    assert g.main("pilot", fake, ["--dry-run"]) == 0
+    assert g.main("pilot", fake, ["--dry-run", "--fault", "timeout"]) == 0
+    assert seen == [None, "timeout"]
+    out = capsys.readouterr().out
+    assert "DRY RUN" in out and "USD 10.18" in out and "stand-in" in out
+
+
+def test_snapshots_keep_results_and_drop_secrets_weights_and_partial_lines(tmp_path):
+    raw, safe = tmp_path / "raw", tmp_path / "safe"
+    (raw / "nested").mkdir(parents=True)
+    who, value = "private-lab", "hf_" + "abc123" * 6
+    (raw / "nested" / "engine.log").write_text(f"public\n{who}/repo\n{value}\nAuthorization: Bearer x1234567\n",
+                                               encoding="utf8")
+    (raw / "result.json").write_text(json.dumps({"ok": True, "owner": who, "hf_token": "pw"}))
+    (raw / "weights.bin").write_bytes(b"x")
+    (raw / "worker.log").write_text("line\npartial", encoding="utf8")
+    g.snapshot(raw, safe, (who, value), final=False)
+    log = (safe / "nested" / "engine.log").read_text()
+    assert who not in log and value not in log and "x1234567" not in log
+    assert json.loads((safe / "result.json").read_text())["owner"] == "[redacted]"
+    assert not (safe / "weights.bin").exists() and (safe / "worker.log").read_text() == "line\n"
+
+
+def test_an_expired_attempt_never_spawns(monkeypatch, tmp_path):
+    monkeypatch.setattr(g.subprocess, "Popen", lambda *a, **kw: pytest.fail("started after cutoff"))
+    summary = g.supervise("pilot", tmp_path, -1, lambda: None)
+    assert summary["status"] == "INCONCLUSIVE"
+
+
+def test_a_container_killed_mid_run_keeps_its_progress_and_fails(monkeypatch, tmp_path):
+    # A worker that dies with SIGKILL's status after writing progress: no result, so FAIL, progress kept.
+    code = ("import os,pathlib,sys; p=pathlib.Path(os.environ['RIGTUNE_JOB_OUT']);"
+            "(p/'progress.json').write_text('{\"stage\": \"default search\"}'); sys.exit(137)")
+    monkeypatch.setattr(g, "worker_cmd", lambda *a: [sys.executable, "-c", code])
+    result = g.supervise("pilot", tmp_path, 90, lambda: None)
+    assert result["status"] == "FAIL" and "137" in result["summary"]
+    assert json.loads((tmp_path / "progress.json").read_text())["stage"] == "default search"
+    assert json.loads((tmp_path / "summary.json").read_text()) == result
+
+
+def test_the_deadline_stops_a_stalled_worker_and_keeps_partial_results(monkeypatch, tmp_path):
+    monkeypatch.setattr(g, "GRACE", 0)
+    code = ("import os,time,pathlib; "
+            "pathlib.Path(os.environ['RIGTUNE_JOB_OUT'],'progress.json').write_text('{}'); time.sleep(120)")
+    monkeypatch.setattr(g, "worker_cmd", lambda *a: [sys.executable, "-c", code])
+    result = g.supervise("pilot", tmp_path, 2, lambda: None)
+    assert result["status"] == "INCONCLUSIVE" and (tmp_path / "progress.json").exists()
+
+
+def test_a_saved_result_must_agree_with_the_exit_code_and_is_scrubbed(monkeypatch, tmp_path):
+    monkeypatch.setenv("HF_TOKEN", "dummy-secret")
+    code = ("import json,os,pathlib; p=pathlib.Path(os.environ['RIGTUNE_JOB_OUT'],'result.json');"
+            "p.write_text(json.dumps(dict(status='PASS',summary='dummy-secret')))")
+    for rc in (0, 2):
+        out = tmp_path / str(rc)
+        out.mkdir()
+        monkeypatch.setattr(g, "worker_cmd", lambda *a, rc=rc: [sys.executable, "-c", code + f";exit({rc})"])
+        result = g.supervise("pilot", out, 90, lambda: None)
+        assert result["status"] == ("PASS" if rc == 0 else "FAIL") and "dummy-secret" not in str(result)
+
+
+def test_the_token_reaches_the_worker_for_downloads(monkeypatch, tmp_path):
+    monkeypatch.setenv("HF_TOKEN", "dummy-secret")
+    code = "import os,sys; sys.exit(0 if os.environ.get('HF_TOKEN')=='dummy-secret' else 3)"
+    monkeypatch.setattr(g, "worker_cmd", lambda *a: [sys.executable, "-c", code])
+    # Public model and dataset: the token only lifts download rate limits, and is scrubbed from everything saved.
+    assert g.supervise("pilot", tmp_path, 90, lambda: None)["summary"] != "worker exited 3, see scanned logs"
+
+
+def _fake_modal(registered, uploads):
+    class Image:
+        def __getattr__(self, attr):
+            def add(*args, **kwargs):
+                if attr == "add_local_file":
+                    uploads.append(Path(args[0]).name)
+                return self
+            return add
+
+    class App:
+        def __init__(self, *_):
+            pass
+
+        def function(self, **kw):
+            def register(fn):
+                registered.append((kw, fn))
+                return SimpleNamespace(remote=lambda *a: {"status": "INCONCLUSIVE", "summary": "fake"})
+            return register
+
+        def run(self):
+            return nullcontext()
+
+    return SimpleNamespace(App=App, Volume=Image(), Image=Image(), Secret=Image())
+
+
+@pytest.mark.parametrize("kind", ["pilot", "moe"])
+def test_launch_ships_only_the_pilot_files_and_one_capped_gpu(monkeypatch, kind):
+    registered, uploads = [], []
+    monkeypatch.setitem(sys.modules, "modal", _fake_modal(registered, uploads))
+    g.launch(kind, g.PLANS[kind].hours, "fake")
+    (opts, fn), = registered
+    assert opts["timeout"] == g.PLANS[kind].seconds(g.PLANS[kind].hours) and opts["retries"] == 0
+    assert "secrets" in opts and not opts.get("serialized") and getattr(g, fn.__name__) is fn
+    assert {"gpu08.py", "modal_pilot08.py", "modal_moe08.py", "pilot08_labels.py",
+            "pilot08_system.txt"} <= set(uploads)
+    assert not any(name.endswith(".jsonl") for name in uploads)  # no report text is ever uploaded
