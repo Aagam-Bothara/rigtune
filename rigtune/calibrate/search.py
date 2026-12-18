@@ -417,6 +417,25 @@ def startup_cause(error: Optional[str]) -> Tuple[Optional[str], str]:
     return None, ""
 
 
+def _startup_diagnostics(backend: str, log: str, timing: TrialTiming) -> Optional[Dict[str, Any]]:
+    """Part J's passive diagnostics of a timed trial's start-up, read from its engine log, with time to ready and to
+    the first useful answer from the trial's own clock (launch start to health, and to the first successful
+    request's end). A log the parser cannot read costs the diagnostics, never the trial."""
+    from rigtune.backends import startup_diag
+
+    def since_launch(end: Optional[float]) -> Optional[float]:
+        start = timing.launch_start_s
+        return round(end - start, 3) if start is not None and end is not None and end >= start else None
+
+    try:
+        return startup_diag.parse_startup_diagnostics(
+            backend, log, startup_s=since_launch(timing.health_end_s),
+            first_answer_s=since_launch(timing.first_request_end_s)).to_portable_dict()
+    except Exception as exc:
+        logger.debug("start-up diagnostics not read: %s", type(exc).__name__)
+        return None
+
+
 def failure_kind(res: TrialResult) -> Optional[str]:
     """Why `res` failed (FAILURE_KINDS), or None when it succeeded: its failure_kind where the runner set one, else,
     for a result recorded without one (a profile written before it existed, another runner), what its error says."""
@@ -818,6 +837,8 @@ class SubprocessTrialRunner:
             result.startup = StartupCost(
                 seconds=round(ready - started, 3) if started is not None and ready is not None else None,
                 stop_s=stopped, **parse_startup(cfg.backend, log))
+            if timing is not None and log:
+                timing.startup_diagnostics = _startup_diagnostics(cfg.backend, log, timing)
             result = moe_table_unloaded(cfg, result)
         model = self.models[cfg.backend]
         if self.require_load:
