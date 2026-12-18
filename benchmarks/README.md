@@ -80,6 +80,26 @@ For loader diagnostics (J), extend the existing `parse_startup(backend, log)` ca
 with bounded aggregate fields. It sees the stopped process log even on failed starts. Keep engine timers
 under `startup`, separate from parent offsets under `timing`. Never persist log lines or local paths.
 
+## Compare one startup change
+
+On a dedicated Linux GPU set `RIGTUNE_TRIAL_TIMING=1` for a control. Repeat the same calibration
+with exactly one `RIGTUNE_STARTUP_TRIAL` value from the list below. Match cold and warm cache state,
+model revision, traffic, available memory and engine version. Only attempts with `timing.startup_trial`
+received the change. Check the engine log for overrides. Skips and failed checks earn no credit.
+
+- `fork` requests a vLLM 0.33.0 worker start method on a small allowlist of known-safe configurations.
+  Caller settings win. An unknown device, launcher or IPC mode keeps the ordinary command.
+- `offline` limits Hub access in a later child only after a successful control of that model and precision
+  and a complete local text checkpoint check. Use a local snapshot or an immutable revision.
+- `prefetch` requires network-mounted safetensors and at least twice the weight footprint available in RAM.
+  vLLM already considers NFS and Lustre automatically. On SGLang 0.5.23 prefetch may change loading
+  parallelism. Compare end-to-end time and peak memory.
+- `drain` tests shorter SGLang shutdown after scoring. The private server must appear idle and acknowledge
+  a synchronous cache flush. Verify both `group_exited` and `released`. Count probe time in teardown.
+
+All four are calibration experiments. None changes the saved serving command. Before adopting one, verify
+identical answers, cache capacity and steady-state performance on fresh launches.
+
 ## Explain a budget cutoff without launching an engine
 
 Run `python -m benchmarks.decision_replay` from the checkout. The defaults are the December drop-in ledgers

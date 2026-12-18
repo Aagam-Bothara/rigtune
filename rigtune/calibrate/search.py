@@ -643,6 +643,7 @@ class SubprocessTrialRunner:
         self.redos: Optional[doctor.Redos] = doctor.Redos() if remeasure else None
         self.memory_floor = doctor.shared_floor()  # each GPU's lowest memory in use: a launch waits for it (doctor.py)
         self.sleep: Callable[[float], None] = time.sleep
+        self._warmed: set = set()  # successful controls for an offline lookup experiment
         self._drafters_started: set = set()  # (engine, spec kind, repo) of drafters that started in this calibration
 
     @staticmethod
@@ -711,12 +712,22 @@ class SubprocessTrialRunner:
         from rigtune.pairing import redact_trial
         self._stamps = None
         timing = None
-        if (os.getenv("RIGTUNE_TRIAL_TIMING") == "1" and cfg.tp == 1
+        trial = None
+        if os.getenv("RIGTUNE_STARTUP_TRIAL") and arrival_rate is None:
+            from rigtune.backends import startup_policy
+            trial = startup_policy.requested(cfg, self.models[cfg.backend], self.hw)
+        if ((trial or os.getenv("RIGTUNE_TRIAL_TIMING") == "1") and cfg.tp == 1
                 and cfg.backend in ("vllm", "sglang", "llamacpp-cuda")
                 and stage != "layout" and not stage.startswith("compare:")):
             timing = TrialTiming(poll_cache=cfg.backend in ("vllm", "sglang"))
-        result = self._run(cfg, stage, arrival_rate, timing)
+        result = self._run(cfg, stage, arrival_rate, timing, trial if timing else None)
         result.timing = timing
+        if timing is not None and trial == "offline" and result.ok:
+            self._warmed.add((cfg.backend, cfg.quant, id(self.models[cfg.backend])))
+        if timing is not None and timing.startup_trial == "drain" and (
+                not timing.group_exited or not timing.released) and result.ok:
+            result.error = "short SGLang stop could not verify process exit and memory release"
+            result.failure_kind = "crashed"
         if self._stamps is not None:  # an engine process was started for this trial, ready or not
             started, ready, log, stopped = self._stamps
             result.startup = StartupCost(
@@ -726,7 +737,7 @@ class SubprocessTrialRunner:
         return redact_trial(result, getattr(model, "spec_paths", {}))
 
     def _run(self, cfg: Config, stage: str, arrival_rate: Optional[float] = None,
-             timing: Optional[TrialTiming] = None) -> TrialResult:
+             timing: Optional[TrialTiming] = None, trial: Optional[str] = None) -> TrialResult:
         backend = self.backends[cfg.backend]
         model = self.models[cfg.backend]
         port = free_port()
@@ -763,7 +774,12 @@ class SubprocessTrialRunner:
                     kvtier.prepare(port)  # a 0700 directory of its own; a full disk fails the trial (OSError)
             if timing is not None:
                 timing.launch_start_s = timing.elapsed()
-            proc = backend.launch(cfg, model, port, log_path=log_path)
+            prepare = {}
+            if trial and trial != "drain":
+                from rigtune.backends import startup_policy
+                warm = (cfg.backend, cfg.quant, id(model)) in self._warmed
+                prepare["prepare"] = lambda spec: startup_policy.prepare(spec, trial, timing, cfg, model, backend, warm)
+            proc = backend.launch(cfg, model, port, log_path=log_path, **prepare)
             if timing is not None:
                 timing.launch_end_s = timing.elapsed()
             ready = proc.wait_ready(timeout=self.startup_timeout)
@@ -890,7 +906,13 @@ class SubprocessTrialRunner:
                 if timing is not None:
                     timing.stop_start_s = timing.elapsed()
                 t_stop = time.monotonic()
-                proc.stop()  # first, and whatever follows: nothing here may leave an engine holding the GPU
+                if trial == "drain" and release_floor and timing.healthy and timing.measure_end_s is not None:
+                    from rigtune.backends import startup_policy
+                    timing.group_exited = startup_policy.stop_drained(proc, hooks)
+                    if timing.group_exited is not None:
+                        timing.startup_trial = "drain"
+                else:
+                    proc.stop()
                 stopped = round(time.monotonic() - t_stop, 3)
                 if timing is not None:
                     timing.stop_end_s = timing.elapsed()

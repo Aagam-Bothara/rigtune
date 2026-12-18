@@ -851,6 +851,8 @@ class TrialTiming(BaseModel):
     release_end_s: Optional[float] = None
     released: Optional[bool] = None  # False on timeout, unknown without telemetry
 
+    startup_trial: Optional[str] = None  # requested policy only when applied to this child
+    group_exited: Optional[bool] = None
     poll_cache: bool = Field(default=False, exclude=True)
     levels: Optional[Dict[str, Dict[str, Any]]] = None
 

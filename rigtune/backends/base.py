@@ -12,7 +12,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Protocol, Sequence, Tuple, Union, runtime_checkable
+from typing import Callable, Dict, List, Optional, Protocol, Sequence, Tuple, Union, runtime_checkable
 
 import httpx
 
@@ -655,6 +655,9 @@ class BaseBackend:
     def workload_hooks(self, hw: HardwareDescriptor, model: PreparedModel) -> LlmtraceHooks:
         return LlmtraceHooks(gpu_ids=[hw.gpu.index] if hw.gpu else [])
 
-    def launch(self, cfg: Config, model: PreparedModel, port: int, log_path: Optional[Path] = None) -> Process:
+    def launch(self, cfg: Config, model: PreparedModel, port: int, log_path: Optional[Path] = None, *,
+               prepare: Optional[Callable[[LaunchSpec], None]] = None) -> Process:
         spec = self.launch_spec(cfg, model, port)
+        if prepare is not None:
+            prepare(spec)
         return Process(spec, port, f"http://127.0.0.1:{port}{self.health_path}", log_path=log_path).start()
