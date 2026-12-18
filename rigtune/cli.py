@@ -1615,13 +1615,13 @@ def compare(
         objective, optimise, limit, ttft_ceiling, ttft_percentile, tok_s_floor, tpot_ceiling, wl, arrival_rate,
         strict_constraints, eval_set, max_accuracy_loss, gpu_hourly_usd, kwh_usd)
     _check_rate(objective, arrival_rate)
-    if verdict and cons.goal is not None:  # a verdict counts tok/s: it cannot judge a goal that optimises another
+    if verdict and cons.goal is not None:  # a verdict weighs tok/s or req/s: it cannot judge a goal on anything else
         from rigtune.calibrate.objectives import parse_goal
 
         metric = parse_goal(cons.goal).optimise
-        if metric != "tok_s":
-            raise typer.BadParameter(f"a verdict weighs tok/s, and this goal optimises {metric}: leave out "
-                                     "--verdict, or optimise tok_s", param_hint="--verdict")
+        if metric not in ("tok_s", "req_s"):
+            raise typer.BadParameter(f"a verdict weighs tok/s or req/s, and this goal optimises {metric}: leave out "
+                                     "--verdict, or optimise tok_s or req_s", param_hint="--verdict")
     _check_kv_tier(kv_tier, wl)
     _check_min_requests(min_requests, wl)
     # Held-out prompts are read before calibrating, so a bad file fails in seconds rather than after the search.
