@@ -42,8 +42,8 @@ GRACE = 45  # leave time to reap processes, scan and commit before the Modal tim
 INTERVAL = 180
 GPU_RATE = {"RTX-PRO-6000": .000942}  # https://modal.com/pricing, checked 17 December 2026
 CPU, RAM = .0000131, .00000222  # one physical core and one GiB, per second
-# Failures a dry run can rehearse (modal_pilot08.py and modal_moe08.py inject them into their stand-ins).
-FAULTS = ("telemetry", "timeout", "start", "table")
+# Failures a dry run can rehearse, each injected into that run's stand-ins (modal_pilot08.py, modal_moe08.py).
+FAULTS = {"pilot": ("telemetry", "timeout", "start"), "moe": ("table", "timeout", "start")}
 FILES = ("gpu08.py", "modal_pilot08.py", "modal_moe08.py", "pilot08_labels.py", "pilot08_system.txt")
 
 
@@ -380,7 +380,7 @@ def main(kind: str, run, argv=None) -> int:
     mode.add_argument("--dry-run", action="store_true", help="local stand-ins: no Modal, GPU, network or cost")
     mode.add_argument("--execute", action="store_true", help="start the paid run on Modal (needs approval)")
     ap.add_argument("--hours", type=float, default=plan.hours, help=f"execution cap, at most {plan.hours:g}")
-    ap.add_argument("--fault", choices=FAULTS, help="dry run only: rehearse this failure")
+    ap.add_argument("--fault", choices=FAULTS[kind], help="dry run only: rehearse this failure")
     args = ap.parse_args(argv)
     if not 0 < args.hours <= plan.hours or plan.seconds(args.hours) <= GRACE:
         ap.error(f"allow more than {GRACE}s and at most {plan.hours:g}h")

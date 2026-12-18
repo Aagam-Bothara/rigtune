@@ -208,3 +208,15 @@ def test_a_submitted_run_exits_zero_and_says_how_to_pull_and_stop_it(monkeypatch
     assert g.main("pilot", None, ["--execute"]) == 0
     out = capsys.readouterr().out
     assert "modal volume get" in out and "modal app stop" in out and "worst case" in out
+
+
+@pytest.mark.parametrize("kind,fault,ok", [("pilot", "telemetry", True), ("pilot", "table", False),
+                                           ("moe", "table", True), ("moe", "telemetry", False)])
+def test_each_run_offers_only_the_faults_its_stand_ins_rehearse(monkeypatch, kind, fault, ok):
+    monkeypatch.setitem(sys.modules, "modal", None)
+    if ok:
+        assert g.main(kind, lambda job: {"status": "PASS", "summary": job.fault}, ["--dry-run", "--fault", fault]) == 0
+    else:
+        with pytest.raises(SystemExit) as err:
+            g.main(kind, None, ["--dry-run", "--fault", fault])
+        assert err.value.code == 2
