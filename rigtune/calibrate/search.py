@@ -742,9 +742,13 @@ class SubprocessTrialRunner:
             hooks = dataclasses.replace(hooks, tier_report=True,
                                         tier_details_field=backend.tier_details_field())
         observation = MemoryObservation(predicted=self._predict(cfg, backend, model))
+        release_floor: Dict[int, float] = {}
         if timing is not None:
             timing.memory_start_s = timing.elapsed()
-        waited = self.memory_floor.wait(hooks.gpu_ids, self.sleep)  # the last engine's processes gone first
+        if timing is not None and hooks.gpu_ids:
+            waited = self.memory_floor.wait(hooks.gpu_ids, self.sleep, release_floor=release_floor)
+        else:
+            waited = self.memory_floor.wait(hooks.gpu_ids, self.sleep)
         if timing is not None:
             timing.memory_end_s = timing.elapsed()
         if waited:
@@ -899,6 +903,10 @@ class SubprocessTrialRunner:
                 self._stamps = (getattr(proc, "started_at", None), getattr(proc, "ready_at", None), log, stopped)
             if cfg.kv_tier is not None:
                 kvtier.clear(port)  # its files are the served prompts' KV cache: never kept (SECURITY.md)
+            if proc is not None and timing is not None and release_floor:
+                timing.release_start_s = timing.elapsed()
+                timing.released = doctor.wait_for_release(release_floor, self.sleep)
+                timing.release_end_s = timing.elapsed()
 
     def sweep(
         self,

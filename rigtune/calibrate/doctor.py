@@ -445,7 +445,8 @@ class MemoryFloor:
     floors: Dict[int, float] = field(default_factory=dict)
 
     def wait(self, gpu_ids: Sequence[int], sleep: Callable[[float], None],
-             read: Optional[Callable[[Sequence[int]], Optional[Dict[int, float]]]] = None) -> float:
+             read: Optional[Callable[[Sequence[int]], Optional[Dict[int, float]]]] = None,
+             *, release_floor: Optional[Dict[int, float]] = None) -> float:
         """Wait until every GPU is back near its floor; the seconds waited (0 where NVML cannot say)."""
         ask = read or per_gpu_used_mb
         waited = 0.0
@@ -456,6 +457,9 @@ class MemoryFloor:
             for g, mb in now.items():
                 self.floors[g] = min(self.floors.get(g, mb), mb)
             if all(mb <= self.floors[g] + MEMORY_SLACK_MB for g, mb in now.items()):
+                # A missing reading or a forced launch at a higher floor can't verify release.
+                if release_floor is not None and all(g in now for g in gpu_ids):
+                    release_floor.update({g: self.floors[g] for g in gpu_ids})
                 return waited
             if waited >= MEMORY_WAIT_S:
                 # Held for good (another tenant, a desktop app, an orphaned engine): the new floor, so one lasting
@@ -466,6 +470,22 @@ class MemoryFloor:
                 return waited
             sleep(1.0)
             waited += 1.0
+
+
+def wait_for_release(floor: Dict[int, float], sleep: Callable[[float], None]) -> Optional[bool]:
+    """Observe a return to the verified prelaunch floor. Never teach a timeout as a new floor."""
+    deadline = time.monotonic() + MEMORY_WAIT_S
+    while floor:
+        now = per_gpu_used_mb(list(floor))
+        if not now or not floor.keys() <= now.keys():
+            return None
+        if all(now[g] <= mb + MEMORY_SLACK_MB for g, mb in floor.items()):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        sleep(min(1.0, remaining))
+    return None
 
 
 _SHARED_FLOOR = MemoryFloor()

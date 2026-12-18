@@ -823,8 +823,8 @@ class StartupCost(BaseModel):
 class TrialTiming(BaseModel):
     """Parent-clock offsets from a single runner attempt, only in the local ledger.
 
-    A missing end means we didn't see the call return. Stopping the engine and
-    waiting for device memory are separate observations, neither proves release.
+    A missing end means we didn't see the call return. Release means memory
+    returned near the prelaunch floor, independently of process shutdown.
     """
 
     _origin: float = PrivateAttr(default_factory=lambda: time.monotonic())
@@ -847,6 +847,9 @@ class TrialTiming(BaseModel):
     exception_s: Optional[float] = None
     stop_start_s: Optional[float] = None
     stop_end_s: Optional[float] = None
+    release_start_s: Optional[float] = None
+    release_end_s: Optional[float] = None
+    released: Optional[bool] = None  # False on timeout, unknown without telemetry
 
     def elapsed(self) -> float:
         return round(time.monotonic() - self._origin, 6)
