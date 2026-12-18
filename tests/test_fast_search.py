@@ -75,3 +75,49 @@ def test_fast_off_preserves_regular_precision_control():
     s = StagedSearch("throughput", rig, seed=SEED, confirm_top=3)
     s.run([BASE])
     assert rig.calls[0] == ("quant", BASE.key())
+
+
+def test_challenger_incumbent_and_seed_all_get_fresh_rounds():
+    # A 50% win, then a still faster discovery far outside the usual 10% shortlist.
+    rig = Rig(scores=[100, 150, 220, 100, 160, 110, 100, 159, 120])
+    second = BASE.model_copy(update={"batch": 32})
+    winner, _ = search(rig, seed=SEED, confirm_rounds=2).run([BASE, second])
+    assert [key for stage, key in rig.calls if stage == "confirm"] == [
+        SEED.key(), BASE.key(), second.key()] * 2
+    assert winner.config == BASE and winner.stage == "confirm" and winner.metrics.tok_s == 159
+
+
+@pytest.mark.parametrize("scores,expected", [
+    ([100, 170, 100, 0], SEED),
+    ([100, 170, 0, 200], None),
+    ([100, 170, 0, 0], None),
+])
+def test_failed_rechecks_cannot_promote_a_discovery_or_displace_an_unchecked_seed(scores, expected):
+    rig = Rig(scores=scores)
+    winner, notes = search(rig, seed=SEED).run([BASE])
+    assert (winner.config if winner else None) == expected
+    assert any("incomplete" in note for note in notes)
+
+
+@pytest.mark.parametrize("state", [False, None])
+def test_unknown_or_failed_overlap_cannot_win(state):
+    class Missing(Rig):
+        def run(self, cfg, stage):
+            trial = super().run(cfg, stage)
+            if cfg == BASE:
+                if state is None:
+                    trial.timing = None
+                else:
+                    trial.timing.levels["4"]["windows"][0]["valid"] = state
+            return trial
+
+    rig = Missing(scores=[100, 200, 100, 200])
+    winner, _ = search(rig, seed=SEED).run([BASE])
+    assert winner.config == SEED
+    assert ("confirm", BASE.key()) not in rig.calls
+
+
+def test_failing_required_round_invalidates_the_pair():
+    rig = Rig(scores=[100, 170, 100, 180, 100, 0])
+    winner, _ = search(rig, seed=SEED, confirm_rounds=2).run([BASE])
+    assert winner.config == SEED and winner.stage == "confirm"

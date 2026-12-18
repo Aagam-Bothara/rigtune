@@ -598,6 +598,17 @@ def _point_workload(workload: Workload, i: int, points: int) -> Workload:
                                sample_offset=workload.sample_offset + i * slices * n)
 
 
+def _checked_load(result: TrialResult) -> TrialResult:
+    """Validate every level that may be scored, before a fast attempt enters the ledger or ranking."""
+    if result.ok:
+        t = result.timing
+        levels = result.metrics.by_concurrency.values() or [result.metrics]
+        if not t or any(not m.concurrency or t.valid_load(m.concurrency) is not True for m in levels):
+            result.error = "fast search could not verify sustained client load at every measured level"
+            result.failure_kind = "request_failures"
+    return result
+
+
 class SubprocessTrialRunner:
     """Launch the backend for one config, measure, tear down."""
 
@@ -643,6 +654,7 @@ class SubprocessTrialRunner:
         self.redos: Optional[doctor.Redos] = doctor.Redos() if remeasure else None
         self.memory_floor = doctor.shared_floor()  # each GPU's lowest memory in use: a launch waits for it (doctor.py)
         self.sleep: Callable[[float], None] = time.sleep
+        self.require_load = False
         self._warmed: set = set()  # successful controls for an offline lookup experiment
         self._drafters_started: set = set()  # (engine, spec kind, repo) of drafters that started in this calibration
 
@@ -716,7 +728,7 @@ class SubprocessTrialRunner:
         if os.getenv("RIGTUNE_STARTUP_TRIAL") and arrival_rate is None:
             from rigtune.backends import startup_policy
             trial = startup_policy.requested(cfg, self.models[cfg.backend], self.hw)
-        if ((trial or os.getenv("RIGTUNE_TRIAL_TIMING") == "1") and cfg.tp == 1
+        if ((self.require_load or trial or os.getenv("RIGTUNE_TRIAL_TIMING") == "1") and cfg.tp == 1
                 and cfg.backend in ("vllm", "sglang", "llamacpp-cuda")
                 and stage != "layout" and not stage.startswith("compare:")):
             timing = TrialTiming(poll_cache=cfg.backend in ("vllm", "sglang"))
@@ -734,6 +746,8 @@ class SubprocessTrialRunner:
                 seconds=round(ready - started, 3) if started is not None and ready is not None else None,
                 stop_s=stopped, **parse_startup(cfg.backend, log))
         model = self.models[cfg.backend]
+        if self.require_load:
+            _checked_load(result)
         return redact_trial(result, getattr(model, "spec_paths", {}))
 
     def _run(self, cfg: Config, stage: str, arrival_rate: Optional[float] = None,
@@ -1383,6 +1397,8 @@ class StagedSearch:
         res = self._once_more(cfg, stage, self.runner.run(cfg, stage))
         # Grading runs inside a trial but only once per precision, so --budget's typical trial leaves it out.
         self._trial_seconds.append(self.clock() - t0 - (self._grading_seconds() - graded))
+        if self.fast:
+            _checked_load(res)
         self._done[key] = res
         if failure_kind(res) == "env_killed":  # the machine's, twice: on record, and nothing is learned from it
             self.results.append(res)
@@ -2122,11 +2138,61 @@ class StagedSearch:
             self.progress("confirm", cfg, None)
         t0, graded = self.clock(), self._grading_seconds()
         res = self._once_more(cfg, "confirm", self.runner.run(cfg, "confirm"))
+        if self.fast:
+            _checked_load(res)
         self._trial_seconds.append(self.clock() - t0 - (self._grading_seconds() - graded))
         self.results.append(res)
         if self.progress:
             self.progress("confirm", cfg, res)
         return res
+
+    def _fast_finalists(self) -> List[Config]:
+        """Replay incumbent changes. A seed, displaced incumbent and challenger can all be distinct."""
+        contenders = []
+        previous = current = None
+        for r in self._eligible(self.results):
+            if not r.ok:
+                continue
+            contenders.append(r)
+            best, _ = pick(contenders, self.objective, self.constraints, self._prefer())
+            if best and (current is None or best.config.key() != current.key()):
+                previous, current = current, best.config
+        seed = self._seed_result()
+        finalists = [seed.config] if seed and seed.ok else []
+        for cfg in (previous, current):
+            if cfg and cfg not in finalists:
+                finalists.append(cfg)
+        return finalists
+
+    def _fresh_only(self, finalists: Sequence[Config]) -> List[TrialResult]:
+        """A missing control bars promotion. Only complete, fresh rounds can stand as a fallback."""
+        self._confirming = True
+        rounds = max(1, self.confirm_rounds)
+        runs = {cfg.key(): [] for cfg in finalists}
+        renew = getattr(self.runner, "renew_allowance", None)
+        for _ in range(rounds):
+            for cfg in finalists:
+                if renew is not None:
+                    renew()
+                if self.gate is not None:
+                    self.gate.final_target = cfg.base_key()
+                result = self._remeasure(cfg)
+                if result is None:
+                    break
+                runs[cfg.key()].append(result)
+            else:
+                continue
+            break
+        if self.gate is not None:
+            self.gate.final_target = None
+        reps = []
+        for cfg in finalists:
+            order = rank(runs[cfg.key()], self.objective, self.constraints)
+            if len(order) != rounds:
+                self.notes.append(f"fast verification incomplete for {cfg.key()} ({len(order)}/{rounds} successful)")
+                break
+            reps.append(order[rounds // 2].result)
+        return reps
 
     def stage_confirm(self) -> Optional[List[TrialResult]]:
         """Stage 5: re-measure the best few configurations and choose among the fresh runs only.
@@ -2237,7 +2303,7 @@ class StagedSearch:
         attempts, expanded, first = 0, False, None
         while True:
             ordered = rank(list(pending.values()), self.objective, self.constraints)
-            if not expanded and (not ordered or not ordered[0].feasible):
+            if not self.fast and not expanded and (not ordered or not ordered[0].feasible):
                 expanded = True
                 for k, r in best_per_key(self._eligible(self.results), dropped | set(pending)).items():
                     pending[k] = r
@@ -2404,6 +2470,10 @@ class StagedSearch:
     def run(self, feasible: Sequence[Config]) -> Tuple[Optional[TrialResult], List[str]]:
         if not feasible and self.seed is None:
             return None, ["memory planner left no feasible configuration"]
+        if self.fast:
+            inner = getattr(self.runner, "inner", self.runner)
+            if isinstance(inner, SubprocessTrialRunner):
+                inner.require_load = True
         first = self._run(self.seed, "seed") if self._can_anchor(feasible) else None
         anchored = (first is not None and first.ok and first.config == self.seed
                     and any(x.feasible for x in rank([first], self.objective, self.constraints)))
@@ -2466,7 +2536,11 @@ class StagedSearch:
                 self._tune(base)
         self.stage_explore()
         pool = self._eligible(self.results)
-        if self.confirm_top > 0:
+        if self.fast:
+            pool = self._fresh_only(self._fast_finalists())
+            if not pool:
+                return None, self.notes + ["fast search has no verified choice"]
+        elif self.confirm_top > 0:
             pool = self.stage_confirm() or pool  # the choice is made on the fresh runs alone
         if self.power_points:
             leader, _ = pick(pool, self.objective, self.constraints, self._prefer())
