@@ -18,6 +18,7 @@ import json
 import math
 import random
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 EXTRACT_INSTRUCTION = ("\n\nCopy, word for word, every sentence in the article above that contains a number. "
@@ -85,6 +86,7 @@ class PromptLine:
     max_tokens: Optional[int] = None
     labels: Optional[Tuple[str, ...]] = None
     deadline_ms: Optional[float] = None
+    where: str = ""  # the file's name and the line's number, to name it in a refusal
 
 
 EXTRAS = ("max_tokens", "labels", "deadline_ms")  # PromptLine's fields a line may give beside its prompt
@@ -124,6 +126,7 @@ def _whole(value: Any) -> Any:
     return int(value) if isinstance(value, float) and value.is_integer() else value
 
 
+MAX_ANSWER_TOKENS = 1 << 20  # more than any model's context: a larger answer cap is a mistake, refused with its line
 NEW_KEYS = ("max_tokens", "labels", "deadline_ms")  # a flat line's keys 0.7 ignored (FORMAT_SUFFIX)
 FORMAT_SUFFIX = "-f2"  # on the name of a file that uses them, so no profile 0.7 cached for it is served
 
@@ -133,8 +136,9 @@ def _line_extras(item: object, where: str) -> Dict[str, Any]:
     if not isinstance(item, dict):
         return {}
     cap, labels, deadline = _whole(item.get("max_tokens")), item.get("labels"), item.get("deadline_ms")
-    if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or cap < 1):
-        raise ValueError(f'{where}: "max_tokens" must be a positive whole number, not {json.dumps(cap)}')
+    if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or not 1 <= cap <= MAX_ANSWER_TOKENS):
+        raise ValueError(f'{where}: "max_tokens" must be a positive whole number of tokens, at most '
+                         f"{MAX_ANSWER_TOKENS}, not {json.dumps(cap)}")
     if labels is not None and (not isinstance(labels, list) or not labels
                                or not all(isinstance(x, str) and x.strip() for x in labels)):
         raise ValueError(f'{where}: "labels" must be a list of the answers allowed, each a non-empty string, not '
@@ -163,7 +167,7 @@ def read_prompt_items(path) -> List[PromptLine]:
             text = _prompt_text(item)
             if not text:
                 raise ValueError(f'{path}:{n}: expected a string, or an object with "prompt", "text" or "messages"')
-            out.append(PromptLine(text, **_line_extras(item, f"{path}:{n}")))
+            out.append(PromptLine(text, **_line_extras(item, f"{path}:{n}"), where=f"{Path(path).name}:{n}"))
     if not out:
         raise ValueError(f"{path}: no prompts")
     return out
@@ -410,8 +414,9 @@ def _explicit_session(sid: str, requests: List[Tuple[object, str]]) -> Session:
         chain, tag, cap = req.get("chain", False), req.get("tag", ""), _whole(req.get("max_tokens"))
         if not isinstance(chain, bool) or not isinstance(tag, str):
             raise ValueError(f"{where}: session {sid!r}: \"chain\" must be true or false and \"tag\" a string")
-        if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or cap < 1):
-            raise ValueError(f"{where}: session {sid!r}: \"max_tokens\" must be a positive whole number")
+        if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or not 1 <= cap <= MAX_ANSWER_TOKENS):
+            raise ValueError(f"{where}: session {sid!r}: \"max_tokens\" must be a positive whole number of tokens, "
+                             f"at most {MAX_ANSWER_TOKENS}")
         if chain and not steps:
             raise ValueError(f"{where}: session {sid!r} opens with a chained request, but nothing comes before it")
         if chain:

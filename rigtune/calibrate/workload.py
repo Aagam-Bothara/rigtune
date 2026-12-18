@@ -152,6 +152,9 @@ class Workload:
     # decode_tokens (min_ctx). decode_tokens stays the cap of a request without one. None otherwise, so every other
     # workload plans, and is fingerprinted, as before.
     answer_room: Optional[int] = None
+    # Which line or request answer_room is for, and its cap: what a refusal names when the model cannot hold it.
+    answer_room_from: Optional[str] = None
+    answer_room_cap: Optional[int] = None
     # What a labelled session request sends to switch its chat template's thinking off (measure._thinking_off), as
     # answer grading does: a model that thinks by default would otherwise spend its few tokens thinking. Set by the
     # trial, for a session file with labels, only when the template has the switch.
@@ -598,15 +601,18 @@ def workload_from_file(path, template: Optional[Workload] = None, session_pool: 
     decode = max(t.decode_tokens, 512)
     # A capped line needs its own prompt (at most the room planned for prompts) and its own cap; never the longest
     # prompt of another line plus this line's cap.
-    need = max((min(cap, len(line.text) // CHARS_PER_TOKEN + 1) + line.max_tokens for line in items
-                if line.max_tokens is not None), default=0)
+    needs = [(min(cap, len(line.text) // CHARS_PER_TOKEN + 1) + line.max_tokens, line.where, line.max_tokens)
+             for line in items if line.max_tokens is not None]
+    need, need_from, need_cap = max(needs, key=lambda x: x[0], default=(0, None, None))
+    roomy = need > cap + max(t.decode_tokens, 512)
     return replace(t, name=f"file-{stem}-{digest}" + (f"-p{max_prompt_tokens}" if max_prompt_tokens else "")
                    + (datasets.FORMAT_SUFFIX if new_keys else ""),
                    shared_system=datasets.common_system(p) or None,
                    source=FILE_PREFIX + str(p), natural_stop=True, n_prompts=per_level, prefill_tokens=cap,
                    left_out=left_out, max_prompt_tokens=max_prompt_tokens,
                    longest_prompt=longest if max_prompt_tokens else None,
-                   decode_tokens=decode, answer_room=need if need > cap + decode else None,
+                   decode_tokens=decode, answer_room=need if roomy else None,
+                   answer_room_from=need_from if roomy else None, answer_room_cap=need_cap if roomy else None,
                    shared_prefix_tokens=0, prefix_text="", prefix_fixed=False,
                    prompts=[], fitted=False, requests_per_slot=per_slot, sample_offset=0)
 
@@ -751,8 +757,10 @@ def _session_workload(p: Path, sessions: List[Session], t: Workload, session_poo
     prefill = max_prompt_tokens or min(MAX_FILE_PREFILL, -(-max(sizes) // 256) * 256)
     # An explicit request with its own cap needs its own prompt (at most the room planned) plus that cap: the largest
     # over requests, never the longest prompt of one plus the cap of another.
-    need = max((min(prefill, sum(tokens(c) + TURN_OVERHEAD for _, c in st.messages)) + st.max_tokens
-                for st in steps if st.explicit and st.max_tokens), default=0)
+    needs = [(min(prefill, sum(tokens(c) + TURN_OVERHEAD for _, c in st.messages)) + st.max_tokens,
+              f"{p.name}, session {s.id!r}, request {k}", st.max_tokens)
+             for s in sessions for k, st in enumerate(s.steps, 1) if st.explicit and st.max_tokens]
+    need, need_from, need_cap = max(needs, key=lambda x: x[0], default=(0, None, None))
     left_out = []
     over = sum(n > prefill for n in sizes)
     if over:
@@ -768,6 +776,8 @@ def _session_workload(p: Path, sessions: List[Session], t: Workload, session_poo
     return replace(t, name=name, source=FILE_PREFIX + str(p), natural_stop=True, n_prompts=per_level,
                    prefill_tokens=prefill, decode_tokens=decode, left_out=left_out,
                    answer_room=need if need > prefill + decode else None,
+                   answer_room_from=need_from if need > prefill + decode else None,
+                   answer_room_cap=need_cap if need > prefill + decode else None,
                    shared_prefix_tokens=0, prefix_text="", prefix_fixed=False, prompts=[], fitted=False,
                    requests_per_slot=0, sample_offset=0, sessions=True, force_sessions=forced, turns_cap=cap,
                    history=hist, session_pool=pool, turns_per_slot=per_slot, session_system=system,
