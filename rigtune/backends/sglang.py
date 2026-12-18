@@ -1028,6 +1028,8 @@ class SglangBackend(BaseBackend):
                 validate_parallel(cfg, model.arch)
             except ValueError as exc:
                 return str(exc)
+        if cfg.long_prefill_token_threshold is not None or cfg.long_prefill_token_threshold_adaptive:
+            return "long_prefill_token_threshold is a vLLM-only scheduler setting; SGLang does not support it"
         if cfg.kernels is not None:  # each setting must be one the parser of the SGLang that will run reported
             return kernels.sglang_unconfirmed(kernels.parse(cfg.kernels), _engine_facts())
         return None

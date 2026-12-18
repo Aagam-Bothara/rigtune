@@ -516,3 +516,36 @@ def test_prefill_limit_zero_baseline_ttft_and_fully_cached_requests():
     cmp_zero = compare_prefill_trial(zero_rep, rep_plain, ttft_limit_ms=None)
     assert cmp_zero.keep_candidate is False
     assert cmp_zero.verdict == "reject_errors"
+
+
+def test_fixed_parallel_vllm_and_sglang_refuse_long_prefill_threshold(monkeypatch):
+    """Nit 7: fixed_parallel vLLM configs and SGLang must refuse long_prefill_token_threshold rather than drop it."""
+    from rigtune.backends import get_backend
+
+    pm = _model()
+    vllm_be = VllmBackend()
+    _pin_vllm_flags(monkeypatch, threshold=True, adaptive=True)
+
+    fixed_cfg = Config(
+        backend="vllm",
+        quant="bf16",
+        ctx=4096,
+        batch=64,
+        fixed_parallel=True,
+        extra={"tensor_parallel_size": "2"},
+        long_prefill_token_threshold=256,
+        long_prefill_token_threshold_adaptive=True,
+    )
+    assert vllm_be.config_refusal(fixed_cfg, pm) is not None
+
+    sgl_be = get_backend("sglang")
+    sgl_pm = pm.model_copy(update={"backend": "sglang"})
+    sgl_cfg = Config(
+        backend="sglang",
+        quant="bf16",
+        ctx=4096,
+        batch=64,
+        long_prefill_token_threshold=256,
+    )
+    assert sgl_be.config_refusal(sgl_cfg, sgl_pm) is not None
+    assert sgl_be.config_refusal(sgl_cfg.model_copy(update={"long_prefill_token_threshold": None, "long_prefill_token_threshold_adaptive": True}), sgl_pm) is not None

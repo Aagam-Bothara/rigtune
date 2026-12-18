@@ -1278,6 +1278,10 @@ class VllmBackend(BaseBackend):
                 return (f"max_num_batched_tokens {cfg.prefill_budget} would let vLLM run only "
                         f"{cfg.prefill_budget // lookahead} of batch {cfg.batch} with this drafter "
                         f"({lookahead} tokens a request a step)")
+        if cfg.fixed_parallel and (
+            cfg.long_prefill_token_threshold is not None or cfg.long_prefill_token_threshold_adaptive
+        ):
+            return "long_prefill_token_threshold cannot be applied on a fixed-parallel seed command"
         if cfg.long_prefill_token_threshold_adaptive and cfg.long_prefill_token_threshold is None:
             return "long_prefill_token_threshold_adaptive requires a positive long_prefill_token_threshold"
         if cfg.long_prefill_token_threshold is not None:
