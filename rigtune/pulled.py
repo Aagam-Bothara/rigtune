@@ -61,6 +61,7 @@ class Ready:
     rival: Optional[Config] = None  # the user's command; None: the engine's stock set-up
     notes: List[str] = field(default_factory=list)  # what of the user's command rigtune does not keep
     files: Dict[str, List[str]] = field(default_factory=dict)  # what of each pinned repository is downloaded
+    stored_tables: Optional[str] = None  # an MoE table set this check stored, not on this machine before it
 
     @property
     def rival_label(self) -> str:
@@ -159,9 +160,42 @@ def check(pulled: Pulled, hw: HardwareDescriptor, workload: Workload, objective:
     if tables is not None:
         if why := _table_shape_problem(tables[0], pm, cfg):
             raise PullRefused(f"its MoE kernel table is not for this model: {why}")
+    new_set = _store_tables(tables)
+    try:
+        return _checked(pulled, hw, workload, objective, against, cfg, replicas, pins, spec, reg, be, prepared,
+                        new_set)
+    except BaseException:  # refused (or stopped): a table stored for this pick alone goes with it
+        forget_tables(new_set)
+        raise
+
+
+def _store_tables(tables) -> Optional[str]:
+    """Store a pulled set, which the checks below need (a launch here stages it from the store), and return its
+    digest when it was not on this machine before; None otherwise."""
+    if tables is None:
+        return None
+    from rigtune import moe_tables
+
+    dig = moe_tables.digest(tables[0])
+    had = moe_tables.load(dig) is not None
+    moe_tables.save(*tables)
+    return None if had else dig
+
+
+def forget_tables(stored: Optional[str]) -> None:
+    """Remove an MoE table set a pull stored for its pick alone (Ready.stored_tables): the pull did not go on to save
+    the pick (refused, --check-only, or not recommended)."""
+    if stored is not None:
         from rigtune import moe_tables
 
-        moe_tables.save(*tables)  # the launch stages it from this machine's store, as any table of its own
+        moe_tables.delete(stored)
+
+
+def _checked(pulled: Pulled, hw: HardwareDescriptor, workload: Workload, objective: str, against: Optional[str],
+             cfg: Config, replicas: int, pins: Dict[str, str], spec: ModelSpec, reg: Dict[str, BaseBackend],
+             be: BaseBackend, prepared: Dict[str, PreparedModel], stored: Optional[str]) -> Ready:
+    """check's refusals a launch here would meet, after its pick and model are prepared."""
+    pm = prepared[cfg.backend]
     if why := refusal(hw, be, pm, cfg, replicas, workload):
         raise PullRefused(why)
     try:
@@ -177,7 +211,8 @@ def check(pulled: Pulled, hw: HardwareDescriptor, workload: Workload, objective:
     refuse, _ = cache.portable_problems(profile, hw)  # what `rigtune serve --profile` will ask of it
     if refuse:
         raise PullRefused("; ".join(refuse))
-    ready = Ready(pulled=pulled, hw=hw, workload=workload, reg=reg, prepared=prepared, profile=profile)
+    ready = Ready(pulled=pulled, hw=hw, workload=workload, reg=reg, prepared=prepared, profile=profile,
+                  stored_tables=stored)
     if against:
         ready.rival, ready.notes = _rival(ready, spec, against)
         profile.prepared_all = dict(prepared)

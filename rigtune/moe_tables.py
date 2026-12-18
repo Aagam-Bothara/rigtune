@@ -187,6 +187,14 @@ def load(dig: str) -> Optional[Dict[str, Any]]:
     return record
 
 
+def delete(dig: str) -> None:
+    """Remove set `dig` and its staged folder from this machine's store; nothing when it is not there."""
+    import shutil
+
+    _record_path(dig).unlink(missing_ok=True)
+    shutil.rmtree(staged_dir(dig), ignore_errors=True)
+
+
 def stage(dig: str) -> Path:
     """A private folder holding exactly the tables of set `dig`, for VLLM_TUNED_CONFIG_FOLDER. Raises ValueError
     when this machine does not have the set."""

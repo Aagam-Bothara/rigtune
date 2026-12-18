@@ -134,3 +134,30 @@ def test_a_published_shipped_null_entry_is_refused_by_pull_not_a_crash(world, en
                            message="hostile", public=True, parent_commit=world.hub.resolve_commit(REPO, "main"))
     with pytest.raises(HubError, match="sibling"):
         pull(f"{REPO}:bad", world.hw, world.hub, allow_third_party_draft=True)
+
+
+def test_a_refused_pick_leaves_no_table_behind(world, engine, monkeypatch):  # noqa: F811
+    record = _record({A100: {"tuned": TABLE}})
+    monkeypatch.setattr(pulled, "refusal", lambda *a, **k: "it does not fit here")
+    assert "does not fit" in _refused(world, **_tables(record))
+    assert mt.load(record["set"]) is None
+
+
+def test_a_table_this_machine_had_already_is_kept_on_a_refusal(world, engine, monkeypatch):  # noqa: F811
+    record = _record({A100: {"tuned": TABLE}})
+    mt.save({A100: TABLE}, {A100: "tuned"})
+    monkeypatch.setattr(pulled, "refusal", lambda *a, **k: "it does not fit here")
+    _refused(world, **_tables(record))
+    assert mt.load(record["set"]) is not None
+
+
+def test_check_only_and_a_pick_not_recommended_leave_no_table_behind(world, engine):  # noqa: F811
+    record = _record({A100: {"tuned": TABLE}})
+    ref = world.publish(**_tables(record))
+    out = world.invoke(ref, "--check-only")
+    assert out.exit_code == 0, out.output
+    assert mt.load(record["set"]) is None
+    world.speeds["rigtune"] = [600.0, 600.0]  # slower than the stock set-up: not recommended
+    out = world.invoke(ref)
+    assert out.exit_code == 1 and "not recommended" in out.output
+    assert mt.load(record["set"]) is None
