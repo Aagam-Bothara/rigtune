@@ -29,6 +29,10 @@ MARK = "RIGTUNE-PROBE "
 # rigtune.hardware.ENGINE_LIBS: name shown -> distribution name.
 LIBS = {"torch": "torch", "transformers": "transformers", "flashinfer": "flashinfer-python",
         "tokenizers": "tokenizers", "arctic-inference": "arctic_inference"}
+# Optional weight-loader packages checked passively via importlib.metadata (Part J0).
+LOADERS = {"instanttensor": "instanttensor", "fastsafetensors": "fastsafetensors",
+           "runai-model-streamer": "runai-model-streamer", "modelexpress": "modelexpress",
+           "deep-gemm": "deep_gemm"}
 
 
 def emit(key, ask):
@@ -44,6 +48,16 @@ def emit(key, ask):
 def libs():
     out = {}
     for name, dist in LIBS.items():
+        try:
+            out[name] = importlib.metadata.version(dist)
+        except Exception:
+            pass
+    return out
+
+
+def loaders():
+    out = {}
+    for name, dist in LOADERS.items():
         try:
             out[name] = importlib.metadata.version(dist)
         except Exception:
@@ -134,6 +148,7 @@ def archs():
 def main():
     emit("version", lambda: importlib.metadata.version("sglang"))
     emit("libs", libs)
+    emit("loaders", loaders)
     emit("spec_methods", spec_methods)
     emit("flags", flags)
     emit("request_fields", request_fields)

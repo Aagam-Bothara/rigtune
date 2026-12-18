@@ -1052,6 +1052,8 @@ def probe(
             data["feature_checks"] = {name: {check: {"probe": _plain(p), "source": _plain(s)}
                                              for check, (p, s) in report.items()}
                                       for name, report in _feature_reports().items()}
+            data["startup_diagnostics"] = {name: diag.to_portable_dict()
+                                           for name, diag in _startup_diagnostics(facts).items()}
         console.print_json(json.dumps(data))
         return
     console.print(f"[bold]hardware hash[/]: {hardware_hash(hw)}   [dim]{hw.os}, python {hw.python}[/]")
@@ -1074,6 +1076,7 @@ def probe(
     if engines or reprobe:
         _print_engine_facts(facts)
         _print_feature_reports(_feature_reports())
+        _print_startup_diagnostics(_startup_diagnostics(facts))
 
 
 def _engine_facts(refresh: bool) -> dict:
@@ -1091,6 +1094,28 @@ def _feature_reports() -> dict:
     import rigtune.backends.vllm as vl
 
     return {"vllm": vl.feature_report(), "sglang": sg.feature_report()}
+
+
+def _startup_diagnostics(facts: dict) -> dict:
+    """Passive cache-root and weight-loader diagnostics for each probed engine (Part J0)."""
+    from rigtune.backends.startup_diag import probe_engine_startup
+
+    return {name: probe_engine_startup(name, facts=facts.get(name)) for name in ("vllm", "sglang")}
+
+
+def _print_startup_diagnostics(diags: dict) -> None:
+    t = Table(title="Startup cache and weight-loader diagnostics (passive)", title_justify="left")
+    for col in ("engine", "loaders", "load-format choices", "uncaptured cache roots"):
+        t.add_column(col)
+    for name, d in diags.items():
+        ld = ", ".join(
+            f"{k}={v.status}" + (f"({v.version})" if v.version else "")
+            for k, v in d.loaders.loaders.items()
+        )
+        choices = ", ".join(d.loaders.load_format_choices) if d.loaders.load_format_choices else "unknown"
+        uncap = ", ".join(d.caches.uncaptured_external_roots) or "none"
+        t.add_row(name, ld, choices, uncap)
+    console.print(t)
 
 
 def _plain(value):

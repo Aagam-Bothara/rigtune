@@ -40,6 +40,16 @@ from rigtune.calibrate import doctor
 from rigtune.calibrate.fast_budget import Costs
 from rigtune.calibrate.measure import MIN_OPEN_LOOP_RATE, run_trial, spec_counters
 from rigtune.calibrate.objectives import Constraints, pick, rank, resolve_goal, strict_refusal, variant_key
+from rigtune.calibrate.prefill_limit import (  # noqa: F401 - re-exported for fast proposer (Part C)
+    PrefillComparison,
+    PrefillGroupReport,
+    PrefillGroupStats,
+    PrefillLimitProposal,
+    PrefillObservation,
+    compare_prefill_trial,
+    propose_long_prefill_trial,
+    summarize_prefill_groups,
+)
 from rigtune.calibrate.rate import compose
 from rigtune.calibrate.workload import Workload
 from rigtune.memlog import (
