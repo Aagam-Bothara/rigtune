@@ -2254,9 +2254,9 @@ def _resolve_phased(spec: ModelSpec, objective: str, force_backend: Optional[str
         # With the objective, as the profile was saved: without it a balanced profile's percentile key was missing
         # from the lookup, so a disaggregated balanced profile was never found again.
         opts = options or SearchOptions()
-        cached = profile_cache.load(hw, spec, objective, workload.name, power_mode, phases,
-                                    options=opts.key(objective, constraints, workload))
-        if _usable(cached, opts, force_backend, constraints, workload):
+        cached = _cached_in_mode(opts, force_backend, constraints, workload, lambda mode: profile_cache.load(
+            hw, spec, objective, workload.name, power_mode, phases, options=mode.key(objective, constraints, workload)))
+        if cached is not None:
             say("cache hit")
             return cached
     if phases == "disaggregated":

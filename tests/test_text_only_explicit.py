@@ -220,3 +220,34 @@ def test_a_layout_over_a_language_only_seed_is_found_again(monkeypatch, model):
     assert calls == {"calibrate": 1, "stand_in": 1}
     assert ("text_only" in runs[1].options) == pm.arch.multimodal_arch
     assert runs[1].options == runs[0].options
+
+
+@pytest.mark.usefixtures("tmp_home", "lmo", "no_network")
+@pytest.mark.parametrize("model", [gemma4, qwen25])
+def test_disaggregated_phases_over_a_language_only_seed_are_found_again(monkeypatch, model):
+    """The same for --phases disaggregated: the pair built on a promoted text-only base is found again under the
+    text-only key, and its prefill and decode engines both launch with --language-model-only."""
+    import rigtune.disagg as disagg_mod
+    from rigtune.backends import registry
+
+    pm = model()
+    pairs = []
+
+    def disaggregate(hw, spec, objective, base, reg, *, phases, **kw):
+        out = base.model_copy(deep=True)
+        out.phases = phases
+        pairs.append(base.config)
+        return out
+
+    calls, hw, standing = _two_gpu_resolve(monkeypatch, pm, disaggregate)
+    monkeypatch.setattr(disagg_mod, "calibrate_disaggregated", standing)
+    monkeypatch.setattr(disagg_mod, "check_support", lambda *a, **kw: None)
+    seed = f"vllm serve {pm.spec.hf_id} --language-model-only"
+    runs = [pipeline.resolve_profile(pm.spec, hw=hw, options=SearchOptions(seed=seed), phases="disaggregated")
+            for _ in range(2)]
+    assert calls == {"calibrate": 1, "stand_in": 1}
+    assert ("text_only" in runs[1].options) == pm.arch.multimodal_arch
+    vllm = registry()["vllm"]
+    for role in ("prefill", "decode"):
+        spec = vllm.disagg_launch_spec(pairs[0], pm, 8000, role, {"kv_connector": "NixlConnector"}, 0, 5600)
+        assert spec.args.count("--language-model-only") == 1
