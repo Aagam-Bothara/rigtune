@@ -40,8 +40,9 @@ def test_an_answer_is_valid_when_it_is_one_label_exactly_or_once_wrapping_is_str
 
 def _labelled(prompts, labels, deadlines):
     wl = Workload(name="f", source="file:x.jsonl", natural_stop=True, n_prompts=len(prompts), decode_tokens=512)
-    wl.prompts, wl.prompt_labels, wl.prompt_deadlines_ms = list(prompts), list(labels), list(deadlines)
-    wl.prompt_caps = [2] * len(prompts)
+    from rigtune.calibrate.datasets import Prompt
+
+    wl.prompts = [Prompt(p, 2, lab, d) for p, lab, d in zip(prompts, labels, deadlines)]
     return wl
 
 

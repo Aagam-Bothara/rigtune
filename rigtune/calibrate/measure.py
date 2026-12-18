@@ -728,7 +728,7 @@ async def _drive(
             body: Dict[str, Any] = {
                 "model": hooks.model_name or "model",
                 "prompt": prompt,
-                "max_tokens": workload.cap_of(i),  # a --workload-file line's own cap, else the workload's
+                "max_tokens": workload.cap_for(prompt),  # a --workload-file line's own cap, else the workload's
                 "temperature": workload.temperature,
                 "stream": True,
                 # Fixed-length answers for synthetic prompts; real-text workloads stop when the model does.
@@ -736,8 +736,7 @@ async def _drive(
             }
             if hooks.stream_usage:
                 body["stream_options"] = {"include_usage": True}
-            labels = workload.prompt_labels[i] if i < len(workload.prompt_labels) else None
-            deadline = workload.prompt_deadlines_ms[i] if i < len(workload.prompt_deadlines_ms) else None
+            labels, deadline = getattr(prompt, "labels", None), getattr(prompt, "deadline_ms", None)
             async with sem:
                 # The call is unchanged unless text is kept: for answer statistics, or to judge a labelled answer.
                 texts = {"keep_text": True} if keep_text or labels is not None else {}
@@ -834,12 +833,11 @@ async def _drive_open(base_url: str, hooks: LlmtraceHooks, workload: Workload, t
             nonlocal in_flight, peak
             await asyncio.sleep(max(0.0, t0 + at - loop.time()))
             body: Dict[str, Any] = {"model": hooks.model_name or "model", "prompt": prompt,
-                                    "max_tokens": workload.cap_of(i), "temperature": workload.temperature,
+                                    "max_tokens": workload.cap_for(prompt), "temperature": workload.temperature,
                                     "stream": True, "ignore_eos": not workload.natural_stop}
             if hooks.stream_usage:
                 body["stream_options"] = {"include_usage": True}
-            labels = workload.prompt_labels[i] if i < len(workload.prompt_labels) else None
-            deadline = workload.prompt_deadlines_ms[i] if i < len(workload.prompt_deadlines_ms) else None
+            labels, deadline = getattr(prompt, "labels", None), getattr(prompt, "deadline_ms", None)
             in_flight += 1
             peak = max(peak, in_flight)
             try:
@@ -1753,12 +1751,6 @@ def _level_parts(workload: Workload, clients: int, concurrency: int) -> List[Tup
              else [0] * len(parts))
     sharded = [_shard(workload, s, concurrency=concurrency, turns=turns[i], pool=pools[i])
                for i, (s, _) in enumerate(parts)]
-    if not workload.sessions:  # each prompt's own cap, labels and deadline, dealt by position as the prompts were
-        for name in ("prompt_caps", "prompt_labels", "prompt_deadlines_ms"):
-            values = getattr(workload, name)
-            if values:
-                dealt = [v for v, _ in _split_level(values, clients, concurrency)]
-                sharded = [replace(w, **{name: v}) for w, v in zip(sharded, dealt)]
     return [(w, u) for w, (_, u) in zip(sharded, parts)]
 
 

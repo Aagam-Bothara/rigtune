@@ -90,6 +90,35 @@ class PromptLine:
 EXTRAS = ("max_tokens", "labels", "deadline_ms")  # PromptLine's fields a line may give beside its prompt
 
 
+class Prompt(str):
+    """A prompt that carries what its line says about its answer (EXTRAS): its own cap, labels and deadline. It is the
+    prompt's text wherever a string is wanted, and goes wherever the prompt goes, into every sender, slice, level and
+    load-generator process, so nothing kept beside the prompts can fall out of step with them."""
+
+    def __new__(cls, text: str, max_tokens: Optional[int] = None, labels: Optional[Tuple[str, ...]] = None,
+                deadline_ms: Optional[float] = None) -> "Prompt":
+        p = super().__new__(cls, text)
+        p.max_tokens, p.labels, p.deadline_ms = max_tokens, labels, deadline_ms
+        return p
+
+    def __reduce__(self) -> Tuple[Any, ...]:  # pickled with what it carries, for the load-generator processes
+        return Prompt, (str(self), self.max_tokens, self.labels, self.deadline_ms)
+
+
+def carrying(text: str, like: str) -> str:
+    """`text` carrying what `like` carries, when it is a Prompt: a prompt cut to fit keeps its line's extras."""
+    if isinstance(like, Prompt):
+        return Prompt(text, like.max_tokens, like.labels, like.deadline_ms)
+    return text
+
+
+def _as_prompt(line: "PromptLine") -> str:
+    """A line's prompt, as a Prompt when it gives any extra, else as the plain text it always was."""
+    if all(getattr(line, k) is None for k in EXTRAS):
+        return line.text
+    return Prompt(line.text, line.max_tokens, line.labels, line.deadline_ms)
+
+
 def _whole(value: Any) -> Any:
     """A whole number written as a float (256.0) as the int it is; anything else as it was, to be checked."""
     return int(value) if isinstance(value, float) and value.is_integer() else value
@@ -655,24 +684,12 @@ def window(s: Session, measured: int, where: float) -> Session:
     return replace(s, steps=(replace(steps[start - 1], primer=True),) + steps[start:end])
 
 
-# A prompt file's per-line extras (EXTRAS), each in its pool's shuffled order: filled by pool() as it reads the file,
-# so they and the prompts always come from one reading. A field is absent for a file no line of which gives it.
-_EXTRAS: Dict[Tuple[str, str], Tuple[Any, ...]] = {}
-
-
 @functools.lru_cache(maxsize=None)
 def pool(source: str) -> Tuple[Tuple[str, str], ...]:
-    """Every usable prompt of a source, in one fixed shuffled order."""
-    for name in EXTRAS:
-        _EXTRAS.pop((source, name), None)
+    """Every usable prompt of a source, in one fixed shuffled order. A file's line that gives an answer cap, labels or
+    a deadline is a Prompt carrying them."""
     if source.startswith(FILE_PREFIX):
-        read = read_prompt_items(source[len(FILE_PREFIX):])
-        order = list(range(len(read)))
-        random.Random(0).shuffle(order)  # the same permutation as the prompts' below: it depends on length only
-        for name in EXTRAS:
-            if any(getattr(line, name) is not None for line in read):
-                _EXTRAS[(source, name)] = tuple(getattr(read[i], name) for i in order)
-        items = [(line.text, "") for line in read]
+        items = [(_as_prompt(line), "") for line in read_prompt_items(source[len(FILE_PREFIX):])]
     elif source not in LOADERS:
         raise ValueError(f"unknown prompt source {source!r}; choose from {', '.join(LOADERS)} or file:<path>")
     else:
@@ -683,31 +700,16 @@ def pool(source: str) -> Tuple[Tuple[str, str], ...]:
     return tuple(items)
 
 
-def sample_extra(source: str, name: str, n: int, offset: int) -> List[Any]:
-    """One per-line extra (EXTRAS: "max_tokens", "labels" or "deadline_ms") of the n prompts sample() takes from
-    position `offset`, in its order; [] for a source no line of which gives it, so such a workload is as before."""
-    items = pool(source)
-    values = _EXTRAS.get((source, name))
-    if not values:
-        return []
-    return [values[(offset + j) % len(items)] for j in range(n)]
-
-
-def sample_caps(source: str, n: int, offset: int) -> List[Optional[int]]:
-    """The answer caps of the n prompts sample() takes from position `offset` (sample_extra)."""
-    return sample_extra(source, "max_tokens", n, offset)
-
-
 def sample(source: str, n: int, offset: int, max_chars: int) -> List[str]:
     """n prompts from position `offset` of the shuffled pool (wrapping around a small one), each body
     cut to fit max_chars with its instruction, at a line break when there is one nearby."""
     items = pool(source)
     out = []
     for j in range(n):
-        body, instruction = items[(offset + j) % len(items)]
-        room = max(64, max_chars - len(instruction))
+        whole, instruction = items[(offset + j) % len(items)]
+        body, room = whole, max(64, max_chars - len(instruction))
         if len(body) > room:
             cut = body.rfind("\n", 0, room)
             body = body[:cut] if cut > room // 2 else body[:room]
-        out.append(body + instruction)
+        out.append(carrying(body + instruction, whole))  # a line's extras stay with its prompt, cut or not
     return out

@@ -142,13 +142,6 @@ class Workload:
     # measured too, and each level's cache use is recorded (calibrate/pressure.py). The load itself is unchanged.
     overload: Optional[float] = None
     longest_prompt: Optional[int] = None
-    # Each prompt's answer cap, beside `prompts`: a --workload-file line's "max_tokens", or None where its line gives
-    # none (decode_tokens applies). Empty for every workload whose file gives no cap, which is then sent as before.
-    prompt_caps: List[Optional[int]] = field(default_factory=list)
-    # Likewise each prompt's allowed answers ("labels") and its caller's wait for the whole answer ("deadline_ms"):
-    # what the level's valid and on-time labels per second are judged by. Reported, never optimised.
-    prompt_labels: List[Optional[Tuple[str, ...]]] = field(default_factory=list)
-    prompt_deadlines_ms: List[Optional[float]] = field(default_factory=list)
     # A flat --workload-file every line of which starts with this system message (datasets.common_system): a shared
     # prefix the warm-up primes and whose hits each level reads, as a synthetic shared prefix's. The prompts sent are
     # the file's, as before. Never written to a profile: it is the file's own text (the ledger's fingerprint holds
@@ -190,14 +183,29 @@ class Workload:
 
     def head(self, n: int) -> "Workload":
         """A copy sending only the first n prompts, or for a session file drawing on only the first n sessions."""
-        return replace(self, prompts=self.prompts[:n], n_prompts=n, session_list=self.session_list[:n],
-                       prompt_caps=self.prompt_caps[:n], prompt_labels=self.prompt_labels[:n],
-                       prompt_deadlines_ms=self.prompt_deadlines_ms[:n])
+        return replace(self, prompts=self.prompts[:n], n_prompts=n, session_list=self.session_list[:n])
 
-    def cap_of(self, i: int) -> int:
-        """The answer cap prompt i is sent with: its line's own, else decode_tokens."""
-        cap = self.prompt_caps[i] if i < len(self.prompt_caps) else None
-        return cap or self.decode_tokens
+    def cap_for(self, prompt: str) -> int:
+        """The answer cap a prompt is sent with: its --workload-file line's own (datasets.Prompt), else decode_tokens."""
+        return getattr(prompt, "max_tokens", None) or self.decode_tokens
+
+    def _carried(self, name: str) -> List[Any]:
+        """What the prompts carry of their lines (datasets.Prompt: "max_tokens", "labels" or "deadline_ms"), in order;
+        [] when none carries it, as for every workload whose file gives none."""
+        values = [getattr(p, name, None) for p in self.prompts]
+        return values if any(v is not None for v in values) else []
+
+    @property
+    def prompt_caps(self) -> List[Optional[int]]:
+        return self._carried("max_tokens")
+
+    @property
+    def prompt_labels(self) -> List[Optional[Tuple[str, ...]]]:
+        return self._carried("labels")
+
+    @property
+    def prompt_deadlines_ms(self) -> List[Optional[float]]:
+        return self._carried("deadline_ms")
 
     def turn_budget(self, concurrency: int) -> int:
         """Turns a level of a session file sends: it stops issuing new ones once they are spent (see turn_budget)."""
@@ -217,19 +225,7 @@ class Workload:
         if not self.prompts:
             self.prompts = self._generate()
             self.token_counts = []
-            self.prompt_caps = self._extra("max_tokens")
-            self.prompt_labels = self._extra("labels")
-            self.prompt_deadlines_ms = self._extra("deadline_ms")
         return self
-
-    def _extra(self, name: str) -> List[Any]:
-        """One per-line extra of the prompts _generate draws from a prompt file ("max_tokens", "labels" or
-        "deadline_ms"), in their order; [] for any other source, and for a file no line of which gives it."""
-        if self.sessions or not self.source.startswith(FILE_PREFIX):
-            return []
-        from rigtune.calibrate import datasets
-
-        return datasets.sample_extra(self.source, name, self.n_prompts, self.sample_offset)
 
     @property
     def _unique_tokens(self) -> int:
@@ -319,7 +315,7 @@ class Workload:
                 # than that (most English). With a tokenizer at hand, only its count cuts them.
                 whole = datasets.sample(self.source, self.n_prompts, self.sample_offset, sys.maxsize)
                 starts = [longest_start(text, self.prefill_tokens, counter) for text in whole]
-                self.prompts, fitted_real = [], [s for s, _ in starts]
+                self.prompts, fitted_real = [], [datasets.carrying(s, text) for (s, _), text in zip(starts, whole)]
                 cut = any(len(s) < len(text) for s, text in zip(fitted_real, whole))
                 self.longest_prompt = max([n for _, n in starts if n is not None], default=self.longest_prompt)
             for i, prompt in enumerate(self.prompts):

@@ -50,9 +50,9 @@ def test_labels_and_deadlines_stay_with_their_prompts_everywhere_they_go(tmp_pat
     assert [deadlines[p] for p in level.prompts] == level.prompt_deadlines_ms
     head = wl.head(7)
     assert head.prompt_labels == wl.prompt_labels[:7] and head.prompt_deadlines_ms == wl.prompt_deadlines_ms[:7]
-    for part, _ in M._level_parts(wl, clients=3, concurrency=7):
-        assert [labels[p] for p in part.prompts] == part.prompt_labels
-        assert [deadlines[p] for p in part.prompts] == part.prompt_deadlines_ms
+    for part, _ in M._level_parts(wl, clients=3, concurrency=7):  # each prompt carries its own
+        assert all(getattr(p, "labels", None) == labels[p] for p in part.prompts)
+        assert all(getattr(p, "deadline_ms", None) == deadlines[p] for p in part.prompts)
 
 
 def test_a_file_without_labels_or_deadlines_carries_none(tmp_path):

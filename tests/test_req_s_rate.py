@@ -45,9 +45,9 @@ def test_labels_are_judged_on_open_loop_arrivals_and_their_text_is_not_kept(monk
 
     monkeypatch.setattr(M, "_one_request", fake_one)
     wl = Workload(name="f", source="file:x.jsonl", natural_stop=True, n_prompts=3, decode_tokens=512)
-    wl.prompts = ["p0", "p1", "p2"]
-    wl.prompt_labels = [("GAO", "CBO"), ("GAO", "CBO"), None]
-    wl.prompt_deadlines_ms = [500.0, None, None]
+    from rigtune.calibrate.datasets import Prompt
+
+    wl.prompts = [Prompt("p0", None, ("GAO", "CBO"), 500.0), Prompt("p1", None, ("GAO", "CBO")), "p2"]
     out, _, _ = asyncio.run(M._drive_open("http://x", LlmtraceHooks(), wl, [0.0, 0.0, 0.0], 0.0, 5.0))
     assert sorted(((o.label_ok, o.on_time) for o in out), key=str) == sorted(
         [(True, True), (False, None), (None, None)], key=str)
