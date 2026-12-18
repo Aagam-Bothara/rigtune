@@ -40,7 +40,7 @@ def test_a_shared_prefix_trial_records_its_cold_first_pass_apart_from_its_levels
     cold = m.cold_pass
     assert cold["concurrency"] == 4 and cold["requests"] == 4 and cold["failed"] == 0
     assert cold["ttft_ms"] == 2000.0 and cold["ttft_p95_ms"] == 2000.0 and cold["wall_s"] >= 0
-    assert cold["req_s"] is not None and cold["req_s"] > 0 and cold["wall_s"] > 0
+    assert cold["req_s"] is not None and cold["req_s"] > 0  # wall_s may round to 0.0 with an instant stand-in
     assert all(level.ttft_ms == 50.0 for level in m.by_concurrency.values())  # the levels are primed, as before
     assert json.loads(m.model_dump_json())["cold_pass"] == cold
 
