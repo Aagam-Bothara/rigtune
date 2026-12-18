@@ -317,8 +317,8 @@ def test_gsm8k_that_cannot_be_settled_at_this_many_items_is_inconclusive_not_a_l
 
 @pytest.mark.parametrize("lost,gained,expected", [(2, 0, "certified"), (4, 0, "unsure"), (12, 2, "worse")])
 def test_gsm8k_is_worse_only_when_the_point_estimate_is_past_three_points(lost, gained, expected):
-    ref = "1" * 300
+    # The pick loses the first `lost` items stock got right and gains the last `gained` stock got wrong.
+    ref = "1" * (300 - gained) + "0" * gained
     pick = "0" * lost + "1" * (300 - lost)
-    ref = "0" * gained + ref[gained:] if gained else ref
-    pick = "1" * gained + pick[gained:] if gained else pick
-    assert mp._gsm8k(ref, pick, None)["verdict"] == expected
+    got = mp._gsm8k(ref, pick, None)
+    assert (got["lost"], got["gained"]) == (lost, gained) and got["verdict"] == expected
