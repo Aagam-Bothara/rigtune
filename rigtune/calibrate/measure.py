@@ -1763,9 +1763,10 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
     windows: List[Any] = []  # one telemetry window per run of requests, each opened as its requests go out
     closed: List[Any] = []
     watch: Union[CacheWatch, LayoutWatch, None] = None
+    timed_polling = timing is not None and timing.poll_cache and not engines
     if engines:
         watch = LayoutWatch(engines, hooks.metrics_path, hooks.headers)
-    elif workload.overload or (timing is not None and timing.poll_cache):
+    elif workload.overload or timed_polling:
         watch = CacheWatch(base_url, hooks.metrics_path, hooks.headers)
     polling = False
     try:
@@ -1774,8 +1775,8 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
                 try:
                     polling = watch.start()
                 except Exception as exc:
-                    if engines:
-                        raise  # leave layout measurement unchanged
+                    if not timed_polling:
+                        raise  # only timing treats the sampler as optional
                     # A sampler can fail after opening its client. Keep the measured work
                     # and let deadlines and interrupts propagate through normal cleanup.
                     logger.debug("cache polling unavailable (%s)", type(exc).__name__)
@@ -1826,7 +1827,7 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
             "pressure": watch.paired([w for w in ran if w is not None])
             if isinstance(watch, CacheWatch) and all(ran) else {},
         }
-        if timing.poll_cache and not engines:
+        if timed_polling:
             observations["cache_polling"] = bool(polling)
     if watch is not None and (engines or workload.overload):
         m.cache_pressure = watch.summary([w for w in ran if w is not None]) if all(ran) else {}

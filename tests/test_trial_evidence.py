@@ -110,3 +110,19 @@ def test_cache_polling_is_optional_and_records_actual_start(monkeypatch, state):
     assert closed == [True]
     assert trace.levels["1"]["cache_polling"] is (state == "on")
     assert trace.levels["1"]["pressure"] == {}  # polling need not produce a complete pair
+
+
+@pytest.mark.parametrize("timing", [None, TrialTiming(poll_cache=False)], ids=["untimed", "no-cache-polling"])
+def test_overload_propagates_sampler_start_errors_without_timed_polling(monkeypatch, timing):
+    def fail_start(self):
+        raise RuntimeError("cache sampler failed")
+
+    async def drive(*args, **kwargs):
+        return [measure.RequestOutcome(ok=True, started_s=10, duration_s=1, tokens=4, ttft_s=.1)]
+
+    monkeypatch.setattr(measure.CacheWatch, "start", fail_start)
+    monkeypatch.setattr(measure, "_drive", drive)
+    workload = Workload(n_prompts=1, prefill_tokens=64, decode_tokens=32, concurrencies=(1,), overload=2)
+    with pytest.raises(RuntimeError, match="cache sampler failed"):
+        measure.run_trial("http://unused", LlmtraceHooks(), workload, warmup=False, timing=timing,
+                          counter=TokenCounter(encode=lambda s: len(s.split()), name="words"))
