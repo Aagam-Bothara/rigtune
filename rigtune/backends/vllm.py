@@ -18,6 +18,7 @@ from rigtune.spec_length import graph_cap_for, probe_tokens
 from rigtune.backends.base import (
     BaseBackend,
     LaunchSpec,
+    Process,
     LlmtraceHooks,
     ctx_grid,
     remote_code_allowed,
@@ -448,6 +449,13 @@ def _vllm_version() -> Tuple[int, int]:
         return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
     except Exception:
         return (0, 0)
+
+
+def moe_tables_env(cfg: Config) -> Optional[Tuple[str, str]]:
+    """(VLLM_TUNED_CONFIG_FOLDER, the staged folder) for a config that stages an MoE table set, or None."""
+    from rigtune import moe_tables
+
+    return moe_tables.shown_env(cfg.kernels)
 
 
 def moe_table_refusal(settings: Dict[str, str]) -> Optional[str]:
@@ -1527,12 +1535,20 @@ class VllmBackend(BaseBackend):
         if cfg.text_only:  # set only by the retry after multimodal profiling failed at start-up
             args += ["--language-model-only"]
         runtime_env = kernel_cache_env()
+        shown = moe_tables_env(cfg)
+        if shown is not None:  # a machine-local folder: changes no recorded command; staged by launch, not here
+            runtime_env[shown[0]] = shown[1]
+        return LaunchSpec(args=args, env=env, runtime_env=runtime_env)
+
+    def launch(self, cfg: Config, model: PreparedModel, port: int, log_path: Optional[Path] = None) -> Process:
+        """As any engine launches, after staging the MoE table set the config names, if any: only a launch writes
+        the staged folder, never a command rendered to be shown."""
         moe = kernels.parse(cfg.kernels).get("moecfg") if cfg.kernels else None
-        if moe is not None:  # a machine-local folder: changes no recorded command, the digest in the config says which
+        if moe is not None:
             from rigtune import moe_tables
 
-            runtime_env[moe_tables.ENV] = str(moe_tables.stage(moe))
-        return LaunchSpec(args=args, env=env, runtime_env=runtime_env)
+            moe_tables.stage(moe)
+        return super().launch(cfg, model, port, log_path=log_path)
 
     def launch_note(self) -> Optional[str]:
         return arctic_plugin_note()

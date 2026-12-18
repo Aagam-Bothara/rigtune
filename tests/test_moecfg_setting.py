@@ -77,7 +77,6 @@ def test_launch_stages_the_set_and_records_nothing_local(monkeypatch, stored, pr
     spec = v.VllmBackend().launch_spec(cfg, prepared_vllm, 8000)
     folder = spec.runtime_env[mt.ENV]
     assert folder == str(mt.store_dir() / "staged" / stored)
-    assert [p.name for p in (mt.store_dir() / "staged" / stored).iterdir()] == [SERVER]
     assert mt.ENV not in spec.env and not any(stored in a for a in spec.args)
 
 
@@ -85,3 +84,28 @@ def test_a_launch_without_it_is_unchanged(monkeypatch, prepared_vllm):
     v = _vllm(monkeypatch)
     spec = v.VllmBackend().launch_spec(Config(backend="vllm", quant="bf16"), prepared_vllm, 8000)
     assert mt.ENV not in spec.runtime_env and mt.ENV not in spec.env
+
+
+def test_rendering_a_launch_writes_nothing_and_launching_stages(monkeypatch, stored, prepared_vllm):
+    import shutil
+
+    v = _vllm(monkeypatch)
+    monkeypatch.delenv("VLLM_TUNED_CONFIG_FOLDER", raising=False)
+    cfg = Config(backend="vllm", quant="bf16", kernels=f"moecfg={stored}")
+    folder = mt.store_dir() / "staged" / stored
+    shutil.rmtree(folder, ignore_errors=True)
+    spec = v.VllmBackend().launch_spec(cfg, prepared_vllm, 8000)
+    assert spec.runtime_env[mt.ENV] == str(folder) and not folder.exists()  # a command shown is not a launch
+    started = []
+    monkeypatch.setattr(v.Process, "start", lambda self: started.append(self) or self)
+    v.VllmBackend().launch(cfg, prepared_vllm, 8000)
+    assert started and [p.name for p in folder.iterdir()] == [SERVER]
+
+
+def test_the_shown_environment_names_the_tables_folder(monkeypatch, stored, prepared_vllm):
+    from rigtune import moe_tables
+
+    line = moe_tables.shown_env(f"moecfg={stored}")
+    assert line is not None and line[0] == mt.ENV and line[1].endswith(stored)
+    assert "rigtune serve" in moe_tables.shown_note(f"moecfg={stored}")
+    assert moe_tables.shown_env("cg=FULL") is None and moe_tables.shown_env(None) is None

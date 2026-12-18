@@ -195,6 +195,31 @@ def stage(dig: str) -> Path:
     return folder
 
 
+def staged_dir(dig: str) -> Path:
+    """Where set `dig` is staged for a launch (stage writes it there); computing it writes nothing."""
+    _record_path(dig)
+    return store_dir() / "staged" / dig
+
+
+def shown_env(kernel_settings: Optional[str]) -> Optional[Tuple[str, str]]:
+    """(VLLM_TUNED_CONFIG_FOLDER, its staged folder) for settings that stage an MoE table set, to show beside a
+    launch command: the command alone would run vLLM's default MoE kernel config. None for any other settings."""
+    from rigtune import kernels
+
+    dig = kernels.parse(kernel_settings).get("moecfg") if kernel_settings else None
+    return (ENV, str(staged_dir(dig))) if dig is not None else None
+
+
+def shown_note(kernel_settings: Optional[str]) -> Optional[str]:
+    """What to say beside a shown launch whose settings stage an MoE table set, or None."""
+    shown = shown_env(kernel_settings)
+    if shown is None:
+        return None
+    return (f"its MoE kernel table lives in rigtune's store ({store_dir()}) and is staged at launch: run the pick with "
+            "`rigtune serve`, or carry it to another machine with `rigtune bundle export`; the launch line alone runs "
+            "vLLM's default MoE kernel config")
+
+
 def loaded(dig: str, files: List[str], loaded_paths: Optional[List[str]]) -> bool:
     """Whether the engine's log says it loaded every table of set `dig` from its staged folder."""
     if not files or not loaded_paths:
