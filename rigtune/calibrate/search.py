@@ -744,7 +744,8 @@ class SubprocessTrialRunner:
             except TrialExpired:
                 if timing is not None:
                     timing.exception_s = timing.elapsed()
-                result = TrialResult(config=cfg, stage=stage, metrics=TrialMetrics(), launched=False,
+                result = TrialResult(config=cfg, stage=stage, metrics=TrialMetrics(),
+                                     launched=timing is not None and timing.healthy is True,
                                      error="fast trial deadline expired or cleanup was unverified",
                                      failure_kind="crashed")
         result.timing = timing
