@@ -1912,7 +1912,7 @@ def calibrate(
                           kernel_variants=(held_after(kernel_variants_fn(
                               hw, reg, plan, opts.kernel, workload, tune_minutes=opts.tune_kernels,
                               room=lambda trials=1: room_left[0](trials) if room_left else None))
-                                           if opts.kernel else None),
+                                           if opts.kernel and not opts.fast else None),  # FAST_KERNEL_NOTE
                           spec_refine=((lambda trials, done: refine_lengths(trials, done, plan.prepared))
                                        if opts.speculative_all else None),
                           on_skip=ledger.trial if ledger is not None else None)
@@ -1948,6 +1948,7 @@ def calibrate(
     notes += spec_state_notes_for(hw, reg, plan, winner.config, opts, workload)
     if winner.config.text_only:
         notes.append(TEXT_ONLY_NOTE)
+    notes += fast_kernel_notes(opts)
     trials =sum(1 for r in search.results if not r.metrics.open_loop)  # the rate check is a check, not a trial
     notes += doctor.findings([r.metrics for r in search.results])
     timed_levels = (level for r in search.results if r.timing for level in (r.timing.levels or {}).values())
@@ -2033,6 +2034,16 @@ class OptionRefused(ValueError):
     """Options a calibration could not carry out, refused before it starts."""
 
 
+FAST_KERNEL_NOTE = ("--fast: kernel candidates (--kernel, MoE kernel tables included) are not tried in fast mode; "
+                    "run without --fast to try them")
+
+
+def fast_kernel_notes(opts: SearchOptions) -> List[str]:
+    """What a fast search leaves out of --kernel: its kernel stage would come after the optional trials fast mode
+    allows, so its candidates are never launched; say so rather than drop them in silence."""
+    return [FAST_KERNEL_NOTE] if opts.fast and opts.kernel else []
+
+
 def check_fast_options(opts: SearchOptions, hw: HardwareDescriptor, power_mode: str, *,
                        layout: str = "single", phases: str = "unified", skip_calibration: bool = False,
                        constraints: Optional[Constraints] = None, backend: Optional[str] = None) -> None:
@@ -2052,6 +2063,10 @@ def check_fast_options(opts: SearchOptions, hw: HardwareDescriptor, power_mode: 
         raise OptionRefused("--fast needs a GPU backend, --layout single and --phases unified")
     if power_mode != "off":
         raise OptionRefused("--fast cannot tune power settings. Use --power off")
+    if opts.tune_kernels:
+        raise OptionRefused("--fast cannot run --tune-kernels: tuning runs before any trial, outside the fast "
+                            "search's per-trial deadline and the time it holds back for fresh checks. Leave out "
+                            "--tune-kernels, or --fast")
     if opts.rate_check and (opts.arrival_rate is not None or
                             (constraints is not None and constraints.arrival_rate is not None)):
         raise OptionRefused("--fast cannot run the open-loop arrival test. Use --rate-check off")
