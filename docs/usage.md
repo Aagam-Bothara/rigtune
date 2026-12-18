@@ -521,7 +521,7 @@ Edition, for which vLLM 0.33 ships no table while it ships one for the Workstati
   CUDA-graph padding) is not known exactly from outside the engine, and vLLM picks the nearest row anyway. Each row
   keeps its control (the sibling's row, else vLLM's default) unless a candidate gave the same output and was more than
   3% faster. A row that cannot finish before the deadline is not started, and when the deadline stops the worker the
-  rows already tuned are kept. The tuned table is a third candidate; it is cached and reused for the same model,
+  rows already tuned are kept; a worker that fails any other way discards the run, and nothing is remembered. The tuned table is a third candidate; it is cached and reused for the same model,
   revision, engine, card, shape and software.
 
 A table counts only when the engine's log says it loaded it from the staged folder; otherwise the trial fails as
@@ -538,7 +538,8 @@ On the Hub, a pick with a table is published as a schema-2 entry carrying the sa
 schema 1, byte for byte, and a rigtune that reads only schema 1 refuses a schema-2 entry by asking to be updated.
 `search` marks such a pick (`+tuned MoE table`), its fit says no on another card or a vLLM other than 0.33, and
 `rigtune pull` checks the table against this card, the model's MoE shape and the engine, stores it, and measures the
-pick with it staged: a pick whose trial did not load its table is not recommended. **None of this has run on
+pick with it staged: a pick whose trial did not load its table is not recommended. The table stays on this machine
+only when the pick is saved; a refusal, `--check-only` or a pick that is not recommended removes it again. **None of this has run on
 hardware.**
 
 Every launched trial's start-up cost is recorded in the trial ledger beside the trial: seconds from launch to the
