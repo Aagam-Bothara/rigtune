@@ -140,3 +140,26 @@ def test_a_rejected_long_prefill_trial_keeps_its_kind_when_reloaded():
     trial.error = f"{LONG_PREFILL_REJECTED} long-prompt p95 TTFT regressed by 60%"
     reloaded = TrialResult.model_validate_json(trial.model_dump_json())  # failure_kind is not in a dump
     assert reloaded.failure_kind is None and failure_kind(reloaded) == "prefill_rejected"
+
+
+@pytest.mark.parametrize("keep", [True, False])
+def test_the_notes_say_the_long_prefill_trial_took_the_slot_and_whether_it_won(keep):
+    base = winner().config
+    rig = Trace(35, "usage")
+    search = StagedSearch(
+        "throughput", rig,
+        workload=Workload(n_prompts=128, concurrencies=(64,), prefill_tokens=8192, decode_tokens=256),
+        fast=True, confirm_top=3, clock=lambda: rig.clock, budget_s=110,
+        variant_stages=[("spec", lambda cfg: [cfg.model_copy(update={"spec_decode": f"mtp:{n}"}) for n in [3, 2, 1]])],
+        fast_prefill=_long_prefill, fast_prefill_judge=lambda b, t, u: (keep, "judged"))
+    pick, notes = search.run([base])
+    won = pick is not None and pick.config.long_prefill_token_threshold is not None
+    slot = [n for n in notes if "took the fast search's one replacement slot" in n]
+    assert len(slot) == 1 and (("it won the pick" in slot[0]) is won) and (("it did not win" in slot[0]) is not won)
+    if not keep:
+        assert not won
+
+
+def test_no_slot_note_without_a_long_prefill_trial():
+    _, notes = compare()
+    assert not any("replacement slot" in n for n in notes)

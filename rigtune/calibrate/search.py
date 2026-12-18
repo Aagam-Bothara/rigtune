@@ -2735,6 +2735,19 @@ class StagedSearch:
     def run(self, feasible: Sequence[Config]) -> Tuple[Optional[TrialResult], List[str]]:
         if not self.fast:
             return self._search(feasible)
+        winner, notes = self._fast_run(feasible)
+        return winner, notes + self._long_prefill_slot(winner)
+
+    def _long_prefill_slot(self, winner: Optional[TrialResult]) -> List[str]:
+        """Say that a long-prefill trial took the fast search's one replacement slot (a trial it was run in place of
+        was not), and whether it won the pick; nothing when none ran."""
+        if not any(r.stage == "long-prefill" for r in self.results):
+            return []
+        won = winner is not None and winner.config.long_prefill_token_threshold is not None
+        return [f"the long-prefill trial took the fast search's one replacement slot, in place of a similar trial; "
+                f"{'it won the pick' if won else 'it did not win the pick'}"]
+
+    def _fast_run(self, feasible: Sequence[Config]) -> Tuple[Optional[TrialResult], List[str]]:
         self._started = self.clock()
         self._grid = feasible
         inner = getattr(self.runner, "inner", self.runner)
