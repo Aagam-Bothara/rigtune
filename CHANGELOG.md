@@ -7,7 +7,17 @@
   pass, the warm-up of an engine it launched, before the shared prefix was cached. Profiles and comparison results of
   such workloads (`chat-system`, `rag-shared`, `classify-shared`) carry these new fields, and `rigtune compare`'s report
   gains a prefix-hits column and a cold-pass line, under a tok/s goal too. Nothing is scored on them: profile names,
-  cache keys and picks are unchanged.
+  cache keys and picks are unchanged. A `--workload-file` every line of which starts with the same system message
+  counts as a shared prefix too (a flat file's warm-up now primes it, so its first level starts warm), as does a
+  session file whose sessions share one whole first system message.
+- **A workload file that uses the keys 0.8 reads is named apart from its 0.7 profile:** a flat file any line of which
+  gives `max_tokens`, `labels` or `deadline_ms`, or a session file any request of which gives `labels` or
+  `deadline_ms`, gets a `-f2` suffix, so a profile 0.7 cached for it, having ignored them, is never served. Every other
+  file keeps its name and fingerprint.
+- **The context is planned per request:** a line or request with its own `max_tokens` needs its own prompt plus its own
+  cap, and the context is the largest of those and of the longest prompt plus the workload's cap; a request without a
+  cap is sent with the workload's, as before. A 0.7 agent trace plans exactly as before unless one of its requests'
+  own prompt and cap needs more.
 - **`rigtune search`, `rigtune pull` and `rigtune push`: set-ups shared on the Hugging Face Hub.** `pull` takes a
   published set-up and measures it on your machine beside the command you serve with now (`--against`, or the engine's
   stock set-up). It is recommended only if it meets your limits and is faster by more than the noise, per GPU too where it
