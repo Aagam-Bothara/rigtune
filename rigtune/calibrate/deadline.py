@@ -9,7 +9,8 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
-from typing import Iterator
+from contextvars import ContextVar
+from typing import Callable, Iterator
 
 from rigtune.backends.base import Process, _trial_launch
 
@@ -34,6 +35,7 @@ class _Guard:
         self.cutoff = deadline - CLEANUP_S
         self.proc: Process | None = None
         self.starting = False
+        self.protected = 0
         self.expired = False
         self.closed = False
 
@@ -68,7 +70,7 @@ class _Guard:
     def alarm(self, signum, frame) -> None:
         if not self.closed:
             self.expire()
-            if not self.starting:
+            if not self.starting and (not self.protected or time.monotonic() >= self.deadline):
                 raise TrialExpired("trial ran into its cleanup reserve")
 
     def reap(self) -> None:
@@ -84,6 +86,29 @@ class _Guard:
             if left <= 0:
                 raise TrialExpired("engine group exit unverified at deadline")
             time.sleep(min(0.02, left))
+
+
+_current: ContextVar[_Guard | None] = ContextVar("trial_guard", default=None)
+
+
+@contextmanager
+def client_cleanup() -> Iterator[Callable[[], float]]:
+    """Finish acquiring client handles and closing samplers under one shared deadline.
+
+    The engine is killed at the usual cutoff. Defer the repeating exception only
+    inside these short operations, never beyond the remaining cleanup reserve.
+    """
+    guard = _current.get()
+    if guard is None:
+        yield lambda: CLEANUP_S
+        return
+    guard.protected += 1
+    try:
+        yield lambda: max(0., guard.deadline - time.monotonic())
+    finally:
+        guard.protected -= 1
+    if guard.expired or time.monotonic() >= guard.cutoff:
+        raise TrialExpired("trial exhausted while acquiring or closing client resources")
 
 
 @contextmanager
@@ -104,6 +129,7 @@ def trial_deadline(absolute_deadline: float | None) -> Iterator[None]:
     watchdog.daemon = True
     old = signal.signal(signal.SIGALRM, guard.alarm)
     token = _trial_launch.set(guard.launch)
+    current = _current.set(guard)
     try:
         watchdog.start()
         delay = guard.cutoff - time.monotonic()
@@ -122,6 +148,7 @@ def trial_deadline(absolute_deadline: float | None) -> Iterator[None]:
         intact = running and signal.SIGALRM not in mask
         handler = signal.signal(signal.SIGALRM, old)
         watchdog.cancel()
+        _current.reset(current)
         _trial_launch.reset(token)
         guard.reap()
     # A callback may have swallowed the exception, replaced the alarm or

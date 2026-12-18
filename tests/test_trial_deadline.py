@@ -208,3 +208,86 @@ def test_linux_interrupts_stalled_trial_and_reaps_private_process(monkeypatch):
     finally:
         if not proc.gone():
             proc.stop(grace=0)
+
+
+@pytest.mark.parametrize("where", ["starting", "receiving"])
+def test_64_user_expiry_reaps_started_clients_before_leaving_level(monkeypatch, alarm, where):
+    import multiprocessing as mp
+
+    from rigtune.calibrate import measure as m
+    from rigtune.calibrate.workload import Workload
+
+    events = []
+    pipes = []
+
+    class Pipe:
+        def __init__(self):
+            pipes.append(self)
+
+        def get(self, timeout):
+            if self is pipes[-1]:
+                alarm.fire()
+            return 0
+
+        def close(self):
+            events.append("closed")
+
+    class Worker:
+        pid = None
+
+        def __init__(self, **kwargs):
+            self.index = kwargs["args"][0]
+            self.live = False
+
+        def start(self):
+            self.live = True
+            if self.index == 1 and where == "starting":
+                alarm.fire()  # inside start, before the new handle becomes visible
+            self.pid = self.index + 1
+
+        def is_alive(self):
+            return self.live
+
+        def kill(self):
+            self.live = False
+            events.append(("kill", self.index))
+
+        def join(self, timeout):
+            assert timeout <= 115 - alarm.now and not self.live
+            events.append(("join", self.index))
+
+    ctx = SimpleNamespace(Process=Worker, Queue=Pipe, Event=lambda: SimpleNamespace(set=lambda: None))
+    monkeypatch.setattr(mp, "get_context", lambda *a: ctx)
+    wl = Workload(prompts=["test"] * 128, n_prompts=128, concurrencies=(64,))
+    with pytest.raises(deadline.TrialExpired), deadline.trial_deadline(115):
+        m._drive_clients("http://fake", base.LlmtraceHooks(), wl, 64, 60, clients=3)
+    count = 2 if where == "starting" else 3
+    assert events == [(op, i) for op in ("kill", "join") for i in range(count)] + ["closed", "closed"]
+
+
+def test_expiry_closes_sample_window_and_watch_despite_a_second_alarm(monkeypatch, alarm):
+    from rigtune.calibrate import measure as m
+    from rigtune.calibrate.workload import Workload
+
+    closed = []
+
+    class Window:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            alarm.fire()
+
+        def __exit__(self, *a):
+            alarm.handler(14, None)
+            closed.append("telemetry")
+
+    watch = SimpleNamespace(start=lambda: None, stop=lambda: closed.append("watch"))
+    monkeypatch.setattr(m, "Telemetry", Window)
+    monkeypatch.setattr(m, "CacheWatch", lambda *a: watch)
+    monkeypatch.setattr(m, "_level_workload", lambda wl, *a: wl)
+    wl = Workload(prompts=["test"], n_prompts=1, concurrencies=(1,), overload=True)
+    with pytest.raises(deadline.TrialExpired), deadline.trial_deadline(115):
+        m._measure_level("http://fake", base.LlmtraceHooks(), wl, 0, 1, None, 1, 5, False,
+                         None, lambda *a: False, 0, lambda *a: None, None, 0)
+    assert closed == ["telemetry", "watch"]

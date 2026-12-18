@@ -28,6 +28,7 @@ import httpx
 from rigtune.backends.base import LlmtraceHooks
 from rigtune.calibrate import doctor
 from rigtune.calibrate.datasets import CHARS_PER_TOKEN, Session, Step
+from rigtune.calibrate.deadline import client_cleanup
 from rigtune.calibrate.load_evidence import evidence
 from rigtune.calibrate.pressure import CacheWatch, LayoutWatch
 from rigtune.calibrate.tokens import TokenCounter, worst_source
@@ -1591,34 +1592,49 @@ def _drive_clients(base_url: str, hooks: LlmtraceHooks, workload: Workload, conc
                          args=(i, base_url, hooks, sharded[i], u, timeout, ready, go, out, keep_text),
                          kwargs=shared)
              for i, (s, u) in enumerate(parts)]
-    for p in procs:
-        p.start()
-    started, deadline = 0, time.monotonic() + 180
-    while started < len(procs) and time.monotonic() < deadline:
-        try:
-            ready.get(timeout=1)
-            started += 1
-        except queue.Empty:
-            if not any(p.is_alive() for p in procs):
-                break
-    if on_go is not None:  # once every process is up: their start-up is not the level's
-        on_go()
-    t0 = time.perf_counter()
-    go.set()
-    results: Dict[int, List[RequestOutcome]] = {}
-    while len(results) < len(procs):
-        try:
-            i, outcomes, late, busy = out.get(timeout=5)
-            results[i] = outcomes
-            if load is not None:  # what every process measured of itself
-                load.lags_ms.extend(late)
-                load.busy_shares.append(busy)
-        except queue.Empty:
-            if not any(p.is_alive() for p in procs) and out.empty():
-                break
-    wall = time.perf_counter() - t0
-    for p in procs:
-        p.join(timeout=10)
+    try:
+        for p in procs:
+            with client_cleanup():  # retain the handle if expiry interrupts spawn
+                p.start()
+        started, deadline = 0, time.monotonic() + 180
+        while started < len(procs) and time.monotonic() < deadline:
+            try:
+                ready.get(timeout=1)
+                started += 1
+            except queue.Empty:
+                if not any(p.is_alive() for p in procs):
+                    break
+        if on_go is not None:  # once every process is up: their start-up is not the level's
+            on_go()
+        t0 = time.perf_counter()
+        go.set()
+        results: Dict[int, List[RequestOutcome]] = {}
+        while len(results) < len(procs):
+            try:
+                i, outcomes, late, busy = out.get(timeout=5)
+                results[i] = outcomes
+                if load is not None:  # what every process measured of itself
+                    load.lags_ms.extend(late)
+                    load.busy_shares.append(busy)
+            except queue.Empty:
+                if not any(p.is_alive() for p in procs) and out.empty():
+                    break
+        wall = time.perf_counter() - t0
+        for p in procs:
+            p.join(timeout=10)
+    finally:
+        # A client may be blocked flushing an unread Queue. Signal every live
+        # producer before waiting for any of them, including on partial start.
+        with client_cleanup() as remaining:
+            try:
+                live = [p for p in procs if p.pid is not None and p.is_alive()]
+                for p in live:
+                    p.kill()
+                for p in live:
+                    p.join(timeout=remaining())
+            finally:
+                ready.close()
+                out.close()
     merged: List[RequestOutcome] = []
     for i, s in enumerate(shards):
         died = RequestOutcome(ok=False, error="load-generator process died")
@@ -1719,8 +1735,8 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
         if host_start[0] is None:
             host_start[0] = doctor.read_host()
         tel = Telemetry(hooks, pid=pid)
-        tel.__enter__()
         windows.append(tel)
+        tel.__enter__()
 
     load = doctor.ClientLoad()  # what the level's load generators measured of themselves
 
@@ -1748,15 +1764,16 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
         watch = LayoutWatch(engines, hooks.metrics_path, hooks.headers)
     elif workload.overload or (timing is not None and timing.poll_cache):
         watch = CacheWatch(base_url, hooks.metrics_path, hooks.headers)
-    if watch is not None:
-        watch.start()
     try:
+        if watch is not None:
+            watch.start()
         outcomes, wall = drive(level)
         own = outcomes  # the level's own prompts, the same for every configuration
         ran = [_request_window(own)]
         if close_call is not None and close_call(_metrics_from(outcomes, wall, c, hooks.tier_report)):
             # Too close to the ceiling to call from these requests: as many again, on prompts of their own.
-            _close(windows, closed)  # preparing them, and any client processes starting: not the level's
+            with client_cleanup():
+                _close(windows, closed)  # exclude preparation of the next window
             extra = _level_workload(workload, k + len(workload.concurrencies), counter)
             if n < len(extra.prompts):
                 extra = extra.head(n)
@@ -1768,7 +1785,8 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
             tel = windows[-1]
             tel.mark()
             if watch is not None:
-                watch.stop()  # its readings are not part of the idle card; after the mark, nor of the level's energy
+                with client_cleanup():
+                    watch.stop()  # exclude readings on the idle card
             if idle_tail_s > IDLE_WINDOW_S:  # the final second, read on its own, is the idle power
                 sleep(idle_tail_s - IDLE_WINDOW_S)
                 tel.mark_idle()
@@ -1777,9 +1795,12 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
                 sleep(idle_tail_s)
             tailed = True
     finally:
-        _close(windows, closed)  # before the last reading, which would count as the level's time
-        if watch is not None:
-            watch.stop()
+        with client_cleanup():
+            try:
+                _close(windows, closed)
+            finally:
+                if watch is not None:
+                    watch.stop()
     m = _metrics_from(outcomes, wall, c, hooks.tier_report)
     observations = None
     if timing is not None:
