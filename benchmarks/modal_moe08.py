@@ -22,10 +22,9 @@ timing claim of the base pilot.
 from __future__ import annotations
 
 import random
-import time
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List
 
 from benchmarks import modal_pilot08 as mp
 from benchmarks import pilot08_labels as pl
