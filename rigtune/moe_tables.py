@@ -283,9 +283,11 @@ def from_transport(record: Any, device: Optional[str]) -> str:
     return save(files, sources)
 
 
-def check_transport(record: Any, device: Optional[str]) -> Tuple[Dict[str, Any], Dict[str, str]]:
-    """A transport record checked strictly and its set rebuilt here, without storing it: (tables, sources). `device`
-    is this card's vLLM name: every table must be for it. Raises ValueError naming the first thing refused."""
+def check_record(record: Any) -> Dict[str, Any]:
+    """A transport record's structure, checked without this machine's vLLM: exactly format, set and files; 1 to
+    MAX_FILES tables named as vLLM names them; each either checked tuned rows or the listed sibling card's table by
+    name and a sha256. A set of tuned tables only must also match its digest (a shipped table's rows are known only
+    where it is rebuilt). Returns the record's `files`. Raises ValueError naming the first thing refused."""
     if not isinstance(record, dict) or set(record) != {"format", "set", "files"}:
         raise ValueError("an MoE table record holds format, set and files, and nothing else")
     if record["format"] != FORMAT:
@@ -294,32 +296,51 @@ def check_transport(record: Any, device: Optional[str]) -> Tuple[Dict[str, Any],
     _record_path(dig if isinstance(dig, str) else "")
     if not isinstance(entries, dict) or not 1 <= len(entries) <= MAX_FILES:
         raise ValueError(f"an MoE table record holds 1 to {MAX_FILES} tables")
-    files: Dict[str, Any] = {}
-    sources: Dict[str, str] = {}
+    tuned: Dict[str, Any] = {}
     for name, entry in entries.items():
-        parsed = parse_name(name) if isinstance(name, str) else None
-        if parsed is None:
+        if (parse_name(name) if isinstance(name, str) else None) is None:
             raise ValueError(f"{name!r} is not an MoE table name vLLM builds")
-        if device is not None and parsed.device != device:
-            raise ValueError(f"MoE table {name} is for {parsed.device}, and this card is {device}")
         if not isinstance(entry, dict):
             raise ValueError(f"MoE table {name}: not an object")
         if set(entry) == {"tuned"}:
-            files[name], sources[name] = validate_table(entry["tuned"]), "tuned"
+            tuned[name] = validate_table(entry["tuned"])
         elif set(entry) == {"shipped", "sha256"}:
-            other = entry["shipped"]
-            if other != sibling_name(name):
-                raise ValueError(f"MoE table {name}: {other!r} is not its listed sibling card's table")
-            folder = shipped_dir()
-            if folder is None or not (folder / other).is_file():
-                raise ValueError(f"MoE table {name}: this machine's vLLM ships no {other}")
-            table = validate_table(json.loads((folder / other).read_text(encoding="utf-8")))
-            if table_sha256(table) != entry["sha256"]:
-                raise ValueError(f"MoE table {name}: this machine's vLLM ships a {other} that differs from the one "
-                                 "measured")
-            files[name], sources[name] = table, f"shipped:{other}"
+            if entry["shipped"] != sibling_name(name):
+                raise ValueError(f"MoE table {name}: {entry['shipped']!r} is not its listed sibling card's table")
+            if not isinstance(entry["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]):
+                raise ValueError(f"MoE table {name}: sha256 is 64 lowercase hex digits")
         else:
             raise ValueError(f"MoE table {name}: an entry is either tuned rows or a shipped table and its sha256")
+    if len(tuned) == len(entries) and digest(tuned) != dig:
+        raise ValueError(f"the MoE tables in the record do not match set {dig}")
+    return entries
+
+
+def check_transport(record: Any, device: Optional[str]) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    """A transport record checked strictly (check_record) and its set rebuilt here, without storing it: (tables,
+    sources). `device` is this card's vLLM name: every table must be for it. Raises ValueError naming the first thing
+    refused."""
+    entries = check_record(record)
+    dig = record["set"]
+    files: Dict[str, Any] = {}
+    sources: Dict[str, str] = {}
+    for name, entry in entries.items():
+        parsed = parse_name(name)
+        assert parsed is not None
+        if device is not None and parsed.device != device:
+            raise ValueError(f"MoE table {name} is for {parsed.device}, and this card is {device}")
+        if "tuned" in entry:
+            files[name], sources[name] = validate_table(entry["tuned"]), "tuned"
+            continue
+        other = entry["shipped"]
+        folder = shipped_dir()
+        if folder is None or not (folder / other).is_file():
+            raise ValueError(f"MoE table {name}: this machine's vLLM ships no {other}")
+        table = validate_table(json.loads((folder / other).read_text(encoding="utf-8")))
+        if table_sha256(table) != entry["sha256"]:
+            raise ValueError(f"MoE table {name}: this machine's vLLM ships a {other} that differs from the one "
+                             "measured")
+        files[name], sources[name] = table, f"shipped:{other}"
     if digest(files) != dig:
         raise ValueError(f"the MoE tables in the record do not match set {dig}")
     return files, sources

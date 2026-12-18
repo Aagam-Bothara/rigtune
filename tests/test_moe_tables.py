@@ -115,3 +115,36 @@ def test_sibling_tables_say_why_not(tmp_path):
     (configs / WORKSTATION).write_text(json.dumps({"1": dict(ROW, evil=1)}))
     files, _, why = mt.sibling_tables([str(configs / SERVER)])
     assert files == {} and "not usable" in why[0]
+
+
+def _record(files):
+    return {"format": 1, "set": mt.digest({n: e["tuned"] for n, e in files.items() if "tuned" in e})
+            if all("tuned" in e for e in files.values()) else "0123456789abcdef", "files": files}
+
+
+def test_a_record_is_checked_without_this_machines_vllm():
+    tuned = _record({SERVER: {"tuned": {"1": ROW}}})
+    assert mt.check_record(tuned) == tuned["files"]
+    shipped = {"format": 1, "set": "0123456789abcdef", "files": {SERVER: {"shipped": WORKSTATION, "sha256": "a" * 64}}}
+    assert mt.check_record(shipped) == shipped["files"]  # its digest is checked where it is rebuilt
+
+
+@pytest.mark.parametrize("bad", [
+    lambda r: r.update(extra=1),
+    lambda r: r.update(format=2),
+    lambda r: r.update(set="xyz"),
+    lambda r: r.update(files={}),
+    lambda r: r["files"][SERVER]["tuned"]["1"].update(num_warps=8),  # no longer the set's digest
+    lambda r: r["files"][SERVER]["tuned"]["1"].update(evil=1),
+    lambda r: r["files"].update({"x.json": {"tuned": {"1": ROW}}}),
+    lambda r: r["files"].update({SERVER: {"shipped": "E=1,N=1,device_name=NVIDIA_H100.json", "sha256": "a" * 64}}),
+    lambda r: r["files"].update({SERVER: {"shipped": WORKSTATION, "sha256": "not-hex"}}),
+    lambda r: r["files"].update({SERVER: {"shipped": WORKSTATION, "sha256": "a" * 64, "path": "/etc"}}),
+])
+def test_a_bad_record_is_refused_by_shape_alone(bad):
+    import copy
+
+    r = copy.deepcopy(_record({SERVER: {"tuned": {"1": ROW}}}))
+    bad(r)
+    with pytest.raises(ValueError):
+        mt.check_record(r)
