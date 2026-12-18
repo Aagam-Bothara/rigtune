@@ -168,6 +168,7 @@ _CAUSE_KINDS = {MM_PROFILING_FAILED: "mm_profiling", LOAD_FAILED: "load_failure"
 _START_FAILURES = {*_CAUSE_KINDS.values(), "oom_startup", "draft_refused", "draft_unavailable",
                    "kernel_refused", "drafter_refused"}
 BUDGET_SKIPPED = "skipped: calibration budget reached"
+LONG_PREFILL_REJECTED = "long-prefill check:"  # the start of a long-prefill trial's error when its check rejects it
 _LONG_PREFILL_FIELDS = {"long_prefill_token_threshold", "long_prefill_token_threshold_adaptive"}
 KERNEL_REFUSED = "the engine refused a kernel setting"
 
@@ -446,6 +447,8 @@ def failure_kind(res: TrialResult) -> Optional[str]:
     error = res.error or ""
     if error.startswith("startup experiment failed:"):
         return "startup_experiment"
+    if error.startswith(LONG_PREFILL_REJECTED):
+        return "prefill_rejected"
     if error.startswith(ENV_KILLED):
         return "env_killed"
     if error.startswith("out of memory at start-up"):
@@ -2283,7 +2286,7 @@ class StagedSearch:
         except Exception as exc:  # a check that cannot judge keeps the trial out: a missing measurement is no win
             keep, why = False, f"could not be judged ({type(exc).__name__})"
         if not keep:
-            trial.error = f"long-prefill check: {why}"
+            trial.error = f"{LONG_PREFILL_REJECTED} {why}"
             trial.failure_kind = "prefill_rejected"
         self.notes.append(f"long-prefill check {'kept' if keep else 'rejected'} the trial at {users} users: {why}")
         return trial

@@ -130,3 +130,13 @@ def test_a_long_prefill_trial_that_cannot_be_judged_is_kept_out():
     search.run([base])
     trial, = [r for r in search.results if r.stage == "long-prefill"]
     assert not trial.ok and trial.failure_kind == "prefill_rejected" and "could not be judged" in trial.error
+
+
+def test_a_rejected_long_prefill_trial_keeps_its_kind_when_reloaded():
+    from rigtune.calibrate.search import LONG_PREFILL_REJECTED, failure_kind
+    from rigtune.models import TrialResult
+
+    trial = winner()
+    trial.error = f"{LONG_PREFILL_REJECTED} long-prompt p95 TTFT regressed by 60%"
+    reloaded = TrialResult.model_validate_json(trial.model_dump_json())  # failure_kind is not in a dump
+    assert reloaded.failure_kind is None and failure_kind(reloaded) == "prefill_rejected"
