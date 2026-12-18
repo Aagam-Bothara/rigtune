@@ -572,7 +572,8 @@ def probe_engine_startup(
 
 # vLLM 0.33 logs "Using FlashInfer [managed] autotune cache ..." on EVERY start, hit or miss
 # (vllm/model_executor/warmup/kernel_warmup.py:486, 497), and _load_shared_autotune_cache is silent on hit.
-# Never treat that startup banner as a cache hit; report hit/miss only on explicit cache-hit/miss confirmation.
+# These hit/miss patterns match no vLLM 0.33 line, so flashinfer_autotune stays "unknown" on purpose until
+# an engine release logs an actual cache hit or miss.
 _FI_AUTOTUNE_HIT = re.compile(r"FlashInfer\s+autotune\s+cache\s+hit\b", re.IGNORECASE)
 _FI_AUTOTUNE_MISS = re.compile(r"FlashInfer\s+autotune\s+cache\s+miss\b", re.IGNORECASE)
 
