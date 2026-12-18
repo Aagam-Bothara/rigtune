@@ -1243,6 +1243,9 @@ class StagedSearch:
     # second model: its check is the method's and the card's, so every other config of the precision would fail too.
     _quant_blocked: set = field(default_factory=set)
     fast: bool = False
+    fast_prefill: Optional[Callable[[TrialResult, int], Optional[Config]]] = None
+    _replaced: Optional[str] = field(default=None, init=False)
+    _grid: Sequence[Config] = field(default=(), init=False)
     _costs: Costs = field(default_factory=Costs, init=False)
     block_failed_pairs: bool = False  # verified mode only: table mode launches what it always launched
 
@@ -2071,6 +2074,48 @@ class StagedSearch:
             self._spec_tried.add(backend)
         return True
 
+    def _replacement(self, original: TrialResult, winner: TrialResult, next_cfg: Config):
+        """One already funded turn after a clear win. Use only the evidence prefix at this decision."""
+        from rigtune.calibrate.fast_proposal import propose
+
+        base = winner.config
+        if (self._replaced or not winner.ok or not self.workload or next_cfg.key() in self._done
+                or self._leader() is not winner or not self._costs.estimate(base, warm_only=True)
+                or not self._fast_room(next_cfg, "variant")):
+            return None
+        pair = rank([original, winner], self.objective, self.constraints)
+        if len(pair) != 2 or not all(x.feasible for x in pair) or pair[0].result is not winner:
+            return None
+        best, other = pair
+        users = best.metrics.concurrency
+        if (not users or users != other.metrics.concurrency
+                or other.score - best.score <= abs(best.score) * max(0., self.constraints.noise_tolerance)):
+            return None
+
+        def legal(c: Config) -> bool:
+            return (c.key() not in self._done and c.key() != next_cfg.key()
+                    and (self.feasible_fn is None or self.feasible_fn(c)))
+
+        # H owns mixed-trace eligibility. No extension can change the total prefill or memory budget.
+        if self.fast_prefill and base.backend == "vllm" and not winner.metrics.failed:
+            trial = self.fast_prefill(winner, users)
+            if (trial is not None and legal(trial) and trial != base
+                    and trial.model_dump(exclude={"long_prefill_token_threshold"})
+                    == base.model_dump(exclude={"long_prefill_token_threshold"})):
+                return "long-prefill", trial, "competing uncached prompt lengths"
+
+        stages = list(self.variant_stages)
+        if self.prefill_variants:
+            stages.append(("prefill", self.prefill_variants))
+        batches = {c.batch for c in self._grid if c.backend == base.backend and c.quant == base.quant}
+        options = {"batch": [c for n in sorted(batches) if legal(c := base.model_copy(update={"batch": n}))]}
+        for name, generate in stages:
+            try:
+                options[name] = [c for c in generate(base) if legal(c)]
+            except Exception as exc:
+                logger.debug("fast %s variants unavailable (%s)", name, type(exc).__name__)
+        return propose(winner, users, self.workload, options)
+
     def stage_variants(self, name: str, fn: Callable[[Config], List[Config]], backend: Optional[str] = None,
                        spec: Any = _ANY) -> None:
         """Measure the leader's variants along one dimension (one engine's leader when `backend` is given, and
@@ -2085,6 +2130,18 @@ class StagedSearch:
             return
         ran = []
         for v in variants:
+            if self.fast and self._replaced == v.key():
+                continue
+            if self.fast and ran:
+                offer = self._replacement(leader, ran[-1], v)
+                if offer:
+                    stage, candidate, reason = offer
+                    result = self._run(candidate, stage)
+                    if result.failure_kind not in ("skipped_blocked", "skipped_budget"):
+                        self._replaced = v.key()
+                        self._variant_log.append((stage, ran[-1].config, candidate))
+                        self.notes.append(f"fast search replaced a {name} trial with {stage} on the leader ({reason})")
+                        continue
             ran.append(self._run(v, name))
             self._variant_log.append((name, leader.config, v))
         if name == "spec" and self.spec_refine is not None:
@@ -2532,6 +2589,7 @@ class StagedSearch:
         if not self.fast:
             return self._search(feasible)
         self._started = self.clock()
+        self._grid = feasible
         inner = getattr(self.runner, "inner", self.runner)
         if not isinstance(inner, SubprocessTrialRunner):
             return self._search(feasible)

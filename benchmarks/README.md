@@ -100,6 +100,15 @@ received the change. Check the engine log for overrides. Skips and failed checks
 All four are calibration experiments. None changes the saved serving command. Before adopting one, verify
 identical answers, cache capacity and steady-state performance on fresh launches.
 
+### Fast proposal interface
+
+`StagedSearch.fast_prefill(leader, users) -> Config | None` is the optional H hook. It sees a measured
+`TrialResult` and the concurrency actually scored, after a clear same-load win, with one comparable turn
+left. Return only a legal change to `long_prefill_token_threshold` after the mixed-prompt and first-token
+eligibility checks. Return `None` on insufficient evidence. Do not run an engine or change the leader.
+Search rechecks identity, fit, locks, deadline and deduplication. The ordinary fast proposer receives
+only generated variants. Never read a subsequent ledger row to justify a proposal.
+
 ## Explain a budget cutoff without launching an engine
 
 Run `python -m benchmarks.decision_replay` from the checkout. The defaults are the December drop-in ledgers
