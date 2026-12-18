@@ -144,6 +144,13 @@ def test_a_profile_whose_table_is_not_here_is_refused_by_serve_profile(tmp_home,
     assert not any("MoE kernel table" in r for r in refuse)
 
 
+def test_the_hub_refuses_a_pick_that_stages_a_table():
+    from rigtune.hub.entry import EntrySettings
+
+    with pytest.raises(ValueError, match="moecfg"):
+        EntrySettings.model_validate({"quant": "bf16", "ctx": 4096, "batch": 8, "kernels": "moecfg=0123456789abcdef"})
+
+
 def test_a_shipped_entry_may_name_only_the_listed_sibling(tmp_home, tmp_path, monkeypatch, a100_profile,
                                                           vllm_configs):
     shipped = mt.validate_table(SHIPPED)

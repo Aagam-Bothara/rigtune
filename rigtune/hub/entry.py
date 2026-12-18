@@ -300,6 +300,8 @@ class EntrySettings(_StrictModel):
             return None
         _check_clean_text(v, "kernels", max_len=160)
         parsed = kernels.parse(v)
+        if "moecfg" in parsed:
+            raise ValueError(f"kernel setting 'moecfg' (a staged MoE kernel table) cannot be shared in schema {SCHEMA}")
         for key, val in parsed.items():
             if val.startswith("-"):
                 raise ValueError(f"kernel setting {key!r} value must not start with '-' ({val!r})")
@@ -739,6 +741,9 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
             "cannot share a profile calibrated with GPU power_limit_w or sm_clock_mhz locks: "
             "Hub entries do not apply device power or clock limits"
         )
+    if profile.config.kernels and "moecfg" in kernels.parse(profile.config.kernels):
+        raise HubError(f"cannot share a pick that stages an MoE kernel table in schema {SCHEMA}: the Hub carries "
+                       "no tables; carry it with `rigtune bundle export` instead")
     models = [profile.prepared, *profile.prepared_all.values()]
     if any(pm is not None and pm.spec.trust_remote_code for pm in models):
         raise HubError("cannot share a profile calibrated with --trust-remote-code")
