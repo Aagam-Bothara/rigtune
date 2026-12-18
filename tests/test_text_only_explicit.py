@@ -71,3 +71,24 @@ def test_seed_must_explicitly_match_text_mode():
     with pytest.raises(OptionRefused, match="--language-model-only"):
         _calibrate(pm, runner, text_only=True, seed=f"vllm serve {pm.spec.hf_id}")
     assert not runner.calls
+
+
+@pytest.mark.usefixtures("tmp_home", "lmo")
+@pytest.mark.parametrize("source", ["seed", "drop-in"])
+def test_language_model_seed_defines_the_whole_grid_and_key(source):
+    from rigtune.cli import drop_in_argv
+
+    pm = gemma4()
+    cmd = ["vllm", "serve", pm.spec.hf_id, "--language-model-only", "--max-model-len", "4096"]
+    if source == "drop-in":
+        args = drop_in_argv(cmd, {})
+        seed = args[args.index("--seed") + 1]
+    else:
+        seed = " ".join(cmd)
+    profile = _calibrate(pm, FakeRunner(), seed=seed, explore=True)
+    assert all(row.config.text_only for row in profile.calibration_table)
+    assert any(row.stage == "confirm" for row in profile.calibration_table)
+    assert profile.options["text_only"] == "on"
+    assert SearchOptions(seed=seed).key() == SearchOptions(seed=seed, text_only=True).key()
+    assert profile.launch_args.count("--language-model-only") == 1
+    assert not SearchOptions(seed="vllm serve org/language-model-only").text_only

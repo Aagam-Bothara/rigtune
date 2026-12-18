@@ -351,7 +351,8 @@ vLLM suffix speculation and SGLang n-gram speculation.
 For text traffic on a multimodal checkpoint, use `rigtune plan MODEL --text-only` and
 `rigtune serve MODEL --text-only`. This requires a single vLLM GPU and an installed engine that
 supports `--language-model-only`. It applies to the first launch and every comparison in the search,
-including fresh confirmation. An explicit seed must already include the engine flag. The pick has
+including fresh confirmation. An explicit seed must already include the engine flag. A seed or prefixed
+command with `--language-model-only` selects this mode for the entire calibration automatically. The pick has
 its own cache entry. Image, audio and video inputs are incompatible with this mode.
 
 Planning still charges the ordinary weight and runtime estimates. Check actual memory observations

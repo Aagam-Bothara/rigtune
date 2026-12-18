@@ -96,6 +96,19 @@ class PlanResult:
 KEEPS = ("precision", "kv", "context")  # --keep: what of the seed command the pick keeps
 
 
+def language_only_seed(command: Optional[str]) -> bool:
+    """Use the seed parser so model names and quoted values cannot turn on a flag."""
+    if not command or command == "recipe":
+        return False
+    from rigtune.seed import parse_command
+
+    try:
+        seed = parse_command(command)
+    except ValueError:
+        return False  # seed_for supplies the ordinary actionable error
+    return seed.engine == "vllm" and bool(seed.fields.get("text_only"))
+
+
 @dataclass
 class SearchOptions:
     """Switches for the optional search dimensions. The defaults explore everything that is safe."""
@@ -156,6 +169,11 @@ class SearchOptions:
     rate_check: bool = True
     text_only: bool = False
     fast: bool = False  # --fast changes the search order and verification policy, never the requested budget
+
+    def __post_init__(self):
+        # The seed's language-only flag affects every trial and the cache identity.
+        if self.seed and not self.text_only:
+            self.text_only = language_only_seed(self.seed)
 
     def key(self, objective: Optional[str] = None, constraints: Optional[Constraints] = None,
             workload: Optional[Workload] = None) -> Dict[str, str]:
@@ -1894,7 +1912,7 @@ def resolve_profile(
     say("probe")
     hw = hw or probe()
     opts = options or SearchOptions()
-    if opts.text_only:
+    if opts.text_only and not (skip_calibration and language_only_seed(opts.seed)):
         if (force_backend not in (None, "vllm") or phases != "unified" or skip_calibration
                 or layout != "single" or plan_layout != "single"):
             raise OptionRefused("--text-only requires single-GPU vLLM calibration")
@@ -1938,7 +1956,7 @@ def resolve_profile(
     plan = prepare_and_plan(hw, spec, candidates, reg, materialize=not skip_calibration, workload=workload,
                             quants=opts.search_quants(), speculative_all=opts.speculative_all,
                             drafts=opts.drafts, draft=opts.draft, hub=opts.hub, layout=plan_layout,
-                            **({"text_only": True} if opts.text_only else {}))
+                            **({"text_only": True} if opts.text_only and not skip_calibration else {}))
     if skip_calibration and opts.seed:
         say("seed as given")
         return seed_profile(hw, spec, plan, reg, objective, opts, workload=workload)
