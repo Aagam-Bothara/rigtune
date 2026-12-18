@@ -41,18 +41,27 @@ def _answers(engine: str) -> dict:
         return {"attention_backend": vl._attention_backend_flag(),
                 "prompt_tokens_details": vl._prompt_tokens_details_flag(),
                 "language_model_only": vl._language_model_only_flag(),
+                "long_prefill_threshold": vl._long_prefill_threshold_flag(),
+                "long_prefill_threshold_adaptive": vl._long_prefill_threshold_adaptive_flag(),
                 "offload": sorted(vl._offload_features())}
     return {"spec_methods": sorted(sg.sglang_spec_methods()), "cache_report": sg._cache_report_flag(),
             "hicache": sorted(sg._hicache_features()), "tier_details": sg._tier_details_flag()}
 
 
 # What each feature check returns on the real source at each release tag (read from the four tags' files); the trees
-# must give the same answers.
+# must give the same answers. v0.29.0 (and v0.11.0) have --long-prefill-token-threshold without the adaptive flag;
+# v0.33.0 has both (engine/arg_utils.py:1772, :1776).
+_SGLANG_ANSWERS = {"spec_methods": ["draft", "eagle3", "ngram"], "cache_report": True,
+                   "hicache": ["file", "file_cap", "hicache"], "tier_details": True}
 RELEASE_ANSWERS = {
-    "vllm": {"attention_backend": True, "prompt_tokens_details": True, "language_model_only": True,
-             "offload": ["cpu", "hma", "shm"]},
-    "sglang": {"spec_methods": ["draft", "eagle3", "ngram"], "cache_report": True,
-               "hicache": ["file", "file_cap", "hicache"], "tier_details": True},
+    "vllm-0.29.0": {"attention_backend": True, "prompt_tokens_details": True, "language_model_only": True,
+                    "long_prefill_threshold": True, "long_prefill_threshold_adaptive": False,
+                    "offload": ["cpu", "hma", "shm"]},
+    "vllm-0.33.0": {"attention_backend": True, "prompt_tokens_details": True, "language_model_only": True,
+                    "long_prefill_threshold": True, "long_prefill_threshold_adaptive": True,
+                    "offload": ["cpu", "hma", "shm"]},
+    "sglang-0.5.19": _SGLANG_ANSWERS,
+    "sglang-0.5.23": _SGLANG_ANSWERS,
 }
 
 
@@ -74,10 +83,11 @@ def test_each_releases_facts_answer_every_feature_check_as_the_release_does(rele
         for path in sorted(pkg.rglob("*.py"), reverse=True):
             path.unlink()
         with mock.patch.object(mod, "_engine_facts", lambda: facts):
-            assert _probed_answers(engine) == RELEASE_ANSWERS[engine]
+            assert _probed_answers(engine) == RELEASE_ANSWERS[release]
         with mock.patch.object(mod, "_engine_facts", lambda: None):
             answers = _probed_answers(engine)
         nothing = {"vllm": {"attention_backend": False, "prompt_tokens_details": False, "language_model_only": False,
+                            "long_prefill_threshold": False, "long_prefill_threshold_adaptive": False,
                             "offload": []},
                    "sglang": {"spec_methods": [], "cache_report": False, "hicache": [], "tier_details": False}}
         assert answers == nothing[engine]  # the check above was the probe's doing
@@ -87,7 +97,7 @@ def test_each_releases_facts_answer_every_feature_check_as_the_release_does(rele
 def test_each_releases_tree_answers_every_feature_check_as_the_release_does(release, tmp_path):
     engine, version = release.split("-")
     with installed(engine, version, tmp_path):
-        assert _answers(engine) == RELEASE_ANSWERS[engine]
+        assert _answers(engine) == RELEASE_ANSWERS[release]
 
 
 def test_sglang_0523_answers_through_its_field_definitions_and_field_order(tmp_path):

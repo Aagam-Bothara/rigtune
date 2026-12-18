@@ -22,9 +22,12 @@ SGLANG_PYTHON = "/opt/sglang/bin/python"  # what $SGLANG_PYTHON points at, in la
 
 _VLLM_COMMON = {
     # engine/arg_utils.py: line 38 (both tags) imports AttentionConfig; EngineArgs.language_model_only is line 613
-    # at v0.29.0 and 651 at v0.33.0.
+    # at v0.29.0 and 651 at v0.33.0; long_prefill_token_threshold is line 585 / 1610 at v0.29.0 and 618 / 1772 at
+    # v0.33.0 (also v0.11.0:363 / 896). long_prefill_token_threshold_adaptive was added after v0.29.0 (v0.33.0:619 /
+    # 1776), so only vllm-0.33.0 includes it below.
     "engine/arg_utils.py": "    AttentionConfig,\n"
-                           "    language_model_only: bool = MultiModalConfig.language_model_only\n",
+                           "    language_model_only: bool = MultiModalConfig.language_model_only\n"
+                           "    long_prefill_token_threshold: int = SchedulerConfig.long_prefill_token_threshold\n",
     # distributed/kv_transfer/kv_connector/v1/offloading_connector.py: lines 49 / 53.
     "distributed/kv_transfer/kv_connector/v1/offloading_connector.py":
         "class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):\n",
@@ -225,6 +228,9 @@ TREES: Dict[str, Dict[str, str]] = {
         "model_executor/models/qwen3_5_mtp.py": _VLLM_0_29_MTP_MODEL,
     }),
     "vllm-0.33.0": dict(_VLLM_COMMON, **{
+        "engine/arg_utils.py": _VLLM_COMMON["engine/arg_utils.py"] + (
+            "    long_prefill_token_threshold_adaptive: bool = SchedulerConfig.long_prefill_token_threshold_adaptive\n"
+        ),
         # Moved to entrypoints/common/cli_args.py, BaseFrontendArgs, line 156; launchers/cli_args.py is gone.
         "entrypoints/common/cli_args.py": "    enable_prompt_tokens_details: bool = False\n",
         "config/speculative.py": _VLLM_0_33_MTP_REWRITE,
@@ -290,7 +296,8 @@ def _clear() -> None:
     import rigtune.backends.vllm as vl
 
     for fn in (vl._vllm_package, vl._serve_cli, vl._attention_backend_flag, vl._prompt_tokens_details_flag,
-               vl._language_model_only_flag, vl._offload_features, vl._mtp_archs, vl._own_head, vl._vllm_python,
+               vl._language_model_only_flag, vl._long_prefill_threshold_flag, vl._long_prefill_threshold_adaptive_flag,
+               vl._offload_features, vl._mtp_archs, vl._own_head, vl._vllm_python,
                vl._suffix_refusal, vl._arctic_report, vl._engine_facts, vl._asked_batch_defaults, sg._engine_facts,
                vl._offload_counts_every_group_as_draft, sg.sglang_spec_methods, sg.sglang_block_drafters,
                sg._cache_report_flag, sg._hicache_features, sg._tier_details_flag, sg.sglang_mtp_archs,

@@ -32,7 +32,7 @@ def _flags(*options):
     return {o: {"choices": None, "default": None} for o in options}
 
 
-@pytest.mark.parametrize("engine,version", [VLLM, SGLANG])
+@pytest.mark.parametrize("engine,version", [("vllm", "0.29.0"), VLLM, SGLANG])
 @pytest.mark.parametrize("probe", ["absent", "failed", "version only", "raises"])
 def test_without_an_answer_every_check_reads_the_source_as_before(engine, version, probe, tmp_path):
     mod = vl if engine == "vllm" else sg
@@ -43,7 +43,7 @@ def test_without_an_answer_every_check_reads_the_source_as_before(engine, versio
         raise OSError("disk full")
 
     with installed(engine, version, tmp_path), mock.patch.object(mod, "_engine_facts", answers.get(probe, raising)):
-        assert _probed_answers(engine) == RELEASE_ANSWERS[engine]
+        assert _probed_answers(engine) == RELEASE_ANSWERS[f"{engine}-{version}"]
 
 
 def test_a_partial_answer_is_used_where_it_answers_and_the_source_elsewhere(tmp_path):

@@ -108,6 +108,34 @@ def test_vllm_config_refusal_bounds_and_flags(monkeypatch):
     assert be.config_refusal(base.model_copy(update={"long_prefill_token_threshold": 256}), pm) is not None
 
 
+def test_vllm_release_support_for_long_prefill_flags(tmp_path):
+    """vLLM 0.11 and 0.29 expose --long-prefill-token-threshold only; 0.33 adds --long-prefill-token-threshold-adaptive."""
+    from unittest import mock
+
+    import rigtune.backends.vllm as vl
+    from tests.engine_trees import installed
+
+    be = VllmBackend()
+    pm = _model()
+    base = Config(backend="vllm", quant="bf16", ctx=4096, batch=64, prefill_budget=2048, gpu_memory_utilization=0.9)
+    plain = base.model_copy(update={"long_prefill_token_threshold": 256})
+    adaptive = base.model_copy(update={"long_prefill_token_threshold": 256, "long_prefill_token_threshold_adaptive": True})
+
+    # vLLM 0.29.0 (same flags as 0.11.0): plain threshold works, adaptive is refused.
+    with installed("vllm", "0.29.0", tmp_path / "v029"), mock.patch.object(vl, "_engine_facts", lambda: None):
+        assert vl.feature("long_prefill_threshold") is True
+        assert vl.feature("long_prefill_threshold_adaptive") is False
+        assert be.config_refusal(plain, pm) is None
+        assert be.config_refusal(adaptive, pm) is not None
+
+    # vLLM 0.33.0: both plain and adaptive work.
+    with installed("vllm", "0.33.0", tmp_path / "v033"), mock.patch.object(vl, "_engine_facts", lambda: None):
+        assert vl.feature("long_prefill_threshold") is True
+        assert vl.feature("long_prefill_threshold_adaptive") is True
+        assert be.config_refusal(plain, pm) is None
+        assert be.config_refusal(adaptive, pm) is None
+
+
 def test_vllm_launch_spec_emits_adaptive_flags_and_preserves_manual_extra(monkeypatch):
     be = VllmBackend()
     pm = _model()
