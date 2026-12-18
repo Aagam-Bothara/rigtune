@@ -83,3 +83,27 @@ def test_record_occupancy_and_queue_at_the_same_instant_without_crossing_peaks()
     assert (row["peak_cache"], row["waiting_at_peak_cache"]) == (.90004, 2)
     assert (row["peak_waiting"], row["cache_at_peak_waiting"]) == (60, .3)
     assert row["high_and_waiting"] == 2
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("old,rank,expected", [
+    (".99", "0", .2), ("NaN", "0", .2), (".99", "1", None),
+])
+def test_vllm_prefers_current_cache_gauge_for_the_same_rank(reverse, old, rank, expected):
+    lines = [
+        'vllm:kv_cache_usage_perc{engine="0"} .2',
+        f'vllm:gpu_cache_usage_perc{{engine="{rank}"}} {old}',
+        'vllm:num_requests_waiting{engine="0"} 2',
+    ]
+    text = "\n".join(reversed(lines) if reverse else lines)
+    watch = CacheWatch("http://unused", "/metrics")
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, text=text))) as client:
+        watch._client = client
+        watch._readings = [Reading(1, 2, watch._read())]
+    paired = watch.paired([(0, 3)])
+    if expected is None:  # Two engines, so one waiting count cannot tell us about both.
+        assert paired == {}
+    else:
+        assert paired["samples"] == 1 and paired["high_and_waiting"] == 0
+        assert paired["peak_cache"] == paired["cache_at_peak_waiting"] == expected
+        assert watch.summary([(0, 3)])["cache_peak"] == expected

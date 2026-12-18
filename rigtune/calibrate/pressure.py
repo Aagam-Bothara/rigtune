@@ -243,7 +243,12 @@ class CacheWatch:
         if resp.status_code != 200:
             return {}
         lines = (_SAMPLE.match(x) for x in resp.text.splitlines() if x.startswith(tuple(_VLLM)))
-        return _figures((_VLLM[m[1]], m[1] + (m[2] or ""), m[3]) for m in lines if m is not None and m[1] in _VLLM)
+        samples = [(m[1], m[2] or "", m[3]) for m in lines if m is not None and m[1] in _VLLM]
+        # Some releases expose the old gauge too. Resolve aliases before validating values,
+        # and only for identical labels so a second engine can never disappear.
+        current = {label for name, label, _ in samples if name == "vllm:kv_cache_usage_perc"}
+        return _figures((_VLLM[name], name + label, value) for name, label, value in samples
+                        if name != "vllm:gpu_cache_usage_perc" or label not in current)
 
     def _read_sglang(self) -> Figures:
         resp = self._client.get(self.base + "/v1/loads", params={"include": "core"})
