@@ -29,7 +29,7 @@ import httpx
 from rigtune.backends.base import LlmtraceHooks
 from rigtune.calibrate import doctor
 from rigtune.calibrate.datasets import CHARS_PER_TOKEN, Session, Step
-from rigtune.calibrate.deadline import client_cleanup
+from rigtune.calibrate.deadline import client_cleanup, client_group
 from rigtune.calibrate.load_evidence import evidence
 from rigtune.calibrate.pressure import CacheWatch, LayoutWatch
 from rigtune.calibrate.tokens import TokenCounter, worst_source
@@ -1593,9 +1593,23 @@ def _drive_clients(base_url: str, hooks: LlmtraceHooks, workload: Workload, conc
                          args=(i, base_url, hooks, sharded[i], u, timeout, ready, go, out, keep_text),
                          kwargs=shared)
              for i, (s, u) in enumerate(parts)]
-    try:
+
+    def close_clients(remaining: Callable[[], float]) -> None:
+        # Signal every producer before joining any. A client may be stuck flushing a Queue.
+        try:
+            live = [p for p in procs if p.pid is not None and p.is_alive()]
+            for p in live:
+                p.kill()
+            for p in live:
+                p.join(timeout=remaining())
+        finally:
+            ready.close()
+            out.close()
+
+    # The guard owns cleanup for the whole list before the first child starts.
+    with client_group(close_clients):
         for p in procs:
-            with client_cleanup():  # retain the handle if expiry interrupts spawn
+            with client_cleanup(spawning=True):
                 p.start()
         started, deadline = 0, time.monotonic() + 180
         while started < len(procs) and time.monotonic() < deadline:
@@ -1623,19 +1637,6 @@ def _drive_clients(base_url: str, hooks: LlmtraceHooks, workload: Workload, conc
         wall = time.perf_counter() - t0
         for p in procs:
             p.join(timeout=10)
-    finally:
-        # A client may be blocked flushing an unread Queue. Signal every live
-        # producer before waiting for any of them, including on partial start.
-        with client_cleanup() as remaining:
-            try:
-                live = [p for p in procs if p.pid is not None and p.is_alive()]
-                for p in live:
-                    p.kill()
-                for p in live:
-                    p.join(timeout=remaining())
-            finally:
-                ready.close()
-                out.close()
     merged: List[RequestOutcome] = []
     for i, s in enumerate(shards):
         died = RequestOutcome(ok=False, error="load-generator process died")

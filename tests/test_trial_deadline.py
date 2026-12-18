@@ -260,7 +260,7 @@ def test_linux_interrupts_stalled_trial_and_reaps_private_process(monkeypatch):
             proc.stop(grace=0)
 
 
-@pytest.mark.parametrize("where", ["starting", "receiving"])
+@pytest.mark.parametrize("where", ["starting", "hard_spawn", "receiving", "cleanup_entry"])
 def test_64_user_expiry_reaps_started_clients_before_leaving_level(monkeypatch, alarm, where):
     import multiprocessing as mp
 
@@ -293,6 +293,9 @@ def test_64_user_expiry_reaps_started_clients_before_leaving_level(monkeypatch, 
             self.live = True
             if self.index == 1 and where == "starting":
                 alarm.fire()  # inside start, before the new handle becomes visible
+            if self.index == 1 and where == "hard_spawn":
+                alarm.now = 115  # a slow spawn crossed even the cleanup reserve before publishing its PID
+                alarm.handler(14, None)
             self.pid = self.index + 1
 
         def is_alive(self):
@@ -306,12 +309,28 @@ def test_64_user_expiry_reaps_started_clients_before_leaving_level(monkeypatch, 
             assert timeout <= 115 - alarm.now and not self.live
             events.append(("join", self.index))
 
+    if where == "cleanup_entry":
+        cleanup = deadline.client_cleanup
+        repeated = []
+
+        def repeat_alarm(*args, **kwargs):
+            # Another alarm on the way into finally, before protection becomes active.
+            if deadline._current.get().expired and not repeated:
+                repeated.append(True)
+                alarm.handler(14, None)
+            return cleanup(*args, **kwargs)
+
+        monkeypatch.setattr(m, "client_cleanup", repeat_alarm)
+        monkeypatch.setattr(deadline, "client_cleanup", repeat_alarm)
+
     ctx = SimpleNamespace(Process=Worker, Queue=Pipe, Event=lambda: SimpleNamespace(set=lambda: None))
     monkeypatch.setattr(mp, "get_context", lambda *a: ctx)
     wl = Workload(prompts=["test"] * 128, n_prompts=128, concurrencies=(64,))
     with pytest.raises(deadline.TrialExpired), deadline.trial_deadline(115):
         m._drive_clients("http://fake", base.LlmtraceHooks(), wl, 64, 60, clients=3)
-    count = 2 if where == "starting" else 3
+    if where == "cleanup_entry":
+        assert repeated
+    count = 2 if where in ("starting", "hard_spawn") else 3
     assert events == [(op, i) for op in ("kill", "join") for i in range(count)] + ["closed", "closed"]
 
 

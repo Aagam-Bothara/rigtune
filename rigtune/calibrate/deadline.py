@@ -36,6 +36,7 @@ class _Guard:
         self.deadline = deadline
         self.cutoff = deadline - CLEANUP_S
         self.proc: Process | None = None
+        self.close_clients: Callable[[Callable[[], float]], None] | None = None
         self.starting = False
         self.protected = 0
         self.expired = False
@@ -106,11 +107,12 @@ _current: ContextVar[_Guard | None] = ContextVar("trial_guard", default=None)
 
 
 @contextmanager
-def client_cleanup() -> Iterator[Callable[[], float]]:
+def client_cleanup(*, spawning: bool = False) -> Iterator[Callable[[], float]]:
     """Finish acquiring client handles and closing samplers under one shared deadline.
 
     The engine is killed at the usual cutoff. Defer the repeating exception only
-    inside these short operations, never beyond the remaining cleanup reserve.
+    through the cleanup reserve. As with engine launch, a spawn must first
+    publish its PID, even if the deadline passed inside the system call.
     """
     guard = _current.get()
     if guard is None:
@@ -118,11 +120,32 @@ def client_cleanup() -> Iterator[Callable[[], float]]:
         return
     guard.protected += 1
     try:
+        if spawning:
+            guard.starting = True
+            if guard.expired or time.monotonic() >= guard.cutoff:
+                raise TrialExpired("no time to start another load generator")
         yield lambda: max(0., guard.deadline - time.monotonic())
     finally:
+        if spawning:
+            guard.starting = False
         guard.protected -= 1
     if guard.expired or time.monotonic() >= guard.cutoff:
         raise TrialExpired("trial exhausted while acquiring or closing client resources")
+
+
+@contextmanager
+def client_group(close: Callable[[Callable[[], float]], None]) -> Iterator[None]:
+    """Register cleanup before any spawn. A repeat alarm can interrupt entry into finally."""
+    guard = _current.get()
+    if guard is not None:
+        guard.close_clients = close
+    try:
+        yield
+    finally:
+        with client_cleanup() as remaining:
+            close(remaining)
+            if guard is not None:
+                guard.close_clients = None
 
 
 @contextmanager
@@ -165,7 +188,11 @@ def trial_deadline(absolute_deadline: float | None) -> Iterator[None]:
         watchdog.cancel()
         _current.reset(current)
         _trial_launch.reset(token)
-        guard.reap()
+        try:
+            if guard.close_clients is not None:  # interrupted before cleanup finished, now disarmed
+                guard.close_clients(lambda: max(0., guard.deadline - time.monotonic()))
+        finally:
+            guard.reap()
     # A callback may have swallowed the exception, replaced the alarm or
     # returned from blocking code after the cutoff but before signal delivery.
     if not intact or guard.expired or handler != guard.alarm or time.monotonic() >= guard.cutoff:
