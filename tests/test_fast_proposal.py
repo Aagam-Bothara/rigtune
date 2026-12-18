@@ -13,6 +13,7 @@ def winner(*, users=64, out=256, prompt=8192, **changes):
     level = TrialMetrics(tok_s=500, requests=n, output_tokens=out * n, prompt_tokens=prompt, concurrency=users,
                          duration_s=3, token_count_source="usage", ttft_samples_ms=[600.] * n)
     window = dict(valid=True, requested=users, completed=n, attempted=n, failed=0, time_at_target_s=1.)
+    window["input_tokens"] = n * prompt
     timing = TrialTiming(levels={str(users): {"windows": [window], "pressure": {}}})
     return TrialResult(config=config, stage="batch", timing=timing,
                        metrics=level.model_copy(update={"by_concurrency": {str(users): level}}))
@@ -38,7 +39,8 @@ def test_long_inputs_choose_largest_legal_budget_without_changing_leader():
 def test_cache_pressure_takes_priority_over_prompt_shape(pressure):
     leader = winner(batch=256)
     leader.timing.levels["64"]["pressure"] = pressure
-    result = choose(leader, batch=[dict(batch=128), dict(batch=16), dict(batch=32)], prefill=[dict(prefill_budget=8192)])
+    result = choose(leader, batch=[dict(batch=128), dict(batch=16), dict(batch=32)],
+                    prefill=[dict(prefill_budget=8192)])
     assert result[0] == "batch" and result[1].batch == 32
 
 
@@ -99,7 +101,7 @@ def test_reject_second_setting_even_if_rounded_config_keys_match(mutate):
 
 @pytest.mark.parametrize("field, value", [
     ("failed", 1), ("client_bound", True), ("sessions_cut", 1), ("suspect", ["slow"]),
-    ("token_count_source", "chunks"), ("prompt_tokens", 0), ("concurrency", 8),
+    ("token_count_source", "chunks"), ("concurrency", 8),
 ])
 def test_insufficient_or_dubious_measurement_preserves_order(field, value):
     leader = winner()
@@ -133,3 +135,21 @@ def test_no_diagnosis_from_inconsistent_level_and_sent_counts():
     leader = winner()
     leader.timing.levels["64"]["windows"][0]["completed"] = 32
     assert choose(leader, prefill=[dict(prefill_budget=8192)]) is None
+
+
+@pytest.mark.parametrize("measured", [128, 0, None])
+def test_workload_average_cannot_substitute_for_this_levels_prompt_measurements(measured):
+    leader = winner(prompt=8192)
+    window = leader.timing.levels["64"]["windows"][0]
+    window["input_tokens"] = measured * 128 if measured is not None else None
+    assert choose(leader, prefill=[dict(prefill_budget=8192)]) is None
+
+
+def test_count_only_this_levels_complete_engine_usage():
+    from rigtune.calibrate.load_evidence import evidence
+    from rigtune.calibrate.measure import RequestOutcome
+
+    rows = [RequestOutcome(ok=True, duration_s=1, started_s=i, prompt_tokens=2000 + i) for i in range(2)]
+    assert evidence(1, rows, 0, 2)["input_tokens"] == 4001
+    rows[0].prompt_tokens = None
+    assert evidence(1, rows, 0, 2).get("input_tokens") is None

@@ -63,14 +63,16 @@ def propose(leader: TrialResult, users: int, workload: Workload,
             if c.prefix_cache is True:
                 return "prefix", c, "shared prompt, prefix caching disabled and short answers"
 
-    # Use actual counts, not a nominal workload cap. These thresholds select long-input
-    # comparisons only. A large input need not imply time was spent computing that prefix.
-    if level.prompt_tokens >= max(2048, 16 * mean_output):
+    # The workload's tokenizer average can cover different prompts. Require complete
+    # engine usage over these exact windows before spending a launch on their length.
+    inputs = [w.get("input_tokens") for w in windows]
+    mean_input = sum(inputs) / level.requests if all(inputs) else None
+    if mean_input is not None and mean_input >= max(2048, 16 * mean_output):
         larger = [c for c in choices("prefill", "prefill_budget")
                   if (c.prefill_budget or 0) > (base.prefill_budget or 0)]
         if larger:
             return ("prefill", max(larger, key=lambda c: c.prefill_budget),
-                    f"workload mean input {level.prompt_tokens} tokens, observed mean output {mean_output:.1f} tokens")
+                    f"mean input {mean_input:.1f} tokens, observed mean output {mean_output:.1f} tokens")
         return None
     if tiny or workload.decode_tokens <= 2:
         return None

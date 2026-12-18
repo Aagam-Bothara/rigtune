@@ -19,6 +19,8 @@ def evidence(users: int, outcomes: Sequence[RequestOutcome], start: float | None
     ok = [o for o in sent if o.ok]
     result = dict(requested=users, attempted=len(sent), completed=len(ok), failed=len(sent) - len(ok),
                   peak_overlap=None, mean_overlap=None, time_at_target_s=None, middle_fraction=None, valid=None)
+    if ok and all(o.prompt_tokens is not None and o.prompt_tokens > 0 for o in ok):
+        result["input_tokens"] = sum(o.prompt_tokens for o in ok)
     if (not sent or users < 1 or start is None or end is None
             or not math.isfinite(start) or not math.isfinite(end) or end <= start):
         return result
