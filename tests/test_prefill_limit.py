@@ -487,3 +487,32 @@ def test_propose_uses_vllm_default_batched_tokens_instead_of_ctx(hw_a100):
     assert p_h100.candidate is not None
     assert p_h100.effective_budget == 8192
     assert p_h100.threshold == 2208
+
+
+def test_prefill_limit_zero_baseline_ttft_and_fully_cached_requests():
+    """Nits 5 & 6: zero baseline short p95 does not raise, and fully cached (0 uncached) requests leave short p95 intact."""
+    from rigtune.calibrate.prefill_limit import (
+        PrefillObservation,
+        compare_prefill_trial,
+        summarize_prefill_groups,
+    )
+
+    # Nit 6: adding fully cached requests (prompt_tokens == cached_tokens -> 0 uncached) must not pull short p95 down.
+    base_obs = _mixed_observations(short_ttft_p50=120.0, short_ttft_tail=500.0, long_ttft=700.0)
+    rep_plain = summarize_prefill_groups(base_obs, split_tokens=1000, duration_s=10.0)
+    with_cached = list(base_obs) + [
+        PrefillObservation(prompt_tokens=2048, cached_tokens=2048, ttft_ms=5.0, output_tokens=64)
+        for _ in range(10)
+    ]
+    rep_cached = summarize_prefill_groups(with_cached, split_tokens=1000, duration_s=10.0)
+    assert rep_cached.short.count == rep_plain.short.count == 6
+    assert rep_cached.short.ttft_p95_ms == pytest.approx(rep_plain.short.ttft_p95_ms)
+    # Total completed work still counts all requests.
+    assert rep_cached.completed_requests == rep_plain.completed_requests + 10
+
+    # Nit 5: baseline short p95 == 0.0 must return a clean rejection even without ttft_limit_ms, never AssertionError.
+    zero_obs = _mixed_observations(short_ttft_p50=0.0, short_ttft_tail=0.0, long_ttft=700.0)
+    zero_rep = summarize_prefill_groups(zero_obs, split_tokens=1000, duration_s=10.0)
+    cmp_zero = compare_prefill_trial(zero_rep, rep_plain, ttft_limit_ms=None)
+    assert cmp_zero.keep_candidate is False
+    assert cmp_zero.verdict == "reject_errors"

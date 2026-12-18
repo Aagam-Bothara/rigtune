@@ -201,15 +201,17 @@ def summarize_prefill_groups(
     duration_s: Optional[float] = None,
 ) -> PrefillGroupReport:
     """Build the short/long prefill report for one trial."""
-    short_items = [o for o in observations if o.uncached_tokens <= split_tokens]
+    # Exclude fully cached requests (0 uncached tokens) from the short uncached group, matching split_short_long_uncached.
+    short_items = [o for o in observations if 0 < o.uncached_tokens <= split_tokens]
     long_items = [o for o in observations if o.uncached_tokens > split_tokens]
     short_stats = _group_stats(short_items)
     long_stats = _group_stats(long_items)
+    ok_all = [o for o in observations if o.ok and o.error is None]
     total = len(observations)
-    completed = short_stats.ok + long_stats.ok
+    completed = len(ok_all)
     errors = total - completed
-    output_tokens = short_stats.output_tokens + long_stats.output_tokens
-    all_queues = [o.queue_delay_ms for o in observations if o.ok and o.error is None and o.queue_delay_ms is not None]
+    output_tokens = sum(max(0, int(o.output_tokens)) for o in ok_all)
+    all_queues = [o.queue_delay_ms for o in ok_all if o.queue_delay_ms is not None]
     req_s = (completed / duration_s) if (duration_s is not None and duration_s > 0) else None
     output_tok_s = (output_tokens / duration_s) if (duration_s is not None and duration_s > 0) else None
     return PrefillGroupReport(
@@ -422,8 +424,13 @@ def compare_prefill_trial(
 
     if candidate.errors > baseline.errors:
         return _result(False, "reject_errors", f"candidate increased errors ({candidate.errors} vs {baseline.errors})")
-    if baseline.short.ttft_p95_ms is None or candidate.short.ttft_p95_ms is None:
-        return _result(False, "reject_errors", "missing short-group p95 TTFT measurement")
+    if (
+        baseline.short.ttft_p95_ms is None
+        or baseline.short.ttft_p95_ms <= 0
+        or candidate.short.ttft_p95_ms is None
+        or short_ratio is None
+    ):
+        return _result(False, "reject_errors", "missing or non-positive short-group p95 TTFT measurement")
     if baseline.long.ok > 0 and candidate.long.ok < math.ceil(baseline.long.ok * (1.0 - max_throughput_drop)):
         return _result(
             False,
@@ -455,7 +462,6 @@ def compare_prefill_trial(
             "reject_throughput",
             f"completed requests dropped ({candidate.completed_requests} vs {baseline.completed_requests})",
         )
-    assert short_ratio is not None
     if short_ratio >= 1.0:
         return _result(
             False,
