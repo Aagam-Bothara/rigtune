@@ -322,3 +322,21 @@ def test_gsm8k_is_worse_only_when_the_point_estimate_is_past_three_points(lost, 
     pick = "0" * lost + "1" * (300 - lost)
     got = mp._gsm8k(ref, pick, None)
     assert (got["lost"], got["gained"]) == (lost, gained) and got["verdict"] == expected
+
+
+@pytest.mark.parametrize("update", [{"kernels": "moecfg=0123456789abcdef"}, {"long_prefill_token_threshold": 4096},
+                                    {"long_prefill_token_threshold_adaptive": True},
+                                    {"extra": {"max_num_active_seqs": 32}}])
+def test_a_pick_carrying_any_part_g_to_i_setting_is_refused(tmp_path, monkeypatch, update):
+    real = mp.StandIn.load_pick
+
+    def load(self, path):
+        pick = real(self, path)
+        if "fast" in path.name:
+            pick.config = type(pick.config).model_validate({**pick.config.model_dump(), **update})
+        return pick
+
+    monkeypatch.setattr(mp.StandIn, "load_pick", load)
+    report = mp.run(_job(tmp_path))
+    assert report["status"] == "INCONCLUSIVE" and not report["searches"]["fast"]["pick"]
+    assert "refused" in report["searches"]["fast"]["error"]

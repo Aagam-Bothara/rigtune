@@ -203,6 +203,18 @@ def _home(path: Path):
         yield
 
 
+def g_to_i(cfg) -> Optional[str]:
+    """Why a pick is not a base-pilot pick: part G's MoE tables, part H's long-prefill threshold or part I's
+    admission limit in it. The base pilot runs with all three off, so a pick carrying one is refused."""
+    if cfg.kernels:
+        return f"it carries kernel settings ({cfg.kernels})"
+    if cfg.long_prefill_token_threshold is not None or cfg.long_prefill_token_threshold_adaptive:
+        return "it carries a long-prefill threshold"
+    if (cfg.extra or {}).get("max_num_active_seqs") is not None:  # calibrate/admission.py's key
+        return "it carries an admission limit"
+    return None
+
+
 def find_pick(home: Path) -> List[Path]:
     """Every profile a search saved: rigtune saves one at profiles/<hardware>/<model>/<name>.json under its home
     (cache.profile_path), so the whole tree is searched. A search counts only when it saved exactly one."""
@@ -301,7 +313,12 @@ def _run(job, lab, report: Dict[str, Any]) -> None:
              if searches[arm].get("profile_sha256")}
     revisions = {p.model_revision for p in picks.values()}
     report["pin"]["same"] = bool(picks) and revisions <= {REVISION}
-    for arm, p in picks.items():
+    for arm, p in list(picks.items()):
+        why = g_to_i(p.config)
+        if why:  # parts G to I stay off in the base pilot
+            searches[arm]["error"] = f"the {arm} pick is refused: {why}"
+            del picks[arm]
+            continue
         searches[arm]["pick"] = p.config.key()
 
     # 3. validation on the held-out lines, written only now
