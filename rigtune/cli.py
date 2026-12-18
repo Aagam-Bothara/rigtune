@@ -116,8 +116,16 @@ def _print_profile(p: Profile) -> None:
     if p.options:
         console.print(f"[bold]options[/]: {', '.join(f'{k}={v}' for k, v in sorted(p.options.items()))}")
     _print_field("launch", " ".join(p.launch_args))
-    if p.launch_env:
-        _print_field("env", " ".join(f"{k}={v}" for k, v in p.launch_env.items()))
+    from rigtune import moe_tables
+
+    env = dict(p.launch_env)
+    shown = moe_tables.shown_env(p.config.kernels)  # without it the launch line runs vLLM's default MoE kernels
+    if shown is not None:
+        env[shown[0]] = shown[1]
+    if env:
+        _print_field("env", " ".join(f"{k}={v}" for k, v in env.items()))
+    if shown is not None:
+        console.print(f"note: {moe_tables.shown_note(p.config.kernels)}", style="yellow", markup=False)
     from rigtune.explain import explain as explain_lines
     from rigtune.memory import mla_size_note
 
@@ -662,8 +670,12 @@ def _opts(quant: str, kv_quant: str, speculative: str, prefix_cache: str, combin
           confirm_rounds: int = 1, min_requests: Optional[int] = None, eval_attempts: int = 3,
           drafts: str = "table", draft: Optional[str] = None, hub: str = "on",
           kernel: Optional[str] = None, keep: Optional[str] = None, fast: bool = False,
-          text_only: bool = False):
+          text_only: bool = False, tune_kernels: Optional[int] = None):
     from rigtune.pipeline import SearchOptions
+
+    if tune_kernels is not None and kernel != "auto":
+        raise typer.BadParameter("tunes a table only for the MoE fallback --kernel auto finds; pass --kernel auto",
+                                 param_hint="--tune-kernels")
 
     if eval_set:
         from rigtune.evalset import EvalSetError, load_eval_set
@@ -682,6 +694,7 @@ def _opts(quant: str, kv_quant: str, speculative: str, prefix_cache: str, combin
         arrival_rate=arrival_rate, rate_check=rate_check == "on",
         confirm_rounds=confirm_rounds, min_requests=min_requests, eval_attempts=eval_attempts,
         drafts=drafts, draft=draft, hub=hub, kernel=kernel, keep=_keep(keep, seed), fast=fast, text_only=text_only,
+        tune_kernels=tune_kernels,
     )
 
 
@@ -740,6 +753,14 @@ KERNEL_OPT = typer.Option(
     help="Try engine kernel/compiler settings on each tuned engine's leader: 'auto' (probe-verified CUDA-graph, "
          "attention, and compile candidates) or a specific setting like cgmax=64 or attn=TRITON_ATTN. Kept only "
          "if it measurably wins.")
+
+
+TUNE_KERNELS_OPT = typer.Option(
+    None, "--tune-kernels", min=1, max=10,
+    help="With --kernel auto: when vLLM falls back to its default fused-MoE kernel config, spend up to this many "
+         "minutes (1-10, inside --budget) tuning a table for the exact MoE shape on this card, then measure it as one "
+         "more candidate beside vLLM's default and any sibling card's shipped table. Kept only if it measurably "
+         "wins; tuned tables are cached and reused on later calibrations.")
 
 
 KV_TIER_OPT = typer.Option(
@@ -876,8 +897,8 @@ OBJECTIVE_HELP = ("A preset goal: balanced (default; most tok/s within the TTFT 
                   "form's default: `rigtune vllm serve ...`), latency or efficiency. Leave it out with --optimise")
 OPTIMISE_OPT = typer.Option(
     None, "--optimise", "--optimize",
-    help="State the goal instead of naming a preset: the one metric to optimise (tok_s, ttft_p95_ms, ttft_p50_ms, "
-         "tpot_ms, request_latency_ms, joules_per_token, cost_per_mtok), within every --limit. A goal a preset expresses is that "
+    help="State the goal instead of naming a preset: the one metric to optimise (tok_s, req_s, ttft_p95_ms, "
+         "ttft_p50_ms, tpot_ms, request_latency_ms, joules_per_token, cost_per_mtok), within every --limit. A goal a preset expresses is that "
          "preset, with its cached profile; the workload's TPOT ceiling still applies")
 GPU_PRICE_OPT = typer.Option(None, "--gpu-hourly-usd",
                              help="What one GPU costs per hour, in US dollars: prices cost_per_mtok (dollars per "
@@ -1377,6 +1398,7 @@ def bench(
     drafts: str = DRAFTS_OPT,
     draft: Optional[str] = DRAFT_OPT,
     kernel: Optional[str] = KERNEL_OPT,
+    tune_kernels: Optional[int] = TUNE_KERNELS_OPT,
     hub: str = HUB_OPT,
     prefix_cache: str = PREFIX_OPT,
     layout: str = LAYOUT_OPT,
@@ -1441,7 +1463,8 @@ def bench(
                  eval_attempts=eval_attempts,
                  report_reuse=report_reuse, kv_tier=kv_tier, seed=seed, keep=keep, arrival_rate=arrival_rate, rate_check=rate_check,
                  confirm_rounds=confirm_rounds, min_requests=min_requests, drafts=drafts, draft=draft, hub=hub,
-                 kernel=kernel, fast=fast, text_only=text_only)
+                 kernel=kernel, fast=fast, text_only=text_only,
+                 tune_kernels=tune_kernels)
     try:  # as resolve_profile does: refused before the weights download and the search runs
         check_fast_options(opts, hw, power, layout=layout, phases=phases, constraints=cons, backend=candidates[0])
         check_distributed_options(opts, hw, layout, phases)
@@ -1519,6 +1542,7 @@ def recalibrate(
     drafts: str = DRAFTS_OPT,
     draft: Optional[str] = DRAFT_OPT,
     kernel: Optional[str] = KERNEL_OPT,
+    tune_kernels: Optional[int] = TUNE_KERNELS_OPT,
     hub: str = HUB_OPT,
     prefix_cache: str = PREFIX_OPT,
     layout: str = LAYOUT_OPT,
@@ -1571,7 +1595,8 @@ def recalibrate(
                  eval_attempts=eval_attempts,
                  report_reuse=report_reuse, kv_tier=kv_tier, seed=seed, keep=keep, arrival_rate=arrival_rate, rate_check=rate_check,
                  confirm_rounds=confirm_rounds, min_requests=min_requests, drafts=drafts, draft=draft, hub=hub,
-                 kernel=kernel, fast=fast, text_only=text_only), layout=layout)
+                 kernel=kernel, fast=fast, text_only=text_only,
+                 tune_kernels=tune_kernels), layout=layout)
     view.stop()
     console.print(_trial_table(profile.calibration_table, winner=_winner_key(profile)))
     _print_profile(profile)
@@ -1663,6 +1688,7 @@ def compare(
     drafts: str = DRAFTS_OPT,
     draft: Optional[str] = DRAFT_OPT,
     kernel: Optional[str] = KERNEL_OPT,
+    tune_kernels: Optional[int] = TUNE_KERNELS_OPT,
     hub: str = HUB_OPT,
     prefix_cache: str = PREFIX_OPT,
     layout: str = LAYOUT_OPT,
@@ -1775,7 +1801,8 @@ def compare(
                  eval_attempts=eval_attempts,
                  report_reuse=report_reuse, kv_tier=kv_tier, seed=seed, keep=keep, arrival_rate=arrival_rate, rate_check=rate_check,
                  confirm_rounds=confirm_rounds, min_requests=min_requests, drafts=drafts, draft=draft, hub=hub,
-                 kernel=kernel, fast=fast, text_only=text_only), layout=layout)
+                 kernel=kernel, fast=fast, text_only=text_only,
+                 tune_kernels=tune_kernels), layout=layout)
     view.stop()
     _prepare_replay(profile, hw)
     _print_profile(profile)
@@ -2179,6 +2206,7 @@ def serve(
     drafts: str = DRAFTS_OPT,
     draft: Optional[str] = DRAFT_OPT,
     kernel: Optional[str] = KERNEL_OPT,
+    tune_kernels: Optional[int] = TUNE_KERNELS_OPT,
     hub: str = HUB_OPT,
     prefix_cache: str = PREFIX_OPT,
     layout: str = LAYOUT_OPT,
@@ -2372,7 +2400,8 @@ def serve(
                                              report_reuse=report_reuse, kv_tier=kv_tier, seed=seed, keep=keep, arrival_rate=arrival_rate,
                                              rate_check=rate_check, confirm_rounds=confirm_rounds,
                                              min_requests=min_requests, drafts=drafts, draft=draft, hub=hub,
-                                             kernel=kernel, fast=fast, text_only=text_only), layout=layout)
+                                             kernel=kernel, fast=fast, text_only=text_only,
+                                             tune_kernels=tune_kernels), layout=layout)
         view.stop()
     if mix is not None:
         profile = _for_traffic_mix(profile, mix)
@@ -2937,6 +2966,7 @@ def pull(
         for note in ready.notes:
             say(f"your command: {note}", "dim")
         if check_only:
+            pl.forget_tables(ready.stored_tables)  # kept only by a pull that goes on to measure
             say("The pick passed every check a launch here would make. Nothing was started; leave out --check-only to "
                 "measure it.")
             return
@@ -2957,6 +2987,7 @@ def pull(
     for line in said:
         say(line)
     if not won:
+        pl.forget_tables(ready.stored_tables)  # a pick that is not saved needs no table here
         raise typer.Exit(1)
     path = pl.save(ready, result, cons, repeats, time.monotonic() - started)
     say(f"saved {path}; nothing is served until you run")

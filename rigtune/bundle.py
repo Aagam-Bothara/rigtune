@@ -10,6 +10,10 @@ Importing checks the profile against the machine as `rigtune serve --profile` do
 extracts only regular files and directories inside the kernel cache, never overwrites a file already there, and
 checks each file it writes against the manifest. Compiled caches can hold the exporting machine's paths, so a bundle
 is meant for machines its owner controls.
+
+A pick that stages a fused-MoE kernel table (kernels `moecfg`, rigtune.moe_tables) also carries `moe-tables.json`:
+the set as data only (moe_tables.transport_record), a sibling card's shipped table by name and sha256, rebuilt from
+the importing machine's own vLLM, and a tuned table as checked rows. A bundle of any other pick has no such member.
 """
 
 from __future__ import annotations
@@ -31,6 +35,8 @@ from rigtune.models import HardwareDescriptor, Profile
 MANIFEST = "rigtune-bundle.json"
 PROFILE = "profile.json"
 CACHE = "kernel-cache"
+MOE_TABLES = "moe-tables.json"
+MAX_MOE_RECORD_BYTES = 256 * 1024
 SCHEMA = 1
 
 
@@ -94,16 +100,47 @@ def export(profile: Profile, out: Path, cache_dir: Optional[Path] = None) -> dic
     files = {rel: p for rel, p in files.items() if p.resolve() != out}  # a bundle written into the cache itself
     digests = {rel: _sha256(p) for rel, p in files.items()}
     manifest = manifest_for(profile, digests, sum(p.stat().st_size for p in files.values()))
+    members = [(MANIFEST, json.dumps(manifest, indent=1).encode()), (PROFILE, profile.model_dump_json(indent=1).encode())]
+    moe = _moe_set(profile)
+    if moe is not None:
+        from rigtune import moe_tables
+
+        try:
+            record = moe_tables.transport_record(moe)
+        except ValueError as exc:
+            raise BundleError(f"this pick stages an MoE kernel table that cannot be carried: {exc}") from None
+        members.append((MOE_TABLES, json.dumps(record, sort_keys=True, indent=1).encode()))
     out.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(out, "w:gz" if out.name.endswith(".gz") else "w") as tar:
-        for name, data in ((MANIFEST, json.dumps(manifest, indent=1).encode()),
-                           (PROFILE, profile.model_dump_json(indent=1).encode())):
+        for name, data in members:
             info = tarfile.TarInfo(name)
             info.size, info.mtime, info.mode = len(data), int(time.time()), 0o644
             tar.addfile(info, io.BytesIO(data))
         for rel, p in files.items():
             tar.add(p, arcname=f"{CACHE}/{rel}", recursive=False)
     return manifest
+
+
+def _moe_set(profile: Profile) -> Optional[str]:
+    """The MoE table set a profile's config stages (kernels `moecfg`), or None."""
+    from rigtune import kernels
+
+    return kernels.parse(profile.config.kernels).get("moecfg") if profile.config.kernels else None
+
+
+def _moe_record(tar: tarfile.TarFile) -> Optional[object]:
+    """The bundle's MoE table record as parsed JSON, or None when it has none."""
+    try:
+        info = tar.getmember(MOE_TABLES)
+    except KeyError:
+        return None
+    if not info.isfile() or info.size > MAX_MOE_RECORD_BYTES:
+        raise BundleError(f"refused: {MOE_TABLES!r} in the bundle is not a regular file of at most "
+                          f"{MAX_MOE_RECORD_BYTES} bytes")
+    try:
+        return json.loads(tar.extractfile(info).read())  # type: ignore[union-attr]
+    except (ValueError, RecursionError) as exc:  # nesting too deep for the parser is not a record either
+        raise BundleError(f"refused: {MOE_TABLES!r} is not JSON ({type(exc).__name__})") from None
 
 
 def _member_path(member: tarfile.TarInfo) -> PurePosixPath:
@@ -144,10 +181,31 @@ def import_(bundle: Path, hw: HardwareDescriptor, cache_dir: Optional[Path] = No
     from rigtune.cache import portable_problems
 
     manifest, profile = read(bundle)
-    refusals, warnings = portable_problems(profile, hw)
+    moe = _moe_set(profile)
+    with tarfile.open(bundle) as tar:
+        record = _moe_record(tar)
+    moe_files = None
+    if record is not None or moe is not None:
+        from rigtune import moe_tables
+
+        if record is None or moe is None or not isinstance(record, dict) or record.get("set") != moe:
+            raise BundleError(f"refused: the bundle's {MOE_TABLES!r} does not match its pick's MoE table set")
+        if hw.gpu is None:  # a table is for one card: with none to check against, none is accepted
+            return ImportResult(profile=profile, refusals=["its MoE kernel table is for a GPU, and this machine has no "
+                                                           "GPU"])
+        device = moe_tables.vllm_device_name(hw.gpu.name)
+        try:
+            moe_files = moe_tables.check_transport(record, device)
+        except ValueError as exc:
+            return ImportResult(profile=profile, refusals=[f"its MoE kernel table cannot be used here: {exc}"])
+    refusals, warnings = portable_problems(profile, hw, carried_moe=moe if moe_files is not None else None)
     result = ImportResult(profile=profile, refusals=refusals, warnings=warnings)
     if refusals:
         return result
+    if moe_files is not None:
+        from rigtune import moe_tables
+
+        moe_tables.save(*moe_files)
     cache_dir = cache_dir if cache_dir is not None else paths.kernel_cache_dir()
     if cache_dir is None:
         raise BundleError("RIGTUNE_KERNEL_CACHE is off, so there is no kernel cache to import into")
@@ -159,7 +217,7 @@ def import_(bundle: Path, hw: HardwareDescriptor, cache_dir: Optional[Path] = No
         for member in tar.getmembers():
             path = _member_path(member)
             if path.parts[:1] != (CACHE,) or len(path.parts) < 2:
-                if member.name in (MANIFEST, PROFILE):
+                if member.name in (MANIFEST, PROFILE, MOE_TABLES):
                     if not member.isfile():
                         raise BundleError(f"refused: {member.name!r} in the bundle is not a regular file")
                     continue

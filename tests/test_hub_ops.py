@@ -1084,14 +1084,14 @@ def test_f1_drop_unreadable_refuses_timeout_and_newer_schema_allows_missing_and_
         prepare_push(e_ok, "alice/rigtune-qwen:new-b", hub_net, public=False, drop_unreadable=("good-a",))
     assert "try again" in str(exc_net_drop.value).lower()
 
-    # 2. Newer schema entry (schema=2): MUST refuse even when listed in drop_unreadable, say "update rigtune",
+    # 2. Newer schema entry (schema=3; 2 is read since MoE tables): MUST refuse even when listed in drop_unreadable, say "update rigtune",
     # and NOT suggest --drop-unreadable.
     hub_ver = FakeHub()
     picks_ver = {"future": e_ok, "stay": e_ok}
     hub_ver.commit_files(
         "alice/rigtune-qwen",
         {
-            "picks/future.json": b'{"schema": 2, "note": "future format"}',
+            "picks/future.json": b'{"schema": 3, "note": "future format"}',
             "picks/stay.json": e_ok.to_json(),
             "index.json": build_index("Qwen/Qwen3-8B", picks_ver),
             "README.md": render_card_readme("alice/rigtune-qwen", "Qwen/Qwen3-8B", picks_ver),

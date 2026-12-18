@@ -32,7 +32,7 @@ import re
 import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from rigtune.calibrate.datasets import (CHARS_PER_TOKEN, DEFAULT_TURNS_CAP, EXPLICIT_WINDOW, FILE_PREFIX, Session,
                                         window)
@@ -142,6 +142,13 @@ class Workload:
     # measured too, and each level's cache use is recorded (calibrate/pressure.py). The load itself is unchanged.
     overload: Optional[float] = None
     longest_prompt: Optional[int] = None
+    # Each prompt's answer cap, beside `prompts`: a --workload-file line's "max_tokens", or None where its line gives
+    # none (decode_tokens applies). Empty for every workload whose file gives no cap, which is then sent as before.
+    prompt_caps: List[Optional[int]] = field(default_factory=list)
+    # Likewise each prompt's allowed answers ("labels") and its caller's wait for the whole answer ("deadline_ms"):
+    # what the level's valid and on-time labels per second are judged by. Reported, never optimised.
+    prompt_labels: List[Optional[Tuple[str, ...]]] = field(default_factory=list)
+    prompt_deadlines_ms: List[Optional[float]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.shared_prefix_tokens and not self.prefix_text:
@@ -173,7 +180,14 @@ class Workload:
 
     def head(self, n: int) -> "Workload":
         """A copy sending only the first n prompts, or for a session file drawing on only the first n sessions."""
-        return replace(self, prompts=self.prompts[:n], n_prompts=n, session_list=self.session_list[:n])
+        return replace(self, prompts=self.prompts[:n], n_prompts=n, session_list=self.session_list[:n],
+                       prompt_caps=self.prompt_caps[:n], prompt_labels=self.prompt_labels[:n],
+                       prompt_deadlines_ms=self.prompt_deadlines_ms[:n])
+
+    def cap_of(self, i: int) -> int:
+        """The answer cap prompt i is sent with: its line's own, else decode_tokens."""
+        cap = self.prompt_caps[i] if i < len(self.prompt_caps) else None
+        return cap or self.decode_tokens
 
     def turn_budget(self, concurrency: int) -> int:
         """Turns a level of a session file sends: it stops issuing new ones once they are spent (see turn_budget)."""
@@ -193,7 +207,19 @@ class Workload:
         if not self.prompts:
             self.prompts = self._generate()
             self.token_counts = []
+            self.prompt_caps = self._extra("max_tokens")
+            self.prompt_labels = self._extra("labels")
+            self.prompt_deadlines_ms = self._extra("deadline_ms")
         return self
+
+    def _extra(self, name: str) -> List[Any]:
+        """One per-line extra of the prompts _generate draws from a prompt file ("max_tokens", "labels" or
+        "deadline_ms"), in their order; [] for any other source, and for a file no line of which gives it."""
+        if self.sessions or not self.source.startswith(FILE_PREFIX):
+            return []
+        from rigtune.calibrate import datasets
+
+        return datasets.sample_extra(self.source, name, self.n_prompts, self.sample_offset)
 
     @property
     def _unique_tokens(self) -> int:
@@ -459,6 +485,14 @@ _PRESETS: Dict[str, Workload] = {
                             tpot_ceiling_ms=50.0),
     "rag-shared": Workload(name="rag-shared", prefill_tokens=6144, shared_prefix_tokens=5632, decode_tokens=64,
                            ttft_ceiling_ms=1500.0),
+    # A classifier or scorer: one long system prompt (instructions and worked examples) on every request, a distinct
+    # input each, and a label of a token or two back. Prefill and the prefix cache decide it; with one step after the
+    # first token a per-token ceiling would judge nothing, so there is none. Score it by --optimise req_s: tok/s
+    # counts two tokens a request here, whatever the model would answer. The 5,000 ms first-token ceiling is a
+    # starting guess, not a measurement: a caller's own wait is the limit to pass (--limit "ttft_p95_ms<=N").
+    "classify-shared": Workload(name="classify-shared", n_prompts=256, prefill_tokens=12544, shared_prefix_tokens=10240,
+                                decode_tokens=2, concurrencies=(8, 32, 64), ttft_ceiling_ms=5000.0,
+                                tpot_ceiling_ms=None, requests_per_slot=4),
     # Real text, for strategies that depend on content. Prompt and answer lengths are the data's and
     # the model's own; the figures here are caps.
     "sharegpt": Workload(name="sharegpt", source="sharegpt", natural_stop=True, n_prompts=64, prefill_tokens=1024,

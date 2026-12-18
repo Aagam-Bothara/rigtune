@@ -450,6 +450,32 @@ def _vllm_version() -> Tuple[int, int]:
         return (0, 0)
 
 
+def moe_tables_env(cfg: Config) -> Optional[Tuple[str, str]]:
+    """(VLLM_TUNED_CONFIG_FOLDER, the staged folder) for a config that stages an MoE table set, or None."""
+    from rigtune import moe_tables
+
+    return moe_tables.shown_env(cfg.kernels)
+
+
+def moe_table_refusal(settings: Dict[str, str]) -> Optional[str]:
+    """Why a staged MoE table set (kernels `moecfg`) cannot be measured here, or None."""
+    from rigtune import moe_tables
+
+    dig = settings.get("moecfg")
+    if dig is None:
+        return None
+    if os.environ.get(moe_tables.ENV):
+        # The caller's environment wins over a launch's runtime_env (base.Process.start): vLLM would read the user's
+        # folder, not the staged one, and the trial would measure something other than its config.
+        return f"{moe_tables.ENV} is set in this environment, and vLLM would read that folder, not the staged table"
+    try:
+        if moe_tables.load(dig) is None:
+            return f"MoE table set {dig} is not stored on this machine ({moe_tables.store_dir()})"
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
 def kernel_cache_env() -> Dict[str, str]:
     """Every cache a vLLM launch writes, in rigtune's kernel cache, or nothing when RIGTUNE_KERNEL_CACHE turns it off.
 
@@ -1354,7 +1380,8 @@ class VllmBackend(BaseBackend):
         if cfg.kernels is not None:
             facts, settings = _engine_facts(), kernels.parse(cfg.kernels)
             return (kernels.vllm_unconfirmed(settings, facts)
-                    or kernels.vllm_refusal(settings, cfg.kv_dtype, facts.version))
+                    or kernels.vllm_refusal(settings, cfg.kv_dtype, facts.version)
+                    or moe_table_refusal(settings))
         return None
 
     def kernels_refusal(self, cfg: Config, hw: HardwareDescriptor) -> Optional[str]:
@@ -1611,7 +1638,15 @@ class VllmBackend(BaseBackend):
             args += ["--kv-transfer-config", json.dumps(vllm_tier_config(cfg, port))]
         if cfg.text_only:
             args += ["--language-model-only"]
-        return LaunchSpec(args=args, env=env, runtime_env=kernel_cache_env())
+        runtime_env = kernel_cache_env()
+        prestart: List[Callable[[], object]] = []
+        shown = moe_tables_env(cfg)
+        if shown is not None:  # a machine-local folder: changes no recorded command; staged at start, not here
+            from rigtune import moe_tables
+
+            runtime_env[shown[0]] = shown[1]
+            prestart.append(functools.partial(moe_tables.stage, kernels.parse(cfg.kernels)["moecfg"]))
+        return LaunchSpec(args=args, env=env, runtime_env=runtime_env, prestart=prestart)
 
     def launch_note(self) -> Optional[str]:
         return arctic_plugin_note()

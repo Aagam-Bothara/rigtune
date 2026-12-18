@@ -716,13 +716,30 @@ class TrialMetrics(BaseModel):
     task_p95_s: Optional[float] = None
     tasks_done: Optional[int] = None
     tasks_unfinished: Optional[int] = None
+    # A --workload-file whose lines list their allowed "labels" (calibrate/measure.py judge_label): requests judged,
+    # answers that were one of their labels and those per second of the level; of the requests whose line also set
+    # "deadline_ms", how many answered a label within it, and per second. Reported, never optimised; left out of the
+    # file when unset, so every other level is written as before.
+    labelled_requests: Optional[int] = None
+    valid_labels: Optional[int] = None
+    valid_labels_s: Optional[float] = None
+    deadline_requests: Optional[int] = None
+    on_time_labels: Optional[int] = None
+    on_time_labels_s: Optional[float] = None
+    # A trial of a shared-prefix workload (calibrate/measure.py _cold_pass): its warm-up as the first cold pass, one
+    # request per user at the busiest level before the shared prefix was cached, kernels compiling on first use
+    # included: concurrency, requests, failed, wall_s, req_s, ttft_ms, ttft_p95_ms. Reported beside the primed levels,
+    # never scored; left out of the file when empty, so every other trial is written as before.
+    cold_pass: Dict[str, Any] = Field(default_factory=dict)
 
     @model_serializer(mode="wrap")
     def _omit_unset_answers(self, handler) -> Dict[str, Any]:
         data = handler(self)
         for name in ("answers", "spec_acceptance", "hw_slowdown_share", "sw_thermal_share", "host",
                      "client_lag_p99_ms", "client_lag_max_ms", "client_busy_share", "remeasured",
-                     "task_p50_s", "task_p95_s", "tasks_done", "tasks_unfinished", "working_set_sessions"):
+                     "task_p50_s", "task_p95_s", "tasks_done", "tasks_unfinished", "working_set_sessions",
+                     "labelled_requests", "valid_labels", "valid_labels_s", "deadline_requests", "on_time_labels",
+                     "on_time_labels_s"):
             if data.get(name) is None:
                 data.pop(name, None)
         if not data.get("client_bound"):
@@ -731,6 +748,8 @@ class TrialMetrics(BaseModel):
             data.pop("suspect", None)
         if not data.get("cache_pressure"):
             data.pop("cache_pressure", None)
+        if not data.get("cold_pass"):
+            data.pop("cold_pass", None)
         return data
 
     # A trial is not invalidated by a couple of degenerate requests. Small models sometimes emit
@@ -828,6 +847,11 @@ class StartupCost(BaseModel):
     after_pools_gib: Optional[float] = None
     after_capture_gib: Optional[float] = None
     rewrites: List[str] = Field(default_factory=list)  # settings the engine said it changed, "cudagraph_mode=NAME"
+    # vLLM's fused-MoE kernel tables (memlog._MOE_MISS / _MOE_HIT): every path it looked in before falling back to
+    # its default kernel config, and every table it loaded. None when no such line was found, so a record without
+    # them is written as before.
+    moe_default: Optional[List[str]] = None
+    moe_loaded: Optional[List[str]] = None
     parsed: List[str] = Field(default_factory=list)  # which lines were found: an empty list read nothing
 
 

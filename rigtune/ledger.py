@@ -345,7 +345,9 @@ class Ledger:
             "outcome": {"kind": kind or "ok", "launched": res.launched},
         }
         if res.startup is not None:  # beside the trial, so a rebuilt profile reads the same trial as before
-            record["startup"] = res.startup.model_dump(mode="json")
+            # The MoE table lookups only where a line was found, so a record without one is written as before.
+            record["startup"] = res.startup.model_dump(mode="json", exclude={
+                name for name in ("moe_default", "moe_loaded") if getattr(res.startup, name) is None})
         if res.timing is not None:
             record["timing"] = res.timing.model_dump(mode="json", exclude_none=True)
         record["trial"] = trial

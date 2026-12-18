@@ -17,7 +17,7 @@ from rich.text import Text
 
 from rigtune import cache, hardware
 from rigtune.hub.client import HFHub, Hub
-from rigtune.hub.entry import HubError, config_of, pack, pins_of
+from rigtune.hub.entry import HubError, config_of, pack, pins_of, table_kind, table_line
 from rigtune.hub.ops import commit_push, prepare_push, pull, search
 from rigtune.models import HardwareDescriptor, ModelSpec, Profile
 
@@ -129,6 +129,8 @@ def search_cmd(
         fit_label = item.fit.level if item.fit is not None else "-"
         hw_str = f"{e.hardware.gpu_count}x {e.hardware.gpu_name}" if e.hardware.gpu_count else "CPU"
         eng_str = f"{e.engine.name} {e.engine.version}"
+        if table_kind(e) is not None:
+            eng_str += f" +{table_kind(e)} MoE table"
         wl_str = f"{e.workload.name} ({e.workload.objective})"
         tok_str = f"{e.metrics.tok_s:.1f}"
         if e.accuracy is not None:
@@ -210,6 +212,8 @@ def pull_cmd(
     if pins:
         pin_text = ", ".join(f"{repo}@{sha}" for repo, sha in sorted(pins.items()))
         out.print(f"[bold]pins[/]:     {escape(pin_text)}", soft_wrap=True)
+    if (line := table_line(e)) is not None:
+        out.print(escape(line), soft_wrap=True)
 
     delta = ""
     if e.metrics.baseline_tok_s and e.metrics.baseline_tok_s > 0:

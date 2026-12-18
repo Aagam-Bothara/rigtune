@@ -364,7 +364,24 @@ class Supervisor:
             logger.info("%s ready on %s (pid %s)", self.backend.name, self.base_url, process.pid)
         self.startup = self._startup_record(process)
         logger.info(startup_summary(self.backend.name, self.startup))
+        self._check_moe_table()
         return True
+
+    def _check_moe_table(self) -> None:
+        """Warn when the served config stages an MoE table set (kernels `moecfg`) that the engine's log does not say
+        it loaded: the server runs on vLLM's default kernel config then, which is not what calibration measured."""
+        from rigtune import kernels, moe_tables
+
+        dig = kernels.parse(self.cfg.kernels).get("moecfg") if self.cfg.kernels else None
+        if dig is None or self.startup is None:
+            return
+        try:
+            record = moe_tables.load(dig)
+        except ValueError:
+            record = None
+        if not moe_tables.loaded(dig, list(record["files"]) if record else [], self.startup.moe_loaded):
+            logger.warning("vLLM did not log loading MoE table set %s from its staged folder: it is serving with its "
+                           "default MoE kernel config, which is not the configuration that was measured", dig)
 
     def _startup_record(self, process: Process) -> StartupCost:
         """The start-up record calibration keeps for a trial, read from this start's lines of the log, which every

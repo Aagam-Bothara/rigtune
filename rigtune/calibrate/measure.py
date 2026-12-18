@@ -17,6 +17,7 @@ import queue
 import random
 import re
 import statistics
+import string
 import threading
 import time
 from collections import Counter
@@ -528,6 +529,10 @@ class RequestOutcome:
     text: str = ""  # the answer, while the scheduler needs it for the next step's history
     skipped: Optional[str] = None  # not a request: "cut" (the next prompt would not fit) or "truncated" (budget spent)
     finish_reason: Optional[str] = None  # the last finish_reason the stream sent: "stop", "length", ...
+    # A --workload-file line with "labels" (judge_label): whether its answer was one of them, and with "deadline_ms"
+    # too, whether it was and the whole answer came within the deadline. None where the line gave nothing to judge.
+    label_ok: Optional[bool] = None
+    on_time: Optional[bool] = None
 
 
 # What counts as generated output in a streamed choice, for the time to first token: the answer's text, or the
@@ -723,11 +728,11 @@ async def _drive(
 
     async with _client(concurrency, headers=hooks.headers) as client:
 
-        async def worker(prompt: str) -> None:
+        async def worker(i: int, prompt: str) -> None:
             body: Dict[str, Any] = {
                 "model": hooks.model_name or "model",
                 "prompt": prompt,
-                "max_tokens": workload.decode_tokens,
+                "max_tokens": workload.cap_of(i),  # a --workload-file line's own cap, else the workload's
                 "temperature": workload.temperature,
                 "stream": True,
                 # Fixed-length answers for synthetic prompts; real-text workloads stop when the model does.
@@ -735,19 +740,45 @@ async def _drive(
             }
             if hooks.stream_usage:
                 body["stream_options"] = {"include_usage": True}
+            labels = workload.prompt_labels[i] if i < len(workload.prompt_labels) else None
+            deadline = workload.prompt_deadlines_ms[i] if i < len(workload.prompt_deadlines_ms) else None
             async with sem:
-                texts = {"keep_text": True} if keep_text else {}  # the call is unchanged unless text is kept
+                # The call is unchanged unless text is kept: for answer statistics, or to judge a labelled answer.
+                texts = {"keep_text": True} if keep_text or labels is not None else {}
                 # Only measured, single-client-process closed-loop traffic receives a clock.
                 # Several calls can be in flight. The first success to return owns both offsets.
                 start = timing.elapsed() if timing is not None and timing.first_request_end_s is None else None
-                outcome = await _one_request(client, url, body, timeout, counter, **texts)
-                if timing is not None and timing.first_request_end_s is None and outcome.ok:
+                out = await _one_request(client, url, body, timeout, counter, **texts)
+                if timing is not None and timing.first_request_end_s is None and out.ok:
                     timing.first_request_end_s = timing.elapsed()
                     timing.first_request_start_s = start
-                results.append(outcome)
+            judge_label(out, labels, deadline)
+            if not keep_text:
+                out.text = ""  # read only to be judged: no answer is kept past that
+            results.append(out)
 
-        await asyncio.gather(*(worker(p) for p in workload.prompts))
+        await asyncio.gather(*(worker(i, p) for i, p in enumerate(workload.prompts)))
     return results
+
+
+_AROUND = string.whitespace + string.punctuation
+
+
+def label_matches(answer: str, labels: Sequence[str]) -> bool:
+    """Whether an answer is exactly one of the allowed labels once whitespace and punctuation around it are stripped,
+    ignoring case: "  gao. " and "**GAO**" are GAO, "G A O" and "GAO, CBO" are neither."""
+    said = answer.strip(_AROUND).casefold()
+    return bool(said) and any(said == label.strip(_AROUND).casefold() for label in labels)
+
+
+def judge_label(o: RequestOutcome, labels: Optional[Sequence[str]], deadline_ms: Optional[float]) -> None:
+    """Judge one request's answer against its line's labels and deadline (RequestOutcome.label_ok, on_time). A request
+    that failed gave no valid label. Nothing to judge without labels: a deadline alone is not judged."""
+    if labels is None:
+        return
+    o.label_ok = o.ok and label_matches(o.text, labels)
+    if deadline_ms is not None:
+        o.on_time = o.label_ok and o.duration_s * 1000 <= deadline_ms
 
 
 OPEN_LOOP_REQUESTS = 24
@@ -800,11 +831,11 @@ async def _drive_open(base_url: str, hooks: LlmtraceHooks, workload: Workload, t
     # Open loop: every arrival can be in flight at once.
     async with _client(min(len(times), len(workload.prompts)), headers=hooks.headers) as client:
 
-        async def one(at: float, prompt: str) -> None:
+        async def one(i: int, at: float, prompt: str) -> None:
             nonlocal in_flight, peak
             await asyncio.sleep(max(0.0, t0 + at - loop.time()))
             body: Dict[str, Any] = {"model": hooks.model_name or "model", "prompt": prompt,
-                                    "max_tokens": workload.decode_tokens, "temperature": workload.temperature,
+                                    "max_tokens": workload.cap_of(i), "temperature": workload.temperature,
                                     "stream": True, "ignore_eos": not workload.natural_stop}
             if hooks.stream_usage:
                 body["stream_options"] = {"include_usage": True}
@@ -815,7 +846,7 @@ async def _drive_open(base_url: str, hooks: LlmtraceHooks, workload: Workload, t
             finally:
                 in_flight -= 1
 
-        await asyncio.gather(*(one(at, p) for at, p in zip(times, workload.prompts)))
+        await asyncio.gather(*(one(i, at, p) for i, (at, p) in enumerate(zip(times, workload.prompts))))
     await asyncio.sleep(max(0.0, t0 + window - loop.time()))  # the last gap is idle the card pays for too
     return results, loop.time() - t0, peak
 
@@ -1191,6 +1222,7 @@ def _metrics_from(outcomes: List[RequestOutcome], wall_s: float, concurrency: in
         **sessions,
         **tiers,
     )
+    _label_stats(m, outcomes, wall_s)
     # A few distinct errors, so "12/48 requests failed" says why.
     m.errors = list(dict.fromkeys((o.error or "")[:200] for o in outcomes if not o.ok and o.error))[:3]
     if not ok:
@@ -1205,6 +1237,21 @@ def _metrics_from(outcomes: List[RequestOutcome], wall_s: float, concurrency: in
     m.tpot_ms = statistics.fmean(tpots) if tpots else None
     m.tok_s = m.output_tokens / wall_s if wall_s > 0 else 0.0
     return m
+
+
+def _label_stats(m: TrialMetrics, outcomes: List[RequestOutcome], wall_s: float) -> None:
+    """A level's labelled answers (judge_label): how many requests had labels, how many answered one, and per second of
+    the level; then of those with a deadline too, how many answered one in time. Unset without labels, so a level of
+    any other workload is recorded as before; the on-time figures likewise without deadlines."""
+    judged = [o for o in outcomes if o.label_ok is not None]
+    if not judged or not wall_s > 0:
+        return
+    m.labelled_requests, m.valid_labels = len(judged), sum(o.label_ok for o in judged)
+    m.valid_labels_s = m.valid_labels / wall_s
+    timed = [o for o in judged if o.on_time is not None]
+    if timed:
+        m.deadline_requests, m.on_time_labels = len(timed), sum(o.on_time for o in timed)
+        m.on_time_labels_s = m.on_time_labels / wall_s
 
 
 def _session_stats(outcomes: List[RequestOutcome], wall_s: float) -> Dict[str, Any]:
@@ -1444,6 +1491,23 @@ def spec_counters(base_url: str, hooks: LlmtraceHooks) -> Optional[Tuple[float, 
     return (sums[0], sums[1], sums[2], *(by_position[i] for i in range(len(by_position))))
 
 
+def _cold_pass(outcomes: List[RequestOutcome], wall_s: float, users: int) -> Dict[str, Any]:
+    """The warm-up of a shared-prefix workload as its first cold pass (TrialMetrics.cold_pass): one request per user at
+    the busiest level, sent before the shared prefix is cached. It also pays for kernels compiling on first use."""
+    m = _metrics_from(outcomes, wall_s, users)
+    done = m.requests - m.failed
+    return {"concurrency": users, "requests": m.requests, "failed": m.failed, "wall_s": round(wall_s, 3),
+            "req_s": round(done / wall_s, 3) if wall_s > 0 and done else None,
+            "ttft_ms": round(m.ttft_ms, 1) if m.ttft_ms is not None else None,
+            "ttft_p95_ms": round(m.ttft_p95_ms, 1) if m.ttft_p95_ms is not None else None}
+
+
+def _reads_prefix_counters(workload: Workload) -> bool:
+    """Whether a level reads the engine's prefix-cache counters around itself (_engine_reuse): a session file's, whose
+    history is the prefix, and a workload whose prompts share one, where the hits are what it measures."""
+    return bool(workload.sessions or workload.shared_prefix_tokens > 0)
+
+
 def _engine_reuse(m: TrialMetrics, before: Optional[Counters], after: Optional[Counters]) -> None:
     """Fall back to vLLM's prefix-cache counters for a level whose replies reported no cached tokens."""
     if m.reuse_source != "none" or before is None or after is None:
@@ -1575,16 +1639,8 @@ def _drive_clients(base_url: str, hooks: LlmtraceHooks, workload: Workload, conc
     """
     import multiprocessing as mp
 
-    units = workload.session_list if workload.sessions else workload.prompts  # a session is never split
-    parts = _split_level(units, clients, concurrency, sessions=bool(workload.sessions))
-    shards = [s for s, _ in parts]
-    weights = [u for _, u in parts]
-    # A session level's turns and pool, dealt in proportion to the users and adding up exactly.
-    turns = _apportion(workload.turn_budget(concurrency), weights) if workload.sessions else [0] * len(parts)
-    pools = (_apportion(workload.session_pool, weights) if workload.sessions and workload.session_pool
-             else [0] * len(parts))
-    sharded = [_shard(workload, s, concurrency=concurrency, turns=turns[i], pool=pools[i])
-               for i, (s, _) in enumerate(parts)]
+    parts = _level_parts(workload, clients, concurrency)
+    sharded = [w for w, _ in parts]
     ctx = mp.get_context("spawn")
     ready, out, go = ctx.Queue(), ctx.Queue(), ctx.Event()
     shared_open = _finish_count(ctx, workload, len(parts))
@@ -1592,7 +1648,7 @@ def _drive_clients(base_url: str, hooks: LlmtraceHooks, workload: Workload, conc
     procs = [ctx.Process(target=_client_main, daemon=True,
                          args=(i, base_url, hooks, sharded[i], u, timeout, ready, go, out, keep_text),
                          kwargs=shared)
-             for i, (s, u) in enumerate(parts)]
+             for i, (_, u) in enumerate(parts)]
 
     def close_clients(remaining: Callable[[], float]) -> None:
         # Signal every producer before joining any. A client may be stuck flushing a Queue.
@@ -1638,11 +1694,10 @@ def _drive_clients(base_url: str, hooks: LlmtraceHooks, workload: Workload, conc
         for p in procs:
             p.join(timeout=10)
     merged: List[RequestOutcome] = []
-    for i, s in enumerate(shards):
+    for i, w in enumerate(sharded):
         died = RequestOutcome(ok=False, error="load-generator process died")
-        shard_budget = sharded[i].level_turns if workload.sessions else 0
-        merged += results.get(i) or [died] * (len(s) if not workload.sessions else
-                                              min(sum(x.turns for x in s), shard_budget))
+        merged += results.get(i) or [died] * (len(w.prompts) if not workload.sessions else
+                                              min(sum(x.turns for x in w.session_list), w.level_turns))
     return merged, wall
 
 
@@ -1665,6 +1720,28 @@ def _apportion(total: int, weights: List[int]) -> List[int]:
     for i in sorted(range(len(weights)), key=lambda i: (-(exact[i] - out[i]), i))[:total - sum(out)]:
         out[i] += 1
     return out
+
+
+def _level_parts(workload: Workload, clients: int, concurrency: int) -> List[Tuple[Workload, int]]:
+    """A level dealt to its load-generator processes, as (that process's workload, its users): _split_level's
+    prompts or whole sessions, each prompt with its own answer cap, and for sessions the level's turns and pool
+    apportioned to the users."""
+    units = workload.session_list if workload.sessions else workload.prompts  # a session is never split
+    parts = _split_level(units, clients, concurrency, sessions=bool(workload.sessions))
+    weights = [u for _, u in parts]
+    # A session level's turns and pool, dealt in proportion to the users and adding up exactly.
+    turns = _apportion(workload.turn_budget(concurrency), weights) if workload.sessions else [0] * len(parts)
+    pools = (_apportion(workload.session_pool, weights) if workload.sessions and workload.session_pool
+             else [0] * len(parts))
+    sharded = [_shard(workload, s, concurrency=concurrency, turns=turns[i], pool=pools[i])
+               for i, (s, _) in enumerate(parts)]
+    if not workload.sessions:  # each prompt's own cap, labels and deadline, dealt by position as the prompts were
+        for name in ("prompt_caps", "prompt_labels", "prompt_deadlines_ms"):
+            values = getattr(workload, name)
+            if values:
+                dealt = [v for v, _ in _split_level(values, clients, concurrency)]
+                sharded = [replace(w, **{name: v}) for w, v in zip(sharded, dealt)]
+    return [(w, u) for w, (_, u) in zip(sharded, parts)]
 
 
 def _split_level(units: list, clients: int, concurrency: int, sessions: bool = False) -> List[Tuple[list, int]]:
@@ -1760,7 +1837,7 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
 
     resampled = False
     tailed = False
-    counters = _prefix_counters(base_url, hooks) if workload.sessions else None  # outside the measured window
+    counters = _prefix_counters(base_url, hooks) if _reads_prefix_counters(workload) else None  # outside the window
     windows: List[Any] = []  # one telemetry window per run of requests, each opened as its requests go out
     closed: List[Any] = []
     watch: Union[CacheWatch, LayoutWatch, None] = None
@@ -2002,6 +2079,7 @@ def run_trial(
     if not workload.fitted:
         workload.fit_prompts(counter)
     prompt_tokens = workload.measured_prompt_tokens(counter) or 0
+    cold: Dict[str, Any] = {}
     if warmup:
         # One short request per slot at the busiest level. Kernels that compile on first use (Triton attention,
         # the sampler, speculative decoding) otherwise compile during the first batched level measured: on an
@@ -2020,7 +2098,10 @@ def run_trial(
         if timing is not None:
             timing.warmup_start_s = timing.elapsed()
         try:
-            asyncio.run(_drive(base_url, hooks, small, top, request_timeout, counter))
+            started = time.perf_counter()
+            sent = asyncio.run(_drive(base_url, hooks, small, top, request_timeout, counter))
+            if workload.shared_prefix_tokens > 0 and not workload.sessions:
+                cold = _cold_pass(sent, time.perf_counter() - started, top)
         except Exception as exc:
             logger.debug("warmup failed: %s", exc)
         if timing is not None:
@@ -2110,6 +2191,7 @@ def run_trial(
         token_count_source=worst_source(x.token_count_source for x in per_level.values()),
         prompt_tokens=prompt_tokens,
         by_concurrency=per_level,
+        cold_pass=cold,
         # The doctor's doubts about any level, the level the summary reports first; the worst share of any level.
         suspect=doctor.merge_suspects([best.suspect] + [x.suspect for x in per_level.values()]),
         host=_worst_host(x.host for x in per_level.values()),

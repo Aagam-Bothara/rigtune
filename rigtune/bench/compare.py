@@ -27,7 +27,7 @@ from rigtune.backends.base import BaseBackend
 from rigtune.calibrate import doctor
 from rigtune.bench.references import OllamaReference, ollama_tag_for, reference_configs
 from rigtune.bench.rows import ExtraRow
-from rigtune.calibrate.objectives import CUSTOM, Constraints, parse_goal, resolve_goal
+from rigtune.calibrate.objectives import CUSTOM, METRICS, Constraints, Goal, parse_goal, resolve_goal
 from rigtune.calibrate.search import SubprocessTrialRunner, TrialRunner
 from rigtune.calibrate.workload import Workload, get_workload
 from rigtune.hardware import hardware_hash
@@ -71,6 +71,11 @@ class RunRecord(BaseModel):
     scored_tok_s: Optional[float] = None
     scored_ttft_p95_ms: Optional[float] = None
     scored_tpot_ms: Optional[float] = None
+    # Completed requests per second at the scored level, under a goal that names req_s; else left out of the file.
+    scored_req_s: Optional[float] = None
+    # Valid and on-time labels per second at the scored level, when the workload's lines carry labels; else left out.
+    scored_valid_labels_s: Optional[float] = None
+    scored_on_time_labels_s: Optional[float] = None
     error: Optional[str] = None  # the first line, for a run that failed
     started_at: Optional[float] = None  # wall clock, seconds since the epoch
     ended_at: Optional[float] = None
@@ -78,6 +83,14 @@ class RunRecord(BaseModel):
     level_answers: Dict[str, AnswerStats] = Field(default_factory=dict)  # every level's, by number of users
     gpu_state: List[Dict[str, Any]] = Field(default_factory=list)  # each GPU's power limit, temperature
     engine_logs: List[str] = Field(default_factory=list)  # the engine log files it wrote, by name
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_req_s(self, handler) -> Dict[str, Any]:
+        data = handler(self)
+        for name in ("scored_req_s", "scored_valid_labels_s", "scored_on_time_labels_s"):
+            if data.get(name) is None:
+                data.pop(name, None)
+        return data
 
 
 class AnswerCheck(BaseModel):
@@ -125,6 +138,17 @@ class ComparisonRow(BaseModel):
     # A custom goal's optimised metric at the scored level (objectives.Goal.reader); unset under a preset, and then
     # left out of the file, so a preset comparison is written exactly as before goals.
     scored_objective: Optional[float] = None
+    # Completed requests per second at the scored level, under a goal that names req_s (as optimised or limited);
+    # else unset and left out of the file.
+    scored_req_s: Optional[float] = None
+    # Valid and on-time labels per second at the scored level (TrialMetrics.valid_labels_s), when the workload's lines
+    # carry labels; else unset and left out of the file. Reported, never weighed.
+    scored_valid_labels_s: Optional[float] = None
+    scored_on_time_labels_s: Optional[float] = None
+    # The prefix-cache hits a flat level of a shared-prefix workload measured at the scored level (prefix_reuse, from
+    # the replies or the engine's counters as scored_reuse_source says); unset, and left out, where none was measured.
+    scored_prefix_reuse: Optional[float] = None
+    scored_reuse_source: Optional[str] = None
     meets_slo: Optional[bool] = None
     calibration_seconds: float = 0.0
     calibration_trials: int = 0
@@ -144,7 +168,8 @@ class ComparisonRow(BaseModel):
     @model_serializer(mode="wrap")
     def _omit_unset_provenance(self, handler) -> Dict[str, Any]:
         data = _drop(handler(self), ("kind", "source", "run_records", "answer_check", "launch_env",
-                                     "scored_objective"))
+                                     "scored_objective", "scored_req_s", "scored_valid_labels_s",
+                                     "scored_on_time_labels_s", "scored_prefix_reuse", "scored_reuse_source"))
         if self.gpus == 1:  # written only for a multi-GPU row, so a one-GPU row reads as it always did
             data.pop("gpus", None)
         return data
@@ -220,6 +245,11 @@ def results_path(hw_hash: str, spec: ModelSpec, workload: str, objective: str, o
     return (out or results_dir()) / f"{hw_hash}__{spec.safe_id}__{workload}__{objective}.json"
 
 
+def _names_req_s(goal: Goal) -> bool:
+    """Whether a goal optimises or limits completed requests per second, so its rows record them."""
+    return goal.optimise == "req_s" or any(lim.metric == "req_s" for lim in goal.limits)
+
+
 def _score_row(row: ComparisonRow, objective: str, cons: Constraints) -> None:
     """Fill the scored_* fields from the concurrency level the objective would pick."""
     from rigtune.calibrate.objectives import rank
@@ -240,9 +270,14 @@ def _score_row(row: ComparisonRow, objective: str, cons: Constraints) -> None:
     row.scored_ttft_p95_ms = m.ttft_p95_ms
     row.scored_tpot_ms = m.tpot_ms
     row.scored_joules_per_token = m.joules_per_token
+    row.scored_valid_labels_s, row.scored_on_time_labels_s = m.valid_labels_s, m.on_time_labels_s
+    if m.prefix_reuse is not None and not m.sessions:  # a session level's reuse has its own fields and report
+        row.scored_prefix_reuse, row.scored_reuse_source = m.prefix_reuse, m.reuse_source
     if objective == CUSTOM:
         goal = resolve_goal(objective, cons).for_trial(tr)
         row.scored_objective = goal.reader(goal.optimise)(m)
+        if _names_req_s(goal):
+            row.scored_req_s = METRICS["req_s"].read(m)
     row.meets_slo = ranked[0].feasible
 
 
@@ -255,7 +290,9 @@ def run_record(row: ComparisonRow, repeat: int, position: int, started: Optional
                      scored_concurrency=row.scored_concurrency,
                      scored_tok_s=row.scored_tok_s if row.ok else None,
                      scored_ttft_p95_ms=row.scored_ttft_p95_ms, scored_tpot_ms=row.scored_tpot_ms,
-                     error=error, started_at=started, ended_at=ended,
+                     scored_req_s=row.scored_req_s if row.ok else None,
+                     scored_valid_labels_s=row.scored_valid_labels_s if row.ok else None,
+                     scored_on_time_labels_s=row.scored_on_time_labels_s if row.ok else None, error=error, started_at=started, ended_at=ended,
                      answers=level.answers if level is not None else row.metrics.answers,
                      level_answers={k: m.answers for k, m in row.metrics.by_concurrency.items()
                                     if m.answers is not None})
@@ -468,6 +505,19 @@ def name_only(arg: str) -> str:
     if short and is_path(short.group(2)):
         return short.group(1) + last_part(short.group(2))
     return last_part(arg) if is_path(arg) else arg
+
+
+def launch_env_shown(cfg: Config, env: Dict[str, str]) -> Dict[str, str]:
+    """The environment a row's engine was launched with, as a report shows it: `env`, and the staged folder of an MoE
+    table set the config names (VLLM_TUNED_CONFIG_FOLDER), without which its launch line runs vLLM's default MoE
+    kernels."""
+    from rigtune import moe_tables
+
+    out = dict(env)
+    shown = moe_tables.shown_env(cfg.kernels)
+    if shown is not None:
+        out[shown[0]] = shown[1]
+    return out
 
 
 def scrub_text(text: str) -> str:
@@ -1082,7 +1132,7 @@ def compare(
             from rigtune.pairing import redact_paths
             row.launch_args = [redact_paths(arg, models[cfg.backend].spec_paths) for arg in launch.args]
             if origin is not None:  # with provenance, the environment each engine was launched with too
-                row.launch_env = dict(launch.env)
+                row.launch_env = launch_env_shown(cfg, launch.env)
         except Exception:
             pass
         tr = runner.run(cfg, f"compare:{label}")
@@ -1214,6 +1264,13 @@ def save(result: ComparisonResult, out: Optional[Path] = None, path: Optional[Pa
     return path
 
 
+def _hits(r: ComparisonRow) -> str:
+    """A row's measured prefix-cache hits and where they were read, or "-" where none were measured."""
+    if r.scored_prefix_reuse is None:
+        return "-"
+    return f"{r.scored_prefix_reuse * 100:.0f}% ({r.scored_reuse_source})"
+
+
 def _f(x: Optional[float], nd: int = 0) -> str:
     return "-" if x is None else f"{x:.{nd}f}"
 
@@ -1224,17 +1281,26 @@ def to_markdown(result: ComparisonResult) -> str:
     if result.goal is not None:  # a custom goal names its own limits; the TTFT field is only the workload's
         limits = f"`{result.goal}`" + (f" (TPOT ≤ {result.tpot_ceiling_ms:.0f} ms)" if result.tpot_ceiling_ms
                                        else "")
+    # req/s is a column only for a goal that names it, so every other report reads exactly as before.
+    req = result.goal is not None and _names_req_s(parse_goal(result.goal))
+    # Valid and on-time labels per second, likewise only when some row measured them (its lines carry labels).
+    valid = any(r.ok and r.scored_valid_labels_s is not None for r in result.rows)
+    timed = any(r.ok and r.scored_on_time_labels_s is not None for r in result.rows)
+    hits = any(r.ok and r.scored_prefix_reuse is not None for r in result.rows)  # measured, never estimated
+    extra = ((" req/s |" if req else "") + (" valid labels/s |" if valid else "")
+             + (" on-time labels/s |" if timed else "") + (" prefix hits |" if hits else ""))
     lines = [
         f"**{result.gpu or result.cpu}** · {result.model_id} · workload `{result.workload}` · objective "
         f"`{result.objective}` {limits}",
         "",
-        "| runtime / config | tok/s | TTFT p50 | TTFT p95 | TPOT | peak mem | W | J/tok | SLO | calib |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        f"| runtime / config | tok/s |{extra} TTFT p50 | TTFT p95 | TPOT | peak mem | W | J/tok | SLO | calib |",
+        "|---|---|---|---|---|---|---|---|---|---|" + "---|" * extra.count("|"),
     ]
     for r in result.rows:
         name = f"**rigtune** → {r.config_key}" if r.label == "rigtune" else f"{r.label} ({r.config_key})"
         if not r.ok:
-            lines.append(f"| {name} | failed: {(r.error or '').splitlines()[0][:60]} | | | | | | | | |")
+            lines.append(f"| {name} | failed: {(r.error or '').splitlines()[0][:60]} | | | | | | | | |"
+                         + " |" * extra.count("|"))
             continue
         m = r.metrics
         calib = f"{r.calibration_seconds:.0f}s / {r.calibration_trials}" if r.label == "rigtune" else "-"
@@ -1242,10 +1308,31 @@ def to_markdown(result: ComparisonResult) -> str:
         spread = (f" (median of {r.repeats}, spread {r.tok_s_spread_pct:.1f}%)"
                   if r.repeats > 1 and r.tok_s_spread_pct is not None else "")
         lines.append(
-            f"| {name} | {_f(r.scored_tok_s)} @c{r.scored_concurrency}{spread} | {_f(r.scored_ttft_ms)} | "
+            f"| {name} | {_f(r.scored_tok_s)} @c{r.scored_concurrency}{spread} | "
+            + (f"{_f(r.scored_req_s, 2)} | " if req else "")
+            + (f"{_f(r.scored_valid_labels_s, 2)} | " if valid else "")
+            + (f"{_f(r.scored_on_time_labels_s, 2)} | " if timed else "")
+            + (f"{_hits(r)} | " if hits else "") + f"{_f(r.scored_ttft_ms)} | "
             f"{_f(r.scored_ttft_p95_ms)} | {_f(r.scored_tpot_ms, 1)} | {mem} GB | {_f(m.power_w)} | "
             f"{_f(r.scored_joules_per_token, 3)} | {'yes' if r.meets_slo else 'no'} | {calib} |"
         )
+    colds = [_cold_line(r) for r in result.rows if r.ok and r.metrics.cold_pass]
+    if colds:
+        lines += ["", "_cold first pass (the warm-up, one request per user before the shared prefix was cached; it also "
+                      "pays for kernels compiling on first use), then the primed scored level: " + "; ".join(colds)
+                  + "_"]
     if result.notes:
         lines += [""] + [f"_{n}_" for n in result.notes]
     return "\n".join(lines)
+
+
+def _cold_line(r: ComparisonRow) -> str:
+    """One row's cold first pass beside its primed scored level, for the report."""
+    c = r.metrics.cold_pass
+    rate = f" ({c['req_s']:.2f} req/s)" if c.get("req_s") is not None else ""
+    level = r.metrics.by_concurrency.get(str(r.scored_concurrency)) if r.scored_concurrency else None
+    done = (level.requests - level.failed) / level.duration_s if level and level.duration_s > 0 else None
+    primed = (f"{done:.2f} req/s at {r.scored_concurrency} users, first token p95 {_f(r.scored_ttft_p95_ms)} ms"
+              if done is not None else "not measured")
+    return (f"{r.label}: {c['requests']} requests at {c['concurrency']} users in {c['wall_s']:.1f} s{rate}, first "
+            f"token p95 {_f(c.get('ttft_p95_ms'))} ms; primed: {primed}")

@@ -237,6 +237,18 @@ def _check_kernels_for_gpu(
         refusal = kernels.vllm_refusal(parsed_k, entry.settings.kv_dtype, ver_for_rules, cap)
         if refusal:
             _append_unique(no_reasons, refusal)
+        if "moecfg" in parsed_k and entry.moe_tables is not None:
+            from rigtune import moe_tables
+
+            if kernels.release(ver_for_rules, 2) != (0, 33):
+                _append_unique(no_reasons, f"its MoE kernel table is staged through VLLM_TUNED_CONFIG_FOLDER as vLLM "
+                                           f"0.33 reads it, and this machine has vLLM {ver_for_rules}")
+            card = moe_tables.vllm_device_name(hw_view.gpu.name) if hw_view.gpu is not None else None
+            for name in sorted(entry.moe_tables["files"]):
+                parsed_t = moe_tables.parse_name(name)
+                if parsed_t is not None and parsed_t.device != card:
+                    _append_unique(no_reasons, f"its MoE kernel table is for {parsed_t.device}, and this card is "
+                                               f"{card or 'not an NVIDIA GPU'}")
     elif engine_name == "sglang":
         for key in sorted(parsed_k):
             if key not in kernels.SGLANG_KEYS:

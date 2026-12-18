@@ -315,6 +315,17 @@ _REWRITE_TO = re.compile(r"Setting cudagraph_mode to ([A-Z_]+)")
 #   "init engine (profile, create kv cache, warmup model) took %.2f s (compilation: %.2f s)"
 _WEIGHTS = re.compile(r"Model loading took -?\d+(?:\.\d+)? GiB memory and (\d+(?:\.\d+)?) seconds")
 _ENGINE_INIT = re.compile(r"init engine \(profile, create kv cache, warmup model\) took (\d+(?:\.\d+)?) s")
+# vLLM's lookup of a tuned fused-MoE kernel table (model_executor/layers/fused_moe/fused_moe.py get_moe_configs,
+# v0.33.0 :1155-1168), logged once per table at the first MoE forward. A miss lists every path it looked in, joined
+# by ", " (VLLM_TUNED_CONFIG_FOLDER's first when set, then the shipped configs/ folder); a hit names the one it read.
+#   "Using default MoE config. Performance might be sub-optimal! Config file not found at %s"
+#   "Using configuration from %s for MoE layer."
+# Table file names hold commas but no spaces (E=128,N=704,device_name=NVIDIA_RTX_PRO_6000_...,dtype=fp8_w8a8.json).
+# Paths may hold spaces (a home or a virtual environment under "C:/Users/Some One"), so each is anchored on the
+# fixed text around it and ends at ".json", never at a space.
+_MOE_MISS = re.compile(r"Using default MoE config\. Performance might be sub-optimal! Config file not found at "
+                       r"(.+?\.json(?:, .+?\.json)*)[ \t\r]*$", re.M)
+_MOE_HIT = re.compile(r"Using configuration from (.+?\.json) for MoE layer\.")
 
 
 # SGLang's capture lines, v0.5.23 (model_runner_components/cuda_graph_setup.py and speculative/*_worker_v2.py), one
@@ -495,6 +506,14 @@ def parse_startup(backend: str, text: str) -> Dict[str, object]:
     if rewrites:
         out["rewrites"] = rewrites
         parsed.append("rewrites")
+    missed = [path for m in _MOE_MISS.finditer(text) for path in m.group(1).split(", ")]
+    loaded = [m.group(1) for m in _MOE_HIT.finditer(text)]
+    if missed:
+        out["moe_default"] = list(dict.fromkeys(missed))
+    if loaded:
+        out["moe_loaded"] = list(dict.fromkeys(loaded))
+    if missed or loaded:
+        parsed.append("moe_lookup")
     out["parsed"] = parsed
     return out
 

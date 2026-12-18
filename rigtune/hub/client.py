@@ -30,6 +30,7 @@ from rigtune.hub.entry import (
     _no_duplicate_keys,
     _reject_constant,
     _short_repr,
+    table_kind,
 )
 
 MAX_INDEX_BYTES = 512 * 1024  # 512 KiB cap before parsing index.json (comfortably fits 200 max-length picks)
@@ -153,6 +154,9 @@ def build_index(model_id: str, picks: Dict[str, HubEntry]) -> bytes:
             "accuracy_admitted": e.accuracy.admitted if e.accuracy is not None else None,
             "created_at": e.created_at,
         }
+        kind = table_kind(e)
+        if kind is not None:  # only for a schema-2 pick: an index of schema-1 picks is written as before
+            rows[t]["moe_table"] = kind
     payload = {"schema": SCHEMA, "model": model_id, "picks": rows}
     return (json.dumps(payload, sort_keys=True, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
 
@@ -245,6 +249,8 @@ def render_card_readme(repo_id: str, model_id: str, picks: Dict[str, HubEntry]) 
             set_s += f", replicas={e.settings.replicas}"
         if e.settings.spec_decode:
             set_s += f", spec={e.settings.spec_decode}"
+        if table_kind(e) is not None:
+            set_s += f", MoE table: {table_kind(e)}"
         wl_s = f"{e.workload.name} ({e.workload.objective})"
         tok_s = f"{e.metrics.tok_s:.1f}"
         if e.accuracy is not None:

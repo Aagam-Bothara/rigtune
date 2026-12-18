@@ -16,7 +16,8 @@ from rigtune.pipeline import default_profile, prepare_and_plan, select
 
 def test_presets_are_sane():
     assert set(WORKLOAD_NAMES) == {"default", "chat", "long-context", "generation", "high-concurrency", "rag",
-                                   "chat-system", "rag-shared", "sharegpt", "extract", "code-edit", "long-concurrent"}
+                                   "chat-system", "rag-shared", "sharegpt", "extract", "code-edit", "long-concurrent",
+                                   "classify-shared"}
     for name in WORKLOAD_NAMES:
         w = get_workload(name)
         assert w.name == name

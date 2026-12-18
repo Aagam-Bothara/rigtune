@@ -73,6 +73,10 @@ class LaunchSpec:
     # commands carry `env` alone, so no local path reaches them and a setting here changes no configuration.
     runtime_env: Dict[str, str] = field(default_factory=dict)
     shown: Optional[str] = None  # the command as a log may print it, when its arguments hold a secret (recipes.py)
+    # Steps that write what the launch reads (an MoE table set staged into its folder: rigtune.moe_tables.stage),
+    # run by Process.start before the engine is spawned, so every way of launching a spec runs them and rendering a
+    # spec to show it writes nothing. Never recorded.
+    prestart: List[Callable[[], object]] = field(default_factory=list)
 
 
 # An optional trial guard must own the private group even if interrupted during launch.
@@ -99,6 +103,8 @@ class Process:
         return self._proc.pid if self._proc else None
 
     def start(self) -> "Process":
+        for step in self.spec.prestart:  # before anything is spawned: a failed step starts nothing
+            step()
         env = dict(os.environ)
         env.update(self.spec.env)
         for name, value in self.spec.runtime_env.items():
