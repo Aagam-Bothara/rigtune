@@ -81,23 +81,36 @@ class TuneResult:
 
 def tune(measure: MeasureRow, control: Callable[[int], Optional[Row]], deadline: float,
          grid: Sequence[int] = GRID, block_shape: Optional[Tuple[int, int]] = None,
-         clock: Callable[[], float] = time.monotonic) -> TuneResult:
-    """A full table over `grid`: each row the fastest verified candidate, or its control. `deadline` is on `clock`;
-    a row is started only before it, and every row not reached keeps its control. A row with no control is left
-    out, and the table is empty when any row is: a table that cannot cover the grid is not offered."""
+         clock: Callable[[], float] = time.monotonic,
+         interrupted: Tuple[type, ...] = ()) -> TuneResult:
+    """A full table over `grid`: each row the fastest verified candidate, or its control. `deadline` is on `clock`:
+    a row is started only when the slowest row so far would still end before it, and every row not reached keeps its
+    control. `measure` raising one of `interrupted` (the worker stopped at the deadline) ends the tuning there: the
+    rows already tuned are kept, the rest keep their control. A row with no control is left out, and the table is
+    empty when any row is: a table that cannot cover the grid is not offered."""
     start = clock()
     res = TuneResult()
+    slowest = 0.0
+    stopped = False
     for m in grid:
         base = control(m)
         if base is None:
             res.failed.append(m)
             continue
-        if clock() >= deadline:
+        if stopped or clock() + slowest >= deadline:
             res.untried.append(m)
             res.table[str(m)] = base
             continue
         candidates = [c for c in candidate_rows(m, block_shape) if c != base]
-        base_s, times = measure(m, base, candidates)
+        began = clock()
+        try:
+            base_s, times = measure(m, base, candidates)
+        except interrupted:
+            stopped = True
+            res.untried.append(m)
+            res.table[str(m)] = base
+            continue
+        slowest = max(slowest, clock() - began)
         if base_s is None:
             res.failed.append(m)
             continue
@@ -120,7 +133,8 @@ def tune(measure: MeasureRow, control: Callable[[int], Optional[Row]], deadline:
         res.note = "no table: no candidate beat the control by more than " f"{MIN_GAIN:.0%} at any batch size"
     else:
         res.note = (f"tuned {len(res.tuned)} of {len(grid)} batch sizes in {res.seconds:.0f} s"
-                    + (f"; {len(res.untried)} left at their control by the deadline" if res.untried else ""))
+                    + (f"; {len(res.untried)} left at their control, the worker stopped at the deadline" if stopped
+                       else f"; {len(res.untried)} left at their control by the deadline" if res.untried else ""))
     return res
 
 

@@ -161,3 +161,23 @@ def test_the_cli_bounds_the_minutes():
         out = CliRunner().invoke(app, [command, "org/model", "--kernel", "auto", "--tune-kernels", "11"],
                                  env={"COLUMNS": "200"})
         assert out.exit_code == 2 and "tune-kernels" in out.output, command
+
+
+def test_a_worker_stopped_at_the_deadline_keeps_what_it_tuned(setup, monkeypatch):
+    fn, leader, _ = setup
+
+    class Stops(FakeWorker):
+        calls = 0
+
+        def measure(self, m, control, candidates):
+            Stops.calls += 1
+            if Stops.calls == 3:
+                raise tu.WorkerError("the tuning deadline passed")
+            times = [1.0] * len(candidates)
+            times[0] = 0.5
+            return 1.0, times
+    monkeypatch.setattr(tu, "WorkerClient", Stops)
+    admitted, note = fn()(leader)
+    tuned = _tables(admitted)[-1]
+    rows = mt.load(tuned.split("=")[1])["files"][SERVER]
+    assert rows["1"] != ROW and rows["2"] != ROW and rows["4"] == ROW and "stopped at the deadline" in note

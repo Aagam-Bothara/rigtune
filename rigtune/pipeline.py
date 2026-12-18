@@ -693,6 +693,7 @@ def moe_tuned_variant(leader: TrialResult, be: BaseBackend, pm: PreparedModel, m
     start = time.monotonic()
     deadline = start + allowance
     files: Dict[str, Any] = {}
+    notes: List[str] = []
     reused = 0
     try:
         for name in names:
@@ -713,11 +714,13 @@ def moe_tuned_variant(leader: TrialResult, be: BaseBackend, pm: PreparedModel, m
                 def control(m: int, sibling=sibling, defaults=defaults):
                     return moe_tune.nearest_row(sibling, m) if sibling else (defaults or {}).get(m)
                 block = tuple(spec["block_shape"]) if spec["block_shape"] else None
-                res = moe_tune.tune(worker.measure, control, deadline, block_shape=block)  # type: ignore[arg-type]
+                res = moe_tune.tune(worker.measure, control, deadline, block_shape=block,  # type: ignore[arg-type]
+                                    interrupted=(moe_tune.WorkerError,))
             finally:
                 worker.close()
             if not res.table:
                 return None, f"{lead} for {name}: {res.note} ({time.monotonic() - start:.0f} s spent)"
+            notes.append(f"{name}: {res.note}")
             files[name] = res.table
             moe_tune.remember(key, moe_tables.save({name: res.table}, {name: "tuned"}))
     except (moe_tune.WorkerError, ValueError, OSError) as exc:
@@ -730,7 +733,7 @@ def moe_tuned_variant(leader: TrialResult, be: BaseBackend, pm: PreparedModel, m
         return None, f"{lead}: the tuned table was refused: {refusal}"
     how = "reused" if reused == len(names) else "tuned"
     return variant, (f"MoE kernel table: {how} set {dig} for {', '.join(names)} in "
-                     f"{time.monotonic() - start:.0f} s")
+                     f"{time.monotonic() - start:.0f} s" + "".join(f"; {n}" for n in notes))
 
 
 def moe_table_variant(leader: TrialResult, be: BaseBackend, pm: PreparedModel) -> Tuple[Optional[Config], Optional[str]]:

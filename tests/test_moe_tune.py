@@ -80,7 +80,8 @@ def test_the_deadline_leaves_later_rows_at_their_control():
     clock = Clock()
     measure = _measure(clock, faster={1: (0, 0.5), 96: (0, 0.5)})
     res = tu.tune(measure, lambda m: CONTROL, deadline=3.0, clock=clock)
-    assert measure.calls == [1, 2, 4] and res.tuned == [1] and res.untried == list(tu.GRID[3:])
+    # each row takes 1 s: the third would end at the deadline, so it is not started
+    assert measure.calls == [1, 2] and res.tuned == [1] and res.untried == list(tu.GRID[2:])
     assert set(res.table) == {str(m) for m in tu.GRID} and res.table["96"] == CONTROL
 
 
@@ -107,3 +108,35 @@ def test_the_cache_reuses_only_a_set_that_still_validates(tmp_home):
     assert tu.cached(key) == dig
     (mt.store_dir() / f"{dig}.json").write_text('{"format": 1, "files": {}}')
     assert tu.cached(key) is None
+
+
+def test_a_row_that_cannot_finish_is_not_started_and_tuned_rows_are_kept():
+    import time
+
+    def slow(m, base, cands):  # a stand-in that takes real time, as the worker does
+        time.sleep(0.3)
+        times = [1.0] * len(cands)
+        times[0] = 0.5
+        return 1.0, times
+    start = time.monotonic()
+    res = tu.tune(slow, lambda m: CONTROL, deadline=start + 1.0)
+    assert res.tuned == [1, 2, 4][: len(res.tuned)] and 2 <= len(res.tuned) <= 3
+    assert time.monotonic() - start < 1.0 + 0.2  # never past the deadline by more than the bookkeeping
+    assert set(res.table) == {str(m) for m in tu.GRID} and res.untried
+
+
+def test_a_worker_stopped_mid_row_keeps_the_rows_already_tuned():
+    class Stopped(RuntimeError):
+        pass
+    calls = []
+
+    def measure(m, base, cands):
+        calls.append(m)
+        if len(calls) == 3:
+            raise Stopped("the tuning deadline passed")
+        times = [1.0] * len(cands)
+        times[0] = 0.5
+        return 1.0, times
+    res = tu.tune(measure, lambda m: CONTROL, deadline=float("inf"), interrupted=(Stopped,))
+    assert res.tuned == [1, 2] and res.untried == list(tu.GRID[2:]) and res.table["4"] == CONTROL
+    assert "stopped" in res.note
