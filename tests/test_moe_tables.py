@@ -148,3 +148,13 @@ def test_a_bad_record_is_refused_by_shape_alone(bad):
     bad(r)
     with pytest.raises(ValueError):
         mt.check_record(r)
+
+
+def test_a_rebuilt_shipped_set_must_match_the_records_digest(tmp_path, monkeypatch):
+    monkeypatch.setattr(mt, "shipped_dir", lambda: tmp_path)
+    (tmp_path / WORKSTATION).write_text(json.dumps(TABLE))
+    entry = {"shipped": WORKSTATION, "sha256": mt.table_sha256(TABLE)}
+    good = {"format": 1, "set": mt.digest({SERVER: TABLE}), "files": {SERVER: entry}}
+    assert mt.check_transport(good, None)[0] == {SERVER: mt.validate_table(TABLE)}
+    with pytest.raises(ValueError, match="do not match set"):
+        mt.check_transport(dict(good, set="0123456789abcdef"), None)
