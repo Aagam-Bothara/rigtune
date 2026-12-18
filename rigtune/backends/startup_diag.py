@@ -677,6 +677,7 @@ def parse_startup_diagnostics(
     cache_roots: Optional[CacheDiagnostics] = None,
     startup_s: Optional[float] = None,
     first_answer_s: Optional[float] = None,
+    parsed: Optional[Dict[str, Any]] = None,
 ) -> StartupLogDiagnostics:
     """Parse passive startup cache-hit, miss, unknown, and loader diagnostics from an engine log.
 
@@ -686,7 +687,8 @@ def parse_startup_diagnostics(
     from rigtune.memlog import parse_startup
 
     text = log_text or ""
-    parsed_startup = parse_startup(backend, text)
+    # The same log's start-up phases, when the caller has them already (calibrate/search.py): read once per trial.
+    parsed_startup = parsed if parsed is not None else parse_startup(backend, text)
     parsed_keys = set(parsed_startup.get("parsed", []))  # type: ignore[arg-type]
 
     compile_cached = parsed_startup.get("compile_cached")

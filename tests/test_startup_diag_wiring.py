@@ -52,3 +52,24 @@ def test_a_parser_failure_costs_the_diagnostics_not_the_trial(monkeypatch):
     monkeypatch.setenv("RIGTUNE_TRIAL_TIMING", "1")
     result = runner_for(monkeypatch, ["on"]).run(CFG, "batch")
     assert result.ok and result.timing.startup_diagnostics is None
+
+
+@pytest.mark.usefixtures("no_network")
+def test_the_start_up_log_is_parsed_once_per_trial(monkeypatch):
+    from rigtune import memlog
+    from rigtune.calibrate import search
+
+    calls = []
+    real = memlog.parse_startup
+
+    def counted(backend, text):
+        calls.append(backend)
+        return real(backend, text)
+
+    monkeypatch.setattr(memlog, "parse_startup", counted)
+    monkeypatch.setattr(search, "parse_startup", counted)
+    monkeypatch.setattr(_Live, "tail_log", lambda self, n=50: LOG)
+    monkeypatch.setenv("RIGTUNE_TRIAL_TIMING", "1")
+    result = runner_for(monkeypatch, ["on"]).run(CFG, "batch")
+    assert result.timing.startup_diagnostics["weight_loader"] == "fastsafetensors"
+    assert calls == ["vllm"]

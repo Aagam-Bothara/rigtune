@@ -418,7 +418,8 @@ def startup_cause(error: Optional[str]) -> Tuple[Optional[str], str]:
     return None, ""
 
 
-def _startup_diagnostics(backend: str, log: str, timing: TrialTiming) -> Optional[Dict[str, Any]]:
+def _startup_diagnostics(backend: str, log: str, timing: TrialTiming,
+                         parsed: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     """Part J's passive diagnostics of a timed trial's start-up, read from its engine log, with time to ready and to
     the first useful answer from the trial's own clock (launch start to health, and to the first successful
     request's end). A log the parser cannot read costs the diagnostics, never the trial."""
@@ -431,7 +432,7 @@ def _startup_diagnostics(backend: str, log: str, timing: TrialTiming) -> Optiona
     try:
         return startup_diag.parse_startup_diagnostics(
             backend, log, startup_s=since_launch(timing.health_end_s),
-            first_answer_s=since_launch(timing.first_request_end_s)).to_portable_dict()
+            first_answer_s=since_launch(timing.first_request_end_s), parsed=parsed).to_portable_dict()
     except Exception as exc:
         logger.debug("start-up diagnostics not read: %s", type(exc).__name__)
         return None
@@ -837,11 +838,12 @@ class SubprocessTrialRunner:
                 self._experiment_failed = True
         if self._stamps is not None:  # an engine process was started for this trial, ready or not
             started, ready, log, stopped = self._stamps
+            phases = parse_startup(cfg.backend, log)  # read once: the start-up record and part J's diagnostics
             result.startup = StartupCost(
                 seconds=round(ready - started, 3) if started is not None and ready is not None else None,
-                stop_s=stopped, **parse_startup(cfg.backend, log))
+                stop_s=stopped, **phases)
             if timing is not None and log:
-                timing.startup_diagnostics = _startup_diagnostics(cfg.backend, log, timing)
+                timing.startup_diagnostics = _startup_diagnostics(cfg.backend, log, timing, phases)
             result = moe_table_unloaded(cfg, result)
         model = self.models[cfg.backend]
         if self.require_load:
