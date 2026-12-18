@@ -215,8 +215,12 @@ class WorkerClient:
         copy = os.path.join(self._dir, os.path.basename(script))
         shutil.copyfile(script, copy)
         kwargs: Dict[str, object] = {"start_new_session": True} if os.name == "posix" else {}
-        self._proc = subprocess.Popen([python, copy], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      stderr=subprocess.DEVNULL, text=True, encoding="utf-8", **kwargs)
+        try:
+            self._proc = subprocess.Popen([python, copy], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                          stderr=subprocess.DEVNULL, text=True, encoding="utf-8", **kwargs)
+        except BaseException:  # nothing started: nothing else would remove the copy
+            shutil.rmtree(self._dir, ignore_errors=True)
+            raise
 
         def pump() -> None:
             assert self._proc.stdout is not None

@@ -120,3 +120,15 @@ def test_the_worker_runs_from_a_private_copy_so_rigtune_modules_shadow_nothing(t
     finally:
         w.close()
     assert not ran_from.exists()
+
+
+def test_a_worker_that_cannot_start_leaves_no_folder_behind(tmp_path, monkeypatch):
+    import tempfile
+    from pathlib import Path
+
+    made = []
+    real = tempfile.mkdtemp
+    monkeypatch.setattr(tempfile, "mkdtemp", lambda **kw: made.append(real(**kw)) or made[-1])
+    with pytest.raises(OSError):
+        tu.WorkerClient(str(tmp_path / "no-such-python"), SPEC, time.monotonic() + 30, script=_script(tmp_path, GOOD))
+    assert made and not Path(made[0]).exists()
