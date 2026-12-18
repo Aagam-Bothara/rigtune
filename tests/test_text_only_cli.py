@@ -133,3 +133,17 @@ def test_unrequested_stays_off_in_planning_and_search(monkeypatch, hw_a100, spec
     monkeypatch.setattr(cli, "_calibrating", capture)
     result = CliRunner().invoke(cli.app, ["bench", spec.hf_id])
     assert result.exit_code == 0, (result.output, result.exception)
+
+
+@pytest.mark.parametrize("command", ["bench", "recalibrate", "compare", "serve"])
+def test_text_only_recipe_refused_before_probe(command, monkeypatch):
+    monkeypatch.setattr(hardware, "probe", lambda: pytest.fail("too late to reject a recipe"))
+    args = [command, "org/model", "--seed", "recipe", "--text-only"]
+    result = CliRunner().invoke(cli.app, args)
+    assert result.exit_code == 2 and "recipe" in result.output and "language-model-only" in result.output
+
+
+def test_text_only_recipe_api_stops_before_profile_lookup(hw_a100, spec, monkeypatch):
+    monkeypatch.setattr(pipeline, "backend_registry", lambda: pytest.fail("checked engine before seed"))
+    with pytest.raises(pipeline.OptionRefused, match="recipe"):
+        pipeline.resolve_profile(spec, hw=hw_a100, options=pipeline.SearchOptions(seed="recipe", text_only=True))

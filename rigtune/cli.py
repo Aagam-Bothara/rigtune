@@ -626,7 +626,10 @@ def _check_text_only(backend, layout="single", phases="unified", seed=None, skip
     if skip:
         raise typer.BadParameter("requires calibration. Leave out --as-is or --skip-calibration",
                                  param_hint="--text-only")
-    if seed and seed != "recipe":
+    if seed == "recipe":
+        raise typer.BadParameter("shipped recipes omit --language-model-only. Pass an explicit --seed command",
+                                 param_hint="--text-only --seed recipe")
+    if seed:
         from rigtune.seed import parse_command
 
         try:

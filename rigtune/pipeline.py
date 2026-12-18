@@ -1912,6 +1912,8 @@ def resolve_profile(
     say("probe")
     hw = hw or probe()
     opts = options or SearchOptions()
+    if opts.text_only and opts.seed == "recipe":
+        raise OptionRefused("--seed recipe omits --language-model-only. Use an explicit seed with --text-only")
     if opts.text_only and not (skip_calibration and language_only_seed(opts.seed)):
         if (force_backend not in (None, "vllm") or phases != "unified" or skip_calibration
                 or layout != "single" or plan_layout != "single"):
