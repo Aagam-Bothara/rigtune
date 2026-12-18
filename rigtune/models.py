@@ -695,13 +695,25 @@ class TrialMetrics(BaseModel):
     task_p95_s: Optional[float] = None
     tasks_done: Optional[int] = None
     tasks_unfinished: Optional[int] = None
+    # A --workload-file whose lines list their allowed "labels" (calibrate/measure.py judge_label): requests judged,
+    # answers that were one of their labels and those per second of the level; of the requests whose line also set
+    # "deadline_ms", how many answered a label within it, and per second. Reported, never optimised; left out of the
+    # file when unset, so every other level is written as before.
+    labelled_requests: Optional[int] = None
+    valid_labels: Optional[int] = None
+    valid_labels_s: Optional[float] = None
+    deadline_requests: Optional[int] = None
+    on_time_labels: Optional[int] = None
+    on_time_labels_s: Optional[float] = None
 
     @model_serializer(mode="wrap")
     def _omit_unset_answers(self, handler) -> Dict[str, Any]:
         data = handler(self)
         for name in ("answers", "spec_acceptance", "hw_slowdown_share", "sw_thermal_share", "host",
                      "client_lag_p99_ms", "client_lag_max_ms", "client_busy_share", "remeasured",
-                     "task_p50_s", "task_p95_s", "tasks_done", "tasks_unfinished", "working_set_sessions"):
+                     "task_p50_s", "task_p95_s", "tasks_done", "tasks_unfinished", "working_set_sessions",
+                     "labelled_requests", "valid_labels", "valid_labels_s", "deadline_requests", "on_time_labels",
+                     "on_time_labels_s"):
             if data.get(name) is None:
                 data.pop(name, None)
         if not data.get("client_bound"):

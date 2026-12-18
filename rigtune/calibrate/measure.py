@@ -17,6 +17,7 @@ import queue
 import random
 import re
 import statistics
+import string
 import threading
 import time
 from collections import Counter
@@ -525,6 +526,10 @@ class RequestOutcome:
     text: str = ""  # the answer, while the scheduler needs it for the next step's history
     skipped: Optional[str] = None  # not a request: "cut" (the next prompt would not fit) or "truncated" (budget spent)
     finish_reason: Optional[str] = None  # the last finish_reason the stream sent: "stop", "length", ...
+    # A --workload-file line with "labels" (judge_label): whether its answer was one of them, and with "deadline_ms"
+    # too, whether it was and the whole answer came within the deadline. None where the line gave nothing to judge.
+    label_ok: Optional[bool] = None
+    on_time: Optional[bool] = None
 
 
 # What counts as generated output in a streamed choice, for the time to first token: the answer's text, or the
@@ -731,12 +736,39 @@ async def _drive(
             }
             if hooks.stream_usage:
                 body["stream_options"] = {"include_usage": True}
+            labels = workload.prompt_labels[i] if i < len(workload.prompt_labels) else None
+            deadline = workload.prompt_deadlines_ms[i] if i < len(workload.prompt_deadlines_ms) else None
             async with sem:
-                texts = {"keep_text": True} if keep_text else {}  # the call is unchanged unless text is kept
-                results.append(await _one_request(client, url, body, timeout, counter, **texts))
+                # The call is unchanged unless text is kept: for answer statistics, or to judge a labelled answer.
+                texts = {"keep_text": True} if keep_text or labels is not None else {}
+                out = await _one_request(client, url, body, timeout, counter, **texts)
+            judge_label(out, labels, deadline)
+            if not keep_text:
+                out.text = ""  # read only to be judged: no answer is kept past that
+            results.append(out)
 
         await asyncio.gather(*(worker(i, p) for i, p in enumerate(workload.prompts)))
     return results
+
+
+_AROUND = string.whitespace + string.punctuation
+
+
+def label_matches(answer: str, labels: Sequence[str]) -> bool:
+    """Whether an answer is exactly one of the allowed labels once whitespace and punctuation around it are stripped,
+    ignoring case: "  gao. " and "**GAO**" are GAO, "G A O" and "GAO, CBO" are neither."""
+    said = answer.strip(_AROUND).casefold()
+    return bool(said) and any(said == label.strip(_AROUND).casefold() for label in labels)
+
+
+def judge_label(o: RequestOutcome, labels: Optional[Sequence[str]], deadline_ms: Optional[float]) -> None:
+    """Judge one request's answer against its line's labels and deadline (RequestOutcome.label_ok, on_time). A request
+    that failed gave no valid label. Nothing to judge without labels: a deadline alone is not judged."""
+    if labels is None:
+        return
+    o.label_ok = o.ok and label_matches(o.text, labels)
+    if deadline_ms is not None:
+        o.on_time = o.label_ok and o.duration_s * 1000 <= deadline_ms
 
 
 OPEN_LOOP_REQUESTS = 24
@@ -1180,6 +1212,7 @@ def _metrics_from(outcomes: List[RequestOutcome], wall_s: float, concurrency: in
         **sessions,
         **tiers,
     )
+    _label_stats(m, outcomes, wall_s)
     # A few distinct errors, so "12/48 requests failed" says why.
     m.errors = list(dict.fromkeys((o.error or "")[:200] for o in outcomes if not o.ok and o.error))[:3]
     if not ok:
@@ -1194,6 +1227,21 @@ def _metrics_from(outcomes: List[RequestOutcome], wall_s: float, concurrency: in
     m.tpot_ms = statistics.fmean(tpots) if tpots else None
     m.tok_s = m.output_tokens / wall_s if wall_s > 0 else 0.0
     return m
+
+
+def _label_stats(m: TrialMetrics, outcomes: List[RequestOutcome], wall_s: float) -> None:
+    """A level's labelled answers (judge_label): how many requests had labels, how many answered one, and per second of
+    the level; then of those with a deadline too, how many answered one in time. Unset without labels, so a level of
+    any other workload is recorded as before; the on-time figures likewise without deadlines."""
+    judged = [o for o in outcomes if o.label_ok is not None]
+    if not judged or not wall_s > 0:
+        return
+    m.labelled_requests, m.valid_labels = len(judged), sum(o.label_ok for o in judged)
+    m.valid_labels_s = m.valid_labels / wall_s
+    timed = [o for o in judged if o.on_time is not None]
+    if timed:
+        m.deadline_requests, m.on_time_labels = len(timed), sum(o.on_time for o in timed)
+        m.on_time_labels_s = m.on_time_labels / wall_s
 
 
 def _session_stats(outcomes: List[RequestOutcome], wall_s: float) -> Dict[str, Any]:
