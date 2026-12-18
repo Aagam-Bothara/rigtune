@@ -107,7 +107,8 @@ table and in the ledger. A failed experimental start disables that experiment fo
 remaining calibration. Count its time and failure against the experiment. A late exit
 or release check leaves a valid measurement intact and the drain experiment unverified.
 Only compare measured arms with matched checks. A recorded measurement alone does not
-prove the requested change took effect.
+prove the requested change took effect. A logged vLLM override to spawn marks the fork
+experiment `overridden` and clears the treatment from the timing comparison.
 
 All four are calibration experiments. None changes the saved serving command. Before adopting one, verify
 identical answers, cache capacity and steady-state performance on fresh launches.

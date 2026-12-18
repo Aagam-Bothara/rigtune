@@ -759,6 +759,10 @@ class SubprocessTrialRunner:
 
             name = timing.startup_trial
             status = "measured" if result.ok else "failed"
+            # vLLM utils/system_utils.py:156 can force spawn after the environment was set.
+            if name == "fork" and self._stamps and "Overriding VLLM_WORKER_MULTIPROC_METHOD" in self._stamps[2]:
+                timing.startup_trial = None
+                status = "overridden"
             if name == "drain" and not (timing.group_exited and timing.released):
                 status = "unverified"
             if not timing.healthy and not result.ok:

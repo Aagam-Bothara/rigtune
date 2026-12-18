@@ -133,3 +133,19 @@ def test_failed_start_belongs_to_experiment_in_ledger_and_profile(
     monkeypatch.setattr(_Live, "wait_ready", lambda self, timeout: True)
     assert runner.run(cfg, "batch").ok
     assert "EXPERIMENT" not in seen[-1].runtime_env
+
+
+def test_engine_override_is_not_counted_as_a_fork_measurement(setup, monkeypatch):
+    from rigtune.backends import startup_policy as policy
+
+    build, _ = setup
+    monkeypatch.setattr(policy, "linux", lambda: True)
+    monkeypatch.setattr(policy, "apply_fork", lambda spec, *args: spec.runtime_env.update(EXPERIMENT="fork"))
+    log = "Overriding VLLM_WORKER_MULTIPROC_METHOD to 'spawn'. PRIVATE"
+    monkeypatch.setattr(_Live, "tail_log", lambda *a: log)
+    runner, cfg = build("vllm", "fork")
+    result = runner.run(cfg, "batch")
+    assert result.ok and result.timing.startup_trial is None
+    assert result.model_dump()["startup_experiment"] == {"name": "fork", "status": "overridden"}
+    assert "PRIVATE" not in result.model_dump_json()
+    assert runner.run(cfg, "batch").startup_experiment is None

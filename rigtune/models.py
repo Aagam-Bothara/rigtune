@@ -872,7 +872,7 @@ class StartupExperiment(BaseModel):
     """Keep the treatment and outcome in the profile without logging child paths or environment values."""
 
     name: Literal["fork", "offline", "offline-control", "prefetch", "drain"]
-    status: Literal["measured", "failed", "unverified"]
+    status: Literal["measured", "failed", "unverified", "overridden"]
 
 
 class TrialResult(BaseModel):
