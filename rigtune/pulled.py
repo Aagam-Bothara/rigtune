@@ -29,7 +29,7 @@ from rigtune.bench.rows import ExtraRow
 from rigtune.calibrate.objectives import CUSTOM, Constraints, capacity_level, parse_goal, resolve_goal
 from rigtune.calibrate.workload import Workload
 from rigtune.disagg import nvidia_gpus
-from rigtune.hub.entry import _safe_error_text, config_of, pins_of
+from rigtune.hub.entry import _safe_error_text, config_of, pins_of, table_line
 from rigtune.hub.ops import Pulled
 from rigtune.memory import MemoryModel
 from rigtune.models import Config, GiB, HardwareDescriptor, ModelSpec, PreparedModel, Profile, TrialResult
@@ -89,6 +89,8 @@ def facts(pulled: Pulled) -> List[str]:
         out += [f"           - {ref}: {why}" for ref, why in pulled.skipped]
     out.append(f"config:   {cfg.key()}" + (f" x{replicas}" if replicas > 1 else ""))
     out.append("pins:     " + ", ".join(f"{repo}@{sha}" for repo, sha in sorted(pins.items())))
+    if (line := table_line(e)) is not None:
+        out.append(line)
     m, delta = e.metrics, ""
     if m.baseline_tok_s:
         delta = f" vs {m.baseline_tok_s:.1f} baseline ({(m.tok_s / m.baseline_tok_s - 1) * 100:+.0f}%)"

@@ -67,10 +67,20 @@ def test_a_shipped_table_is_rebuilt_from_this_machines_vllm(world, engine, tmp_p
 
 
 def test_a_table_for_another_card_is_refused_with_its_reason(world, engine):  # noqa: F811
+    from rigtune.hub import HubError
+
     world.hw.gpus = [g.model_copy(update={"name": "NVIDIA H100"}) for g in world.hw.gpus]
     record = _record({A100: {"tuned": TABLE}})
-    said = _refused(world, **_tables(record))
-    assert "MoE kernel table" in said and "NVIDIA_H100" in said and mt.load(record["set"]) is None
+    with pytest.raises(HubError) as exc:  # the pick's fit already says no, before anything is prepared
+        world.pulled(**_tables(record))
+    assert "MoE kernel table is for NVIDIA_A100-SXM4-80GB" in str(exc.value) and "NVIDIA_H100" in str(exc.value)
+    assert mt.load(record["set"]) is None
+
+
+def test_pull_says_the_pick_carries_a_table(world, engine):  # noqa: F811
+    record = _record({A100: {"tuned": TABLE}})
+    assert any(line.startswith(f"moe table: tuned set {record['set']}")
+               for line in pulled.facts(world.pulled(**_tables(record))))
 
 
 def test_an_engine_release_without_the_tuned_folder_is_refused(world, monkeypatch):  # noqa: F811

@@ -1011,6 +1011,24 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
 # --------------------------------------------------------------------------- config_of & pins_of
 
 
+def table_kind(entry: HubEntry) -> Optional[str]:
+    """"tuned" when a schema-2 entry carries any MoE table tuned on its card, "shipped" when it carries only sibling
+    cards' shipped tables, None for an entry without tables."""
+    if entry.moe_tables is None:
+        return None
+    return "tuned" if any("tuned" in f for f in entry.moe_tables["files"].values()) else "shipped"
+
+
+def table_line(entry: HubEntry) -> Optional[str]:
+    """The line `rigtune hub pull` and `rigtune pull` print for an entry's MoE tables, or None."""
+    kind = table_kind(entry)
+    if kind is None or entry.moe_tables is None:
+        return None
+    n = len(entry.moe_tables["files"])
+    return f"moe table: {kind} set {entry.moe_tables['set']} ({n} table{'s' if n != 1 else ''}, for "  \
+           f"{entry.hardware.gpu_name})"
+
+
 def pins_of(entry: HubEntry) -> Dict[str, str]:
     """Pinned Hub commits (`repo_id -> 40-char SHA`) for the target model and any draft model.
 
