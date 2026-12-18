@@ -104,3 +104,18 @@ def test_a_refusal_mid_session_names_its_reason(tmp_path):
     with pytest.raises(tu.WorkerError, match="bad tile"):
         w.measure(4, ROW, [ROW])
     assert w._proc.poll() is not None
+
+
+def test_the_worker_runs_from_a_private_copy_so_rigtune_modules_shadow_nothing(tmp_path):
+    from pathlib import Path
+
+    reporting = GOOD.replace('"device": "X"', '"device": sys.path[0]')
+    script = _script(tmp_path, reporting)
+    w = tu.WorkerClient(sys.executable, SPEC, time.monotonic() + 60, script=script)
+    ran_from = Path(w.software["device"])
+    try:
+        assert ran_from != Path(script).parent and ran_from != Path(tu.WORKER).parent
+        assert sorted(p.name for p in ran_from.iterdir()) == [Path(script).name]  # nothing beside it to import
+    finally:
+        w.close()
+    assert not ran_from.exists()

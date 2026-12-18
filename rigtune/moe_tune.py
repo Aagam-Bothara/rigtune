@@ -199,10 +199,18 @@ class WorkerClient:
         import subprocess
         import threading
 
+        import shutil
+        import tempfile
+
         self.deadline = deadline
         self._lines: "queue.Queue[Optional[str]]" = queue.Queue()
+        # Run a copy alone in a folder of its own: a script's folder comes first on its import path, and beside the
+        # original sit rigtune's modules (memory.py, models.py, ...), which would shadow what vLLM imports.
+        self._dir = tempfile.mkdtemp(prefix="rigtune-moe-worker-")
+        copy = os.path.join(self._dir, os.path.basename(script))
+        shutil.copyfile(script, copy)
         kwargs: Dict[str, object] = {"start_new_session": True} if os.name == "posix" else {}
-        self._proc = subprocess.Popen([python, script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        self._proc = subprocess.Popen([python, copy], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       stderr=subprocess.DEVNULL, text=True, encoding="utf-8", **kwargs)
 
         def pump() -> None:
@@ -280,3 +288,6 @@ class WorkerClient:
             proc.wait(timeout=10)
         except Exception:  # noqa: BLE001
             pass
+        import shutil
+
+        shutil.rmtree(self._dir, ignore_errors=True)
