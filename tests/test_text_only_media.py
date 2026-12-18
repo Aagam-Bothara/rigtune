@@ -92,3 +92,13 @@ def test_too_deep_to_check_never_reaches_the_engine(profile):
     response = media_refusal(profile, "POST", "chat/completions", raw)
     assert response is not None and response.status_code == 400
     assert b"PRIVATE" not in response.body
+
+
+@pytest.mark.parametrize("body", [
+    {"data_1": {"content": [{"type": "image_url", "image_url": "PRIVATE"}]}, "data_2": "text"},
+    {"data_1": "text", "data_2": [{"content": [{"image_url": "PRIVATE"}]}]},
+    {"input": [{"file_data": "  \tdata:image/png;base64,PRIVATE"}]},
+    {"input": [{"file_url": "   data:audio/wav;base64,PRIVATE"}]},
+])
+def test_media_in_score_pairs_and_padded_data_urls(profile, body):
+    check(profile, "score" if "data_1" in body else "responses", body)

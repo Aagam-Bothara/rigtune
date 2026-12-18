@@ -137,7 +137,7 @@ def _request_media(body: Any) -> Optional[str]:
     # Responses and embeddings use input, Anthropic and chat use messages.
     # Only the root's input is a prompt. A tool_use block's input is arbitrary JSON.
     pending = [body, body.get("input"), body.get("inputs"), body.get("prompt"),
-               body.get("system"), body.get("documents"), body.get("query")]
+               body.get("system"), body.get("documents"), body.get("query"), body.get("data_1"), body.get("data_2")]
     while pending:
         part = pending.pop()
         if isinstance(part, list):  # batches, conversations, content parts
@@ -155,7 +155,7 @@ def _request_media(body: Any) -> Optional[str]:
                     pending.append(value)
                 if key in ("file_data", "file_url") and isinstance(value, str):
                     for media in ("audio", "image", "video"):
-                        if value[:12].lower().startswith(f"data:{media}/"):
+                        if value.lstrip()[:12].lower().startswith(f"data:{media}/"):
                             return media
     return None
 
