@@ -51,8 +51,11 @@ USERS, HOLDOUT = 64, 300
 BUDGETS = {"default": "30m", "fast": "15m"}
 CAPS = {"setup": 600, "default": 1800, "fast": 900, "validate": 4200}  # seconds, as the plan reserves them
 SEARCH_SLACK = 300  # a search may overrun its budget by this much before it is stopped
-LAUNCH_S = 540  # a validation launch needs about this long: start, 256 requests, agreement, cleanup
-GSM8K_S = 240  # and this much more when it is graded
+LAUNCH_S = 480  # a validation launch needs about this long: start, 256 requests, agreement, cleanup
+GSM8K_S = 180  # and this much more for each GSM8K pass (stock twice, each pick's first launch once)
+# What validation is guaranteed before a search may run on: 7 launches and 4 GSM8K passes, a little under the 70
+# minutes the plan reserves, so neither search is stopped before its own budget is spent.
+VALIDATE_MIN = 7 * 420 + 4 * 150
 WALL_RATIO, MATCHED, AGREE, TOLERANCE = .55, .97, .97, .03
 
 
@@ -146,6 +149,15 @@ def _launch_row(label: str, result) -> Dict[str, Any]:
             "overlap": (timing.levels if timing is not None and timing.levels else None)}
 
 
+def search_timeout(arm: str, later: List[str], left: float) -> float:
+    """The hard stop for one search: its budget plus SEARCH_SLACK, less whatever the searches after it and validation
+    are owed. Raises TimeoutError when that leaves nothing."""
+    owed = sum(CAPS[a] for a in later) + VALIDATE_MIN
+    if left - owed <= 0:
+        raise TimeoutError
+    return min(CAPS[arm] + SEARCH_SLACK, left - owed)
+
+
 def _pairs_order(rng: random.Random) -> List[str]:
     order = []
     first = rng.choice(("default", "fast"))
@@ -192,11 +204,10 @@ def _run(job, lab, report: Dict[str, Any]) -> None:
     for i, arm in enumerate(searches["order"]):
         report["stage"] = f"{arm} search"
         job.save(report)
-        later = sum(CAPS[a] for a in searches["order"][i + 1:]) + LAUNCH_S * 7 + GSM8K_S * 3
-        timeout = min(CAPS[arm] + SEARCH_SLACK, _left(job, later))
+        timeout = search_timeout(arm, searches["order"][i + 1:], _left(job))
         home = Path(job.out) / f"home-{arm}"
         argv = _search_argv(arm, search_file)
-        row = {"argv": argv, "budget": BUDGETS[arm], "home": str(home), "pick": None}
+        row = {"argv": argv, "budget": BUDGETS[arm], "home": str(home), "pick": None, "timeout_s": timeout}
         searches[arm] = row
         row.update(lab.search(arm, argv, home, timeout))
         job.save(report)

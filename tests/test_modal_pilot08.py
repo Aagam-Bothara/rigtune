@@ -161,3 +161,19 @@ def test_the_summary_names_the_claims_and_never_a_report_text(tmp_path):
     assert "fast wall" in text and "valid labels/s" in text and "agreement" in text and "GSM8K" in text
     saved = json.dumps(report)
     assert mp.pl.PREFACE.strip() not in saved and mp.pl.QUESTION.strip() not in saved
+
+
+@pytest.mark.parametrize("order", [["default", "fast"], ["fast", "default"]])
+def test_neither_search_is_stopped_before_its_own_budget_even_when_setup_took_its_ten_minutes(order):
+    left = 7500 - gpu08.GRACE - mp.CAPS["setup"]
+    first, second = order
+    t1 = mp.search_timeout(first, [second], left)
+    assert t1 >= mp.CAPS[first]
+    t2 = mp.search_timeout(second, [], left - mp.CAPS[first])
+    assert t2 >= mp.CAPS[second]
+    assert left - mp.CAPS[first] - mp.CAPS[second] >= mp.VALIDATE_MIN
+
+
+def test_validation_fits_the_seventy_minutes_the_plan_reserves():
+    assert 7 * mp.LAUNCH_S + 4 * mp.GSM8K_S <= mp.CAPS["validate"]
+    assert sum(mp.CAPS.values()) == 7500
