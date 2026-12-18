@@ -762,7 +762,8 @@ def label_matches(answer: str, labels: Sequence[str]) -> bool:
     (_WRAPPING, with whitespace) are stripped from it and it must equal one exactly then. "gao." and \u201cGAO\u201d
     are GAO; "**GAO**", "G A O" and "GAO, CBO" are not; "?" is a label like any other."""
     allowed = {label.strip().casefold() for label in labels}
-    said = answer.strip().casefold()
+    # What follows a thinking model's thinking; one cut off mid-thought still starts with <think>, and matches nothing.
+    said = answer.rpartition("</think>")[2].strip().casefold()
     if said and said in allowed:
         return True
     bare = said.strip(_WRAPPING + string.whitespace)
@@ -1150,6 +1151,8 @@ async def _drive_sessions(base_url: str, hooks: LlmtraceHooks, workload: Workloa
             }
             if hooks.stream_usage:
                 body["stream_options"] = {"include_usage": True}
+            if step.labels is not None and workload.label_template_kwargs:  # a labelled answer, with thinking off
+                body.update(workload.label_template_kwargs)
             if body_hook is not None:
                 body_hook(body, state, messages)
             started = time.perf_counter()
@@ -1504,6 +1507,24 @@ def _cold_pass(outcomes: List[RequestOutcome], wall_s: float, users: int) -> Dic
             "req_s": round(done / wall_s, 3) if wall_s > 0 and done else None,
             "ttft_ms": round(m.ttft_ms, 1) if m.ttft_ms is not None else None,
             "ttft_p95_ms": round(m.ttft_p95_ms, 1) if m.ttft_p95_ms is not None else None}
+
+
+def _thinking_off(hooks: LlmtraceHooks, inspect: Optional[Callable[[Any], Any]] = None) -> Optional[Dict[str, Any]]:
+    """The chat-template arguments that switch the served model's thinking off, as answer grading sends them
+    (accuracy_gate.grading_template_kwargs); None for a template without the switch, or no model to read."""
+    if not hooks.tokenizer_id:
+        return None
+    from rigtune.accuracy_gate import grading_template_kwargs
+    from rigtune.models import ModelSpec
+
+    spec = ModelSpec(hf_id=hooks.tokenizer_id, revision=hooks.tokenizer_revision,
+                     trust_remote_code=hooks.trust_remote_code)
+    kwargs, _ = grading_template_kwargs(spec, inspect=inspect)
+    return kwargs
+
+
+def _labelled_sessions(workload: Workload) -> bool:
+    return bool(workload.sessions) and any(st.labels is not None for s in workload.session_list for st in s.steps)
 
 
 def _reads_prefix_counters(workload: Workload) -> bool:
@@ -2053,6 +2074,8 @@ def run_trial(
     workload.ensure_prompts()
     if not workload.fitted:
         workload.fit_prompts(counter)
+    if _labelled_sessions(workload) and workload.label_template_kwargs is None:
+        workload.label_template_kwargs = _thinking_off(hooks) or {}  # read once: {} where there is no switch
     prompt_tokens = workload.measured_prompt_tokens(counter) or 0
     cold: Dict[str, Any] = {}
     if warmup:

@@ -152,6 +152,10 @@ class Workload:
     # decode_tokens (min_ctx). decode_tokens stays the cap of a request without one. None otherwise, so every other
     # workload plans, and is fingerprinted, as before.
     answer_room: Optional[int] = None
+    # What a labelled session request sends to switch its chat template's thinking off (measure._thinking_off), as
+    # answer grading does: a model that thinks by default would otherwise spend its few tokens thinking. Set by the
+    # trial, for a session file with labels, only when the template has the switch.
+    label_template_kwargs: Optional[Dict[str, Any]] = None
 
     def __post_init__(self) -> None:
         if self.shared_prefix_tokens and not self.prefix_text:

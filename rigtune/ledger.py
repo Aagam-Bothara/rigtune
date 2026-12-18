@@ -239,7 +239,7 @@ def files(base: Optional[Path] = None) -> List[Path]:
 
 
 _TEXT_SETTINGS = ("prefix_text", "session_system", "shared_system")  # text a workload sends: by hash only
-_STATE = ("fitted", "prefix_fixed", "longest_prompt")  # what sizing the prompts found, not what was asked for
+_STATE = ("fitted", "prefix_fixed", "longest_prompt", "label_template_kwargs")  # found while measuring, not asked for
 _SINCE = ("max_prompt_tokens", "overload", "shared_system", "answer_room")  # settings added later: in the fingerprint only when set, so earlier ones still match
 
 
