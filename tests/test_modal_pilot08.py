@@ -284,3 +284,26 @@ def test_each_startup_control_compiles_from_its_own_empty_cache(tmp_path):
 def test_every_validation_launch_measures_every_held_out_line_with_no_re_measure(tmp_path):
     report = mp.run(_job(tmp_path))
     assert {x["requests"] for x in report["validation"]["launches"]} == {mp.HOLDOUT}
+
+
+def test_a_hub_revision_that_moved_stops_setup_before_any_search(tmp_path, monkeypatch):
+    monkeypatch.setattr(mp.StandIn, "hub_revision", lambda self: "f" * 40)
+    report = mp.run(_job(tmp_path))
+    assert report["status"] == "INCONCLUSIVE" and "searches" not in report and "pinned" in report["summary"]
+
+
+def test_the_fetch_refuses_a_moved_revision_so_the_gpu_never_starts(monkeypatch):
+    import huggingface_hub
+
+    class Api:
+        def __init__(self, token=None):
+            pass
+
+        def model_info(self, repo):
+            from types import SimpleNamespace
+            return SimpleNamespace(sha="f" * 40)
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda *a, **k: pytest.fail("downloaded"))
+    out = mp.prefetch("unused")
+    assert out["status"] == "INCONCLUSIVE" and "pinned" in out["summary"]

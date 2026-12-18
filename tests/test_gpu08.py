@@ -191,7 +191,19 @@ def test_the_fetch_and_the_start_up_allowance_are_in_the_worst_case():
     assert round(g.worst_case("moe", .5), 2) == round(.0791 + 2400 * .00135716, 2) == 3.34
 
 
+def test_a_moved_hub_revision_stops_before_anything_paid(monkeypatch, capsys):
+    from benchmarks import modal_pilot08 as mp
+
+    monkeypatch.setattr(mp, "precheck", lambda: "the model's Hub revision moved")
+    monkeypatch.setattr(g, "launch", lambda *a: pytest.fail("launched with a moved revision"))
+    assert g.main("pilot", None, ["--execute"]) == 1
+    assert "NOT STARTED" in capsys.readouterr().out
+
+
 def test_a_submitted_run_exits_zero_and_says_how_to_pull_and_stop_it(monkeypatch, capsys):
+    from benchmarks import modal_pilot08 as mp
+
+    monkeypatch.setattr(mp, "precheck", lambda: None)
     monkeypatch.setattr(g, "launch", lambda *a: {"status": "SUBMITTED", "call": "fc-1", "summary": "detached"})
     assert g.main("pilot", None, ["--execute"]) == 0
     out = capsys.readouterr().out

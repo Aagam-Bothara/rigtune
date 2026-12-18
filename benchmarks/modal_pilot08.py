@@ -239,6 +239,8 @@ def _run(job, lab, report: Dict[str, Any]) -> None:
     setup_end = time.monotonic() + min(CAPS["setup"], _left(job))  # a hard cap, downloads included
     hw = lab.hardware()
     report["pin"] = {"revision": REVISION, "hub_now": lab.hub_revision()}
+    if moved(report["pin"]["hub_now"]):
+        raise Stuck(moved(report["pin"]["hub_now"]))  # before the searches, which would tune another checkpoint
     docs, tokenizer = lab.reports()
     system = pl.SYSTEM_FILE.read_text(encoding="utf-8")
     search, holdout = pl.build_lines(docs, tokenizer, system, holdout=HOLDOUT)
@@ -414,6 +416,22 @@ def run(job) -> Dict[str, Any]:
     return report
 
 
+# ------------------------------------------------------------------------------------------------ the pin
+def moved(now: Optional[str]) -> Optional[str]:
+    """Why the run must not go on when the model's Hub revision is not the pinned one: `rigtune bench` resolves the
+    model by name, so its picks would be another checkpoint's."""
+    if now != REVISION:
+        return f"the model's Hub revision is {str(now)[:12]}, not the pinned {REVISION[:12]}: update the pin first"
+    return None
+
+
+def precheck() -> Optional[str]:
+    """Before anything paid starts, on this machine (gpu08.main): the pin still matches the Hub."""
+    from huggingface_hub import HfApi
+
+    return moved(HfApi(token=False).model_info(MODEL).sha)
+
+
 # ------------------------------------------------------------------------------------------------ the fetch
 def prefetch(cache_dir: str, token=None) -> Dict[str, Any]:
     """In the CPU-only function before the GPU starts (gpu08.fetch): the pinned weights (the files vLLM loads),
@@ -423,6 +441,8 @@ def prefetch(cache_dir: str, token=None) -> Dict[str, Any]:
     from rigtune import pulled
 
     now = HfApi(token=token).model_info(MODEL).sha
+    if moved(now):
+        return {"status": "INCONCLUSIVE", "hub_now": now, "summary": moved(now)}  # the GPU is never started
     files = pulled._wanted_files(MODEL, REVISION, ["vllm"])
     snapshot_download(MODEL, revision=REVISION, cache_dir=cache_dir, token=token, allow_patterns=files)
     hf_hub_download(MODEL, "tokenizer.json", revision=REVISION, cache_dir=cache_dir, token=token)

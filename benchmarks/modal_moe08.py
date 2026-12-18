@@ -39,6 +39,7 @@ def room_for(job) -> Callable[[int], float]:
 
 
 prefetch = mp.prefetch  # the same pinned files as the base pilot (gpu08.fetch)
+precheck = mp.precheck
 
 
 def _row(label: str, cfg, result) -> Dict[str, Any]:

@@ -395,6 +395,13 @@ def main(kind: str, run, argv=None) -> int:
         report = _dry(kind, run, plan.seconds(args.hours), args.fault)
     else:
         try:
+            reason = _module(kind).precheck()  # on this machine, before anything paid
+        except Exception as exc:
+            reason = f"could not check the model's Hub revision ({type(exc).__name__})"
+        if reason:
+            print(f"NOT STARTED  {reason}", flush=True)
+            return 1
+        try:
             report = launch(kind, args.hours, folder)
         except Exception:
             report = _failure("Modal setup, execution or timeout failure, check the volume for progress", "FAIL")
