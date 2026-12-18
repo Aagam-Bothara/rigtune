@@ -230,3 +230,96 @@ def sibling_tables(missing: List[str]) -> Tuple[Dict[str, Any], Dict[str, str], 
             continue
         sources[path.name] = f"shipped:{other}"
     return files, sources, why
+
+
+# ---------------------------------------------------------------------------- carrying a set to another machine
+
+MAX_FILES = 16  # tables one set may hold in a transport record
+
+
+def table_sha256(table: Any) -> str:
+    """The sha256 of one checked table in its one spelling."""
+    text = json.dumps(validate_table(table), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def vllm_device_name(gpu_name: str) -> str:
+    """The card's name as vLLM puts it in a table's file name (utils/platform_utils.py
+    get_device_name_as_file_name, and fused_moe.py's H200 family rule, v0.33.0)."""
+    name = re.sub(r"[\s/]+", "_", gpu_name)
+    return "NVIDIA_H200" if "H200" in name.split("_") else name
+
+
+def shipped_dir() -> Optional[Path]:
+    """vLLM's own fused-MoE configs/ folder in the install a launch runs, or None when it cannot be found."""
+    from rigtune.backends.vllm import _vllm_package
+
+    pkg = _vllm_package()
+    folder = pkg / "model_executor" / "layers" / "fused_moe" / "configs" if pkg else None
+    return folder if folder is not None and folder.is_dir() else None
+
+
+def transport_record(dig: str) -> Dict[str, Any]:
+    """Set `dig` as data another machine can check and rebuild: a sibling card's shipped table by its file name and
+    sha256 (rebuilt from that machine's own vLLM), a tuned table as its checked rows. Nothing else: no path, no file,
+    no command. Raises ValueError when this machine does not have the set."""
+    record = load(dig)
+    if record is None:
+        raise ValueError(f"MoE table set {dig} is not stored on this machine ({store_dir()})")
+    files: Dict[str, Any] = {}
+    for name, table in record["files"].items():
+        source = str(record.get("sources", {}).get(name, ""))
+        if source.startswith("shipped:"):
+            files[name] = {"shipped": source.split(":", 1)[1], "sha256": table_sha256(table)}
+        else:
+            files[name] = {"tuned": table}
+    return {"format": FORMAT, "set": dig, "files": files}
+
+
+def from_transport(record: Any, device: Optional[str]) -> str:
+    """Check a transport record (check_transport), rebuild its set on this machine and store it; returns its
+    digest. Raises ValueError naming the first thing refused; nothing is stored then."""
+    files, sources = check_transport(record, device)
+    return save(files, sources)
+
+
+def check_transport(record: Any, device: Optional[str]) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    """A transport record checked strictly and its set rebuilt here, without storing it: (tables, sources). `device`
+    is this card's vLLM name: every table must be for it. Raises ValueError naming the first thing refused."""
+    if not isinstance(record, dict) or set(record) != {"format", "set", "files"}:
+        raise ValueError("an MoE table record holds format, set and files, and nothing else")
+    if record["format"] != FORMAT:
+        raise ValueError(f"MoE table record format {record['format']!r} is not one this rigtune reads")
+    dig, entries = record["set"], record["files"]
+    _record_path(dig if isinstance(dig, str) else "")
+    if not isinstance(entries, dict) or not 1 <= len(entries) <= MAX_FILES:
+        raise ValueError(f"an MoE table record holds 1 to {MAX_FILES} tables")
+    files: Dict[str, Any] = {}
+    sources: Dict[str, str] = {}
+    for name, entry in entries.items():
+        parsed = parse_name(name) if isinstance(name, str) else None
+        if parsed is None:
+            raise ValueError(f"{name!r} is not an MoE table name vLLM builds")
+        if device is not None and parsed.device != device:
+            raise ValueError(f"MoE table {name} is for {parsed.device}, and this card is {device}")
+        if not isinstance(entry, dict):
+            raise ValueError(f"MoE table {name}: not an object")
+        if set(entry) == {"tuned"}:
+            files[name], sources[name] = validate_table(entry["tuned"]), "tuned"
+        elif set(entry) == {"shipped", "sha256"}:
+            other = entry["shipped"]
+            if other != sibling_name(name):
+                raise ValueError(f"MoE table {name}: {other!r} is not its listed sibling card's table")
+            folder = shipped_dir()
+            if folder is None or not (folder / other).is_file():
+                raise ValueError(f"MoE table {name}: this machine's vLLM ships no {other}")
+            table = validate_table(json.loads((folder / other).read_text(encoding="utf-8")))
+            if table_sha256(table) != entry["sha256"]:
+                raise ValueError(f"MoE table {name}: this machine's vLLM ships a {other} that differs from the one "
+                                 "measured")
+            files[name], sources[name] = table, f"shipped:{other}"
+        else:
+            raise ValueError(f"MoE table {name}: an entry is either tuned rows or a shipped table and its sha256")
+    if digest(files) != dig:
+        raise ValueError(f"the MoE tables in the record do not match set {dig}")
+    return files, sources
