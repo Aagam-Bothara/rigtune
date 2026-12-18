@@ -1767,6 +1767,11 @@ def check_fast_options(opts: SearchOptions, hw: HardwareDescriptor, power_mode: 
     """Reject incompatible requests before a cache hit or model download, including drop-in seeds."""
     if not opts.fast:
         return
+    if opts.budget_s is not None:
+        from rigtune.calibrate.deadline import deadline_supported
+
+        if not deadline_supported():
+            raise OptionRefused("--fast --budget requires the Linux main thread with a free, unblocked SIGALRM")
     if skip_calibration or not opts.confirm or opts.confirm_rounds < 1:
         raise OptionRefused("--fast needs calibration with fresh confirmation. Use --confirm on")
     if (not hw.gpu or hw.gpu.vendor != "nvidia" or (backend and backend.endswith("-cpu"))

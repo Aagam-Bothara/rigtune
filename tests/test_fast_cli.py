@@ -19,6 +19,9 @@ def test_only_fast_picks_have_a_separate_cache_identity():
 
 @pytest.mark.parametrize("command", ["bench", "recalibrate", "compare", "serve", "drop-in"])
 def test_fast_reaches_each_calibration_without_reducing_the_budget(monkeypatch, hw_a100, spec, command):
+    from rigtune.calibrate import deadline
+
+    monkeypatch.setattr(deadline, "deadline_supported", lambda: True)
     seen = []
 
     def stop(*args, **kwargs):
@@ -67,6 +70,10 @@ def test_no_gpu_or_cpu_fallback(hw_cpu, hw_a100, spec, monkeypatch):
 
 @pytest.mark.usefixtures("no_network", "tmp_home")
 def test_fast_passed_to_search_and_parallel_trials_refused(monkeypatch, hw_a100, spec):
+    from rigtune.calibrate import deadline
+
+    monkeypatch.setattr(deadline, "deadline_supported", lambda: True)
+
     class ReachedSearch(Exception):
         pass
 
@@ -87,3 +94,19 @@ def test_fast_passed_to_search_and_parallel_trials_refused(monkeypatch, hw_a100,
         plan.feasible["vllm"] = [(Config(backend="vllm", quant="bf16", **overrides), None)]
         with pytest.raises(OptionRefused, match="--fast"):
             pipeline.calibrate(*args, runner=object(), options=options)
+
+
+def test_unsupported_capped_fast_refuses_before_cache_or_download(hw_a100, spec, monkeypatch):
+    from rigtune.calibrate import deadline
+
+    def unexpected(*a, **kw):
+        pytest.fail("unsupported deadline reached profile lookup, selection or download")
+
+    monkeypatch.setattr(deadline, "deadline_supported", lambda: False)
+    monkeypatch.setattr(pipeline.profile_cache, "load", unexpected)
+    monkeypatch.setattr(pipeline, "select", unexpected)
+    monkeypatch.setattr(pipeline, "prepare_and_plan", unexpected)
+    with pytest.raises(OptionRefused, match="--fast --budget.*Linux"):
+        pipeline.resolve_profile(spec, hw=hw_a100, options=SearchOptions(fast=True, budget_s=20))
+    pipeline.check_fast_options(SearchOptions(fast=True), hw_a100, "off")
+    pipeline.check_fast_options(SearchOptions(budget_s=20), hw_a100, "off")
