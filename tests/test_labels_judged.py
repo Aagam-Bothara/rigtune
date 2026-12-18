@@ -16,11 +16,26 @@ from rigtune.calibrate.workload import Workload
 LABELS = ("GAO", "CBO", "DOD")
 
 
-@pytest.mark.parametrize("answer,ok", [("GAO", True), ("  gao. ", True), ("**CBO**", True), ("Dod!\n", True),
-                                       ("'DOD'", True), ("G A O", False), ("GAO is right", False), ("", False),
-                                       ("NASA", False), ("GAO, CBO", False)])
-def test_an_answer_is_valid_when_it_is_one_label_after_case_space_and_punctuation(answer, ok):
-    assert M.label_matches(answer, LABELS) is ok
+@pytest.mark.parametrize("answer,labels,ok", [
+    # Exact, ignoring case and whitespace.
+    ("GAO", LABELS, True), ("  gao\n", LABELS, True), ("NASA", LABELS, False), ("", LABELS, False),
+    # Wrapping and sentence characters around the answer, ASCII and their common Unicode forms.
+    ("  gao. ", LABELS, True), ("Dod!\n", LABELS, True), ("'DOD'", LABELS, True), ('"cbo",', LABELS, True),
+    ("(GAO)", LABELS, True), ("[CBO]", LABELS, True), ("{DOD};", LABELS, True), ("GAO?", LABELS, True),
+    ("\u201cGAO\u201d", LABELS, True), ("\u2018CBO\u2019", LABELS, True), ("GAO\u3002", LABELS, True),
+    ("\uff08CBO\uff09", LABELS, True), ("\u300cDOD\u300d", LABELS, True), ("\u300eGAO\u300f\uff01", LABELS, True),
+    ("GAO\uff0c", LABELS, True), ("DOD\uff1f", LABELS, True), ("CBO\uff1a", LABELS, True), ("GAO\u3001", LABELS, True),
+    # Never stripped: these are part of what an answer says.
+    ("**CBO**", LABELS, False), ("G A O", LABELS, False), ("GAO is right", LABELS, False), ("GAO, CBO", LABELS, False),
+    ("1", ("+1",), False), ("-1", ("+1",), False), ("+1", ("+1", "-1"), True), (" -1. ", ("+1", "-1"), True),
+    ("C", ("C++",), False), ("C++", ("C++", "C"), True), ("C#", ("C",), False), ("c#", ("C#", "F#"), True),
+    ("50", ("50%",), False), ("@here", ("here",), False), ("A&B", ("AB",), False), ("x/y", ("xy",), False),
+    # A label is never altered, so one made of punctuation can match.
+    ("?", ("?", "!"), True), ("...", ("...",), True), ("+", ("+", "-"), True), (" - ", ("+", "-"), True),
+    ("GAO.", ("GAO.",), True), ("GAO", ("GAO.",), False),
+])
+def test_an_answer_is_valid_when_it_is_one_label_exactly_or_once_wrapping_is_stripped_from_it(answer, labels, ok):
+    assert M.label_matches(answer, labels) is ok
 
 
 def _labelled(prompts, labels, deadlines):

@@ -751,14 +751,23 @@ async def _drive(
     return results
 
 
-_AROUND = string.whitespace + string.punctuation
+# What may wrap a classifier's answer, or end it as a sentence, and is stripped from the answer (never from a label)
+# when it is not one exactly: ASCII and the common Unicode forms. Nothing that can be part of a label's meaning (+ - #
+# * / % @ & and the rest) is in it, so "-1" never matches "+1", nor "C" "C++".
+_WRAPPING = ".,;:!?'\"()[]{}" + "\u201c\u201d\u2018\u2019\u3002\u3001\uff0c\uff01\uff1f\uff1a\uff1b\uff08\uff09\u300c\u300d\u300e\u300f"
 
 
 def label_matches(answer: str, labels: Sequence[str]) -> bool:
-    """Whether an answer is exactly one of the allowed labels once whitespace and punctuation around it are stripped,
-    ignoring case: "  gao. " and "**GAO**" are GAO, "G A O" and "GAO, CBO" are neither."""
-    said = answer.strip(_AROUND).casefold()
-    return bool(said) and any(said == label.strip(_AROUND).casefold() for label in labels)
+    """Whether an answer is one of the allowed labels. Labels are never altered. The answer, with case ignored and
+    whitespace stripped, must equal one exactly; if none does, the wrapping and sentence characters around it
+    (_WRAPPING, with whitespace) are stripped from it and it must equal one exactly then. "gao." and \u201cGAO\u201d
+    are GAO; "**GAO**", "G A O" and "GAO, CBO" are not; "?" is a label like any other."""
+    allowed = {label.strip().casefold() for label in labels}
+    said = answer.strip().casefold()
+    if said and said in allowed:
+        return True
+    bare = said.strip(_WRAPPING + string.whitespace)
+    return bool(bare) and bare in allowed
 
 
 def judge_label(o: RequestOutcome, labels: Optional[Sequence[str]], deadline_ms: Optional[float]) -> None:
