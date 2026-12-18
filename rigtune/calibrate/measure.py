@@ -1541,9 +1541,17 @@ def _engine_reuse(m: TrialMetrics, before: Optional[Counters], after: Optional[C
     sums = [_counter_sum(c, n) for c in (before, after) for n in (PREFIX_QUERIES, PREFIX_HITS)]
     if any(s is None for s in sums):
         return
+    for name in (PREFIX_QUERIES, PREFIX_HITS):  # a counter created anew during the level restarted: nothing to read
+        if _created(before, name) != _created(after, name):
+            return
     queries, hits = sums[2] - sums[0], sums[3] - sums[1]
-    if queries > 0 and hits >= 0:
+    if queries > 0 and 0 <= hits <= queries:  # a count that fell, or more hits than lookups, is no reading either
         m.prefix_reuse, m.reuse_source = round(hits / queries, 4), "metrics"
+
+
+def _created(counters: Counters, name: str) -> Dict[str, float]:
+    """A counter's creation times by label set (prometheus_client's <name>_created), empty where it exposes none."""
+    return {labels: v for (n, labels), v in counters.items() if n == name + "_created"}
 
 
 PROMPT_BY_SOURCE = "vllm:prompt_tokens_by_source"

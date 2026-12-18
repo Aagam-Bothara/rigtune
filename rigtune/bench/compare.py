@@ -1301,6 +1301,11 @@ def to_markdown(result: ComparisonResult) -> str:
             f"{_f(r.scored_ttft_p95_ms)} | {_f(r.scored_tpot_ms, 1)} | {mem} GB | {_f(m.power_w)} | "
             f"{_f(r.scored_joules_per_token, 3)} | {'yes' if r.meets_slo else 'no'} | {calib} |"
         )
+    shared = [r.label for r in result.rows if r.ok and r.scored_prefix_reuse is not None
+              and r.config.backend.startswith("endpoint:")]
+    if shared:  # rigtune did not start that server: its counters count whatever else it served meanwhile
+        lines += ["", "_" + "; ".join(f"{label}'s prefix hits include any other traffic its endpoint served meanwhile"
+                                      for label in shared) + "_"]
     colds = [_cold_line(r) for r in result.rows if r.ok and r.metrics.cold_pass]
     if colds:
         lines += ["", "_cold first pass (the warm-up, one request per user before the shared prefix was cached; it also "
