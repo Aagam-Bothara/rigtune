@@ -558,8 +558,12 @@ def workload_from_file(path, template: Optional[Workload] = None, session_pool: 
     if ignored:
         logger.info("%s: %d lines have a \"session\" key beside a prompt rather than messages; it is ignored, as "
                     "before", p.name, ignored)
-    prompts = datasets.read_prompt_file(p)
+    items = datasets.read_prompt_items(p)
+    prompts = [line.text for line in items]
     digest = hashlib.sha256(p.read_bytes()).hexdigest()[:8]
+    # 0.7 ignored a line's "max_tokens", "labels" and "deadline_ms": a file that uses any is named apart, so a profile
+    # 0.7 cached for it is never served.
+    new_keys = any(getattr(line, k) is not None for line in items for k in datasets.NEW_KEYS)
     stem = re.sub(r"[^A-Za-z0-9_.-]+", "-", p.stem)[:40] or "prompts"
     t = template or get_workload("default")
     per_slot = t.requests_per_slot or 4
@@ -586,12 +590,14 @@ def workload_from_file(path, template: Optional[Workload] = None, session_pool: 
         else:
             left_out.append(line + " and are cut there, keeping their start; --max-prompt-tokens N sends longer ones")
             logger.warning("%s: %s", p.name, left_out[0])
-    return replace(t, name=f"file-{stem}-{digest}" + (f"-p{max_prompt_tokens}" if max_prompt_tokens else ""),
+    return replace(t, name=f"file-{stem}-{digest}" + (f"-p{max_prompt_tokens}" if max_prompt_tokens else "")
+                   + (datasets.FORMAT_SUFFIX if new_keys else ""),
                    shared_system=datasets.common_system(p) or None,
                    source=FILE_PREFIX + str(p), natural_stop=True, n_prompts=per_level, prefill_tokens=cap,
                    left_out=left_out, max_prompt_tokens=max_prompt_tokens,
                    longest_prompt=longest if max_prompt_tokens else None,
-                   decode_tokens=max(t.decode_tokens, 512), shared_prefix_tokens=0, prefix_text="", prefix_fixed=False,
+                   decode_tokens=max(t.decode_tokens, 512), shared_prefix_tokens=0, prefix_text="",
+                   prefix_fixed=False,
                    prompts=[], fitted=False, requests_per_slot=per_slot, sample_offset=0)
 
 
@@ -664,6 +670,11 @@ def _session_workload(p: Path, sessions: List[Session], t: Workload, session_poo
     name = (f"file-{stem}-{digest}-sessions" + ("-explicit" if explicit else "") + (f"-t{cap}" if cut else "")
             + (f"-pool{pool}" if pool else "") + ("-recorded" if hist == "recorded" else "")
             + (f"-p{max_prompt_tokens}" if max_prompt_tokens else ""))
+    from rigtune.calibrate import datasets
+
+    steps = [st for s in sessions for st in s.steps]
+    if any(st.labels is not None or st.deadline_ms is not None for st in steps):  # keys 0.7 ignored on a request
+        name += datasets.FORMAT_SUFFIX
     decode = max(t.decode_tokens, 512)
 
     # An explicit file may say how many characters its text runs per token (a generated one does: about 6, so sizing

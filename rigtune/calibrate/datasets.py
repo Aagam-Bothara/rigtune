@@ -90,11 +90,20 @@ class PromptLine:
 EXTRAS = ("max_tokens", "labels", "deadline_ms")  # PromptLine's fields a line may give beside its prompt
 
 
+def _whole(value: Any) -> Any:
+    """A whole number written as a float (256.0) as the int it is; anything else as it was, to be checked."""
+    return int(value) if isinstance(value, float) and value.is_integer() else value
+
+
+NEW_KEYS = ("max_tokens", "labels", "deadline_ms")  # a flat line's keys 0.7 ignored (FORMAT_SUFFIX)
+FORMAT_SUFFIX = "-f2"  # on the name of a file that uses them, so no profile 0.7 cached for it is served
+
+
 def _line_extras(item: object, where: str) -> Dict[str, Any]:
     """A line's "max_tokens", "labels" and "deadline_ms", checked: anything malformed is refused with its line."""
     if not isinstance(item, dict):
         return {}
-    cap, labels, deadline = item.get("max_tokens"), item.get("labels"), item.get("deadline_ms")
+    cap, labels, deadline = _whole(item.get("max_tokens")), item.get("labels"), item.get("deadline_ms")
     if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or cap < 1):
         raise ValueError(f'{where}: "max_tokens" must be a positive whole number, not {json.dumps(cap)}')
     if labels is not None and (not isinstance(labels, list) or not labels
@@ -369,7 +378,7 @@ def _explicit_session(sid: str, requests: List[Tuple[object, str]]) -> Session:
     for k, (req, where) in enumerate(requests):
         if not isinstance(req, dict) or not isinstance(req.get("messages"), list) or not req["messages"]:
             raise ValueError(f"{where}: session {sid!r}: a request needs a non-empty \"messages\" list")
-        chain, tag, cap = req.get("chain", False), req.get("tag", ""), req.get("max_tokens")
+        chain, tag, cap = req.get("chain", False), req.get("tag", ""), _whole(req.get("max_tokens"))
         if not isinstance(chain, bool) or not isinstance(tag, str):
             raise ValueError(f"{where}: session {sid!r}: \"chain\" must be true or false and \"tag\" a string")
         if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or cap < 1):
