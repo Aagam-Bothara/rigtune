@@ -166,7 +166,7 @@ def media_refusal(profile: Optional[Profile], method: str, path: str, raw: bytes
         return None
     endpoint = (normalize_v1_path(path) or "").partition("/")[0]
     if endpoint in ("audio", "images", "videos"):  # includes multipart audio uploads
-        kind = endpoint
+        kind: Optional[str] = endpoint
     else:
         try:
             kind = _request_media(json.loads(raw))
