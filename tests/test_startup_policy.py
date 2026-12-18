@@ -49,7 +49,8 @@ def test_only_one_change_per_timed_attempt(setup, monkeypatch, mode):
     monkeypatch.setattr(policy, "linux", lambda: True)
     monkeypatch.setattr(policy, "apply_prefetch", lambda spec, *a: spec.args.append("P"))
     monkeypatch.setattr(policy, "apply_offline", lambda spec, *a: spec.runtime_env.update(HF_HUB_OFFLINE="1"))
-    monkeypatch.setattr(policy, "apply_fork", lambda spec, *a: spec.runtime_env.update(VLLM_WORKER_MULTIPROC_METHOD="fork"))
+    monkeypatch.setattr(policy, "apply_fork",
+                        lambda spec, *a: spec.runtime_env.update(VLLM_WORKER_MULTIPROC_METHOD="fork"))
     runner, cfg = build("vllm", mode)
     one = runner.run(cfg, "batch")
     assert one.ok and one.timing is not None

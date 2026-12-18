@@ -506,7 +506,9 @@ def _median_runs(runs: List[TrialResult], objective: str, cons: Any) -> Optional
     return order[len(order) // 2].result if order else None
 
 
-def _fast_pool(profile: Profile, eligible: List[TrialResult], cons: Any) -> Tuple[List[TrialResult], Optional[str], str]:
+def _fast_pool(
+    profile: Profile, eligible: List[TrialResult], cons: Any,
+) -> Tuple[List[TrialResult], Optional[str], str]:
     """Rebuild the same shortlist from discovery, then check the observed round-robin prefix."""
     from rigtune.calibrate.objectives import rank
     from rigtune.calibrate.search import StagedSearch

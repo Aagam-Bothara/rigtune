@@ -31,7 +31,8 @@ def compare(*, gain=35, source="usage", room=True, allowed=True, hook=None):
     base = winner().config
     rig = Trace(gain, source)
     search = StagedSearch(
-        "throughput", rig, workload=Workload(n_prompts=128, concurrencies=(64,), prefill_tokens=8192, decode_tokens=256),
+        "throughput", rig,
+        workload=Workload(n_prompts=128, concurrencies=(64,), prefill_tokens=8192, decode_tokens=256),
         fast=True, confirm_top=3, clock=lambda: rig.clock, budget_s=110 if room else 50,
         variant_stages=[("spec", lambda cfg: [cfg.model_copy(update={"spec_decode": f"mtp:{n}"}) for n in [3, 2, 1]])],
         prefill_variants=lambda cfg: [cfg.model_copy(update={"prefill_budget": 8192})],

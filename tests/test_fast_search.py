@@ -56,7 +56,10 @@ def test_seed_does_not_erase_a_required_control(unsafe):
 
 
 def test_second_precision_and_quality_probe_keep_control():
-    for extra, kw in [([BASE.model_copy(update={"quant": "fp8"})], {}), ([], {"quality": SimpleNamespace(summary=lambda: [])})]:
+    for extra, kw in [
+        ([BASE.model_copy(update={"quant": "fp8"})], {}),
+        ([], {"quality": SimpleNamespace(summary=lambda: [])}),
+    ]:
         rig = Rig()
         s = search(rig, seed=SEED, **kw)
         s.run([BASE, *extra])

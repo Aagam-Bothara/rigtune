@@ -81,8 +81,9 @@ def test_missing_file_stays_online(snapshot, missing):
 
 
 @pytest.mark.parametrize("risk", ["auth", "saved-token", "explicit", "remote", "unpinned", "wrong-commit",
-                                  "other-tokenizer", "revision-flag", "other-repo", "template", "corrupt", "unknown-tokenizer",
-                                  "truncated", "unlisted-shard", "draft", "custom-code", "multimodal"])
+                                  "other-tokenizer", "revision-flag", "other-repo", "template", "corrupt",
+                                  "unknown-tokenizer", "truncated", "unlisted-shard", "draft", "custom-code",
+                                  "multimodal"])
 def test_unproven_or_explicit_paths_are_untouched(snapshot, monkeypatch, risk):
     root, model = snapshot
     trial = launch(model, pinned=True)
