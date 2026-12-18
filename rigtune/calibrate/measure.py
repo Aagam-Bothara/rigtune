@@ -1538,8 +1538,25 @@ def _cold_prefix(workload: Workload) -> bool:
     """Whether a workload's warm-up primes a prefix its prompts share, so it is the first cold pass: a synthetic shared
     prefix, a flat file's shared system prompt, or the system prompt a session file's sessions share."""
     if workload.sessions:
-        return bool(_shared_system(workload))
+        return _one_whole_system(workload)
     return workload.shared_prefix_tokens > 0 or bool(workload.shared_system)
+
+
+def _one_whole_system(workload: Workload) -> bool:
+    """Whether every session starts with one and the same whole system message (or --session-system replaces them
+    all): only then is the warm-up the first fill of a prompt every session shares. First messages that merely begin
+    alike, an agent's fixed instructions and then its own memory, share none whole."""
+    if workload.session_system:
+        return True
+    firsts = set()
+    for s in workload.session_list:
+        first = s.steps[0] if s.steps else None
+        if first is not None and first.explicit:
+            role, text = first.messages[0]
+            firsts.add(text if role == "system" else "")
+        else:
+            firsts.add(s.system)
+    return len(firsts) == 1 and bool(next(iter(firsts)))
 
 
 def _system_warmup(workload: Workload, synthetic: Workload, counter: TokenCounter) -> Workload:
