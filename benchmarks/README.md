@@ -68,7 +68,7 @@ closed-loop non-session measurements have that pair. The quality and gate offset
 work. Absent markers are unknown. Never add nested intervals to runner time. Profiles and scores omit this data.
 
 After stop, `release_start_s` and `release_end_s` enclose a bounded check against the prelaunch memory floor
-(with 512 MiB tolerance). `released` is true for an observed return, false for a timeout, absent if unknown.
+(with 512 MiB tolerance). `released` is true for a return to the current floor, false for a timeout, absent if unknown.
 Even a failed health check can have these markers. After a 60-second timeout, the last reading
 on a GPU still above its floor becomes that GPU's new floor. The next launch checks again
 without waiting another minute for the same rise. A lower reading still lowers the floor.
