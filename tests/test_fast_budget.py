@@ -72,3 +72,21 @@ def test_losing_candidate_cannot_spend_displaced_incumbents_check():
     assert rig.calls == [("quant", BASE.key()), ("quant", other.key()),
                          ("confirm", BASE.key()), ("confirm", other.key())]
     assert winner is not None and winner.stage == "confirm" and winner.config == other
+
+
+@pytest.mark.parametrize("budget,admit", [(23.99, False), (24, True)])
+def test_each_confirmation_has_room_to_grade(budget, admit):
+    s = search(Rig(), budget_s=budget, confirm_rounds=2)
+    s._started = 0
+    s._costs.observe(SEED, 10, success=True, grading=7)
+    assert s._fast_room(SEED, "confirm") is admit  # 12 for worker, 7 for grade, 5 for cleanup
+
+
+@pytest.mark.parametrize("budget,admit", [(92.99, False), (93, True)])
+def test_optional_trial_reserves_the_grade_in_every_round(budget, admit):
+    s = search(Rig(), budget_s=budget, confirm_rounds=2, seed=SEED)
+    s._started = 0
+    s.results.append(s.runner.run(SEED, "seed"))
+    s.runner.clock = 0
+    s._costs.observe(SEED, 10, success=True, grading=7)
+    assert s._fast_room(BASE, "batch") is admit  # 12 + 2 rounds x 2 controls x (12 + 7) + 5

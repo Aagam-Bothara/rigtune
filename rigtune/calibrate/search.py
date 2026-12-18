@@ -1371,7 +1371,7 @@ class StagedSearch:
         if not cost:
             return False
         if not optional:
-            return remaining >= cost
+            return remaining >= cost + self._costs.grading
         leader, _ = pick(self._eligible(self.results), self.objective, self.constraints, self._prefer())
         if not leader:
             return False
@@ -1387,7 +1387,7 @@ class StagedSearch:
             return False
 
         def reserve(checks):
-            return sum(checks) * max(1, self.confirm_rounds) + self._costs.grading * len(checks)
+            return (sum(checks) + self._costs.grading * len(checks)) * max(1, self.confirm_rounds)
 
         reserved = max(reserve(promoted), reserve(unchanged))
         if isinstance(inner, SubprocessTrialRunner):
