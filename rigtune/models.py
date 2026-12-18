@@ -353,6 +353,9 @@ class Config(BaseModel):
     # Energy tuning, applied through NVML while the backend runs rather than as launch flags.
     power_limit_w: Optional[int] = None  # board power cap
     sm_clock_mhz: Optional[int] = None  # upper bound of the locked SM clock range
+    # vLLM adaptive long-prefill cap (Part H): only emitted when set so earlier configs and keys stay unchanged.
+    long_prefill_token_threshold: Optional[int] = None
+    long_prefill_token_threshold_adaptive: bool = False
 
     def model_copy(self, *, update: Optional[Mapping[str, Any]] = None, deep: bool = False) -> Config:
         """A split chosen for one width need not fit another. Keep only an explicitly supplied new split."""
@@ -402,6 +405,11 @@ class Config(BaseModel):
             parts.append(f"shq={self.spec_head_quant}")
         if self.kernels is not None:  # only when set, so every key from before it is unchanged
             parts.append(f"kern={self.kernels}")
+        if self.long_prefill_token_threshold is not None:
+            suffix = "a" if self.long_prefill_token_threshold_adaptive else ""
+            parts.append(f"lpt{self.long_prefill_token_threshold}{suffix}")
+        elif self.long_prefill_token_threshold_adaptive:
+            parts.append("lpta")
         return "/".join(parts)
 
     @field_validator("fixed_parallel")
@@ -431,6 +439,10 @@ class Config(BaseModel):
             data.pop("spec_head_quant", None)
         if self.kernels is None:  # written only when set, so every profile from before it is saved as it was
             data.pop("kernels", None)
+        if self.long_prefill_token_threshold is None:
+            data.pop("long_prefill_token_threshold", None)
+        if not self.long_prefill_token_threshold_adaptive:
+            data.pop("long_prefill_token_threshold_adaptive", None)
         return data
 
     def base_key(self) -> str:

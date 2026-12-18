@@ -739,6 +739,12 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
             "cannot share a profile calibrated with GPU power_limit_w or sm_clock_mhz locks: "
             "Hub entries do not apply device power or clock limits"
         )
+    if (profile.config.long_prefill_token_threshold is not None
+            or profile.config.long_prefill_token_threshold_adaptive):
+        raise HubError(
+            "cannot share a profile with long_prefill_token_threshold in schema 1: "
+            "Hub entries do not carry vLLM adaptive long-prefill thresholds yet"
+        )
     models = [profile.prepared, *profile.prepared_all.values()]
     if any(pm is not None and pm.spec.trust_remote_code for pm in models):
         raise HubError("cannot share a profile calibrated with --trust-remote-code")

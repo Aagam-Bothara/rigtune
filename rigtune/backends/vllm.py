@@ -679,6 +679,28 @@ def _language_model_only_flag() -> bool:
         return False
 
 
+@functools.lru_cache(maxsize=1)
+def _long_prefill_threshold_flag() -> bool:
+    """Whether the vLLM that will run takes --long-prefill-token-threshold (vllm/engine/arg_utils.py)."""
+    root = _vllm_package()
+    try:
+        return (root is not None
+                and "long_prefill_token_threshold" in (root / "engine" / "arg_utils.py").read_text("utf-8"))
+    except OSError:
+        return False
+
+
+@functools.lru_cache(maxsize=1)
+def _long_prefill_threshold_adaptive_flag() -> bool:
+    """Whether the vLLM that will run takes --long-prefill-token-threshold-adaptive (vllm/engine/arg_utils.py)."""
+    root = _vllm_package()
+    try:
+        return (root is not None
+                and "long_prefill_token_threshold_adaptive" in (root / "engine" / "arg_utils.py").read_text("utf-8"))
+    except OSError:
+        return False
+
+
 # What the vLLM that will run offers for a KV-cache tier, read from its source (importing vLLM costs seconds).
 # The rules below were read in v0.29.0 and have not run on hardware.
 #   "cpu": distributed/kv_transfer/kv_connector/v1/offloading_connector.py has OffloadingConnector, and
@@ -761,6 +783,10 @@ FEATURE_CHECKS: Dict[str, Tuple[Callable[[Any], Any], Callable[[], Any]]] = {
     "prompt_tokens_details": (lambda f: f.has_flag("--enable-prompt-tokens-details"),
                               lambda: _prompt_tokens_details_flag()),
     "language_model_only": (lambda f: f.has_flag("--language-model-only"), lambda: _language_model_only_flag()),
+    "long_prefill_threshold": (lambda f: f.has_flag("--long-prefill-token-threshold"),
+                               lambda: _long_prefill_threshold_flag()),
+    "long_prefill_threshold_adaptive": (lambda f: f.has_flag("--long-prefill-token-threshold-adaptive"),
+                                        lambda: _long_prefill_threshold_adaptive_flag()),
     "offload": (lambda f: offload_features_from(f.features), lambda: _offload_features()),
 }
 
@@ -1252,6 +1278,25 @@ class VllmBackend(BaseBackend):
                 return (f"max_num_batched_tokens {cfg.prefill_budget} would let vLLM run only "
                         f"{cfg.prefill_budget // lookahead} of batch {cfg.batch} with this drafter "
                         f"({lookahead} tokens a request a step)")
+        if cfg.long_prefill_token_threshold_adaptive and cfg.long_prefill_token_threshold is None:
+            return "long_prefill_token_threshold_adaptive requires a positive long_prefill_token_threshold"
+        if cfg.long_prefill_token_threshold is not None:
+            if cfg.long_prefill_token_threshold <= 0:
+                return (f"long_prefill_token_threshold must be > 0 (got {cfg.long_prefill_token_threshold}; "
+                        "vLLM disables the cap at 0)")
+            if cfg.long_prefill_token_threshold > cfg.ctx:
+                return (f"long_prefill_token_threshold ({cfg.long_prefill_token_threshold}) exceeds "
+                        f"ctx ({cfg.ctx}); vLLM rejects thresholds above max_model_len")
+            if (cfg.extra.get("enable_chunked_prefill") is False
+                    or cfg.extra.get("no_enable_chunked_prefill") is True):
+                return "long_prefill_token_threshold requires chunked prefill to stay enabled"
+            has_thresh, origin = feature_answer("long_prefill_threshold")
+            if not has_thresh:
+                return f"the vLLM that would run has no --long-prefill-token-threshold {origin}"
+            if cfg.long_prefill_token_threshold_adaptive:
+                has_adapt, origin = feature_answer("long_prefill_threshold_adaptive")
+                if not has_adapt:
+                    return f"the vLLM that would run has no --long-prefill-token-threshold-adaptive {origin}"
         if cfg.kernels is not None:
             facts, settings = _engine_facts(), kernels.parse(cfg.kernels)
             return (kernels.vllm_unconfirmed(settings, facts)
@@ -1439,6 +1484,12 @@ class VllmBackend(BaseBackend):
                 args += ["--gpu-memory-utilization", f"{cfg.gpu_memory_utilization:.2f}"]
             if cfg.prefill_budget is not None:
                 args += ["--max-num-batched-tokens", str(cfg.prefill_budget)]
+            if (cfg.long_prefill_token_threshold is not None
+                    and "long_prefill_token_threshold" not in cfg.extra):
+                args += ["--long-prefill-token-threshold", str(cfg.long_prefill_token_threshold)]
+                if (cfg.long_prefill_token_threshold_adaptive
+                        and "long_prefill_token_threshold_adaptive" not in cfg.extra):
+                    args += ["--long-prefill-token-threshold-adaptive"]
             if cfg.quant == "fp8":
                 args += ["--quantization", "fp8"]
             elif cfg.quant in ("bf16", "fp16"):
