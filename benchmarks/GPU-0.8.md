@@ -29,9 +29,16 @@ is kept and the run reports FAIL.
 
 ```powershell
 python -m benchmarks.modal_pilot08 --execute     # 125 min cap, $10.18 at the cap
+# it prints a folder and returns once the GPU run is started; pull when it ends:
+modal volume get rigtune-triton-cache runs/08-pilot-<id> .
 # read its results, then, only if approved:
 python -m benchmarks.modal_moe08 --execute       # 30 min cap, $2.44 at the cap
 ```
+
+Each `--execute` first runs a CPU-only function that fetches the pinned weights, tokenizer and reports into the
+volume (no GPU is held while it downloads; this part does wait for its answer, so keep the terminal open for it).
+Only if that fetch is READY does it start the GPU function, **detached**: from then on the run goes on to its end or
+its cap even if this machine sleeps or loses its connection, and the command returns at once with the folder name.
 
 Both use one RTX PRO 6000 Blackwell Server Edition, 10 physical CPU cores and 128 GiB RAM, vLLM 0.33.0 and
 RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic pinned at revision `24225d6fc3613bb4367d1b48953d2c35722c9135`.
@@ -82,6 +89,10 @@ $0.00135716` a second.
 | Base pilot | 7,500 s (125 min) | $7.0650 | $0.9825 | $2.1312 | **$10.18** |
 | MoE block | 1,800 s (30 min) | $1.6956 | $0.2358 | $0.5115 | **$2.44** |
 | Both | 155 min | | | | **$12.62** |
+| CPU fetch before each run (2 cores, 8 GiB) | 1,800 s cap | | $0.0472 | $0.0320 | $0.08 each |
+
+The command prints the worst case beside the cap: the fetch at its cap plus the GPU run's 600 s start-up allowance,
+which Modal does not count in the execution cap: **$11.07** for the base pilot and **$3.34** for the MoE block.
 
 With the three 0.7 checks ($37.10, `GPU-0.7.md` on the 0.7 test branch) the session is **$49.72** of compute.
 The execution cap excludes container start-up, image builds, storage and transfer, so a cap does not guarantee the
@@ -91,8 +102,9 @@ invoice; $57 leaves about 14.6% for those.
 
 - **On its own:** the container has a hard execution timeout, zero retries and is single-use; an independent
   watchdog in the container stops the worker 45 seconds before the cap and saves what it has.
-- **By hand:** Ctrl+C in the terminal that started it ends the run's ephemeral app. If that terminal is gone,
-  `modal app list` shows it as `rigtune-08-pilot` or `rigtune-08-moe`, and `modal app stop <app id>` stops it.
+- **By hand:** the GPU run is detached, so closing the terminal does not stop it. `modal app list` shows it as
+  `rigtune-08-pilot` or `rigtune-08-moe`; `modal app stop <app id>` stops it. Ctrl+C during the CPU fetch stops
+  before any GPU starts.
 - A preemption or crash never buys a second attempt: the clock starts before the call, and a rerun into an existing
   folder refuses.
 

@@ -376,6 +376,24 @@ def run(job) -> Dict[str, Any]:
     return report
 
 
+# ------------------------------------------------------------------------------------------------ the fetch
+def prefetch(cache_dir: str, token=None) -> Dict[str, Any]:
+    """In the CPU-only function before the GPU starts (gpu08.fetch): the pinned weights (the files vLLM loads),
+    the tokenizer and the reports, into the volume's Hub cache, so no GPU minute is spent downloading."""
+    from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+
+    from rigtune import pulled
+
+    now = HfApi(token=token).model_info(MODEL).sha
+    files = pulled._wanted_files(MODEL, REVISION, ["vllm"])
+    snapshot_download(MODEL, revision=REVISION, cache_dir=cache_dir, token=token, allow_patterns=files)
+    hf_hub_download(MODEL, "tokenizer.json", revision=REVISION, cache_dir=cache_dir, token=token)
+    hf_hub_download(pl.DATASET[0], pl.DATASET[1], repo_type="dataset", revision=pl.DATASET_REVISION,
+                    cache_dir=cache_dir, token=token)
+    return {"status": "READY", "hub_now": now, "files": len(files),
+            "summary": f"fetched {MODEL} at {REVISION[:12]} and the reports at {pl.DATASET_REVISION[:12]}"}
+
+
 # ------------------------------------------------------------------------------------------------ the real lab
 class Real:
     """What runs on the card: rigtune's own CLI and trial runner, vLLM 0.33.0 and the pinned checkpoint."""

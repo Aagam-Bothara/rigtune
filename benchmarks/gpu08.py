@@ -9,6 +9,10 @@ Modal secret. Dry runs import no Modal and use rigtune's own code against stand-
     python -m benchmarks.modal_pilot08 --dry-run                 # the whole flow, offline, about a second
     python -m benchmarks.modal_pilot08 --dry-run --fault timeout # rehearse one failure (see FAULTS)
     python -m benchmarks.modal_pilot08 --execute                 # paid: starts the GPU (needs approval)
+
+A paid run first fetches the pinned weights, tokenizer and reports into the volume in a CPU-only function, so no GPU
+minute is spent downloading, then starts the GPU function detached: it runs to its cap or its end even if this
+machine sleeps or loses its connection, and its results are pulled from the volume afterwards (GPU-0.8.md).
 """
 
 from __future__ import annotations
@@ -66,6 +70,20 @@ class Plan:
 
 
 PLANS = {"pilot": Plan("RTX-PRO-6000", 10, 128, 125 / 60), "moe": Plan("RTX-PRO-6000", 10, 128, 0.5)}
+# The CPU-only fetch before each GPU run: 2 cores, 8 GiB, at most 30 minutes.
+FETCH_CPU, FETCH_GIB, FETCH_S = 2, 8, 1800
+STARTUP_S = 600  # Modal's container start-up allowance, outside the execution cap
+
+
+def fetch_cost() -> float:
+    return FETCH_S * (CPU * FETCH_CPU + RAM * FETCH_GIB)
+
+
+def worst_case(kind: str, hours: float) -> float:
+    """What a run can cost at most in compute: the fetch at its cap, and the GPU run's start-up allowance on top of
+    its execution cap (start-up is outside the cap, https://modal.com/docs/guide/timeouts)."""
+    plan = PLANS[kind]
+    return fetch_cost() + (plan.seconds(hours) + STARTUP_S) * plan.rate()
 
 
 def _write(path: Path, data) -> None:
@@ -149,10 +167,14 @@ def worker_cmd(kind: str) -> list:
     return [python, "-u", "-m", "benchmarks.gpu08", "_worker", kind]
 
 
+def _module(kind: str):
+    return importlib.import_module(f"benchmarks.modal_{kind}08")
+
+
 def _worker(kind: str) -> None:
     out = Path(os.environ["RIGTUNE_JOB_OUT"])
     job = Job(kind, False, out, float(os.environ["RIGTUNE_JOB_DEADLINE"]), dict(os.environ))
-    result = importlib.import_module(f"benchmarks.modal_{'pilot' if kind == 'pilot' else 'moe'}08").run(job)
+    result = _module(kind).run(job)
     _write(out / "result.json", result)
 
 
@@ -227,6 +249,18 @@ def supervise(kind: str, out: Path, seconds: float, commit) -> dict:
         return finish(report)
 
 
+def _fetch_image(modal):
+    """No engine and no GPU: rigtune (for its list of the files vLLM loads) and the Hub client."""
+    image = modal.Image.debian_slim(python_version="3.12").pip_install("huggingface_hub", "pyarrow")
+    for file in ("pyproject.toml", "README.md"):
+        image = image.add_local_file(ROOT / file, f"/src/rigtune/{file}", copy=True)
+    image = image.add_local_dir(ROOT / "rigtune", "/src/rigtune/rigtune", copy=True,
+                                ignore=["**/__pycache__", "*.pyc", ".env"])
+    for file in FILES:
+        image = image.add_local_file(ROOT / "benchmarks" / file, "/root/benchmarks/" + file, copy=True)
+    return image.run_commands("pip install --no-cache-dir /src/rigtune && touch /root/benchmarks/__init__.py")
+
+
 def _image(modal):
     image = modal.Image.from_registry("vllm/vllm-openai:v0.33.0", add_python="3.12").entrypoint([])
     for file in ("pyproject.toml", "README.md"):
@@ -261,6 +295,26 @@ cd /root
     return image.run_commands(f"echo {payload} | base64 -d > /tmp/install.sh && bash /tmp/install.sh")
 
 
+def fetch(kind: str, folder: str) -> dict:
+    """Runs in the CPU image before the GPU starts: the pinned weights, tokenizer and reports into the volume's Hub
+    cache. READY or a safe failure; the GPU function is started only on READY."""
+    import modal
+
+    os.chdir("/root")
+    volume = modal.Volume.from_name(VOLUME)
+    out = Path("/vol/runs") / folder
+    out.mkdir(parents=True, exist_ok=True)
+    private = tuple(v for v in (os.environ.get("HF_TOKEN"), os.environ.get("HF_ACCOUNT")) if v)
+    try:
+        result = _module(kind).prefetch("/vol/hf/hub", token=os.environ.get("HF_TOKEN") or None)
+    except Exception as exc:  # the text can carry a URL or a header: only the kind of failure is kept
+        result = _failure(f"fetch failed ({type(exc).__name__})", "FAIL")
+    result = json.loads(scrub(json.dumps(result), private))
+    _write(out / "fetch.json", result)
+    volume.commit()
+    return result
+
+
 def execute(kind: str, folder: str, until: float) -> dict:
     """Runs in the image. Modal imports this module there; client bytecode is never unpickled."""
     import modal
@@ -268,9 +322,9 @@ def execute(kind: str, folder: str, until: float) -> dict:
     os.chdir("/root")
     volume = modal.Volume.from_name(VOLUME)
     out = Path("/vol/runs") / folder
-    if out.exists():
+    if (out / "summary.json").exists():
         return _failure("run interrupted or duplicate, see prior snapshot")
-    out.mkdir(parents=True)
+    out.mkdir(parents=True, exist_ok=True)
     try:
         return supervise(kind, out, until - time.time(), volume.commit)
     except Exception:  # an exception can carry a command or header: never echo it
@@ -281,17 +335,27 @@ def execute(kind: str, folder: str, until: float) -> dict:
 
 
 def launch(kind: str, hours: float, folder: str) -> dict:
-    """Define and call the single-use Modal function, only when a paid run was explicitly asked for."""
+    """Fetch on a CPU, then start the single-use GPU function detached. Only when a paid run was asked for."""
     import modal
 
     app = modal.App(f"rigtune-08-{kind}")
     volume = modal.Volume.from_name(VOLUME, create_if_missing=True)
+    secrets = [modal.Secret.from_name(SECRET, required_keys=["HF_TOKEN"])]
+    fetcher = app.function(image=_fetch_image(modal), volumes={"/vol": volume}, include_source=False,
+                           cpu=(FETCH_CPU, FETCH_CPU), memory=(FETCH_GIB * 1024,) * 2, timeout=FETCH_S,
+                           retries=0, max_containers=1, single_use_containers=True, secrets=secrets)(fetch)
     opts = PLANS[kind].options(hours)
-    opts["secrets"] = [modal.Secret.from_name(SECRET, required_keys=["HF_TOKEN"])]
+    opts["secrets"] = secrets
     remote = app.function(image=_image(modal), volumes={"/vol": volume}, include_source=False, **opts)(execute)
-    with app.run():
-        # The clock starts before submitting, so queueing or preemption can never buy a second full attempt.
-        return remote.remote(kind, folder, time.time() + opts["timeout"])
+    with app.run(detach=True):
+        ready = fetcher.remote(kind, folder)  # no GPU is held while this runs
+        if ready.get("status") != "READY":
+            return _failure(f"not started: {ready.get('summary', 'the fetch failed')}", ready.get("status", "FAIL"))
+        # The clock starts before submitting, so queueing or preemption can never buy a second full attempt. Detached:
+        # the run goes on if this machine sleeps or disconnects.
+        call = remote.spawn(kind, folder, time.time() + opts["timeout"])
+        return {"status": "SUBMITTED", "call": call.object_id,
+                "summary": f"running detached as {call.object_id}; results in {VOLUME}/runs/{folder}"}
 
 
 def _dry(kind: str, run, seconds: float, fault: Optional[str]) -> dict:
@@ -325,7 +389,8 @@ def main(kind: str, run, argv=None) -> int:
     folder = f"08-{kind}-{uuid.uuid4().hex[:12]}"
     label = "DRY RUN (simulated)" if args.dry_run else f"{VOLUME}/runs/{folder}"
     print(f"{label} 1x {plan.gpu} Server Edition, {plan.cpu} CPU, {plan.gib} GiB, {args.hours * 60:g} min cap, "
-          f"compute estimate USD {plan.cost(args.hours):.2f} (at ${plan.rate():.8f}/s)")
+          f"compute estimate USD {plan.cost(args.hours):.2f} (at ${plan.rate():.8f}/s); worst case with the "
+          f"CPU fetch and the {STARTUP_S} s start-up allowance USD {worst_case(kind, args.hours):.2f}")
     if args.dry_run:
         report = _dry(kind, run, plan.seconds(args.hours), args.fault)
     else:
@@ -334,6 +399,10 @@ def main(kind: str, run, argv=None) -> int:
         except Exception:
             report = _failure("Modal setup, execution or timeout failure, check the volume for progress", "FAIL")
     print(f"{report['status']}  {report['summary']}", flush=True)
+    if report["status"] == "SUBMITTED":
+        print(f"Pull when it ends: modal volume get {VOLUME} runs/{folder} .  To stop it early: modal app list, "
+              f"then modal app stop <the id of rigtune-08-{kind}>")
+        return 0
     return int(report["status"] != "PASS")
 
 

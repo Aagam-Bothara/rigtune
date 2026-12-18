@@ -39,6 +39,9 @@ def room_for(job) -> Callable[[int], float]:
     return lambda n=1: job.left() - TRIAL_S * (n + 2)
 
 
+prefetch = mp.prefetch  # the same pinned files as the base pilot (gpu08.fetch)
+
+
 def _row(label: str, cfg, result) -> Dict[str, Any]:
     m = result.metrics
     level = m.by_concurrency.get(str(mp.USERS), m) if m.by_concurrency else m

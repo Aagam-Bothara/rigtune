@@ -124,7 +124,9 @@ def test_the_token_reaches_the_worker_for_downloads(monkeypatch, tmp_path):
     assert g.supervise("pilot", tmp_path, 90, lambda: None)["summary"] != "worker exited 3, see scanned logs"
 
 
-def _fake_modal(registered, uploads):
+def _fake_modal(registered, uploads, fetched="READY", calls=None):
+    calls = [] if calls is None else calls
+
     class Image:
         def __getattr__(self, attr):
             def add(*args, **kwargs):
@@ -140,23 +142,57 @@ def _fake_modal(registered, uploads):
         def function(self, **kw):
             def register(fn):
                 registered.append((kw, fn))
-                return SimpleNamespace(remote=lambda *a: {"status": "INCONCLUSIVE", "summary": "fake"})
+
+                def remote(*a):
+                    calls.append(("remote", fn.__name__))
+                    return {"status": fetched, "summary": "fetch result"}
+
+                def spawn(*a):
+                    calls.append(("spawn", fn.__name__))
+                    return SimpleNamespace(object_id="fc-123")
+
+                return SimpleNamespace(remote=remote, spawn=spawn)
             return register
 
-        def run(self):
+        def run(self, detach=False):
+            calls.append(("run", detach))
             return nullcontext()
 
     return SimpleNamespace(App=App, Volume=Image(), Image=Image(), Secret=Image())
 
 
 @pytest.mark.parametrize("kind", ["pilot", "moe"])
-def test_launch_ships_only_the_pilot_files_and_one_capped_gpu(monkeypatch, kind):
-    registered, uploads = [], []
-    monkeypatch.setitem(sys.modules, "modal", _fake_modal(registered, uploads))
-    g.launch(kind, g.PLANS[kind].hours, "fake")
-    (opts, fn), = registered
-    assert opts["timeout"] == g.PLANS[kind].seconds(g.PLANS[kind].hours) and opts["retries"] == 0
-    assert "secrets" in opts and not opts.get("serialized") and getattr(g, fn.__name__) is fn
+def test_launch_fetches_on_a_cpu_then_starts_one_capped_gpu_detached(monkeypatch, kind):
+    registered, uploads, calls = [], [], []
+    monkeypatch.setitem(sys.modules, "modal", _fake_modal(registered, uploads, calls=calls))
+    result = g.launch(kind, g.PLANS[kind].hours, "fake")
+    (cpu, fetch_fn), (gpu, run_fn) = registered
+    assert "gpu" not in cpu and cpu["timeout"] == g.FETCH_S and cpu["retries"] == 0 and fetch_fn is g.fetch
+    assert gpu["gpu"] == "RTX-PRO-6000" and gpu["timeout"] == g.PLANS[kind].seconds(g.PLANS[kind].hours)
+    assert gpu["retries"] == 0 and run_fn is g.execute and "secrets" in gpu and not gpu.get("serialized")
+    assert calls == [("run", True), ("remote", "fetch"), ("spawn", "execute")]
+    assert result["status"] == "SUBMITTED" and result["call"] == "fc-123"
     assert {"gpu08.py", "modal_pilot08.py", "modal_moe08.py", "pilot08_labels.py",
             "pilot08_system.txt"} <= set(uploads)
     assert not any(name.endswith(".jsonl") for name in uploads)  # no report text is ever uploaded
+
+
+def test_a_failed_fetch_never_starts_the_gpu(monkeypatch):
+    registered, uploads, calls = [], [], []
+    monkeypatch.setitem(sys.modules, "modal", _fake_modal(registered, uploads, fetched="FAIL", calls=calls))
+    result = g.launch("pilot", g.PLANS["pilot"].hours, "fake")
+    assert ("spawn", "execute") not in calls and result["status"] == "FAIL"
+
+
+def test_the_fetch_and_the_start_up_allowance_are_in_the_worst_case():
+    assert g.fetch_cost() == pytest.approx(1800 * (2 * .0000131 + 8 * .00000222))
+    assert round(g.fetch_cost(), 2) == .08
+    assert round(g.worst_case("pilot", g.PLANS["pilot"].hours), 2) == round(.0791 + 8100 * .00135716, 2) == 11.07
+    assert round(g.worst_case("moe", .5), 2) == round(.0791 + 2400 * .00135716, 2) == 3.34
+
+
+def test_a_submitted_run_exits_zero_and_says_how_to_pull_and_stop_it(monkeypatch, capsys):
+    monkeypatch.setattr(g, "launch", lambda *a: {"status": "SUBMITTED", "call": "fc-1", "summary": "detached"})
+    assert g.main("pilot", None, ["--execute"]) == 0
+    out = capsys.readouterr().out
+    assert "modal volume get" in out and "modal app stop" in out and "worst case" in out

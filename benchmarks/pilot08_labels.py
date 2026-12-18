@@ -21,6 +21,7 @@ from typing import Dict, List, Sequence, Tuple
 
 SYSTEM_FILE = Path(__file__).resolve().parent / "pilot08_system.txt"
 DATASET = ("ccdv/govreport-summarization", "document/test-00000-of-00001.parquet")
+DATASET_REVISION = "4e21184e01ae8017e2c036e180fe5e541fef60a0"  # resolved from the Hub on 18 December 2026
 EXCERPT_TOKENS = 2500
 SPLIT_SEED = 8
 PREFACE = "Report excerpt:\n\n"
@@ -220,7 +221,8 @@ def load_documents(cache_dir: str, token=None) -> List[str]:
     import pyarrow.parquet as pq
     from huggingface_hub import hf_hub_download
 
-    path = hf_hub_download(DATASET[0], DATASET[1], repo_type="dataset", cache_dir=cache_dir, token=token)
+    path = hf_hub_download(DATASET[0], DATASET[1], repo_type="dataset", revision=DATASET_REVISION,
+                           cache_dir=cache_dir or None, token=token)
     table = pq.read_table(path)
     return [str(x) for x in table.column(table.column_names[0]).to_pylist()]
 
