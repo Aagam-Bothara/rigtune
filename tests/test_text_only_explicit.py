@@ -170,3 +170,134 @@ def test_as_is_language_only_command_has_no_single_gpu_comparison(monkeypatch, h
     profile = pipeline.seed_profile(hw_a100, spec, plan, reg, "throughput", SearchOptions(seed=seed))
     assert profile.config.text_only and profile.config.fixed_parallel
     assert "--language-model-only" in profile.launch_args and "--data-parallel-size" in profile.launch_args
+
+
+def _two_gpu_resolve(monkeypatch, pm, stand_in):
+    """resolve_profile on two A100s with `pm` planned and calibrated by stand-ins: returns a counted runner of
+    (calibrations, the stand-in's calls) and the hardware."""
+    from tests.conftest import make_hw
+
+    hw = make_hw("a100")
+    hw.gpus = hw.gpus + [hw.gpus[0].model_copy(update={"index": 1})]
+    plan = pipeline.PlanResult(hw, pm.spec, ["vllm"], prepared={"vllm": pm})
+    calibrate = pipeline.calibrate
+    calls = {"calibrate": 0, "stand_in": 0}
+
+    def counted(*a, **kw):
+        calls["calibrate"] += 1
+        return calibrate(*a, **kw, runner=FakeRunner())
+
+    def standing(*a, **kw):
+        calls["stand_in"] += 1
+        return stand_in(*a, **kw)
+
+    monkeypatch.setattr(pipeline, "probe", lambda: hw)
+    monkeypatch.setattr(pipeline, "prepare_and_plan", lambda *a, **kw: plan)
+    monkeypatch.setattr(pipeline, "calibrate", counted)
+    return calls, hw, standing
+
+
+@pytest.mark.usefixtures("tmp_home", "lmo", "no_network")
+@pytest.mark.parametrize("model", [gemma4, qwen25])
+def test_a_layout_over_a_language_only_seed_is_found_again(monkeypatch, model):
+    """A single-GPU language-only seed on a multimodal model is calibrated text-only (its profile's options carry
+    text_only), so the layout built on it is saved under that key: the next run must find it there, not measure the
+    layout again. A text model's seed is not promoted and is found under its ordinary key, as before."""
+    import rigtune.layout as layout_mod
+
+    pm = model()
+
+    def layout(hw, objective, base, reg, layout, **kw):
+        out = base.model_copy(deep=True)
+        out.options = {**base.options, "layout": layout}
+        return out
+
+    calls, hw, standing = _two_gpu_resolve(monkeypatch, pm, layout)
+    monkeypatch.setattr(layout_mod, "calibrate_layout", standing)
+    seed = f"vllm serve {pm.spec.hf_id} --language-model-only"
+    runs = [pipeline.resolve_profile(pm.spec, hw=hw, options=SearchOptions(seed=seed), layout="replicas")
+            for _ in range(2)]
+    assert calls == {"calibrate": 1, "stand_in": 1}
+    assert ("text_only" in runs[1].options) == pm.arch.multimodal_arch
+    assert runs[1].options == runs[0].options
+
+
+@pytest.mark.usefixtures("tmp_home", "lmo", "no_network")
+@pytest.mark.parametrize("model", [gemma4, qwen25])
+def test_disaggregated_phases_over_a_language_only_seed_are_found_again(monkeypatch, model):
+    """The same for --phases disaggregated: the pair built on a promoted text-only base is found again under the
+    text-only key, and its prefill and decode engines both launch with --language-model-only."""
+    import rigtune.disagg as disagg_mod
+    from rigtune.backends import registry
+
+    pm = model()
+    pairs = []
+
+    def disaggregate(hw, spec, objective, base, reg, *, phases, **kw):
+        out = base.model_copy(deep=True)
+        out.phases = phases
+        pairs.append(base.config)
+        return out
+
+    calls, hw, standing = _two_gpu_resolve(monkeypatch, pm, disaggregate)
+    monkeypatch.setattr(disagg_mod, "calibrate_disaggregated", standing)
+    monkeypatch.setattr(disagg_mod, "check_support", lambda *a, **kw: None)
+    seed = f"vllm serve {pm.spec.hf_id} --language-model-only"
+    runs = [pipeline.resolve_profile(pm.spec, hw=hw, options=SearchOptions(seed=seed), phases="disaggregated")
+            for _ in range(2)]
+    assert calls == {"calibrate": 1, "stand_in": 1}
+    assert ("text_only" in runs[1].options) == pm.arch.multimodal_arch
+    vllm = registry()["vllm"]
+    for role in ("prefill", "decode"):
+        spec = vllm.disagg_launch_spec(pairs[0], pm, 8000, role, {"kv_connector": "NixlConnector"}, 0, 5600)
+        assert spec.args.count("--language-model-only") == 1
+
+
+@pytest.mark.usefixtures("tmp_home", "lmo")
+@pytest.mark.parametrize("model", [gemma4, qwen25])
+def test_a_language_only_seed_plans_no_other_engine_for_a_multimodal_model(monkeypatch, hw_a100, model):
+    """calibrate keeps only vLLM for a single-GPU language-only seed on a multimodal model, so planning SGLang (and
+    downloading what it needs) is wasted: it is dropped once its model is read. A text model plans every engine, in
+    the same order as before."""
+    pm = model()
+    reg = registry()
+    monkeypatch.setattr(reg["vllm"], "prepare", lambda *a, **kw: pm)
+    monkeypatch.setattr(reg["sglang"], "prepare", lambda *a, **kw: pm)
+    plan = prepare_and_plan(hw_a100, pm.spec, ["sglang", "vllm"], reg, language_seed=True)
+    plain = prepare_and_plan(hw_a100, pm.spec, ["sglang", "vllm"], reg)
+    if pm.arch.multimodal_arch:
+        assert list(plan.feasible) == ["vllm"] and "sglang" not in plan.prepared
+        assert plan.feasible["vllm"] == plain.feasible["vllm"]
+    else:
+        assert list(plan.feasible) == list(plain.feasible) == ["sglang", "vllm"]
+        assert plan.all_feasible == plain.all_feasible
+
+
+@pytest.mark.usefixtures("tmp_home", "lmo", "no_network")
+@pytest.mark.parametrize("seed,expected", [
+    ("vllm serve {m} --language-model-only", True),
+    ("vllm serve {m}", False),
+    ("vllm serve {m} --language-model-only --tensor-parallel-size 2", False),
+])
+def test_resolve_tells_planning_about_a_language_only_seed(monkeypatch, hw_a100, seed, expected):
+    pm = gemma4()
+    seen = []
+
+    def plan(*a, **kw):
+        seen.append(kw.get("language_seed", False))
+        raise RuntimeError("planned")
+
+    monkeypatch.setattr(pipeline, "probe", lambda: hw_a100)
+    monkeypatch.setattr(pipeline, "prepare_and_plan", plan)
+    with pytest.raises(RuntimeError, match="planned"):
+        pipeline.resolve_profile(pm.spec, hw=hw_a100, options=SearchOptions(seed=seed.format(m=pm.spec.hf_id)))
+    assert seen == [expected]
+
+
+@pytest.mark.usefixtures("tmp_home", "lmo")
+def test_a_language_only_seed_drops_nothing_when_vllm_is_not_a_candidate(monkeypatch, hw_a100):
+    pm = gemma4()
+    reg = registry()
+    monkeypatch.setattr(reg["sglang"], "prepare", lambda *a, **kw: pm)
+    plan = prepare_and_plan(hw_a100, pm.spec, ["sglang"], reg, language_seed=True)
+    assert list(plan.feasible) == ["sglang"] and plan.feasible["sglang"]

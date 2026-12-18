@@ -328,6 +328,24 @@ def constraint_changes(constraints: Union[Constraints, Dict[str, Any]], baseline
     return out
 
 
+def _cached_in_mode(opts: SearchOptions, force_backend: Optional[str], constraints: Optional[Constraints],
+                    workload: Workload, load: Callable[["SearchOptions"], Optional[Profile]]) -> Optional[Profile]:
+    """The usable cached profile `load` finds for these options, else None. A single-GPU language-only seed without
+    --text-only is promoted to text-only by calibrate when its model is multimodal, and its profiles (and a layout or
+    phases built on one) are saved under the text-only key: that key is looked up too, and each cached profile must
+    match its own mode's model kind, which only a profile records (the command alone cannot tell)."""
+    implicit = not opts.text_only and _single_language_seed(opts.seed)
+    for mode in (opts, dataclasses.replace(opts, text_only=True)) if implicit else (opts,):
+        cached = load(mode)
+        if implicit and cached is not None:
+            pm = cached.prepared_all.get("vllm") or cached.prepared
+            if pm is None or pm.arch.multimodal_arch != mode.text_only:
+                continue
+        if _usable(cached, mode, force_backend, constraints, workload):
+            return cached
+    return None
+
+
 def _usable(cached: Optional[Profile], opts: SearchOptions, force_backend: Optional[str],
             constraints: Optional[Constraints] = None, workload: Optional[Workload] = None) -> bool:
     """Serve a cached profile only if it matches the forced backend and the current --quant: a
@@ -1388,13 +1406,16 @@ def prepare_and_plan(
     hub: str = "on",
     layout: str = "single",
     text_only: bool = False,
+    language_seed: bool = False,
 ) -> PlanResult:
     """Prepare each candidate backend's model, enumerate its grid, keep what fits the workload. Under `layout` "auto"
     or "tp", a model that fits on no single GPU is planned split over the fewest that hold it.
 
     `quants` restricts weight precisions (the --quant option); None allows everything supported. With
     `speculative_all` (--speculative all), each backend also looks up its second models on the Hub; nothing is
-    looked up otherwise.
+    looked up otherwise. With `language_seed` (a single-GPU --language-model-only vLLM seed without --text-only),
+    a multimodal model is calibrated on vLLM alone (calibrate's text-only promotion), so another engine is dropped
+    once its prepared model shows that, before it is planned or downloaded; a text model plans every engine as before.
     """
     if text_only:
         _text_backend(candidates, reg, layout)
@@ -1413,6 +1434,9 @@ def prepare_and_plan(
             if quants is not None and allowed == []:
                 raise RuntimeError(f"none of --quant {','.join(quants)} is available on {name}")
             prepared = backend.prepare(spec, hw, quants=allowed)
+            if language_seed and name != "vllm" and "vllm" in candidates and prepared.arch.multimodal_arch:
+                logger.info("%s: not planned: a language-only vLLM seed calibrates this multimodal model on vLLM", name)
+                continue
             if text_only:
                 _text_model(prepared)
             if prepared.arch.checkpoint_quant:
@@ -2190,18 +2214,11 @@ def resolve_profile(
     if not recalibrate and not skip_calibration:
         # A language-only seed needs the architecture, which we can read from a cached
         # profile without fetching the checkpoint. Reject older mixed-mode calibrations.
-        implicit = not opts.text_only and _single_language_seed(opts.seed)
-        modes = (opts, dataclasses.replace(opts, text_only=True)) if implicit else (opts,)
-        for mode in modes:
-            cached = profile_cache.load(hw, spec, objective, workload.name, power_mode,
-                                        options=mode.key(objective, constraints, workload))
-            if implicit and cached is not None:
-                pm = cached.prepared_all.get("vllm") or cached.prepared
-                if pm is None or pm.arch.multimodal_arch != mode.text_only:
-                    continue
-            if _usable(cached, mode, force_backend, constraints, workload):
-                say("cache hit")
-                return cached
+        cached = _cached_in_mode(opts, force_backend, constraints, workload, lambda mode: profile_cache.load(
+            hw, spec, objective, workload.name, power_mode, options=mode.key(objective, constraints, workload)))
+        if cached is not None:
+            say("cache hit")
+            return cached
     if not skip_calibration:  # about to measure: a goal that reads power needs it (a cache hit measures nothing)
         check_goal_measurable(objective, constraints, opts, hw)
     say("select")
@@ -2217,7 +2234,9 @@ def resolve_profile(
     plan = prepare_and_plan(hw, spec, candidates, reg, materialize=not skip_calibration, workload=workload,
                             quants=opts.search_quants(), speculative_all=opts.speculative_all,
                             drafts=opts.drafts, draft=opts.draft, hub=opts.hub, layout=plan_layout,
-                            **({"text_only": True} if opts.text_only and not skip_calibration else {}))
+                            **({"text_only": True} if opts.text_only and not skip_calibration else {}),
+                            **({"language_seed": True} if not opts.text_only and not skip_calibration
+                               and _single_language_seed(opts.seed) else {}))
     if skip_calibration and opts.seed:
         say("seed as given")
         return seed_profile(hw, spec, plan, reg, objective, opts, workload=workload)
@@ -2243,9 +2262,9 @@ def _resolve_phased(spec: ModelSpec, objective: str, force_backend: Optional[str
         # With the objective, as the profile was saved: without it a balanced profile's percentile key was missing
         # from the lookup, so a disaggregated balanced profile was never found again.
         opts = options or SearchOptions()
-        cached = profile_cache.load(hw, spec, objective, workload.name, power_mode, phases,
-                                    options=opts.key(objective, constraints, workload))
-        if _usable(cached, opts, force_backend, constraints, workload):
+        cached = _cached_in_mode(opts, force_backend, constraints, workload, lambda mode: profile_cache.load(
+            hw, spec, objective, workload.name, power_mode, phases, options=mode.key(objective, constraints, workload)))
+        if cached is not None:
             say("cache hit")
             return cached
     if phases == "disaggregated":
@@ -2296,10 +2315,12 @@ def _resolve_layout(spec: ModelSpec, objective: str, force_backend: Optional[str
     from rigtune.layout import calibrate_layout
 
     say = on_stage or (lambda s: None)
-    key = {**options.key(objective, constraints, workload), "layout": layout}
     if not recalibrate:
-        cached = profile_cache.load(hw, spec, objective, workload.name, power_mode, options=key)
-        if _usable(cached, options, force_backend, constraints, workload):
+        # Under the key the layout was saved with: a language-only seed's text-only one when calibrate promoted it.
+        cached = _cached_in_mode(options, force_backend, constraints, workload, lambda mode: profile_cache.load(
+            hw, spec, objective, workload.name, power_mode,
+            options={**mode.key(objective, constraints, workload), "layout": layout}))
+        if cached is not None:
             say("cache hit")
             return cached
     gpus = [g for g in hw.gpus if g.vendor == "nvidia"]
