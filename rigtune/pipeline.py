@@ -1139,6 +1139,20 @@ def _text_backend(candidates: List[str], reg: Dict[str, BaseBackend], layout: st
         raise OptionRefused(f"--text-only unavailable. {refusal}")
 
 
+def _check_text_seed(command: Optional[str]) -> None:
+    """A text-only seed must use the same one GPU as its comparison grid."""
+    if not command:
+        return
+    from rigtune.seed import parse_command
+
+    try:
+        seed = parse_command(command)
+    except ValueError as exc:
+        raise OptionRefused(f"--seed: {exc}") from None
+    if seed.fields.get("tp", 1) != 1 or seed.fixed_args is not None:
+        raise OptionRefused("--text-only requires a single-GPU vLLM seed")
+
+
 def _text_model(pm: Optional[PreparedModel]) -> None:
     if pm is None or not pm.arch.multimodal_arch:
         raise OptionRefused("--text-only needs a recognized multimodal model on vLLM")
@@ -1341,7 +1355,8 @@ def seed_for(hw: HardwareDescriptor, spec: ModelSpec, plan: "PlanResult", reg: D
         raise OptionRefused(f"--seed pins revision {seed.revision}; give it to rigtune as the model's revision "
                             "instead")
     cfg, notes = seed_config(seed, hw, plan.prepared[seed.engine], reg[seed.engine].precisions(hw))
-    if opts and opts.text_only and (not cfg.text_only or explicit_parallel(cfg)):
+    # Layout checks belong to calibration. --as-is replays only the original seed.
+    if opts and opts.text_only and not cfg.text_only:
         raise OptionRefused("--text-only requires a single-GPU seed with --language-model-only")
     if opts is not None and opts.quants is not None and not opts.allows(cfg.quant):
         # A pick in a precision --quant excludes would never be served (the profile is checked against --quant).
@@ -1491,6 +1506,7 @@ def calibrate(
     workload = workload or get_workload("default")
     check_fast_options(opts, hw, power_mode, constraints=constraints)
     if opts.text_only:
+        _check_text_seed(opts.seed)
         _text_backend(plan.candidates, reg)
         _text_model(plan.prepared.get("vllm"))
         plan = dataclasses.replace(plan, candidates=["vllm"], prepared={"vllm": plan.prepared["vllm"]},
@@ -1915,6 +1931,7 @@ def resolve_profile(
     if opts.text_only and opts.seed == "recipe":
         raise OptionRefused("--seed recipe omits --language-model-only. Use an explicit seed with --text-only")
     if opts.text_only and not (skip_calibration and language_only_seed(opts.seed)):
+        _check_text_seed(opts.seed)
         if (force_backend not in (None, "vllm") or phases != "unified" or skip_calibration
                 or layout != "single" or plan_layout != "single"):
             raise OptionRefused("--text-only requires single-GPU vLLM calibration")
