@@ -832,8 +832,8 @@ OBJECTIVE_HELP = ("A preset goal: balanced (default; most tok/s within the TTFT 
                   "form's default: `rigtune vllm serve ...`), latency or efficiency. Leave it out with --optimise")
 OPTIMISE_OPT = typer.Option(
     None, "--optimise", "--optimize",
-    help="State the goal instead of naming a preset: the one metric to optimise (tok_s, ttft_p95_ms, ttft_p50_ms, "
-         "tpot_ms, request_latency_ms, joules_per_token, cost_per_mtok), within every --limit. A goal a preset expresses is that "
+    help="State the goal instead of naming a preset: the one metric to optimise (tok_s, req_s, ttft_p95_ms, "
+         "ttft_p50_ms, tpot_ms, request_latency_ms, joules_per_token, cost_per_mtok), within every --limit. A goal a preset expresses is that "
          "preset, with its cached profile; the workload's TPOT ceiling still applies")
 GPU_PRICE_OPT = typer.Option(None, "--gpu-hourly-usd",
                              help="What one GPU costs per hour, in US dollars: prices cost_per_mtok (dollars per "

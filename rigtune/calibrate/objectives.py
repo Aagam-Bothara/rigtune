@@ -128,6 +128,14 @@ def _finite(v: Optional[float]) -> Optional[float]:
     return v if (v is not None and math.isfinite(v)) else None
 
 
+def _req_s(m: TrialMetrics) -> Optional[float]:
+    """Completed requests per second over the level's whole measured window: failures take their time but finish
+    nothing. None for a level without a measured window, so a missing timing is never a win."""
+    if not (math.isfinite(m.duration_s) and m.duration_s > 0):
+        return None
+    return max(0, m.requests - m.failed) / m.duration_s
+
+
 @dataclass(frozen=True)
 class Metric:
     """One thing a goal can optimise or limit, read from one measured concurrency level."""
@@ -168,6 +176,9 @@ def cost_per_mtok(m: TrialMetrics, usd_per_hour: Optional[float], usd_per_kwh: O
 # throughput floor judges a trial exactly as the presets always have.
 METRICS: Dict[str, Metric] = {m.name: m for m in (
     Metric("tok_s", "max", "improves", lambda m: m.tok_s),
+    # Completed requests per second: what a classifier answering in one or two tokens is judged by, where tok/s
+    # would make an answer of two tokens look twice as fast as one of one. Rises with load as tok/s does.
+    Metric("req_s", "max", "improves", _req_s),
     Metric("ttft_p95_ms", "min", "worsens", lambda m: _finite(_ttft_for(m, 95))),
     Metric("ttft_p50_ms", "min", "worsens", lambda m: _finite(_ttft(m))),
     Metric("tpot_ms", "min", "worsens", lambda m: _finite(m.tpot_ms)),
