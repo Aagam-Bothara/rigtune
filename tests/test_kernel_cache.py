@@ -107,3 +107,113 @@ def test_sglang_launches_are_unchanged(no_network, prepared_vllm):
                           hf_path=prepared_vllm.hf_path, weights_bytes=prepared_vllm.weights_bytes)
     spec = get_backend("sglang").launch_spec(Config(backend="sglang", quant="bf16"), model, 1)
     assert spec.runtime_env == {} and not set(NAMES) & set(spec.env)
+
+
+def test_cache_root_diagnostics_cover_overrides_empty_dirs_and_portable_redaction(prepared_vllm, tmp_path, monkeypatch):
+    """Part J0: passive cache diagnostics inspect every root separately without creating dirs or leaking paths."""
+    from rigtune.backends.startup_diag import inspect_cache_roots
+
+    for var in (
+        "TRITON_CACHE_DIR",
+        "VLLM_CACHE_ROOT",
+        "TORCHINDUCTOR_CACHE_DIR",
+        "FLASHINFER_WORKSPACE_BASE",
+        "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR",
+        "DG_JIT_CACHE_DIR",
+        "CUTE_DSL_CACHE_DIR",
+        "SGLANG_CACHE_DIR",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    empty_triton = tmp_path / "user-empty-triton"
+    empty_triton.mkdir()
+    ext_dg = tmp_path / "external-deepgemm"
+    ext_dg.mkdir()
+    (ext_dg / "kernel.cubin").write_bytes(b"data")
+
+    env = {"TRITON_CACHE_DIR": str(empty_triton), "DG_JIT_CACHE_DIR": str(ext_dg)}
+    spec = get_backend("vllm").launch_spec(CFG, prepared_vllm, 1)
+
+    report = inspect_cache_roots("vllm", env=env, launch_runtime_env=spec.runtime_env)
+    by_name = {r.name: r for r in report.roots}
+
+    # Every required cache component is inspected separately.
+    assert {"triton", "inductor_aot", "flashinfer_jit", "flashinfer_autotune", "deep_gemm", "cutedsl"} <= set(by_name)
+    # User overrides win and are reported as uncaptured external roots.
+    assert by_name["triton"].scope == "user_override"
+    assert by_name["triton"].exists is True
+    assert by_name["triton"].populated is False  # empty directory is never treated as populated
+    assert by_name["deep_gemm"].scope == "user_override"
+    assert by_name["deep_gemm"].populated is True
+    assert by_name["inductor_aot"].scope == "rigtune_managed"
+    assert by_name["flashinfer_jit"].scope == "rigtune_managed"
+    # Non-existent managed dirs must NEVER be created by the passive probe.
+    assert not Path(spec.runtime_env["VLLM_CACHE_ROOT"]).exists()
+    assert "triton" in report.uncaptured_external_roots
+    assert "deep_gemm" in report.uncaptured_external_roots
+    assert "cutedsl" in report.uncaptured_external_roots
+
+    # Portable view redacts every local filesystem path.
+    portable = report.to_portable_dict()
+    dumped = str(portable)
+    assert str(tmp_path) not in dumped
+    assert "user-empty-triton" not in dumped
+    assert "external-deepgemm" not in dumped
+
+
+def test_sglang_cache_root_diagnostics_group_under_sglang_cache_dir(tmp_path):
+    """Part J0: SGLang groups Triton, Inductor, FlashInfer, DeepGEMM and CuTe AOT under SGLANG_CACHE_DIR."""
+    from rigtune.backends.startup_diag import inspect_cache_roots
+
+    sgl_dir = tmp_path / "custom-sglang-cache"
+    report = inspect_cache_roots("sglang", env={"SGLANG_CACHE_DIR": str(sgl_dir)}, launch_runtime_env={})
+    by_name = {r.name: r for r in report.roots}
+    assert by_name["triton"].scope == "user_override"
+    assert by_name["deep_gemm"].scope == "user_override"
+    assert by_name["cutedsl"].scope == "user_override"
+    assert not sgl_dir.exists()  # strictly read-only
+
+
+def test_checkpoint_and_mount_resolution_only_when_model_known(tmp_path):
+    """Part J0: checkpoint type and mount filesystem resolve only when a model path is known."""
+    from rigtune.backends.startup_diag import inspect_loaders
+
+    ckpt = tmp_path / "qwen-ckpt"
+    ckpt.mkdir()
+    (ckpt / "model-00001-of-00002.safetensors").write_bytes(b"")
+    mounts = f"10.0.0.5:/models {ckpt.as_posix()} nfs4 ro,relatime 0 0\n"
+
+    diag_none = inspect_loaders("vllm", facts=None, python=None, model_path=None)
+    assert diag_none.checkpoint_type is None
+    assert diag_none.mount_fs is None
+
+    diag_known = inspect_loaders("vllm", facts=None, python=None, model_path=ckpt, mounts_text=mounts)
+    assert diag_known.checkpoint_type == "safetensors"
+    assert diag_known.mount_fs == "nfs4"
+    assert diag_known.remote_mount_hint is True
+    # Portable dict keeps paths private.
+    assert str(tmp_path) not in str(diag_known.to_portable_dict())
+
+
+def test_probe_engines_json_includes_passive_startup_diagnostics(hw_a100, tmp_path, monkeypatch):
+    """Part J0: `rigtune probe --engines --json` includes portable passive cache and loader diagnostics."""
+    import json
+    from typer.testing import CliRunner
+
+    import rigtune.cli as climod
+    import rigtune.hardware as hwmod
+
+    monkeypatch.setenv("RIGTUNE_ENGINE_PROBE", "off")
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "secret-triton-path"))
+    monkeypatch.setattr(hwmod, "probe", lambda: hw_a100)
+    monkeypatch.setattr(climod, "_engine_facts", lambda refresh: {"vllm": None, "sglang": None})
+    monkeypatch.setattr(climod, "_feature_reports", lambda: {"vllm": {}, "sglang": {}})
+
+    res = CliRunner().invoke(climod.app, ["probe", "--engines", "--json"])
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.output)
+    assert "startup_diagnostics" in data
+    assert set(data["startup_diagnostics"]) == {"vllm", "sglang"}
+    assert "triton" in data["startup_diagnostics"]["vllm"]["caches"]["uncaptured_external_roots"]
+    # No local path leaks in the JSON output.
+    assert "secret-triton-path" not in json.dumps(data["startup_diagnostics"])
