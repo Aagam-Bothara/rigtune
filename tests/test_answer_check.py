@@ -348,6 +348,13 @@ def test_check_answers_keeps_rigtunes_stock_row_when_include_leaves_it_out(hw_a1
     assert ("vllm-default is measured although --include leaves it out: --check-answers grades rigtune's "
             "answers against it, and without it they could not be checked") in graded.notes
 
+    profile.config.text_only = True
+    profile.options["text_only"] = "on"
+    text = compare(hw_a100, spec, profile, planned.prepared, reg, runner=CompareRunner(),
+                   include=["vllm-fp8-default"], grader=_grader())
+    assert [r.label for r in text.rows] == ["rigtune", "vllm-default", "vllm-fp8-default"]
+    assert any("vllm-default is measured although" in note for note in text.notes)
+
 
 class StockFails(CompareRunner):
     def run(self, cfg, stage):

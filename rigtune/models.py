@@ -10,7 +10,7 @@ import hashlib
 import time
 from typing import Any, ClassVar, Dict, List, Literal, Mapping, Optional, Tuple
 
-from pydantic import AliasChoices, BaseModel, Field, field_validator, model_serializer
+from pydantic import AliasChoices, BaseModel, Field, PrivateAttr, field_validator, model_serializer
 
 Objective = Literal["throughput", "latency", "balanced", "efficiency"]
 OBJECTIVES: Tuple[str, ...] = ("throughput", "latency", "balanced", "efficiency")
@@ -267,6 +267,8 @@ class PreparedModel(BaseModel):
     hf_path: Optional[str] = None
     gguf_paths: Dict[str, str] = Field(default_factory=dict)  # quant -> path
     weights_bytes: Dict[str, int] = Field(default_factory=dict)  # quant/precision -> bytes
+    # Checkpoint bytes in pinned tables and their padded host allocation per verified precision.
+    engram: Dict[str, Tuple[int, int]] = Field(default_factory=dict)
     hf_paths: Dict[str, str] = Field(default_factory=dict)  # quant -> pre-quantized repo (AWQ, GPTQ)
     draft_paths: Dict[str, str] = Field(default_factory=dict)  # draft model id -> GGUF path (llama.cpp)
     # Second models for speculative decoding that the Hub has and that fit this target: spec kind -> repository
@@ -294,10 +296,18 @@ class PreparedModel(BaseModel):
     def _omit_unverified_drafts(self, handler) -> Dict[str, Any]:
         """Written only by a verified-drafts calibration, so a table-mode profile is saved as it always was."""
         data = handler(self)
-        for name, unset in (("spec_revisions", {}), ("spec_pairs", []), ("drafts_mode", "table")):
+        for name, unset in (("engram", {}), ("spec_revisions", {}), ("spec_pairs", []),
+                            ("drafts_mode", "table")):
             if data.get(name) == unset:
                 data.pop(name, None)
         return data
+
+    def engram_for(self, cfg: Config) -> Tuple[int, int]:
+        """(GPU deduction, host bytes) for the verified default launch only."""
+        if (not self.engram or cfg.backend != self.backend or cfg.tp != 1 or cfg.fixed_parallel
+                or cfg.extra or cfg.n_gpu_layers is not None or cfg.quant in self.hf_paths):
+            return 0, 0
+        return self.engram.get(cfg.quant, (0, 0))
 
     def weights_for(self, quant: str) -> int:
         if quant in self.weights_bytes:
@@ -343,8 +353,7 @@ class Config(BaseModel):
     kernels: Optional[str] = None
     extra: Dict[str, Any] = Field(default_factory=dict)
     fixed_parallel: bool = False  # extra includes the complete validated seed, even omitted engine defaults
-    # Serve a multimodal model's language model alone (vLLM --language-model-only): set only by the retry after the
-    # engine's multimodal profiling failed at start-up. Such an engine accepts no image, video or audio input.
+    # Explicit --text-only or the retry after failed multimodal profiling. No image, video or audio input.
     text_only: bool = False
     # The memory fraction before a speculation setting lowered it to leave a second model room (SGLang under
     # --speculative all), so undoing or swapping the speculation restores it. Not part of the key: the launch is
@@ -810,6 +819,62 @@ class StartupCost(BaseModel):
     parsed: List[str] = Field(default_factory=list)  # which lines were found: an empty list read nothing
 
 
+class TrialTiming(BaseModel):
+    """Parent-clock offsets from a single runner attempt, only in the local ledger.
+
+    A missing end means we didn't see the call return. Release means memory
+    returned near the prelaunch floor, independently of process shutdown.
+    """
+
+    _origin: float = PrivateAttr(default_factory=lambda: time.monotonic())
+    memory_start_s: Optional[float] = None
+    memory_end_s: Optional[float] = None
+    launch_start_s: Optional[float] = None
+    launch_end_s: Optional[float] = None
+    health_end_s: Optional[float] = None
+    healthy: Optional[bool] = None
+    measure_start_s: Optional[float] = None
+    measure_end_s: Optional[float] = None
+    warmup_start_s: Optional[float] = None
+    warmup_end_s: Optional[float] = None
+    first_request_start_s: Optional[float] = None
+    first_request_end_s: Optional[float] = None
+    quality_start_s: Optional[float] = None
+    quality_end_s: Optional[float] = None
+    gate_start_s: Optional[float] = None
+    gate_end_s: Optional[float] = None
+    exception_s: Optional[float] = None
+    stop_start_s: Optional[float] = None
+    stop_end_s: Optional[float] = None
+    release_start_s: Optional[float] = None
+    release_end_s: Optional[float] = None
+    released: Optional[bool] = None  # False on timeout, unknown without telemetry
+
+    startup_trial: Optional[str] = None  # requested policy only when applied to this child
+    compile_key_changed: Optional[bool] = None  # both arms use a snapshot instead of a Hub ID
+    group_exited: Optional[bool] = None
+    poll_cache: bool = Field(default=False, exclude=True)
+    levels: Optional[Dict[str, Dict[str, Any]]] = None
+
+    def valid_load(self, users: int) -> Optional[bool]:
+        """Require every scored window at this level. A missing window cannot certify load."""
+        windows = (self.levels or {}).get(str(users), {}).get("windows", [])
+        states = [w["valid"] for w in windows]
+        if False in states:
+            return False
+        return True if states and all(states) else None
+
+    def elapsed(self) -> float:
+        return round(time.monotonic() - self._origin, 6)
+
+
+class StartupExperiment(BaseModel):
+    """Keep the treatment and outcome in the profile without logging child paths or environment values."""
+
+    name: Literal["fork", "offline", "offline-control", "prefetch", "drain"]
+    status: Literal["measured", "failed", "unverified", "overridden"]
+
+
 class TrialResult(BaseModel):
     config: Config
     stage: str
@@ -829,6 +894,15 @@ class TrialResult(BaseModel):
     # model dump like failure_kind, so profiles and comparison results stay as they were; the trial ledger records it
     # beside the trial, not inside it.
     startup: Optional[StartupCost] = Field(default=None, exclude=True)
+    timing: Optional[TrialTiming] = Field(default=None, exclude=True)
+    startup_experiment: Optional[StartupExperiment] = None
+
+    @model_serializer(mode="wrap")
+    def _without_absent_experiment(self, handler):
+        data = handler(self)
+        if self.startup_experiment is None:
+            data.pop("startup_experiment", None)
+        return data
 
     @property
     def ok(self) -> bool:

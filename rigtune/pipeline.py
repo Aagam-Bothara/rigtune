@@ -26,7 +26,7 @@ from rigtune.calibrate.objectives import (
     resolve_goal,
     strict_refusal,
 )
-from rigtune.calibrate.pressure import NOTE as PRESSURE_NOTE, allow_overload, pressure_note
+from rigtune.calibrate.pressure import NOTE as PRESSURE_NOTE, allow_overload, polling_note, pressure_note
 from rigtune.calibrate.search import ProgressFn, StagedSearch, SubprocessTrialRunner, TrialRunner
 from rigtune.calibrate.workload import Workload, get_workload, with_minimum_requests
 from rigtune.hardware import hardware_hash, llmtrace_version, probe
@@ -96,6 +96,20 @@ class PlanResult:
 KEEPS = ("precision", "kv", "context")  # --keep: what of the seed command the pick keeps
 
 
+def _single_language_seed(command: Optional[str]) -> bool:
+    """Only a single-GPU vLLM seed can opt a multimodal model into text-only calibration."""
+    if not command or command == "recipe":
+        return False
+    from rigtune.seed import parse_command
+
+    try:
+        seed = parse_command(command)
+    except ValueError:
+        return False  # seed_for supplies the ordinary actionable error
+    return (seed.engine == "vllm" and bool(seed.fields.get("text_only"))
+            and seed.fields.get("tp", 1) == 1 and seed.fixed_args is None)
+
+
 @dataclass
 class SearchOptions:
     """Switches for the optional search dimensions. The defaults explore everything that is safe."""
@@ -154,6 +168,8 @@ class SearchOptions:
     arrival_rate: Optional[float] = None
     # --rate-check: with an arrival rate, re-measure the pick once with Poisson arrivals at it (search.py).
     rate_check: bool = True
+    text_only: bool = False
+    fast: bool = False  # --fast changes the search order and verification policy, never the requested budget
 
     def key(self, objective: Optional[str] = None, constraints: Optional[Constraints] = None,
             workload: Optional[Workload] = None) -> Dict[str, str]:
@@ -169,6 +185,10 @@ class SearchOptions:
         A custom goal (objective "custom") names what it optimises; its limits are in that fingerprint, which covers
         the goal's text. The text itself never goes into a file name: `<` and `>` are not allowed there on Windows."""
         out: Dict[str, str] = {}
+        if self.text_only:
+            out["text_only"] = "on"
+        if self.fast:
+            out["fast"] = "on"
         if self.drafts != "table" or self.draft:
             out["drafts"] = "verified"
         if self.draft:
@@ -312,6 +332,10 @@ def _usable(cached: Optional[Profile], opts: SearchOptions, force_backend: Optio
     ones, and this checks the record itself, so a workload whose default ceiling has changed is not served from a
     pick made for the old one. A profile that recorded no constraints (written before they were) is recalibrated."""
     if cached is None or (force_backend is not None and cached.backend != force_backend):
+        return False
+    if opts.text_only and (cached.backend != "vllm" or not cached.config.text_only
+                           or cached.options.get("text_only") != "on"
+                           or cached.launch_args.count("--language-model-only") != 1):
         return False
     if opts.seed:
         # Older searches could carry the command's flags onto other widths or even choose
@@ -506,14 +530,15 @@ TIER_OVER_POOL = 1.2  # and offered only above 1.2x the GPU pool: offloading is 
 # 0.8x the pool, 1.25x the working set is under 1.0x the pool, never the 1.2x a tier needs.
 
 
-def _host_room(hw: HardwareDescriptor, be: BaseBackend, engines: int = 1) -> Tuple[int, str]:
+def _host_room(hw: HardwareDescriptor, be: BaseBackend, engines: int = 1,
+               pinned: int = 0) -> Tuple[int, str]:
     """Host bytes the tiers of `engines` engines may take together on `be`, and what binds: the planner's budget with
     the reserve ("host RAM"), or the engine's own cap where that is lower (vLLM: "/dev/shm", one for the machine).
     The reserve is left once per engine: it covers the engine's own host memory, and SGLang checks its 10 GiB against
     what its siblings' pools and processes left free (0.5.23 srt/mem_cache/pool_host/base.py lines 104-107)."""
     from rigtune.memory import host_tier_budget
 
-    room = host_tier_budget(hw, be.tier_host_reserve() * engines)
+    room = host_tier_budget(hw, (be.tier_host_reserve() + pinned) * engines)
     cap = be.tier_host_cap()
     if cap is not None and cap < room:
         return cap, "/dev/shm, where vLLM keeps its CPU tier,"
@@ -526,7 +551,7 @@ def tier_refusal(hw: HardwareDescriptor, be: BaseBackend, pm: PreparedModel, c: 
     the host RAM it would take, and for a disk tier the engine's file tier, the directory rule and disk. With
     `engines` above 1 (the replicas layout) each of them gets a tier of that size, and all are budgeted together."""
     reason, need = tier_fixed_refusal(be, pm, c, replicas=engines > 1)
-    return reason or tier_room_refusal(hw, be, c, need, engines)
+    return reason or tier_room_refusal(hw, be, c, need, engines, pm)
 
 
 def tier_fixed_refusal(be: BaseBackend, pm: PreparedModel, c: Config,
@@ -545,7 +570,7 @@ def tier_fixed_refusal(be: BaseBackend, pm: PreparedModel, c: Config,
 
 
 def tier_room_refusal(hw: HardwareDescriptor, be: BaseBackend, c: Config, need: int,
-                      engines: int = 1) -> Optional[str]:
+                      engines: int = 1, pm: Optional[PreparedModel] = None) -> Optional[str]:
     """The part of tier_refusal that depends on the host as it is now: its kind of memory, the host RAM and /dev/shm
     free for `engines` tiers of `need` bytes each, and the disk free for a disk tier."""
     from rigtune import kvtier
@@ -557,7 +582,8 @@ def tier_room_refusal(hw: HardwareDescriptor, be: BaseBackend, c: Config, need: 
         return (f"{hw.gpu.name} has no memory of its own (it shares the system's), so a CPU tier would take from "
                 "the memory the GPU's KV cache is already in")
     need = need * engines
-    room, binding = _host_room(hw, be, engines)
+    pinned = pm.engram_for(c)[1] if isinstance(pm, PreparedModel) else 0
+    room, binding = _host_room(hw, be, engines, pinned)
     if need > room:
         if engines > 1:
             return (f"the tiers of {engines} engines take {need / GiB:.0f} GiB of host RAM together and "
@@ -585,7 +611,8 @@ def gpu_pool_bytes(leader: TrialResult, hw: HardwareDescriptor, pm: PreparedMode
     if hw.gpu is None or c.gpu_memory_utilization is None:
         return 0, "unknown"
     reserved = int(c.gpu_memory_utilization * hw.gpu.vram_total_bytes)
-    return max(0, reserved - pm.weights_for(c.quant) - mm.runtime_workspace), "planned"
+    device_weights = pm.weights_for(c.quant) - pm.engram_for(c)[0]
+    return max(0, reserved - device_weights - mm.runtime_workspace), "planned"
 
 
 MAX_AUTO_KERNELS = 4  # cap auto kernel search trials per engine so calibration stays bounded
@@ -735,7 +762,7 @@ def tier_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: 
                    if m.reuse_expected is not None and m.prefix_reuse is not None else ""))
         if w <= TIER_WORKING_SET_GATE * g:
             return [], f"{lead}: {seen}"
-        room, binding = _host_room(hw, be, engines)
+        room, binding = _host_room(hw, be, engines, pm.engram_for(c)[1])
         per_byte = be.tier_host_need(c, pm, GiB) * engines / GiB  # SGLang adds a second model's host pool
         least = math.ceil(max(w, TIER_OVER_POOL * g) / GiB)  # replicas: all of the working set, in whole GiB
         if engines > 1 and TIER_HEADROOM * w >= TIER_OVER_POOL * g and least * GiB * per_byte > room:
@@ -1100,6 +1127,33 @@ def _small_batches(hw: HardwareDescriptor, model: PreparedModel, grid: List[Conf
             else c.model_copy(update={"batch": SMALLEST_BATCH // 2}) for c in grid]
 
 
+def _text_backend(candidates: List[str], reg: Dict[str, BaseBackend], layout: str = "single") -> None:
+    if layout != "single" or "vllm" not in candidates or "vllm" not in reg:
+        raise OptionRefused("--text-only requires single-GPU vLLM")
+    refusal = reg["vllm"].text_only_refusal()
+    if refusal:
+        raise OptionRefused(f"--text-only unavailable. {refusal}")
+
+
+def _check_text_seed(command: Optional[str]) -> None:
+    """A text-only seed must use the same one GPU as its comparison grid."""
+    if not command:
+        return
+    from rigtune.seed import parse_command
+
+    try:
+        seed = parse_command(command)
+    except ValueError as exc:
+        raise OptionRefused(f"--seed: {exc}") from None
+    if seed.fields.get("tp", 1) != 1 or seed.fixed_args is not None:
+        raise OptionRefused("--text-only requires a single-GPU vLLM seed")
+
+
+def _text_model(pm: Optional[PreparedModel]) -> None:
+    if pm is None or not pm.arch.multimodal_arch:
+        raise OptionRefused("--text-only needs a recognized multimodal model on vLLM")
+
+
 def prepare_and_plan(
     hw: HardwareDescriptor,
     spec: ModelSpec,
@@ -1113,6 +1167,7 @@ def prepare_and_plan(
     draft: Optional[str] = None,
     hub: str = "on",
     layout: str = "single",
+    text_only: bool = False,
 ) -> PlanResult:
     """Prepare each candidate backend's model, enumerate its grid, keep what fits the workload. Under `layout` "auto"
     or "tp", a model that fits on no single GPU is planned split over the fewest that hold it.
@@ -1121,6 +1176,9 @@ def prepare_and_plan(
     `speculative_all` (--speculative all), each backend also looks up its second models on the Hub; nothing is
     looked up otherwise.
     """
+    if text_only:
+        _text_backend(candidates, reg, layout)
+        candidates = ["vllm"]
     result = PlanResult(hw=hw, spec=spec, candidates=list(candidates))
     min_ctx = workload.min_ctx if workload else 0
     verified = drafts == "verified" or bool(draft)
@@ -1135,6 +1193,8 @@ def prepare_and_plan(
             if quants is not None and allowed == []:
                 raise RuntimeError(f"none of --quant {','.join(quants)} is available on {name}")
             prepared = backend.prepare(spec, hw, quants=allowed)
+            if text_only:
+                _text_model(prepared)
             if prepared.arch.checkpoint_quant:
                 result.notes.append(f"{name}: {spec.hf_id} is stored quantized ({prepared.arch.checkpoint_quant}), "
                                     f"so it is served as stored ({prepared.arch.stored_as}) and no other precision "
@@ -1148,6 +1208,8 @@ def prepare_and_plan(
                 result.notes.append(f"{name}: Hub not asked for optional EAGLE3/MTP inspection; "
                                     "rigtune recalibrate with --hub on can add these methods")
             grid = _candidates(backend, hw, prepared, min_ctx)
+            if text_only:
+                grid = [c.model_copy(update={"text_only": True}) for c in grid]
             if not grid:
                 raise RuntimeError(
                     f"model max context {prepared.arch.max_position_embeddings} < workload minimum {min_ctx}"
@@ -1176,6 +1238,8 @@ def prepare_and_plan(
                 # Re-plan with true file sizes (GGUF sizes are estimates until downloaded).
                 result.feasible[name] = _plan_grid(result, name, backend, prepared, grid, layout)
         except Exception as exc:
+            if text_only and isinstance(exc, OptionRefused):
+                raise
             logger.exception("%s: prepare/plan failed", name)
             result.errors[name] = str(exc)
     return result
@@ -1287,6 +1351,9 @@ def seed_for(hw: HardwareDescriptor, spec: ModelSpec, plan: "PlanResult", reg: D
         raise OptionRefused(f"--seed pins revision {seed.revision}; give it to rigtune as the model's revision "
                             "instead")
     cfg, notes = seed_config(seed, hw, plan.prepared[seed.engine], reg[seed.engine].precisions(hw))
+    # Layout checks belong to calibration. --as-is replays only the original seed.
+    if opts and opts.text_only and not cfg.text_only:
+        raise OptionRefused("--text-only requires a single-GPU seed with --language-model-only")
     if opts is not None and opts.quants is not None and not opts.allows(cfg.quant):
         # A pick in a precision --quant excludes would never be served (the profile is checked against --quant).
         raise OptionRefused(f"--seed runs {cfg.quant}, which --quant {'+'.join(opts.quants)} excludes")
@@ -1433,6 +1500,9 @@ def calibrate(
     unless RIGTUNE_LEDGER=off, and one given a runner records nothing, since it measures nothing new."""
     opts = options or SearchOptions()
     workload = workload or get_workload("default")
+    check_fast_options(opts, hw, power_mode, constraints=constraints)
+    if opts.fast and power_points:
+        raise OptionRefused("--fast cannot tune power settings")
     if opts.confirm_rounds < 1:
         raise ValueError("--confirm-rounds must be at least 1")
     workload = with_minimum_requests(workload, opts.min_requests)
@@ -1447,8 +1517,22 @@ def calibrate(
         # it so the server can compare live traffic against it.
         constraints = dataclasses.replace(constraints, arrival_rate=opts.arrival_rate)
         workload = dataclasses.replace(workload, arrival_rate_rps=opts.arrival_rate)
+    if not opts.text_only and _single_language_seed(opts.seed):
+        pm = plan.prepared.get("vllm")
+        if pm and pm.arch.multimodal_arch:
+            opts = dataclasses.replace(opts, text_only=True)
+    if opts.text_only:
+        _check_text_seed(opts.seed)
+        _text_backend(plan.candidates, reg)
+        _text_model(plan.prepared.get("vllm"))
+        plan = dataclasses.replace(plan, candidates=["vllm"], prepared={"vllm": plan.prepared["vllm"]},
+                                   feasible={"vllm": plan.feasible.get("vllm", [])})
     seed_cfg, seed_notes = seed_for(hw, spec, plan, reg, opts.seed, opts)
     fixed = seed_cfg is not None and explicit_parallel(seed_cfg)
+    if opts.fast:  # Also validate resolved recipes, candidate grids and direct API calls.
+        configs = plan.all_feasible + ([seed_cfg] if seed_cfg is not None else [])
+        if any(c.backend.endswith("-cpu") or c.tp != 1 or c.fixed_parallel or explicit_parallel(c) for c in configs):
+            raise OptionRefused("--fast needs single-GPU configurations without parallel groups")
     if fixed:
         if opts.eval_set or opts.confirm_rounds != 1:
             raise OptionRefused("an explicit parallel command runs once. Leave out --eval-set and --confirm-rounds")
@@ -1475,6 +1559,16 @@ def calibrate(
     if not fixed and seed_cfg is not None and seed_cfg.extra:
         plan, carried = with_seed_flags(hw, plan, reg, seed_cfg)
         seed_notes += carried
+    if opts.text_only:
+        # Keeping a command's context may regenerate the grid. Explicit mode covers that grid too.
+        rows = plan.feasible.get("vllm", [])
+        if any(c.tp != 1 or c.fixed_parallel or c.backend != "vllm" for c, _ in rows):
+            raise OptionRefused("--text-only requires single-GPU vLLM")
+        marked = []
+        for c, estimate in rows:
+            cfg = c.model_copy(update={"text_only": True})
+            marked.append((cfg, estimate.model_copy(update={"config_key": cfg.key()})))
+        plan = dataclasses.replace(plan, feasible={"vllm": marked})
     feasible = plan.all_feasible
     if keeps is not None and opts.eval_set and not feasible:
         # The gate decides on the planned configurations' first stage, which then never runs: nothing could be
@@ -1577,7 +1671,7 @@ def calibrate(
                           block_failed_pairs=opts.drafts == "verified" or bool(opts.draft),
                           predictor=Predictor(hw), models=plan.prepared, workload=workload,
                           power_points=points, variant_stages=stages, combine=opts.combine,
-                          budget_s=opts.budget_s, confirm_top=3 if opts.confirm else 0,
+                          fast=opts.fast, budget_s=opts.budget_s, confirm_top=3 if opts.confirm else 0,
                           confirm_rounds=opts.confirm_rounds, final_attempts=opts.eval_attempts,
                           feasible_fn=fits if keeps is None else (lambda c: fits(c) and keeps(c)),
                           quality=probe, gate=gate,
@@ -1615,6 +1709,8 @@ def calibrate(
         if controller is not None and getattr(controller, "applied", None) is not None:
             controller.restore()  # type: ignore[attr-defined]
     if winner is None:
+        if opts.fast and search.fast_interrupted:
+            raise FastVerificationFailed("calibration failed: " + "; ".join(notes))
         error = ParallelTrialFailed if fixed and not constraints.strict else RuntimeError
         raise error("calibration failed: " + "; ".join(notes))
     elapsed = time.monotonic() - t0
@@ -1625,6 +1721,9 @@ def calibrate(
         notes.append(TEXT_ONLY_NOTE)
     trials =sum(1 for r in search.results if not r.metrics.open_loop)  # the rate check is a check, not a trial
     notes += doctor.findings([r.metrics for r in search.results])
+    timed_levels = (level for r in search.results if r.timing for level in (r.timing.levels or {}).values())
+    if polled := polling_note(timed_levels):
+        notes.append(polled)
     if workload.overload and (pressed := pressure_note(winner.metrics)):
         notes.append(pressed)
     notes.append(f"calibration took {elapsed:.0f}s over {trials} trials")
@@ -1693,12 +1792,50 @@ def distributed_arrangement(hw: HardwareDescriptor, layout: str = "single", phas
     return None
 
 
+class FastVerificationFailed(RuntimeError):
+    """No verified fast result. Only a prefixed engine command can fall back to the original seed."""
+
+
 class ParallelTrialFailed(RuntimeError):
     """The one measurement of an explicit parallel command produced no usable result."""
 
 
 class OptionRefused(ValueError):
     """Options a calibration could not carry out, refused before it starts."""
+
+
+def check_fast_options(opts: SearchOptions, hw: HardwareDescriptor, power_mode: str, *,
+                       layout: str = "single", phases: str = "unified", skip_calibration: bool = False,
+                       constraints: Optional[Constraints] = None, backend: Optional[str] = None) -> None:
+    """Reject incompatible requests before a cache hit or model download, including drop-in seeds."""
+    if not opts.fast:
+        return
+    if opts.budget_s is not None:
+        from rigtune.calibrate.deadline import deadline_supported
+
+        if not deadline_supported():
+            raise OptionRefused("--fast --budget requires the Linux main thread with a free, unblocked SIGALRM "
+                                "and default SIGCHLD handling")
+    if skip_calibration or not opts.confirm or opts.confirm_rounds < 1:
+        raise OptionRefused("--fast needs calibration with fresh confirmation. Use --confirm on")
+    if (not hw.gpu or hw.gpu.vendor != "nvidia" or (backend and backend.endswith("-cpu"))
+            or layout != "single" or phases != "unified"):
+        raise OptionRefused("--fast needs a GPU backend, --layout single and --phases unified")
+    if power_mode != "off":
+        raise OptionRefused("--fast cannot tune power settings. Use --power off")
+    if opts.rate_check and (opts.arrival_rate is not None or
+                            (constraints is not None and constraints.arrival_rate is not None)):
+        raise OptionRefused("--fast cannot run the open-loop arrival test. Use --rate-check off")
+    if opts.seed:
+        from rigtune.seed import RECIPE, parse_command
+
+        if opts.seed != RECIPE:
+            try:
+                seed = parse_command(opts.seed)
+            except ValueError as exc:
+                raise OptionRefused(f"--seed: {exc}") from None
+            if seed.fixed_args is not None or seed.fields.get("tp", 1) != 1:
+                raise OptionRefused("--fast needs a single-GPU seed without parallel groups")
 
 
 def check_distributed_options(opts: SearchOptions, hw: HardwareDescriptor, layout: str = "single",
@@ -1795,6 +1932,18 @@ def resolve_profile(
     say("probe")
     hw = hw or probe()
     opts = options or SearchOptions()
+    if opts.text_only and opts.seed == "recipe":
+        raise OptionRefused("--seed recipe omits --language-model-only. Use an explicit seed with --text-only")
+    if opts.text_only:
+        _check_text_seed(opts.seed)
+        if (force_backend not in (None, "vllm") or phases != "unified" or skip_calibration
+                or layout != "single" or plan_layout != "single"):
+            raise OptionRefused("--text-only requires single-GPU vLLM calibration")
+        force_backend = "vllm"
+        _text_backend(["vllm"], backend_registry())
+    check_fast_options(opts, hw, power_mode, layout=layout if layout != "single" else plan_layout,
+                       phases=phases, skip_calibration=skip_calibration, constraints=constraints,
+                       backend=force_backend)
     if phases != "unified" and layout != "single":
         raise RuntimeError("choose either --phases (disaggregated prefill/decode) or --layout (replicas, tp), not both")
     if opts.kernel and (phases != "unified" or layout != "single"):
@@ -1810,11 +1959,20 @@ def resolve_profile(
         return _resolve_layout(spec, objective, force_backend, recalibrate, workload, constraints, progress, hw,
                                on_stage, power_mode, opts, layout)
     if not recalibrate and not skip_calibration:
-        cached = profile_cache.load(hw, spec, objective, workload.name, power_mode,
-                                    options=opts.key(objective, constraints, workload))
-        if _usable(cached, opts, force_backend, constraints, workload):
-            say("cache hit")
-            return cached
+        # A language-only seed needs the architecture, which we can read from a cached
+        # profile without fetching the checkpoint. Reject older mixed-mode calibrations.
+        implicit = not opts.text_only and _single_language_seed(opts.seed)
+        modes = (opts, dataclasses.replace(opts, text_only=True)) if implicit else (opts,)
+        for mode in modes:
+            cached = profile_cache.load(hw, spec, objective, workload.name, power_mode,
+                                        options=mode.key(objective, constraints, workload))
+            if implicit and cached is not None:
+                pm = cached.prepared_all.get("vllm") or cached.prepared
+                if pm is None or pm.arch.multimodal_arch != mode.text_only:
+                    continue
+            if _usable(cached, mode, force_backend, constraints, workload):
+                say("cache hit")
+                return cached
     if not skip_calibration:  # about to measure: a goal that reads power needs it (a cache hit measures nothing)
         check_goal_measurable(objective, constraints, opts, hw)
     say("select")
@@ -1824,10 +1982,13 @@ def resolve_profile(
     candidates, reg = select(hw, spec, force=force_backend, workload=workload, report_reuse=opts.report_reuse)
     if not candidates:
         raise RuntimeError("no backend supports this machine/model; run `rigtune probe` for details")
+    if opts.fast and any(name.endswith("-cpu") for name in candidates):
+        raise OptionRefused("--fast needs a GPU backend")
     say("prepare + plan")
     plan = prepare_and_plan(hw, spec, candidates, reg, materialize=not skip_calibration, workload=workload,
                             quants=opts.search_quants(), speculative_all=opts.speculative_all,
-                            drafts=opts.drafts, draft=opts.draft, hub=opts.hub, layout=plan_layout)
+                            drafts=opts.drafts, draft=opts.draft, hub=opts.hub, layout=plan_layout,
+                            **({"text_only": True} if opts.text_only and not skip_calibration else {}))
     if skip_calibration and opts.seed:
         say("seed as given")
         return seed_profile(hw, spec, plan, reg, objective, opts, workload=workload)

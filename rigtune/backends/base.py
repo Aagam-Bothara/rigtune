@@ -10,9 +10,11 @@ import socket
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Protocol, Sequence, Tuple, Union, runtime_checkable
+from typing import Callable, ContextManager, Dict, List, Optional, Protocol, Sequence, Tuple, Union, runtime_checkable
 
 import httpx
 
@@ -73,6 +75,10 @@ class LaunchSpec:
     shown: Optional[str] = None  # the command as a log may print it, when its arguments hold a secret (recipes.py)
 
 
+# An optional trial guard must own the private group even if interrupted during launch.
+_trial_launch: ContextVar[Callable[[Process], ContextManager]] = ContextVar("trial_launch", default=nullcontext)
+
+
 class Process:
     """A launched backend server: subprocess + readiness probe + logs."""
 
@@ -82,6 +88,7 @@ class Process:
         self.health_url = health_url
         self.log_path = log_path
         self._proc: Optional[subprocess.Popen] = None
+        self.before_reap: Optional[Callable[[bool], None]] = None
         self._log_fh = None
         self.started_at: Optional[float] = None
         self.ready_at: Optional[float] = None
@@ -117,29 +124,54 @@ class Process:
         if sys.platform != "win32":
             kwargs["start_new_session"] = True  # own process group so we can kill children
         try:
-            self._proc = subprocess.Popen(
-                self.spec.args,
-                env=env,
-                cwd=self.spec.cwd,
-                stdout=stdout,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                **kwargs,
-            )
-        except Exception:
-            if self._log_fh is not None:
-                self._log_fh.close()
-                self._log_fh = None
+            with _trial_launch.get()(self):
+                self._proc = subprocess.Popen(
+                    self.spec.args,
+                    env=env,
+                    cwd=self.spec.cwd,
+                    stdout=stdout,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    **kwargs,
+                )
+        except BaseException:
+            self.close_log()
             raise
         self._reaped = False
         self.started_at = time.monotonic()
         return self
 
     def alive(self) -> bool:
-        return self._proc is not None and self._proc.poll() is None
+        return self._proc is not None and self.returncode() is None
 
     def returncode(self) -> Optional[int]:
-        return self._proc.poll() if self._proc else None
+        if self._proc is None:
+            return None
+        if self.before_reap is not None:
+            # Only a capped Linux child has a watchdog. An exited, unreaped
+            # leader pins its PID until the watchdog has relinquished the group.
+            try:
+                status = os.waitid(os.P_PID, self._proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except ChildProcessError:
+                self.before_reap(False)  # ownership already lost: never signal this PID
+            else:
+                if status is None:
+                    return None  # poll() here could reap a child that just exited
+                self.before_reap(True)
+            self._reaped = True  # the final group signal precedes Popen's waitpid
+            self.before_reap = None
+        return self._proc.poll()
+
+    def _wait(self, timeout: float) -> None:
+        if self.before_reap is None:
+            self._proc.wait(timeout=timeout)
+            return
+        end = time.monotonic() + timeout
+        while self.alive():
+            left = end - time.monotonic()
+            if left <= 0:
+                raise subprocess.TimeoutExpired("engine", timeout)
+            time.sleep(min(0.02, left))
 
     def wait_ready(self, timeout: float = 600.0, poll: float = 1.0) -> bool:
         deadline = time.monotonic() + timeout
@@ -190,7 +222,7 @@ class Process:
                 except Exception:
                     pass
                 try:
-                    self._proc.wait(timeout=grace)
+                    self._wait(grace)
                 except subprocess.TimeoutExpired:
                     try:
                         if sys.platform != "win32":
@@ -200,7 +232,7 @@ class Process:
                     except Exception:
                         pass
                     try:
-                        self._proc.wait(timeout=10)
+                        self._wait(10)
                     except subprocess.TimeoutExpired:
                         logger.warning("backend pid %s did not exit after SIGKILL", self._proc.pid)
             if sys.platform != "win32" and not getattr(self, "_reaped", False):
@@ -213,10 +245,13 @@ class Process:
                     pass
             self._reaped = True
         finally:
-            fh = self._log_fh
-            self._log_fh = None
-            if fh is not None:
-                fh.close()
+            self.close_log()
+
+    def close_log(self) -> None:
+        fh = self._log_fh
+        self._log_fh = None
+        if fh is not None:
+            fh.close()
 
     def log_size(self) -> int:
         """Bytes in the log so far: where log_since starts reading the lines written after this point."""
@@ -655,6 +690,9 @@ class BaseBackend:
     def workload_hooks(self, hw: HardwareDescriptor, model: PreparedModel) -> LlmtraceHooks:
         return LlmtraceHooks(gpu_ids=[hw.gpu.index] if hw.gpu else [])
 
-    def launch(self, cfg: Config, model: PreparedModel, port: int, log_path: Optional[Path] = None) -> Process:
+    def launch(self, cfg: Config, model: PreparedModel, port: int, log_path: Optional[Path] = None, *,
+               prepare: Optional[Callable[[LaunchSpec], None]] = None) -> Process:
         spec = self.launch_spec(cfg, model, port)
+        if prepare is not None:
+            prepare(spec)
         return Process(spec, port, f"http://127.0.0.1:{port}{self.health_path}", log_path=log_path).start()

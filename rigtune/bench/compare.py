@@ -951,6 +951,12 @@ def compare(
                 logger.warning("ollama reference skipped: %s", exc)
         else:
             logger.info("ollama binary not found; skipping the ollama-default row")
+    text_stock = profile.config.text_only and profile.options.get("text_only") == "on"
+    full = refs.get("vllm-default")
+    if text_stock and full is not None:
+        if "vllm-text-only-default" in (extra or {}) or "vllm-default" in (extra or {}):
+            raise ValueError("the vLLM stock labels are reserved for the text-only comparison")
+        refs["vllm-text-only-default"] = full.model_copy(update={"text_only": True})
     kept_note = None
     if include:
         need = f"{profile.backend}-default" if grader is not None else None  # rigtune's answers' reference
@@ -1031,6 +1037,16 @@ def compare(
         result.notes.append(f"{s.label} ({s.kind}) was not measured: {s.reason}")
     if kept_note:
         result.notes.append(kept_note)
+    if text_stock:
+        result.notes.append("The original stock rows keep the image encoder. Rigtune runs --text-only.")
+        if "vllm-default" in refs and "vllm-text-only-default" in refs:
+            result.notes.append("Compare vllm-default with vllm-text-only-default for the effect of "
+                                "--language-model-only, then compare that row with rigtune for tuning alone. "
+                                "Use successful rows at the same load.")
+        elif full is None:
+            result.notes.append("No vLLM stock control was available to separate these effects.")
+        else:
+            result.notes.append("The selected rows omit at least one vLLM control needed to separate these effects.")
 
     if profile.config.ctx < workload.min_ctx:
         result.notes.append(f"rigtune's pick was calibrated for a context of {profile.config.ctx:,} tokens, and "

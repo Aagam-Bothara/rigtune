@@ -65,3 +65,48 @@ def test_compare_measures_bare_rows_as_stock_beside_the_default_rows(hw_rtx4090,
     assert bare.launch_args[-4:] == ["--host", "127.0.0.1", "--port", "0"]
     assert [r.label for r in res.default_rows()] == ["vllm-default", "vllm-bare"]
     assert kind_of(bare) == "stock" and reference_label("vllm-bare") == "vllm-default"
+
+
+@pytest.mark.usefixtures("no_network")
+def test_explicit_text_only_gets_a_matched_stock_control_and_two_explanations(hw_rtx4090, spec, tmp_path):
+    from rigtune.bench import verdict
+    from rigtune.bench.compare import read_runs, to_markdown
+
+    candidates, reg = select(hw_rtx4090, spec, force="vllm")
+    plan = prepare_and_plan(hw_rtx4090, spec, candidates, reg)
+    profile = calibrate(hw_rtx4090, spec, "throughput", plan, reg, runner=FakeRunner())
+    profile.config.text_only = True
+    args = (hw_rtx4090, spec, profile, plan.prepared, reg)
+    fallback = compare(*args, runner=CompareRunner())
+    assert "vllm-text-only-default" not in {r.label for r in fallback.rows}
+
+    profile.options["text_only"] = "on"
+    path = tmp_path / "runs.jsonl"
+    result = compare(*args, runner=CompareRunner(), record_runs=True, runs_path=path)
+    rows = {r.label: r for r in result.rows}
+    full, text = rows["vllm-default"], rows["vllm-text-only-default"]
+    assert not full.config.text_only and "--language-model-only" not in full.launch_args
+    assert text.config == full.config.model_copy(update={"text_only": True})
+    assert kind_of(text) == "stock" and text.ok and "--language-model-only" in text.launch_args
+    assert "--language-model-only" in rows["rigtune"].launch_args
+    for report in (to_markdown(result), verdict.to_markdown(verdict.score(result)), to_markdown(read_runs(path))):
+        assert "stock rows keep the image encoder" in report
+        assert "--text-only" in report and "vllm-text-only-default" in report
+
+
+@pytest.mark.usefixtures("no_network")
+@pytest.mark.parametrize("include", [
+    ["sglang-default"], ["vllm-default"], ["vllm-text-only-default"], ["vllm-default", "vllm-text-only-default"],
+])
+def test_text_only_filters_each_stock_control_before_launch(hw_a100, spec, include):
+    candidates, reg = select(hw_a100, spec)
+    plan = prepare_and_plan(hw_a100, spec, candidates, reg)
+    profile = calibrate(hw_a100, spec, "throughput", plan, reg, runner=FakeRunner())
+    profile.config.text_only = True
+    profile.options["text_only"] = "on"
+    launches = []
+    result = compare(hw_a100, spec, profile, plan.prepared, reg, runner=CompareRunner(), include=include,
+                     progress=lambda label, row: launches.append(label) if row is None else None)
+    assert launches == ["rigtune", *include]
+    assert [row.label for row in result.rows] == launches
+    assert ("Compare vllm-default with vllm-text-only-default" in " ".join(result.notes)) == (len(include) == 2)

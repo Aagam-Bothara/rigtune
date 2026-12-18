@@ -346,6 +346,41 @@ vLLM suffix speculation and SGLang n-gram speculation.
 
 ### Search options
 
+#### Serve only the language model
+
+For text traffic on a multimodal checkpoint, use `rigtune plan MODEL --text-only` and
+`rigtune serve MODEL --text-only`. This requires a single vLLM GPU and an installed engine that
+supports `--language-model-only`. It applies to the first launch and every comparison in the search,
+including fresh confirmation. An explicit seed must already include the engine flag. For a recognized
+multimodal model, a single-GPU vLLM seed or prefixed command with `--language-model-only` selects this
+mode for the entire calibration automatically. Text models and parallel commands keep their usual seed
+behavior. The text-only pick has its own cache entry. Image, audio and video inputs are incompatible with this mode.
+
+Planning still charges the ordinary weight and runtime estimates. Check actual memory observations
+and timing on your card before crediting any saving. Without this option the existing retry after
+a multimodal profiling failure is unchanged.
+
+#### Short single-GPU calibration
+
+Add `--fast` to opt into a separate search and cache entry. For example, on a dedicated Linux GPU run
+`rigtune bench MODEL --backend vllm --fast --budget 20m`. Check that the workload has at least two
+requests per requested user. Each scored level must show successful client overlap at that load and
+sustain at least 90% of it for half of the middle 80% of the request window. Missing evidence cannot win.
+
+Fast mode tries up to three discretionary launches in addition to required controls and fresh checks.
+A successful supplied command can anchor a single engine and precision if its context and reference
+requirements match. Quality probes, multiple precisions and labelled grading keep their controls.
+After a clear win one similar trial can give way to a single legal change on that winner. A verification
+round compares the supplied seed when valid, the displaced leader and the new challenger, counting each
+distinct configuration once. A failed or incomplete check blocks promotion. This can return no verified pick.
+
+A time cap applies from search entry, excluding planning and the final serving start. Capped fast runs
+require a Linux main thread with an unused alarm, default SIGCHLD handling and sole responsibility
+for reaping engine processes. They reserve five seconds for cleanup and protect fresh
+rechecks from optional workers. A stuck native call can delay return. The launch limit and time estimates
+are experimental. They cannot guarantee a particular speedup or the same winner as a longer calibration.
+Leave `--fast` off for ordinary search, power sweeps, multi-GPU layouts and open-loop verification.
+
 The [benchmarks](benchmarks.md) show where the GPU gain comes from: fewer bytes per weight, since every decode step reads all of them. The first four options follow that lead, and the fifth adds GPUs. Each one adds a calibration stage on the current leader (and on any engine within 10% of it, or further behind when it offers a strategy the leader's engine lacks: on an RTX 4090 SGLang led in fp8, and only vLLM has speculative decoding), and the objective decides whether the leader changes, so a strategy that loses on your machine is measured and dropped rather than assumed.
 
 | Option | Default | What it adds |

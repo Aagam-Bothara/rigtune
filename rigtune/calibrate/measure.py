@@ -20,6 +20,7 @@ import statistics
 import threading
 import time
 from collections import Counter
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
@@ -28,10 +29,12 @@ import httpx
 from rigtune.backends.base import LlmtraceHooks
 from rigtune.calibrate import doctor
 from rigtune.calibrate.datasets import CHARS_PER_TOKEN, Session, Step
+from rigtune.calibrate.deadline import client_cleanup, client_group
+from rigtune.calibrate.load_evidence import evidence
 from rigtune.calibrate.pressure import CacheWatch, LayoutWatch
 from rigtune.calibrate.tokens import TokenCounter, worst_source
 from rigtune.calibrate.workload import TURN_OVERHEAD, Workload
-from rigtune.models import AnswerStats, HostPressure, Remeasured, TrialMetrics
+from rigtune.models import AnswerStats, HostPressure, Remeasured, TrialMetrics, TrialTiming
 
 logger = logging.getLogger(__name__)
 
@@ -708,6 +711,7 @@ async def _drive(
     counter: Optional[TokenCounter] = None,
     keep_text: bool = False,
     shared_open: Any = None,
+    timing: Optional[TrialTiming] = None,
 ) -> List[RequestOutcome]:
     counter = counter or TokenCounter()
     if workload.sessions:
@@ -733,7 +737,14 @@ async def _drive(
                 body["stream_options"] = {"include_usage": True}
             async with sem:
                 texts = {"keep_text": True} if keep_text else {}  # the call is unchanged unless text is kept
-                results.append(await _one_request(client, url, body, timeout, counter, **texts))
+                # Only measured, single-client-process closed-loop traffic receives a clock.
+                # Several calls can be in flight. The first success to return owns both offsets.
+                start = timing.elapsed() if timing is not None and timing.first_request_end_s is None else None
+                outcome = await _one_request(client, url, body, timeout, counter, **texts)
+                if timing is not None and timing.first_request_end_s is None and outcome.ok:
+                    timing.first_request_end_s = timing.elapsed()
+                    timing.first_request_start_s = start
+                results.append(outcome)
 
         await asyncio.gather(*(worker(p) for p in workload.prompts))
     return results
@@ -1582,34 +1593,50 @@ def _drive_clients(base_url: str, hooks: LlmtraceHooks, workload: Workload, conc
                          args=(i, base_url, hooks, sharded[i], u, timeout, ready, go, out, keep_text),
                          kwargs=shared)
              for i, (s, u) in enumerate(parts)]
-    for p in procs:
-        p.start()
-    started, deadline = 0, time.monotonic() + 180
-    while started < len(procs) and time.monotonic() < deadline:
+
+    def close_clients(remaining: Callable[[], float]) -> None:
+        # Signal every producer before joining any. A client may be stuck flushing a Queue.
         try:
-            ready.get(timeout=1)
-            started += 1
-        except queue.Empty:
-            if not any(p.is_alive() for p in procs):
-                break
-    if on_go is not None:  # once every process is up: their start-up is not the level's
-        on_go()
-    t0 = time.perf_counter()
-    go.set()
-    results: Dict[int, List[RequestOutcome]] = {}
-    while len(results) < len(procs):
-        try:
-            i, outcomes, late, busy = out.get(timeout=5)
-            results[i] = outcomes
-            if load is not None:  # what every process measured of itself
-                load.lags_ms.extend(late)
-                load.busy_shares.append(busy)
-        except queue.Empty:
-            if not any(p.is_alive() for p in procs) and out.empty():
-                break
-    wall = time.perf_counter() - t0
-    for p in procs:
-        p.join(timeout=10)
+            live = [p for p in procs if p.pid is not None and p.is_alive()]
+            for p in live:
+                p.kill()
+            for p in live:
+                p.join(timeout=remaining())
+        finally:
+            ready.close()
+            out.close()
+
+    # The guard owns cleanup for the whole list before the first child starts.
+    with client_group(close_clients):
+        for p in procs:
+            with client_cleanup(spawning=True):
+                p.start()
+        started, deadline = 0, time.monotonic() + 180
+        while started < len(procs) and time.monotonic() < deadline:
+            try:
+                ready.get(timeout=1)
+                started += 1
+            except queue.Empty:
+                if not any(p.is_alive() for p in procs):
+                    break
+        if on_go is not None:  # once every process is up: their start-up is not the level's
+            on_go()
+        t0 = time.perf_counter()
+        go.set()
+        results: Dict[int, List[RequestOutcome]] = {}
+        while len(results) < len(procs):
+            try:
+                i, outcomes, late, busy = out.get(timeout=5)
+                results[i] = outcomes
+                if load is not None:  # what every process measured of itself
+                    load.lags_ms.extend(late)
+                    load.busy_shares.append(busy)
+            except queue.Empty:
+                if not any(p.is_alive() for p in procs) and out.empty():
+                    break
+        wall = time.perf_counter() - t0
+        for p in procs:
+            p.join(timeout=10)
     merged: List[RequestOutcome] = []
     for i, s in enumerate(shards):
         died = RequestOutcome(ok=False, error="load-generator process died")
@@ -1684,6 +1711,7 @@ class _Level:
     summary: TelemetrySummary
     idle: Optional[IdleSummary]
     outcomes: List[RequestOutcome]
+    observations: Optional[Dict[str, Any]] = None
 
 
 def _request_window(outcomes: List[RequestOutcome]) -> Optional[Tuple[float, float]]:
@@ -1697,7 +1725,7 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
                    clients: int, request_timeout: float, answers: bool,
                    close_call: Optional[Callable[[TrialMetrics], bool]], tail: Callable[[TrialMetrics], bool],
                    idle_tail_s: float, sleep: Callable[[float], None], pid: Optional[int],
-                   prompt_tokens: int, engines: Sequence[str] = ()) -> _Level:
+                   prompt_tokens: int, engines: Sequence[str] = (), timing: Optional[TrialTiming] = None) -> _Level:
     """Measure concurrency level `c` on prompt set k (its close call on k + the workload's number of levels)."""
     level = _level_workload(workload, k, counter)
     n = level.level_requests(c)
@@ -1709,8 +1737,10 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
         if host_start[0] is None:
             host_start[0] = doctor.read_host()
         tel = Telemetry(hooks, pid=pid)
-        tel.__enter__()
         windows.append(tel)
+        # A sampler may already be running before start() stores its handle.
+        with client_cleanup():
+            tel.__enter__()
 
     load = doctor.ClientLoad()  # what the level's load generators measured of themselves
 
@@ -1721,7 +1751,9 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
                                   load=load)
         started()
         t0 = time.perf_counter()
-        got, late, busy = asyncio.run(_watched(_drive(base_url, hooks, lw, c, request_timeout, counter, **texts)))
+        stamps = {"timing": timing} if timing is not None else {}
+        got, late, busy = asyncio.run(_watched(
+            _drive(base_url, hooks, lw, c, request_timeout, counter, **texts, **stamps)))
         load.lags_ms.extend(late)
         load.busy_shares.append(busy)
         return got, time.perf_counter() - t0
@@ -1732,19 +1764,33 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
     windows: List[Any] = []  # one telemetry window per run of requests, each opened as its requests go out
     closed: List[Any] = []
     watch: Union[CacheWatch, LayoutWatch, None] = None
+    timed_polling = timing is not None and timing.poll_cache and not engines
     if engines:
         watch = LayoutWatch(engines, hooks.metrics_path, hooks.headers)
-    elif workload.overload:
+    elif workload.overload or timed_polling:
         watch = CacheWatch(base_url, hooks.metrics_path, hooks.headers)
-    if watch is not None:
-        watch.start()
+    polling = False
     try:
+        if watch is not None:
+            with client_cleanup():
+                try:
+                    polling = watch.start()
+                except Exception as exc:
+                    if not timed_polling:
+                        raise  # only timing treats the sampler as optional
+                    # A sampler can fail after opening its client. Keep the measured work
+                    # and let deadlines and interrupts propagate through normal cleanup.
+                    logger.debug("cache polling unavailable (%s)", type(exc).__name__)
+                    with suppress(Exception):
+                        watch.stop()
+                    watch = None
         outcomes, wall = drive(level)
         own = outcomes  # the level's own prompts, the same for every configuration
         ran = [_request_window(own)]
         if close_call is not None and close_call(_metrics_from(outcomes, wall, c, hooks.tier_report)):
             # Too close to the ceiling to call from these requests: as many again, on prompts of their own.
-            _close(windows, closed)  # preparing them, and any client processes starting: not the level's
+            with client_cleanup():
+                _close(windows, closed)  # exclude preparation of the next window
             extra = _level_workload(workload, k + len(workload.concurrencies), counter)
             if n < len(extra.prompts):
                 extra = extra.head(n)
@@ -1756,7 +1802,8 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
             tel = windows[-1]
             tel.mark()
             if watch is not None:
-                watch.stop()  # its readings are not part of the idle card; after the mark, nor of the level's energy
+                with client_cleanup():
+                    watch.stop()  # exclude readings on the idle card
             if idle_tail_s > IDLE_WINDOW_S:  # the final second, read on its own, is the idle power
                 sleep(idle_tail_s - IDLE_WINDOW_S)
                 tel.mark_idle()
@@ -1765,11 +1812,25 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
                 sleep(idle_tail_s)
             tailed = True
     finally:
-        _close(windows, closed)  # before the last reading, which would count as the level's time
-        if watch is not None:
-            watch.stop()
+        with client_cleanup():
+            try:
+                _close(windows, closed)
+            finally:
+                if watch is not None:
+                    watch.stop()
     m = _metrics_from(outcomes, wall, c, hooks.tier_report)
-    if watch is not None:
+    observations = None
+    if timing is not None:
+        # Keep close calls separate. The gap while preparing the second block is not load.
+        blocks = [own, more] if resampled else [own]
+        observations = {
+            "windows": [evidence(c, block, *(w or (None, None))) for block, w in zip(blocks, ran)],
+            "pressure": watch.paired([w for w in ran if w is not None])
+            if isinstance(watch, CacheWatch) and all(ran) else {},
+        }
+        if timed_polling:
+            observations["cache_polling"] = bool(polling)
+    if watch is not None and (engines or workload.overload):
         m.cache_pressure = watch.summary([w for w in ran if w is not None]) if all(ran) else {}
     if answers:
         m.answers = answer_stats(own)
@@ -1796,7 +1857,8 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
     m.suspect = [f"at {c} users, {x}" for x in ([s.slowdown] if s.slowdown else []) + why]
     if s.energy_j is not None and m.output_tokens:
         m.joules_per_token = s.energy_j / m.output_tokens
-    return _Level(m=m, summary=s, idle=windows[-1].idle if tailed else None, outcomes=outcomes)
+    return _Level(m=m, summary=s, idle=windows[-1].idle if tailed else None, outcomes=outcomes,
+                  observations=observations)
 
 
 def _close(windows: List[Any], closed: List[Any]) -> None:
@@ -1890,6 +1952,7 @@ def run_trial(
     on_level: Optional[Callable[[int, List[RequestOutcome]], None]] = None,
     redo: Optional[doctor.Redos] = None,
     watch: Sequence[str] = (),
+    timing: Optional[TrialTiming] = None,
 ) -> TrialMetrics:
     """Run the workload at each concurrency level and fold into one TrialMetrics.
 
@@ -1954,10 +2017,14 @@ def run_trial(
         )
         if workload.sessions:
             small = _session_warmup(workload, small)
+        if timing is not None:
+            timing.warmup_start_s = timing.elapsed()
         try:
             asyncio.run(_drive(base_url, hooks, small, top, request_timeout, counter))
         except Exception as exc:
             logger.debug("warmup failed: %s", exc)
+        if timing is not None:
+            timing.warmup_end_s = timing.elapsed()
 
     if arrival_rate is not None:
         return _open_loop(base_url, hooks, workload, arrival_rate, seed, pid, request_timeout, counter, prompt_tokens)
@@ -1978,7 +2045,8 @@ def run_trial(
         levels.sort(key=lambda kc: -kc[1])
     def measure(k: int, c: int, tail: Callable[[TrialMetrics], bool]) -> _Level:
         return _measure_level(base_url, hooks, workload, k, c, counter, clients, request_timeout, answers, close_call,
-                              tail, idle_tail_s, sleep, pid, prompt_tokens, watch)
+                              tail, idle_tail_s, sleep, pid, prompt_tokens, watch,
+                              **({"timing": timing} if timing is not None else {}))
 
     rounds = len(workload.concurrencies)  # a level's prompts: k, its close call's k + rounds; again: + 2 rounds
     for i, (k, c) in enumerate(levels):
@@ -1991,6 +2059,10 @@ def run_trial(
         if lv.m.suspect and redo is not None and _fresh_room(workload, 4 * rounds) and redo.take():
             doctor.settle(hooks.gpu_ids, lv.summary.slowdown is not None, sleep)
             lv = _healthier(lv, measure(k + 2 * rounds, c, tail))
+        if timing is not None and lv.observations is not None:
+            if timing.levels is None:
+                timing.levels = {}
+            timing.levels[str(c)] = lv.observations
         m, s = lv.m, lv.summary
         if m.sessions_cut:
             workload.stopped_sessions()

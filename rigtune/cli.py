@@ -178,11 +178,11 @@ def _calibrating(view, fn, *args, **kwargs):
     """Run a calibration, and turn an eval-set problem found during it (an item too long for every feasible
     context, which needs the plan to see) into a one-line error instead of a traceback under the live view."""
     from rigtune.evalset import EvalSetError
-    from rigtune.pipeline import OptionRefused, ParallelTrialFailed
+    from rigtune.pipeline import FastVerificationFailed, OptionRefused, ParallelTrialFailed
 
     try:
         return fn(*args, **kwargs)
-    except ParallelTrialFailed:
+    except (FastVerificationFailed, ParallelTrialFailed):
         view.stop()
         raise
     except EvalSetError as exc:
@@ -421,8 +421,10 @@ def _for_traffic_mix(profile: Profile, mix: Dict[int, float]) -> Profile:
 
 def _prepare_replay(profile: Profile, hw=None) -> None:
     from rigtune.layout import apply_replay_fraction
+    from rigtune.serve.supervisor import check_text_only_profile
 
     try:
+        check_text_only_profile(profile)
         apply_replay_fraction(profile, hw)
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from None
@@ -617,6 +619,40 @@ def _seed(command: Optional[str]) -> Optional[str]:
     return command
 
 
+def _check_text_only(backend, layout="single", phases="unified", seed=None, skip=False):
+    """Refuse incompatible combinations before downloading weights or changing a user command."""
+    if backend not in (None, "vllm") or layout != "single" or phases != "unified":
+        raise typer.BadParameter("requires single-GPU vLLM with unified phases", param_hint="--text-only")
+    if skip:
+        raise typer.BadParameter("requires calibration. Leave out --as-is or --skip-calibration",
+                                 param_hint="--text-only")
+    if seed == "recipe":
+        raise typer.BadParameter("shipped recipes omit --language-model-only. Pass an explicit --seed command",
+                                 param_hint="--text-only --seed recipe")
+    if seed:
+        from rigtune.seed import parse_command
+
+        try:
+            command = parse_command(seed)
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc), param_hint="--seed") from None
+        if (command.engine != "vllm" or command.fixed_args is not None
+                or command.fields.get("tp", 1) != 1 or not command.fields.get("text_only")):
+            raise typer.BadParameter("use a single-GPU vLLM seed that already says --language-model-only",
+                                     param_hint="--text-only")
+
+
+def _plan_cli(*args, text_only=False, **kwargs):
+    from rigtune.pipeline import OptionRefused, prepare_and_plan
+
+    if text_only:
+        kwargs["text_only"] = True
+    try:
+        return prepare_and_plan(*args, **kwargs)
+    except OptionRefused as exc:
+        raise typer.BadParameter(str(exc)) from None
+
+
 def _opts(quant: str, kv_quant: str, speculative: str, prefix_cache: str, combine: str = "on",
           budget: Optional[float] = None, ttft_percentile: int = 95, confirm: str = "on", all_levels: bool = False,
           explore: str = "off", quality_probe: str = "off", eval_set: Optional[str] = None,
@@ -625,7 +661,8 @@ def _opts(quant: str, kv_quant: str, speculative: str, prefix_cache: str, combin
           arrival_rate: Optional[float] = None, rate_check: str = "on",
           confirm_rounds: int = 1, min_requests: Optional[int] = None, eval_attempts: int = 3,
           drafts: str = "table", draft: Optional[str] = None, hub: str = "on",
-          kernel: Optional[str] = None, keep: Optional[str] = None):
+          kernel: Optional[str] = None, keep: Optional[str] = None, fast: bool = False,
+          text_only: bool = False):
     from rigtune.pipeline import SearchOptions
 
     if eval_set:
@@ -644,7 +681,7 @@ def _opts(quant: str, kv_quant: str, speculative: str, prefix_cache: str, combin
         kv_tier=kv_tier, seed=_seed(seed),
         arrival_rate=arrival_rate, rate_check=rate_check == "on",
         confirm_rounds=confirm_rounds, min_requests=min_requests, eval_attempts=eval_attempts,
-        drafts=drafts, draft=draft, hub=hub, kernel=kernel, keep=_keep(keep, seed),
+        drafts=drafts, draft=draft, hub=hub, kernel=kernel, keep=_keep(keep, seed), fast=fast, text_only=text_only,
     )
 
 
@@ -805,6 +842,13 @@ EXPLORE_OPT = typer.Option("off", "--explore", callback=_on_off,
 ALL_LEVELS_OPT = typer.Option(False, "--all-levels",
                               help="Measure every concurrency level of every trial instead of stopping at the busiest "
                                    "level that meets the objective; slower, for checking that shortcut")
+TEXT_ONLY_OPT = typer.Option(
+    False, "--text-only",
+    help="Use only the language model of a multimodal model on single-GPU vLLM. For a seed, include "
+         "--language-model-only in its command. Images, video and audio are rejected. "
+         "Compare keeps stock rows and adds a text-only vLLM control.")
+FAST_OPT = typer.Option(False, "--fast", help="Try the experimental single-GPU search with fresh confirmation. "
+                                             "Uses its own cached picks and respects --budget.")
 BUDGET_OPT = typer.Option(None, "--budget", callback=_duration,
                           help="Stop calibrating after about this long (90s, 10m, 1h). Stages run in a fixed order "
                                "(precision, memory, batch, then variations and combinations); later trials are "
@@ -1120,12 +1164,16 @@ def plan(
     draft: Optional[str] = DRAFT_OPT,
     hub: str = HUB_OPT,
     speculative: str = SPEC_OPT,
+    text_only: bool = TEXT_ONLY_OPT,
     trust_remote_code: bool = TRUST_REMOTE_CODE_OPT,
 ) -> None:
     """Print feasible configs (after the memory planner) without running them."""
     from rigtune.hardware import probe as _probe
-    from rigtune.pipeline import prepare_and_plan, select
+    from rigtune.pipeline import select
 
+    if text_only:
+        _check_text_only(backend)
+        backend = "vllm"
     wl = _workload(workload, workload_file, sessions, session_pool, session_turns, history, session_system,
                    max_prompt_tokens)
     wl = _overload(wl, overload)
@@ -1138,8 +1186,8 @@ def plan(
     if not candidates:
         err.print("[red]no candidate backends for this machine/model[/]")
         raise typer.Exit(2)
-    result = prepare_and_plan(hw, spec, candidates, reg, workload=wl, speculative_all=speculative == "all",
-                              drafts=drafts, draft=draft, hub=hub)
+    result = _plan_cli(hw, spec, candidates, reg, workload=wl, speculative_all=speculative == "all",
+                       drafts=drafts, draft=draft, hub=hub, text_only=text_only)
     from rigtune.memory import layout_note
 
     notes = {}
@@ -1159,6 +1207,8 @@ def plan(
         return
     console.print(f"candidates: {', '.join(candidates)}   budget: {hw.available_memory_bytes / GiB:.1f} GiB   "
                   f"workload: {wl.describe()}")
+    if text_only:
+        console.print("text-only (--language-model-only) excludes images, video and audio.")
     for name in candidates:
         if name in result.errors:
             console.print(f"[red]{name}: {result.errors[name]}[/]")
@@ -1313,6 +1363,8 @@ def bench(
     all_levels: bool = ALL_LEVELS_OPT,
     explore: str = EXPLORE_OPT,
     budget: Optional[str] = BUDGET_OPT,
+    fast: bool = FAST_OPT,
+    text_only: bool = TEXT_ONLY_OPT,
     quality_probe: str = QUALITY_OPT,
     report_reuse: bool = REPORT_REUSE_OPT,
     kv_tier: str = KV_TIER_OPT,
@@ -1332,11 +1384,14 @@ def bench(
     from rigtune.pipeline import (
         calibrate,
         check_distributed_options,
+        check_fast_options,
         check_goal_measurable,
-        prepare_and_plan,
         select,
     )
 
+    if text_only:
+        _check_text_only(backend, layout, phases, seed)
+        backend = "vllm"
     wl = _workload(workload, workload_file, sessions, session_pool, session_turns, history, session_system,
                    max_prompt_tokens)
     wl = _overload(wl, overload)
@@ -1361,8 +1416,9 @@ def bench(
                  eval_attempts=eval_attempts,
                  report_reuse=report_reuse, kv_tier=kv_tier, seed=seed, keep=keep, arrival_rate=arrival_rate, rate_check=rate_check,
                  confirm_rounds=confirm_rounds, min_requests=min_requests, drafts=drafts, draft=draft, hub=hub,
-                 kernel=kernel)
+                 kernel=kernel, fast=fast, text_only=text_only)
     try:  # as resolve_profile does: refused before the weights download and the search runs
+        check_fast_options(opts, hw, power, layout=layout, phases=phases, constraints=cons, backend=candidates[0])
         check_distributed_options(opts, hw, layout, phases)
         check_goal_measurable(objective, cons, opts, hw, layout, phases)
     except ValueError as exc:
@@ -1375,8 +1431,9 @@ def bench(
         else:
             layout_tier = opts.kv_tier  # calibrate_layout tries one on replicas
         opts.kv_tier = "off"
-    result = prepare_and_plan(hw, spec, candidates, reg, materialize=True, workload=wl, quants=opts.search_quants(),
-                              speculative_all=opts.speculative_all, drafts=opts.drafts, draft=opts.draft, hub=opts.hub)
+    result = _plan_cli(hw, spec, candidates, reg, materialize=True, workload=wl, quants=opts.search_quants(),
+                       speculative_all=opts.speculative_all, drafts=opts.drafts, draft=opts.draft, hub=opts.hub,
+                       text_only=text_only)
     err.print(f"{len(result.all_feasible)}/{result.total_considered} configs feasible; "
               f"calibrating for {objective} on workload {wl.name}")
     view = _search_view(objective, cons)
@@ -1448,6 +1505,8 @@ def recalibrate(
     all_levels: bool = ALL_LEVELS_OPT,
     explore: str = EXPLORE_OPT,
     budget: Optional[str] = BUDGET_OPT,
+    fast: bool = FAST_OPT,
+    text_only: bool = TEXT_ONLY_OPT,
     quality_probe: str = QUALITY_OPT,
     report_reuse: bool = REPORT_REUSE_OPT,
     kv_tier: str = KV_TIER_OPT,
@@ -1464,6 +1523,8 @@ def recalibrate(
     """Force a calibration rerun and overwrite the cached profile."""
     from rigtune.pipeline import resolve_profile
 
+    if text_only:
+        _check_text_only(backend, layout, phases, seed)
     wl = _workload(workload, workload_file, sessions, session_pool, session_turns, history, session_system,
                    max_prompt_tokens)
     wl = _overload(wl, overload)
@@ -1485,7 +1546,7 @@ def recalibrate(
                  eval_attempts=eval_attempts,
                  report_reuse=report_reuse, kv_tier=kv_tier, seed=seed, keep=keep, arrival_rate=arrival_rate, rate_check=rate_check,
                  confirm_rounds=confirm_rounds, min_requests=min_requests, drafts=drafts, draft=draft, hub=hub,
-                 kernel=kernel), layout=layout)
+                 kernel=kernel, fast=fast, text_only=text_only), layout=layout)
     view.stop()
     console.print(_trial_table(profile.calibration_table, winner=_winner_key(profile)))
     _print_profile(profile)
@@ -1588,6 +1649,8 @@ def compare(
     all_levels: bool = ALL_LEVELS_OPT,
     explore: str = EXPLORE_OPT,
     budget: Optional[str] = BUDGET_OPT,
+    fast: bool = FAST_OPT,
+    text_only: bool = TEXT_ONLY_OPT,
     quality_probe: str = QUALITY_OPT,
     report_reuse: bool = REPORT_REUSE_OPT,
     kv_tier: str = KV_TIER_OPT,
@@ -1608,6 +1671,8 @@ def compare(
     from rigtune.hardware import probe as _probe
     from rigtune.pipeline import prepare_and_plan, resolve_profile, select
 
+    if text_only:
+        _check_text_only(backend, layout, phases, seed)
     wl = _workload(workload, workload_file, sessions, session_pool, session_turns, history, session_system,
                    max_prompt_tokens if workload_file or not eval_workload_file else None)  # it may be for the other file
     wl = _overload(wl, overload)
@@ -1685,7 +1750,7 @@ def compare(
                  eval_attempts=eval_attempts,
                  report_reuse=report_reuse, kv_tier=kv_tier, seed=seed, keep=keep, arrival_rate=arrival_rate, rate_check=rate_check,
                  confirm_rounds=confirm_rounds, min_requests=min_requests, drafts=drafts, draft=draft, hub=hub,
-                 kernel=kernel), layout=layout)
+                 kernel=kernel, fast=fast, text_only=text_only), layout=layout)
     view.stop()
     _prepare_replay(profile, hw)
     _print_profile(profile)
@@ -2100,6 +2165,8 @@ def serve(
     all_levels: bool = ALL_LEVELS_OPT,
     explore: str = EXPLORE_OPT,
     budget: Optional[str] = BUDGET_OPT,
+    fast: bool = FAST_OPT,
+    text_only: bool = TEXT_ONLY_OPT,
     quality_probe: str = QUALITY_OPT,
     report_reuse: bool = REPORT_REUSE_OPT,
     kv_tier: str = KV_TIER_OPT,
@@ -2192,6 +2259,10 @@ def serve(
     from rigtune.serve import Supervisor, create_app
     from rigtune.serve.limits import ServingLimits, ServingMiddleware, measured_in_flight
 
+    if text_only:
+        _check_text_only(backend, layout, phases, seed, skip_calibration)
+    if fast and profile_file is not None:
+        raise typer.BadParameter("--profile bypasses calibration. Leave out --fast", param_hint="--fast")
     spillover_target = None
     if spillover_endpoint:
         from rigtune.serve.hybrid import parse_body_edits, parse_spillover
@@ -2276,12 +2347,14 @@ def serve(
                                              report_reuse=report_reuse, kv_tier=kv_tier, seed=seed, keep=keep, arrival_rate=arrival_rate,
                                              rate_check=rate_check, confirm_rounds=confirm_rounds,
                                              min_requests=min_requests, drafts=drafts, draft=draft, hub=hub,
-                                             kernel=kernel), layout=layout)
+                                             kernel=kernel, fast=fast, text_only=text_only), layout=layout)
         view.stop()
     if mix is not None:
         profile = _for_traffic_mix(profile, mix)
         if profile_file is not None:  # what this machine must hold is the layout served, not calibration's pick
             _check_portable(profile, own_trusting)
+    if text_only and (not profile.config.text_only or profile.options.get("text_only") != "on"):
+        raise typer.BadParameter("requires a profile calibrated with --text-only", param_hint="--profile")
     _prepare_replay(profile)
     _print_profile(profile)
     if profile.prepared is None:
@@ -3063,6 +3136,8 @@ def drop_in_argv(argv: Sequence[str], environ=os.environ, said: Optional[List[st
     try:
         engine, kept, found, seed, port = _drop_in_command(command)
     except ValueError as exc:
+        if "--text-only" in unused:
+            raise ValueError("--text-only cannot be enforced when rigtune cannot read the command") from None
         why = exc.why if isinstance(exc, Unmodelled) else f"cannot tune this command: {exc}"
         # rigtune would have required the key in its variable; the command as given asks for one only if it says so.
         key_env = next((o.split("=", 1)[1] if "=" in o else (opts[i + 1] if i + 1 < len(opts) else "")
@@ -3230,10 +3305,17 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         raise SystemExit(2)
     for line in said:
         err.print(line, markup=False, highlight=False, soft_wrap=True)
-    from rigtune.pipeline import ParallelTrialFailed
+    from rigtune.pipeline import FastVerificationFailed, ParallelTrialFailed
 
     try:
         app(args=dropped if dropped is not None else args, prog_name="rigtune")
+    except FastVerificationFailed:
+        if dropped is None:
+            raise
+        # Replay the sanitized seed, including any --language-model-only flag it carried.
+        err.print("Fast verification failed. Serving your command uncalibrated.")
+        retry = [arg for arg in dropped if arg not in ("--fast", "--text-only")]
+        app(args=[*retry, "--as-is"], prog_name="rigtune")
     except ParallelTrialFailed:
         if dropped is None:
             raise

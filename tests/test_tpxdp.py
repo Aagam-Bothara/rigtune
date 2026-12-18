@@ -240,3 +240,17 @@ def test_a_seed_commands_own_custom_all_reduce_flag_is_not_repeated(monkeypatch,
     cfg = Config(backend=engine, quant="bf16", ctx=4096, batch=32, tp=2, extra={"disable_custom_all_reduce": True})
     spec = get_backend(engine).launch_spec(cfg, prepared_vllm, 8000)
     assert spec.args.count("--disable-custom-all-reduce") == 1 and spec.env.get("NCCL_P2P_DISABLE") == "1"
+
+
+def test_replicas_must_fit_all_copies_of_the_host_table(four_gpu_winner):
+    from rigtune.layout import calibrate_layout
+    from rigtune.models import GiB
+
+    hw, reg, base = four_gpu_winner
+    pm = base.prepared_all[base.backend]
+    pm.engram[base.config.quant] = (GiB, GiB)
+    hw.cpu.ram_free_bytes = 36 * GiB  # one table + reserve fits but four do not
+    runner = _GroupRunner({1: 1000})
+    with pytest.raises(RuntimeError, match="host RAM.*Engram"):
+        calibrate_layout(hw, "throughput", base, reg, "replicas", replica_runner=runner)
+    assert not runner.calls
