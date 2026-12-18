@@ -153,3 +153,12 @@ def test_count_only_this_levels_complete_engine_usage():
     assert evidence(1, rows, 0, 2)["input_tokens"] == 4001
     rows[0].prompt_tokens = None
     assert evidence(1, rows, 0, 2).get("input_tokens") is None
+
+
+def test_a_files_shared_system_prompt_counts_as_shared_input():
+    leader = winner(out=2, prompt=12500, prefix_cache=False)
+    options = dict(prefix=[dict(prefix_cache=True)], prefill=[dict(prefill_budget=8192)])
+    from_file = Workload(shared_system="You label reports.", decode_tokens=2, concurrencies=(64,))
+    assert choose(leader, from_file, **options)[0] == "prefix"
+    neither = Workload(decode_tokens=2, concurrencies=(64,))
+    assert choose(leader, neither, **options)[0] != "prefix"

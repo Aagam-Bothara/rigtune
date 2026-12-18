@@ -58,7 +58,9 @@ def propose(leader: TrialResult, users: int, workload: Workload,
         return None
     mean_output = level.output_tokens / level.requests
     tiny = mean_output <= 2
-    if tiny and workload.shared_prefix_tokens > 0 and base.prefix_cache is False:
+    # A shared prefix: a synthetic workload's, or the system prompt every line of a --workload-file starts with.
+    shared = workload.shared_prefix_tokens > 0 or bool(workload.shared_system)
+    if tiny and shared and base.prefix_cache is False:
         for c in choices("prefix", "prefix_cache"):
             if c.prefix_cache is True:
                 return "prefix", c, "shared prompt, prefix caching disabled and short answers"
