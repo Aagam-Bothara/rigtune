@@ -562,8 +562,9 @@ def workload_from_file(path, template: Optional[Workload] = None, session_pool: 
     prompts = [line.text for line in items]
     digest = hashlib.sha256(p.read_bytes()).hexdigest()[:8]
     # 0.7 ignored a line's "max_tokens", "labels" and "deadline_ms": a file that uses any is named apart, so a profile
-    # 0.7 cached for it is never served.
+    # 0.7 cached for it is never served. Its answers may run to its largest cap, so the context is planned for that.
     new_keys = any(getattr(line, k) is not None for line in items for k in datasets.NEW_KEYS)
+    largest_cap = max((line.max_tokens for line in items if line.max_tokens is not None), default=0)
     stem = re.sub(r"[^A-Za-z0-9_.-]+", "-", p.stem)[:40] or "prompts"
     t = template or get_workload("default")
     per_slot = t.requests_per_slot or 4
@@ -596,7 +597,7 @@ def workload_from_file(path, template: Optional[Workload] = None, session_pool: 
                    source=FILE_PREFIX + str(p), natural_stop=True, n_prompts=per_level, prefill_tokens=cap,
                    left_out=left_out, max_prompt_tokens=max_prompt_tokens,
                    longest_prompt=longest if max_prompt_tokens else None,
-                   decode_tokens=max(t.decode_tokens, 512), shared_prefix_tokens=0, prefix_text="",
+                   decode_tokens=max(t.decode_tokens, 512, largest_cap), shared_prefix_tokens=0, prefix_text="",
                    prefix_fixed=False,
                    prompts=[], fitted=False, requests_per_slot=per_slot, sample_offset=0)
 
@@ -675,7 +676,8 @@ def _session_workload(p: Path, sessions: List[Session], t: Workload, session_poo
     steps = [st for s in sessions for st in s.steps]
     if any(st.labels is not None or st.deadline_ms is not None for st in steps):  # keys 0.7 ignored on a request
         name += datasets.FORMAT_SUFFIX
-    decode = max(t.decode_tokens, 512)
+    # A request's own cap can exceed the workload's: the context is planned for the largest.
+    decode = max(t.decode_tokens, 512, max((st.max_tokens or 0 for st in steps), default=0))
 
     # An explicit file may say how many characters its text runs per token (a generated one does: about 6, so sizing
     # it at 4 declared a 6000-token window as 9472 and dropped every 8k context). The smallest ratio any session gives
