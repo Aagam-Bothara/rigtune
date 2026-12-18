@@ -35,12 +35,12 @@ def test_a_shared_prefix_trial_records_its_cold_first_pass_apart_from_its_levels
     calls = _fake(monkeypatch)
     wl = Workload(name="x", n_prompts=8, prefill_tokens=128, shared_prefix_tokens=96, decode_tokens=2,
                   concurrencies=(2, 4))
-    m = M.run_trial("http://x", LlmtraceHooks(), wl, warmup=True, counter=TokenCounter())
+    m = M.run_trial("http://x", LlmtraceHooks(), wl, warmup=True, counter=TokenCounter(), first_start=True)
     assert calls[0] == 4  # the warm-up: one request per user at the busiest level
     cold = m.cold_pass
     assert cold["concurrency"] == 4 and cold["requests"] == 4 and cold["failed"] == 0
     assert cold["ttft_ms"] == 2000.0 and cold["ttft_p95_ms"] == 2000.0 and cold["wall_s"] >= 0
-    assert cold["req_s"] is None or cold["req_s"] > 0
+    assert cold["req_s"] is not None and cold["req_s"] > 0 and cold["wall_s"] > 0
     assert all(level.ttft_ms == 50.0 for level in m.by_concurrency.values())  # the levels are primed, as before
     assert json.loads(m.model_dump_json())["cold_pass"] == cold
 
@@ -48,12 +48,13 @@ def test_a_shared_prefix_trial_records_its_cold_first_pass_apart_from_its_levels
 def test_no_cold_pass_without_a_shared_prefix_or_a_warm_up(monkeypatch):
     _fake(monkeypatch)
     plain = Workload(name="x", n_prompts=8, prefill_tokens=128, decode_tokens=2, concurrencies=(2,))
-    m = M.run_trial("http://x", LlmtraceHooks(), plain, warmup=True, counter=TokenCounter())
+    m = M.run_trial("http://x", LlmtraceHooks(), plain, warmup=True, counter=TokenCounter(), first_start=True)
     assert m.cold_pass == {} and "cold_pass" not in json.loads(m.model_dump_json())
     _fake(monkeypatch)
     shared = Workload(name="x", n_prompts=8, prefill_tokens=128, shared_prefix_tokens=96, decode_tokens=2,
                       concurrencies=(2,))
-    assert M.run_trial("http://x", LlmtraceHooks(), shared, warmup=False, counter=TokenCounter()).cold_pass == {}
+    assert M.run_trial("http://x", LlmtraceHooks(), shared, warmup=False, counter=TokenCounter(),
+                       first_start=True).cold_pass == {}
 
 
 def test_the_comparison_report_shows_each_rows_cold_pass_beside_its_primed_level():

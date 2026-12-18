@@ -89,5 +89,5 @@ def test_compare_refuses_a_verdict_on_such_a_goal_before_anything_is_probed(monk
     monkeypatch.setattr(rigtune.hardware, "probe", probed)
     r = CliRunner().invoke(cli.app, ["compare", "x/y", "--verdict", "--optimise", "joules_per_token",
                                      "--limit", "power_w<=250"])
-    assert r.exit_code == 2 and "a verdict weighs tok/s, and this goal optimises joules_per_token" in \
+    assert r.exit_code == 2 and "a verdict weighs tok/s or req/s, and this goal optimises joules_per_token" in \
         _unboxed(r.output)

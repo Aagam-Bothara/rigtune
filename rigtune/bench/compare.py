@@ -298,11 +298,25 @@ def run_record(row: ComparisonRow, repeat: int, position: int, started: Optional
                                     if m.answers is not None})
 
 
-def combine_runs(rows: List[ComparisonRow]) -> ComparisonRow:
-    """One row from repeated measurements of it. The run with the median scored tok/s stands for the row,
-    so every metric shown comes from one real run rather than a blend; each run's tok/s is kept."""
+def combined_on(goal: Optional[str]) -> str:
+    """The metric repeated runs of a row are combined on (combine_runs): req_s under a goal that optimises it, as its
+    verdict weighs; tok_s under any other."""
+    return "req_s" if goal is not None and parse_goal(goal).optimise == "req_s" else "tok_s"
+
+
+def combine_runs(rows: List[ComparisonRow], metric: str = "tok_s") -> ComparisonRow:
+    """One row from repeated measurements of it. The run with the median scored tok/s (or req/s, under a goal that
+    optimises req_s: combined_on) stands for the row, so every metric shown comes from one real run rather than a
+    blend; each run's tok/s is kept."""
     if len(rows) == 1:
         return rows[0]
+    if metric == "req_s":
+        by_req = sorted((r for r in rows if r.ok and r.scored_req_s is not None), key=lambda r: r.scored_req_s)
+        if by_req:
+            row = by_req[(len(by_req) - 1) // 2].model_copy(deep=True)
+            row.repeats = len(rows)
+            row.runs_tok_s = [r.scored_tok_s if r.ok else None for r in rows]
+            return row
     ok = sorted((r for r in rows if r.ok and r.scored_tok_s is not None), key=lambda r: r.scored_tok_s)
     row = (ok[(len(ok) - 1) // 2] if ok else rows[0]).model_copy(deep=True)
     row.repeats = len(rows)
@@ -743,7 +757,7 @@ def read_runs(path: Path) -> "ComparisonResult":
             result.skipped.append(SkippedRow(label=p["label"], kind=p["kind"] or "tuner",
                                              reason="the comparison stopped before it reached this row"))
             continue
-        row = combine_runs([r for _, r in got])
+        row = combine_runs([r for _, r in got], combined_on(result.goal))
         row.run_records = [rec for rec, _ in got]
         found = [r["checks"][p["label"]] for r in mine
                  if r.get("type") == "answers" and p["label"] in r["checks"]]
@@ -1233,7 +1247,7 @@ def compare(
             log.answers(checks)
         log.end(sum(map(len, runs.values())))
     for label, _ in measurers:
-        result.rows.append(combine_runs(runs[label]))
+        result.rows.append(combine_runs(runs[label], combined_on(cons.goal)))
         result.rows[-1].run_records = records[label]
         result.rows[-1].answer_check = checks.get(label)
         # Over every repeat, not only the median run the row keeps: a doubtful repeat is still said.
@@ -1316,6 +1330,11 @@ def to_markdown(result: ComparisonResult) -> str:
             f"{_f(r.scored_ttft_p95_ms)} | {_f(r.scored_tpot_ms, 1)} | {mem} GB | {_f(m.power_w)} | "
             f"{_f(r.scored_joules_per_token, 3)} | {'yes' if r.meets_slo else 'no'} | {calib} |"
         )
+    shared = [r.label for r in result.rows if r.ok and r.scored_prefix_reuse is not None
+              and r.config.backend.startswith("endpoint:")]
+    if shared:  # rigtune did not start that server: its counters count whatever else it served meanwhile
+        lines += ["", "_" + "; ".join(f"{label}'s prefix hits include any other traffic its endpoint served meanwhile"
+                                      for label in shared) + "_"]
     colds = [_cold_line(r) for r in result.rows if r.ok and r.metrics.cold_pass]
     if colds:
         lines += ["", "_cold first pass (the warm-up, one request per user before the shared prefix was cached; it also "

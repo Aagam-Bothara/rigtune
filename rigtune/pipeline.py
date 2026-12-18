@@ -1431,8 +1431,13 @@ def prepare_and_plan(
             if text_only:
                 grid = [c.model_copy(update={"text_only": True}) for c in grid]
             if not grid:
+                why = ""
+                if workload is not None and workload.answer_room_from and workload.min_ctx > \
+                        prepared.arch.max_position_embeddings:  # name the request a model cannot hold
+                    why = (f": {workload.answer_room_from} caps its answer at {workload.answer_room_cap} tokens, which "
+                           f"with its own prompt needs {workload.answer_room}")
                 raise RuntimeError(
-                    f"model max context {prepared.arch.max_position_embeddings} < workload minimum {min_ctx}"
+                    f"model max context {prepared.arch.max_position_embeddings} < workload minimum {min_ctx}{why}"
                 )
             grid = _small_batches(hw, prepared, grid, backend.memory_model(hw), workload)
             kept = _plan_grid(result, name, backend, prepared, grid, layout)

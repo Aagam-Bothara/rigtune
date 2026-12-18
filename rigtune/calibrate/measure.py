@@ -732,7 +732,7 @@ async def _drive(
             body: Dict[str, Any] = {
                 "model": hooks.model_name or "model",
                 "prompt": prompt,
-                "max_tokens": workload.cap_of(i),  # a --workload-file line's own cap, else the workload's
+                "max_tokens": workload.cap_for(prompt),  # a --workload-file line's own cap, else the workload's
                 "temperature": workload.temperature,
                 "stream": True,
                 # Fixed-length answers for synthetic prompts; real-text workloads stop when the model does.
@@ -740,8 +740,7 @@ async def _drive(
             }
             if hooks.stream_usage:
                 body["stream_options"] = {"include_usage": True}
-            labels = workload.prompt_labels[i] if i < len(workload.prompt_labels) else None
-            deadline = workload.prompt_deadlines_ms[i] if i < len(workload.prompt_deadlines_ms) else None
+            labels, deadline = getattr(prompt, "labels", None), getattr(prompt, "deadline_ms", None)
             async with sem:
                 # The call is unchanged unless text is kept: for answer statistics, or to judge a labelled answer.
                 texts = {"keep_text": True} if keep_text or labels is not None else {}
@@ -761,14 +760,25 @@ async def _drive(
     return results
 
 
-_AROUND = string.whitespace + string.punctuation
+# What may wrap a classifier's answer, or end it as a sentence, and is stripped from the answer (never from a label)
+# when it is not one exactly: ASCII and the common Unicode forms. Nothing that can be part of a label's meaning (+ - #
+# * / % @ & and the rest) is in it, so "-1" never matches "+1", nor "C" "C++".
+_WRAPPING = (".,;:!?'\"()[]{}" + "\u201c\u201d\u2018\u2019\u3002\u3001\uff0c\uff01\uff1f\uff1a\uff1b\uff08\uff09\u300c\u300d\u300e\u300f"
+             + "\u00ab\u00bb\u201e\u2026\uff0e")  # \u00ab \u00bb guillemets, \u201e low quote, \u2026 ellipsis, \uff0e full stop
 
 
 def label_matches(answer: str, labels: Sequence[str]) -> bool:
-    """Whether an answer is exactly one of the allowed labels once whitespace and punctuation around it are stripped,
-    ignoring case: "  gao. " and "**GAO**" are GAO, "G A O" and "GAO, CBO" are neither."""
-    said = answer.strip(_AROUND).casefold()
-    return bool(said) and any(said == label.strip(_AROUND).casefold() for label in labels)
+    """Whether an answer is one of the allowed labels. Labels are never altered. The answer, with case ignored and
+    whitespace stripped, must equal one exactly; if none does, the wrapping and sentence characters around it
+    (_WRAPPING, with whitespace) are stripped from it and it must equal one exactly then. "gao." and \u201cGAO\u201d
+    are GAO; "**GAO**", "G A O" and "GAO, CBO" are not; "?" is a label like any other."""
+    allowed = {label.strip().casefold() for label in labels}
+    # What follows a thinking model's thinking; one cut off mid-thought still starts with <think>, and matches nothing.
+    said = answer.rpartition("</think>")[2].strip().casefold()
+    if said and said in allowed:
+        return True
+    bare = said.strip(_WRAPPING + string.whitespace)
+    return bool(bare) and bare in allowed
 
 
 def judge_label(o: RequestOutcome, labels: Optional[Sequence[str]], deadline_ms: Optional[float]) -> None:
@@ -835,14 +845,19 @@ async def _drive_open(base_url: str, hooks: LlmtraceHooks, workload: Workload, t
             nonlocal in_flight, peak
             await asyncio.sleep(max(0.0, t0 + at - loop.time()))
             body: Dict[str, Any] = {"model": hooks.model_name or "model", "prompt": prompt,
-                                    "max_tokens": workload.cap_of(i), "temperature": workload.temperature,
+                                    "max_tokens": workload.cap_for(prompt), "temperature": workload.temperature,
                                     "stream": True, "ignore_eos": not workload.natural_stop}
             if hooks.stream_usage:
                 body["stream_options"] = {"include_usage": True}
+            labels, deadline = getattr(prompt, "labels", None), getattr(prompt, "deadline_ms", None)
             in_flight += 1
             peak = max(peak, in_flight)
             try:
-                results.append(await _one_request(client, url, body, timeout, counter))
+                texts = {"keep_text": True} if labels is not None else {}  # read only to judge a labelled answer
+                out = await _one_request(client, url, body, timeout, counter, **texts)
+                judge_label(out, labels, deadline)
+                out.text = ""
+                results.append(out)
             finally:
                 in_flight -= 1
 
@@ -1147,11 +1162,14 @@ async def _drive_sessions(base_url: str, hooks: LlmtraceHooks, workload: Workloa
             }
             if hooks.stream_usage:
                 body["stream_options"] = {"include_usage": True}
+            if step.labels is not None and workload.label_template_kwargs:  # a labelled answer, with thinking off
+                body.update(workload.label_template_kwargs)
             if body_hook is not None:
                 body_hook(body, state, messages)
             started = time.perf_counter()
             out = await _one_request(client, url, body, timeout, counter, keep_text=True)
             out.started_s = started
+            judge_label(out, step.labels, step.deadline_ms)  # its text is the history, kept for that anyway
             return out
 
         pending: Dict[asyncio.Future, Tuple[_LiveSession, Messages, RequestOutcome]] = {}
@@ -1243,7 +1261,7 @@ def _label_stats(m: TrialMetrics, outcomes: List[RequestOutcome], wall_s: float)
     """A level's labelled answers (judge_label): how many requests had labels, how many answered one, and per second of
     the level; then of those with a deadline too, how many answered one in time. Unset without labels, so a level of
     any other workload is recorded as before; the on-time figures likewise without deadlines."""
-    judged = [o for o in outcomes if o.label_ok is not None]
+    judged = [o for o in outcomes if o.label_ok is not None and not o.primer]  # a primer is not measured
     if not judged or not wall_s > 0:
         return
     m.labelled_requests, m.valid_labels = len(judged), sum(o.label_ok for o in judged)
@@ -1502,10 +1520,65 @@ def _cold_pass(outcomes: List[RequestOutcome], wall_s: float, users: int) -> Dic
             "ttft_p95_ms": round(m.ttft_p95_ms, 1) if m.ttft_p95_ms is not None else None}
 
 
+def _thinking_off(hooks: LlmtraceHooks, inspect: Optional[Callable[[Any], Any]] = None) -> Optional[Dict[str, Any]]:
+    """The chat-template arguments that switch the served model's thinking off, as answer grading sends them
+    (accuracy_gate.grading_template_kwargs); None for a template without the switch, or no model to read."""
+    if not hooks.tokenizer_id:
+        return None
+    from rigtune.accuracy_gate import grading_template_kwargs
+    from rigtune.models import ModelSpec
+
+    spec = ModelSpec(hf_id=hooks.tokenizer_id, revision=hooks.tokenizer_revision,
+                     trust_remote_code=hooks.trust_remote_code)
+    kwargs, _ = grading_template_kwargs(spec, inspect=inspect)
+    return kwargs
+
+
+def _labelled_sessions(workload: Workload) -> bool:
+    return bool(workload.sessions) and any(st.labels is not None for s in workload.session_list for st in s.steps)
+
+
 def _reads_prefix_counters(workload: Workload) -> bool:
     """Whether a level reads the engine's prefix-cache counters around itself (_engine_reuse): a session file's, whose
-    history is the prefix, and a workload whose prompts share one, where the hits are what it measures."""
-    return bool(workload.sessions or workload.shared_prefix_tokens > 0)
+    history is the prefix, and a workload whose prompts share one (a synthetic prefix, or a file's system prompt
+    every line starts with), where the hits are what it measures."""
+    return bool(workload.sessions or workload.shared_prefix_tokens > 0 or workload.shared_system)
+
+
+def _cold_prefix(workload: Workload) -> bool:
+    """Whether a workload's warm-up primes a prefix its prompts share, so it is the first cold pass: a synthetic shared
+    prefix, a flat file's shared system prompt, or the system prompt a session file's sessions share."""
+    if workload.sessions:
+        return _one_whole_system(workload)
+    return workload.shared_prefix_tokens > 0 or bool(workload.shared_system)
+
+
+def _one_whole_system(workload: Workload) -> bool:
+    """Whether every session starts with one and the same whole system message (or --session-system replaces them
+    all): only then is the warm-up the first fill of a prompt every session shares. First messages that merely begin
+    alike, an agent's fixed instructions and then its own memory, share none whole."""
+    if workload.session_system:
+        return True
+    firsts = set()
+    for s in workload.session_list:
+        first = s.steps[0] if s.steps else None
+        if first is not None and first.explicit:
+            role, text = first.messages[0]
+            firsts.add(text if role == "system" else "")
+        else:
+            firsts.add(s.system)
+    return len(firsts) == 1 and bool(next(iter(firsts)))
+
+
+def _system_warmup(workload: Workload, synthetic: Workload, counter: TokenCounter) -> Workload:
+    """The warm-up of a flat file whose lines share a system prompt: the synthetic prompts, each starting with it as a
+    flat line's joined prompt does, so the engine caches it, and about as long as the file's longest prompt."""
+    prefix = (workload.shared_system or "").strip() + "\n\n"
+    n = counter.count(prefix) if counter.available else None
+    shared = min(n if n is not None else len(prefix) // CHARS_PER_TOKEN, max(1, synthetic.prefill_tokens - 8))
+    return Workload(n_prompts=synthetic.n_prompts, prefill_tokens=synthetic.prefill_tokens,
+                    decode_tokens=synthetic.decode_tokens, concurrencies=synthetic.concurrencies, seed=synthetic.seed,
+                    shared_prefix_tokens=shared, prefix_text=prefix, prefix_fixed=True)
 
 
 def _engine_reuse(m: TrialMetrics, before: Optional[Counters], after: Optional[Counters]) -> None:
@@ -1515,9 +1588,17 @@ def _engine_reuse(m: TrialMetrics, before: Optional[Counters], after: Optional[C
     sums = [_counter_sum(c, n) for c in (before, after) for n in (PREFIX_QUERIES, PREFIX_HITS)]
     if any(s is None for s in sums):
         return
+    for name in (PREFIX_QUERIES, PREFIX_HITS):  # a counter created anew during the level restarted: nothing to read
+        if _created(before, name) != _created(after, name):
+            return
     queries, hits = sums[2] - sums[0], sums[3] - sums[1]
-    if queries > 0 and hits >= 0:
+    if queries > 0 and 0 <= hits <= queries:  # a count that fell, or more hits than lookups, is no reading either
         m.prefix_reuse, m.reuse_source = round(hits / queries, 4), "metrics"
+
+
+def _created(counters: Counters, name: str) -> Dict[str, float]:
+    """A counter's creation times by label set (prometheus_client's <name>_created), empty where it exposes none."""
+    return {labels: v for (n, labels), v in counters.items() if n == name + "_created"}
 
 
 PROMPT_BY_SOURCE = "vllm:prompt_tokens_by_source"
@@ -1735,12 +1816,6 @@ def _level_parts(workload: Workload, clients: int, concurrency: int) -> List[Tup
              else [0] * len(parts))
     sharded = [_shard(workload, s, concurrency=concurrency, turns=turns[i], pool=pools[i])
                for i, (s, _) in enumerate(parts)]
-    if not workload.sessions:  # each prompt's own cap, labels and deadline, dealt by position as the prompts were
-        for name in ("prompt_caps", "prompt_labels", "prompt_deadlines_ms"):
-            values = getattr(workload, name)
-            if values:
-                dealt = [v for v, _ in _split_level(values, clients, concurrency)]
-                sharded = [replace(w, **{name: v}) for w, v in zip(sharded, dealt)]
     return [(w, u) for w, (_, u) in zip(sharded, parts)]
 
 
@@ -2030,6 +2105,7 @@ def run_trial(
     redo: Optional[doctor.Redos] = None,
     watch: Sequence[str] = (),
     timing: Optional[TrialTiming] = None,
+    first_start: bool = False,
 ) -> TrialMetrics:
     """Run the workload at each concurrency level and fold into one TrialMetrics.
 
@@ -2078,6 +2154,8 @@ def run_trial(
     workload.ensure_prompts()
     if not workload.fitted:
         workload.fit_prompts(counter)
+    if _labelled_sessions(workload) and workload.label_template_kwargs is None:
+        workload.label_template_kwargs = _thinking_off(hooks) or {}  # read once: {} where there is no switch
     prompt_tokens = workload.measured_prompt_tokens(counter) or 0
     cold: Dict[str, Any] = {}
     if warmup:
@@ -2095,12 +2173,16 @@ def run_trial(
         )
         if workload.sessions:
             small = _session_warmup(workload, small)
+        elif workload.shared_system:  # a file's shared system prompt, primed as a synthetic shared prefix is
+            small = _system_warmup(workload, small, counter)
         if timing is not None:
             timing.warmup_start_s = timing.elapsed()
         try:
             started = time.perf_counter()
             sent = asyncio.run(_drive(base_url, hooks, small, top, request_timeout, counter))
-            if workload.shared_prefix_tokens > 0 and not workload.sessions:
+            # Only an engine this trial launched, on its first warm-up, starts with its cache cold: an engine
+            # measured again (a sweep's later points) or one rigtune did not start (compare --endpoint) is warm.
+            if first_start and _cold_prefix(workload):
                 cold = _cold_pass(sent, time.perf_counter() - started, top)
         except Exception as exc:
             logger.debug("warmup failed: %s", exc)

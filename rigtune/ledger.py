@@ -238,9 +238,9 @@ def files(base: Optional[Path] = None) -> List[Path]:
 # --------------------------------------------------------------------------- writing
 
 
-_TEXT_SETTINGS = ("prefix_text", "session_system")  # text a workload sends: in the fingerprint by hash only
-_STATE = ("fitted", "prefix_fixed", "longest_prompt")  # what sizing the prompts found, not what was asked for
-_SINCE = ("max_prompt_tokens", "overload")  # settings added later: in the fingerprint only when set, so earlier ones still match
+_TEXT_SETTINGS = ("prefix_text", "session_system", "shared_system")  # text a workload sends: by hash only
+_STATE = ("fitted", "prefix_fixed", "longest_prompt", "label_template_kwargs")  # found while measuring, not asked for
+_SINCE = ("max_prompt_tokens", "overload", "shared_system", "answer_room", "answer_room_from", "answer_room_cap")  # settings added later: in the fingerprint only when set, so earlier ones still match
 
 
 def workload_summary(workload: Any) -> Dict[str, Any]:
@@ -258,7 +258,7 @@ def workload_summary(workload: Any) -> Dict[str, Any]:
     for f in dataclasses.fields(workload):
         value = getattr(workload, f.name)
         if f.name in _TEXT_SETTINGS:
-            value = hashlib.sha256(value.encode("utf-8")).hexdigest() if value else ""
+            value = hashlib.sha256(value.encode("utf-8")).hexdigest() if value else value  # "" or None as it was
         elif f.name == "source":
             value = re.split(r"[\\/]", value)[-1]
         if f.name in _SINCE and value is None:

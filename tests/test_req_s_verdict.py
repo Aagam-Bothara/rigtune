@@ -96,3 +96,46 @@ def test_a_run_that_missed_the_limits_never_counts_on_req_s():
     v = score(_result("max req_s", _row("rigtune", RIG), stock))
     assert v.rows[0].counted_runs == 2 and v.rows[0].runs_req_s == [None, 2.05, 2.1]
     assert "1 of 3 runs failed or missed the limits" in v.rows[0].reason
+
+
+@pytest.mark.usefixtures("no_network", "tmp_home")
+def test_compare_with_a_verdict_runs_end_to_end_under_a_req_s_goal(tmp_path, monkeypatch, hw_a100):
+    import importlib
+
+    from typer.testing import CliRunner
+
+    from rigtune.cli import app
+    from tests.test_compare import CompareRunner
+    from tests.test_extra_rows import MODEL, _cli
+
+    class Timed(CompareRunner):
+        """The stand-in engine, with each level's measured window, so req/s is measured."""
+
+        def run(self, cfg, stage):
+            res = super().run(cfg, stage)
+            for level in res.metrics.by_concurrency.values():
+                level.duration_s = 2.0
+            return res
+
+    import rigtune.pipeline as pl
+    from tests.test_objectives_and_search import FakeRunner
+
+    _cli(monkeypatch, hw_a100)
+
+    def cached_profile(spec, objective, force_backend=None, constraints=None, **kwargs):  # with the goal, as served
+        candidates, reg = pl.select(hw_a100, spec, force=force_backend)
+        planned = pl.prepare_and_plan(hw_a100, spec, candidates, reg)
+        return pl.calibrate(hw_a100, spec, objective, planned, reg, constraints=constraints, runner=FakeRunner())
+
+    monkeypatch.setattr(pl, "resolve_profile", cached_profile)
+    cmp = importlib.import_module("rigtune.bench.compare")
+    monkeypatch.setattr(cmp, "SubprocessTrialRunner", lambda **kwargs: Timed())
+    out = tmp_path / "out"
+    r = CliRunner().invoke(app, ["compare", MODEL, "--backend", "vllm", "--repeats", "2", "--verdict",
+                                 "--optimise", "req_s", "--out", str(out)])
+    assert r.exit_code == 0, r.output
+    (verdict,) = out.glob("*.verdict.json")
+    data = json.loads(verdict.read_text(encoding="utf-8"))
+    assert data["metric"] == "req_s" and data["rigtune"]["median_req_s"] == 8.0
+    assert all("median_req_s" in row and "median_tok_s" not in row for row in data["rows"])
+    assert "Median req/s" in next(out.glob("*.verdict.md")).read_text(encoding="utf-8")

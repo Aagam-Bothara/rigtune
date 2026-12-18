@@ -159,6 +159,10 @@ def resolve(objective: Optional[str], optimise: Optional[str], limits: Sequence[
     for text in limits:
         _same(stated, parse_limit(text), "two --limit options")
     accuracy = stated.pop(ACCURACY, None)
+    if arrival_rate is not None and (optimise is not None and optimise.lower() == "req_s" or "req_s" in stated):
+        raise GoalError("req_s is the completed requests per second, and at a fixed --arrival-rate that is the arrival "
+                        "rate itself, so it judges nothing: leave out --arrival-rate, or optimise and limit another "
+                        "metric")
     if accuracy is not None:
         if not eval_set:
             raise GoalError(f"{ACCURACY} is certified on labelled items: add --eval-set gsm8k (or a JSONL file of "
