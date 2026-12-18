@@ -28,6 +28,7 @@ import httpx
 from rigtune.backends.base import LlmtraceHooks
 from rigtune.calibrate import doctor
 from rigtune.calibrate.datasets import CHARS_PER_TOKEN, Session, Step
+from rigtune.calibrate.load_evidence import evidence
 from rigtune.calibrate.pressure import CacheWatch, LayoutWatch
 from rigtune.calibrate.tokens import TokenCounter, worst_source
 from rigtune.calibrate.workload import TURN_OVERHEAD, Workload
@@ -1692,6 +1693,7 @@ class _Level:
     summary: TelemetrySummary
     idle: Optional[IdleSummary]
     outcomes: List[RequestOutcome]
+    observations: Optional[Dict[str, Any]] = None
 
 
 def _request_window(outcomes: List[RequestOutcome]) -> Optional[Tuple[float, float]]:
@@ -1744,7 +1746,7 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
     watch: Union[CacheWatch, LayoutWatch, None] = None
     if engines:
         watch = LayoutWatch(engines, hooks.metrics_path, hooks.headers)
-    elif workload.overload:
+    elif workload.overload or (timing is not None and timing.poll_cache):
         watch = CacheWatch(base_url, hooks.metrics_path, hooks.headers)
     if watch is not None:
         watch.start()
@@ -1779,7 +1781,16 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
         if watch is not None:
             watch.stop()
     m = _metrics_from(outcomes, wall, c, hooks.tier_report)
-    if watch is not None:
+    observations = None
+    if timing is not None:
+        # Keep close calls separate. The gap while preparing the second block is not load.
+        blocks = [own, more] if resampled else [own]
+        observations = {
+            "windows": [evidence(c, block, *(w or (None, None))) for block, w in zip(blocks, ran)],
+            "pressure": watch.paired([w for w in ran if w is not None])
+            if isinstance(watch, CacheWatch) and all(ran) else {},
+        }
+    if watch is not None and (engines or workload.overload):
         m.cache_pressure = watch.summary([w for w in ran if w is not None]) if all(ran) else {}
     if answers:
         m.answers = answer_stats(own)
@@ -1806,7 +1817,8 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
     m.suspect = [f"at {c} users, {x}" for x in ([s.slowdown] if s.slowdown else []) + why]
     if s.energy_j is not None and m.output_tokens:
         m.joules_per_token = s.energy_j / m.output_tokens
-    return _Level(m=m, summary=s, idle=windows[-1].idle if tailed else None, outcomes=outcomes)
+    return _Level(m=m, summary=s, idle=windows[-1].idle if tailed else None, outcomes=outcomes,
+                  observations=observations)
 
 
 def _close(windows: List[Any], closed: List[Any]) -> None:
@@ -2007,6 +2019,10 @@ def run_trial(
         if lv.m.suspect and redo is not None and _fresh_room(workload, 4 * rounds) and redo.take():
             doctor.settle(hooks.gpu_ids, lv.summary.slowdown is not None, sleep)
             lv = _healthier(lv, measure(k + 2 * rounds, c, tail))
+        if timing is not None and lv.observations is not None:
+            if timing.levels is None:
+                timing.levels = {}
+            timing.levels[str(c)] = lv.observations
         m, s = lv.m, lv.summary
         if m.sessions_cut:
             workload.stopped_sessions()

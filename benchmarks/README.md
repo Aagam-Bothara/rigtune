@@ -49,10 +49,10 @@ rigtune report                   # writes benchmarks/RESULTS.md + benchmarks/thr
 
 Set `RIGTUNE_TRIAL_TIMING=1` for a single-GPU vLLM, SGLang or llama.cpp CUDA calibration to add a
 `timing` sibling to individual runner attempts in the local ledger. CPU, layout and compare runs are excluded.
-Off by default. There are no extra requests. Leave it off for ordinary comparisons since observing time may
-affect a close cutoff. These timings have been checked with fake clocks only.
+Off by default. vLLM and SGLang poll their local metrics during closed-loop levels. This adds no inference
+requests. Observation and the release check can affect a close cutoff.
 
-Values ending in `_s` are monotonic offsets in seconds from the start of that attempt. Subtract the start of a
+Top-level values ending in `_s` are monotonic offsets in seconds from the start of that attempt. Subtract the start of a
 call from its end for elapsed time. Memory is the pre-launch memory-floor check including any wait. Launch is
 the backend launch call. Health follows its return, with `healthy` recording the answer. A raised exception
 has its own offset. Stop is the process stop call. None of these proves that GPU memory was released.
@@ -63,6 +63,22 @@ The first request pair belongs to the first successful workload completion, even
 Its start follows client admission. Its end is client-observed completion, including parsing. Only single-process
 closed-loop non-session measurements have that pair. The quality and gate offsets cover calls that can do no
 work. Absent markers are unknown. Never add nested intervals to runner time. Profiles and scores omit this data.
+
+After stop, `release_start_s` and `release_end_s` enclose a bounded check against the prelaunch memory floor
+(with 512 MiB tolerance). `released` is true for an observed return, false for a timeout, absent if unknown.
+Even a failed health check can have these markers.
+
+For closed-loop measurements, `timing.levels[str(users)]` records the kept level only. Its `windows` separate
+the original requests from any close-call repeat. Counts include all sent traffic. Overlap counts successful
+requests in flight between first send and last completion. `time_at_target_s` is a duration. The load check needs
+two requests per user, a peak reaching the requested users and at least 90% overlap for half the middle 80%.
+`TrialTiming.valid_load(users)` requires every window to pass. Missing evidence is unknown.
+`pressure.samples` counts complete in-window polls and `high_and_waiting` counts simultaneous KV use
+of at least 90% and queued work. An empty pressure object means no usable evidence.
+
+For loader diagnostics (J), extend the existing `parse_startup(backend, log)` call in `SubprocessTrialRunner.run`
+with bounded aggregate fields. It sees the stopped process log even on failed starts. Keep engine timers
+under `startup`, separate from parent offsets under `timing`. Never persist log lines or local paths.
 
 ## Explain a budget cutoff without launching an engine
 

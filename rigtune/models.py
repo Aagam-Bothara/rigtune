@@ -851,6 +851,17 @@ class TrialTiming(BaseModel):
     release_end_s: Optional[float] = None
     released: Optional[bool] = None  # False on timeout, unknown without telemetry
 
+    poll_cache: bool = Field(default=False, exclude=True)
+    levels: Optional[Dict[str, Dict[str, Any]]] = None
+
+    def valid_load(self, users: int) -> Optional[bool]:
+        """Require every scored window at this level. A missing window cannot certify load."""
+        windows = (self.levels or {}).get(str(users), {}).get("windows", [])
+        states = [w["valid"] for w in windows]
+        if False in states:
+            return False
+        return True if states and all(states) else None
+
     def elapsed(self) -> float:
         return round(time.monotonic() - self._origin, 6)
 

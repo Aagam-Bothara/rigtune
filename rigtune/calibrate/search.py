@@ -714,7 +714,7 @@ class SubprocessTrialRunner:
         if (os.getenv("RIGTUNE_TRIAL_TIMING") == "1" and cfg.tp == 1
                 and cfg.backend in ("vllm", "sglang", "llamacpp-cuda")
                 and stage != "layout" and not stage.startswith("compare:")):
-            timing = TrialTiming()
+            timing = TrialTiming(poll_cache=cfg.backend in ("vllm", "sglang"))
         result = self._run(cfg, stage, arrival_rate, timing)
         result.timing = timing
         if self._stamps is not None:  # an engine process was started for this trial, ready or not
