@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Workloads whose prompts share a prefix now record what the engine measured of it**, whatever the goal: each level's
+  prefix-cache hits, read from the engine's own counters (unknown where it exposes none), and the trial's first cold
+  pass, the warm-up of an engine it launched, before the shared prefix was cached. Profiles and comparison results of
+  such workloads (`chat-system`, `rag-shared`, `classify-shared`) carry these new fields, and `rigtune compare`'s report
+  gains a prefix-hits column and a cold-pass line, under a tok/s goal too. Nothing is scored on them: profile names,
+  cache keys and picks are unchanged.
 - **`rigtune search`, `rigtune pull` and `rigtune push`: set-ups shared on the Hugging Face Hub.** `pull` takes a
   published set-up and measures it on your machine beside the command you serve with now (`--against`, or the engine's
   stock set-up). It is recommended only if it meets your limits and is faster by more than the noise, per GPU too where it
