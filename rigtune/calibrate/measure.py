@@ -719,11 +719,11 @@ async def _drive(
 
     async with _client(concurrency, headers=hooks.headers) as client:
 
-        async def worker(prompt: str) -> None:
+        async def worker(i: int, prompt: str) -> None:
             body: Dict[str, Any] = {
                 "model": hooks.model_name or "model",
                 "prompt": prompt,
-                "max_tokens": workload.decode_tokens,
+                "max_tokens": workload.cap_of(i),  # a --workload-file line's own cap, else the workload's
                 "temperature": workload.temperature,
                 "stream": True,
                 # Fixed-length answers for synthetic prompts; real-text workloads stop when the model does.
@@ -735,7 +735,7 @@ async def _drive(
                 texts = {"keep_text": True} if keep_text else {}  # the call is unchanged unless text is kept
                 results.append(await _one_request(client, url, body, timeout, counter, **texts))
 
-        await asyncio.gather(*(worker(p) for p in workload.prompts))
+        await asyncio.gather(*(worker(i, p) for i, p in enumerate(workload.prompts)))
     return results
 
 
@@ -789,11 +789,11 @@ async def _drive_open(base_url: str, hooks: LlmtraceHooks, workload: Workload, t
     # Open loop: every arrival can be in flight at once.
     async with _client(min(len(times), len(workload.prompts)), headers=hooks.headers) as client:
 
-        async def one(at: float, prompt: str) -> None:
+        async def one(i: int, at: float, prompt: str) -> None:
             nonlocal in_flight, peak
             await asyncio.sleep(max(0.0, t0 + at - loop.time()))
             body: Dict[str, Any] = {"model": hooks.model_name or "model", "prompt": prompt,
-                                    "max_tokens": workload.decode_tokens, "temperature": workload.temperature,
+                                    "max_tokens": workload.cap_of(i), "temperature": workload.temperature,
                                     "stream": True, "ignore_eos": not workload.natural_stop}
             if hooks.stream_usage:
                 body["stream_options"] = {"include_usage": True}
@@ -804,7 +804,7 @@ async def _drive_open(base_url: str, hooks: LlmtraceHooks, workload: Workload, t
             finally:
                 in_flight -= 1
 
-        await asyncio.gather(*(one(at, p) for at, p in zip(times, workload.prompts)))
+        await asyncio.gather(*(one(i, at, p) for i, (at, p) in enumerate(zip(times, workload.prompts))))
     await asyncio.sleep(max(0.0, t0 + window - loop.time()))  # the last gap is idle the card pays for too
     return results, loop.time() - t0, peak
 
@@ -1564,16 +1564,8 @@ def _drive_clients(base_url: str, hooks: LlmtraceHooks, workload: Workload, conc
     """
     import multiprocessing as mp
 
-    units = workload.session_list if workload.sessions else workload.prompts  # a session is never split
-    parts = _split_level(units, clients, concurrency, sessions=bool(workload.sessions))
-    shards = [s for s, _ in parts]
-    weights = [u for _, u in parts]
-    # A session level's turns and pool, dealt in proportion to the users and adding up exactly.
-    turns = _apportion(workload.turn_budget(concurrency), weights) if workload.sessions else [0] * len(parts)
-    pools = (_apportion(workload.session_pool, weights) if workload.sessions and workload.session_pool
-             else [0] * len(parts))
-    sharded = [_shard(workload, s, concurrency=concurrency, turns=turns[i], pool=pools[i])
-               for i, (s, _) in enumerate(parts)]
+    parts = _level_parts(workload, clients, concurrency)
+    sharded = [w for w, _ in parts]
     ctx = mp.get_context("spawn")
     ready, out, go = ctx.Queue(), ctx.Queue(), ctx.Event()
     shared_open = _finish_count(ctx, workload, len(parts))
@@ -1581,7 +1573,7 @@ def _drive_clients(base_url: str, hooks: LlmtraceHooks, workload: Workload, conc
     procs = [ctx.Process(target=_client_main, daemon=True,
                          args=(i, base_url, hooks, sharded[i], u, timeout, ready, go, out, keep_text),
                          kwargs=shared)
-             for i, (s, u) in enumerate(parts)]
+             for i, (_, u) in enumerate(parts)]
     for p in procs:
         p.start()
     started, deadline = 0, time.monotonic() + 180
@@ -1611,11 +1603,10 @@ def _drive_clients(base_url: str, hooks: LlmtraceHooks, workload: Workload, conc
     for p in procs:
         p.join(timeout=10)
     merged: List[RequestOutcome] = []
-    for i, s in enumerate(shards):
+    for i, w in enumerate(sharded):
         died = RequestOutcome(ok=False, error="load-generator process died")
-        shard_budget = sharded[i].level_turns if workload.sessions else 0
-        merged += results.get(i) or [died] * (len(s) if not workload.sessions else
-                                              min(sum(x.turns for x in s), shard_budget))
+        merged += results.get(i) or [died] * (len(w.prompts) if not workload.sessions else
+                                              min(sum(x.turns for x in w.session_list), w.level_turns))
     return merged, wall
 
 
@@ -1638,6 +1629,25 @@ def _apportion(total: int, weights: List[int]) -> List[int]:
     for i in sorted(range(len(weights)), key=lambda i: (-(exact[i] - out[i]), i))[:total - sum(out)]:
         out[i] += 1
     return out
+
+
+def _level_parts(workload: Workload, clients: int, concurrency: int) -> List[Tuple[Workload, int]]:
+    """A level dealt to its load-generator processes, as (that process's workload, its users): _split_level's
+    prompts or whole sessions, each prompt with its own answer cap, and for sessions the level's turns and pool
+    apportioned to the users."""
+    units = workload.session_list if workload.sessions else workload.prompts  # a session is never split
+    parts = _split_level(units, clients, concurrency, sessions=bool(workload.sessions))
+    weights = [u for _, u in parts]
+    # A session level's turns and pool, dealt in proportion to the users and adding up exactly.
+    turns = _apportion(workload.turn_budget(concurrency), weights) if workload.sessions else [0] * len(parts)
+    pools = (_apportion(workload.session_pool, weights) if workload.sessions and workload.session_pool
+             else [0] * len(parts))
+    sharded = [_shard(workload, s, concurrency=concurrency, turns=turns[i], pool=pools[i])
+               for i, (s, _) in enumerate(parts)]
+    if workload.prompt_caps and not workload.sessions:  # dealt by position, as the prompts were
+        caps = [c for c, _ in _split_level(workload.prompt_caps, clients, concurrency)]
+        sharded = [replace(w, prompt_caps=c) for w, c in zip(sharded, caps)]
+    return [(w, u) for w, (_, u) in zip(sharded, parts)]
 
 
 def _split_level(units: list, clients: int, concurrency: int, sessions: bool = False) -> List[Tuple[list, int]]:

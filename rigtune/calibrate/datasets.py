@@ -68,8 +68,16 @@ def read_prompt_file(path) -> List[str]:
     """Your own prompts, from a JSONL file with one per line: a JSON string, {"prompt": ...}, {"text": ...}
     or {"messages": [{"role": ..., "content": ...}, ...]}. A conversation's messages are joined in order with
     blank lines; no chat template is applied, as with the built-in sources, which send raw text too. A file
-    whose lines name a session is read by read_sessions instead."""
-    out: List[str] = []
+    whose lines name a session is read by read_sessions instead. An object line may cap its answer with
+    "max_tokens" (read_prompt_items)."""
+    return [text for text, _ in read_prompt_items(path)]
+
+
+def read_prompt_items(path) -> List[Tuple[str, Optional[int]]]:
+    """Each line of a prompt file (read_prompt_file) with its answer cap: an object line's "max_tokens", a positive
+    whole number, or None where the line gives none and the workload's cap applies. Anything else there is refused
+    with its line, before anything is sent."""
+    out: List[Tuple[str, Optional[int]]] = []
     with open(path, encoding="utf-8") as fh:
         for n, line in enumerate(fh, 1):
             if not line.strip():
@@ -81,7 +89,10 @@ def read_prompt_file(path) -> List[str]:
             text = _prompt_text(item)
             if not text:
                 raise ValueError(f'{path}:{n}: expected a string, or an object with "prompt", "text" or "messages"')
-            out.append(text)
+            cap = item.get("max_tokens") if isinstance(item, dict) else None
+            if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or cap < 1):
+                raise ValueError(f'{path}:{n}: "max_tokens" must be a positive whole number, not {json.dumps(cap)}')
+            out.append((text, cap))
     if not out:
         raise ValueError(f"{path}: no prompts")
     return out
@@ -574,11 +585,22 @@ def window(s: Session, measured: int, where: float) -> Session:
     return replace(s, steps=(replace(steps[start - 1], primer=True),) + steps[start:end])
 
 
+# A prompt file's answer caps, in its pool's shuffled order: filled by pool() as it reads the file, so the two always
+# come from one reading. Only for a file with at least one "max_tokens"; else absent.
+_CAPS: Dict[str, Tuple[Optional[int], ...]] = {}
+
+
 @functools.lru_cache(maxsize=None)
 def pool(source: str) -> Tuple[Tuple[str, str], ...]:
     """Every usable prompt of a source, in one fixed shuffled order."""
+    _CAPS.pop(source, None)
     if source.startswith(FILE_PREFIX):
-        items = [(p, "") for p in read_prompt_file(source[len(FILE_PREFIX):])]
+        read = read_prompt_items(source[len(FILE_PREFIX):])
+        if any(cap is not None for _, cap in read):
+            order = list(range(len(read)))
+            random.Random(0).shuffle(order)  # the same permutation as the prompts' below: it depends on length only
+            _CAPS[source] = tuple(read[i][1] for i in order)
+        items = [(p, "") for p, _ in read]
     elif source not in LOADERS:
         raise ValueError(f"unknown prompt source {source!r}; choose from {', '.join(LOADERS)} or file:<path>")
     else:
@@ -587,6 +609,16 @@ def pool(source: str) -> Tuple[Tuple[str, str], ...]:
         raise RuntimeError(f"prompt source {source!r} returned nothing")
     random.Random(0).shuffle(items)
     return tuple(items)
+
+
+def sample_caps(source: str, n: int, offset: int) -> List[Optional[int]]:
+    """The answer caps of the n prompts sample() takes from position `offset`, in its order; [] for a source without
+    any, so a workload without caps is exactly as before."""
+    items = pool(source)
+    caps = _CAPS.get(source)
+    if not caps:
+        return []
+    return [caps[(offset + j) % len(items)] for j in range(n)]
 
 
 def sample(source: str, n: int, offset: int, max_chars: int) -> List[str]:

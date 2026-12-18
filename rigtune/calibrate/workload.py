@@ -142,6 +142,9 @@ class Workload:
     # measured too, and each level's cache use is recorded (calibrate/pressure.py). The load itself is unchanged.
     overload: Optional[float] = None
     longest_prompt: Optional[int] = None
+    # Each prompt's answer cap, beside `prompts`: a --workload-file line's "max_tokens", or None where its line gives
+    # none (decode_tokens applies). Empty for every workload whose file gives no cap, which is then sent as before.
+    prompt_caps: List[Optional[int]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.shared_prefix_tokens and not self.prefix_text:
@@ -173,7 +176,13 @@ class Workload:
 
     def head(self, n: int) -> "Workload":
         """A copy sending only the first n prompts, or for a session file drawing on only the first n sessions."""
-        return replace(self, prompts=self.prompts[:n], n_prompts=n, session_list=self.session_list[:n])
+        return replace(self, prompts=self.prompts[:n], n_prompts=n, session_list=self.session_list[:n],
+                       prompt_caps=self.prompt_caps[:n])
+
+    def cap_of(self, i: int) -> int:
+        """The answer cap prompt i is sent with: its line's own, else decode_tokens."""
+        cap = self.prompt_caps[i] if i < len(self.prompt_caps) else None
+        return cap or self.decode_tokens
 
     def turn_budget(self, concurrency: int) -> int:
         """Turns a level of a session file sends: it stops issuing new ones once they are spent (see turn_budget)."""
@@ -193,7 +202,17 @@ class Workload:
         if not self.prompts:
             self.prompts = self._generate()
             self.token_counts = []
+            self.prompt_caps = self._caps()
         return self
+
+    def _caps(self) -> List[Optional[int]]:
+        """The answer caps of the prompts _generate draws from a prompt file, in their order; [] for any other source,
+        and for a file whose lines give none."""
+        if self.sessions or not self.source.startswith(FILE_PREFIX):
+            return []
+        from rigtune.calibrate import datasets
+
+        return datasets.sample_caps(self.source, self.n_prompts, self.sample_offset)
 
     @property
     def _unique_tokens(self) -> int:
