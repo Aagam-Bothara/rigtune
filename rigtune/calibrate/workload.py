@@ -459,6 +459,13 @@ _PRESETS: Dict[str, Workload] = {
                             tpot_ceiling_ms=50.0),
     "rag-shared": Workload(name="rag-shared", prefill_tokens=6144, shared_prefix_tokens=5632, decode_tokens=64,
                            ttft_ceiling_ms=1500.0),
+    # A classifier or scorer: one long system prompt (instructions and worked examples) on every request, a distinct
+    # input each, and a label of a token or two back. Prefill and the prefix cache decide it; with one step after the
+    # first token a per-token ceiling would judge nothing, so there is none. Score it by --optimise req_s: tok/s
+    # counts two tokens a request here, whatever the model would answer.
+    "classify-shared": Workload(name="classify-shared", n_prompts=256, prefill_tokens=12544, shared_prefix_tokens=10240,
+                                decode_tokens=2, concurrencies=(8, 32, 64), ttft_ceiling_ms=5000.0,
+                                tpot_ceiling_ms=None, requests_per_slot=4),
     # Real text, for strategies that depend on content. Prompt and answer lengths are the data's and
     # the model's own; the figures here are caps.
     "sharegpt": Workload(name="sharegpt", source="sharegpt", natural_stop=True, n_prompts=64, prefill_tokens=1024,
