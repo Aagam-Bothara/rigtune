@@ -129,7 +129,17 @@ def _holdout(folder):
 
 
 def test_a_table_that_answers_faster_but_worse_cannot_be_the_finalist(tmp_path, monkeypatch):
-    # The tuned table sends 9% more requests a second but a third of its answers are not valid labels.
-    monkeypatch.setattr(mm.StandIn, "invalid", {"tuned": 100})
+    # The tuned table sends 9% more requests a second than the control and 3% more than the sibling, and still beats
+    # the control on valid labels/s, but 14 more of its answers are not valid labels, which puts it behind the sibling.
+    monkeypatch.setattr(mm.StandIn, "invalid", {"tuned": 14})
     report = mm.run(_job(tmp_path))
+    rows = {t["label"]: t for t in report["trials"]}
+    assert rows["tuned"]["req_s"] > rows["sibling"]["req_s"]
+    assert rows["sibling"]["valid_labels_s"] > rows["tuned"]["valid_labels_s"] > rows["control"]["valid_labels_s"] * 1.02
     assert report["finalist"] == "sibling"
+
+
+def test_beating_the_control_is_judged_on_valid_labels_not_requests():
+    control = {"ok": True, "req_s": 10.0, "valid_labels_s": 10.0}
+    assert not mm._beats({"ok": True, "req_s": 12.0, "valid_labels_s": 10.1}, control)
+    assert mm._beats({"ok": True, "req_s": 10.0, "valid_labels_s": 10.3}, control)
