@@ -61,7 +61,7 @@ class Ready:
     rival: Optional[Config] = None  # the user's command; None: the engine's stock set-up
     notes: List[str] = field(default_factory=list)  # what of the user's command rigtune does not keep
     files: Dict[str, List[str]] = field(default_factory=dict)  # what of each pinned repository is downloaded
-    stored_tables: Optional[str] = None  # an MoE table set this check stored, not on this machine before it
+    tables: Optional[Tuple[Dict[str, Dict[str, Dict[str, int]]], Dict[str, str]]] = None  # its MoE table set, checked
 
     @property
     def rival_label(self) -> str:
@@ -160,40 +160,28 @@ def check(pulled: Pulled, hw: HardwareDescriptor, workload: Workload, objective:
     if tables is not None:
         if why := _table_shape_problem(tables[0], pm, cfg):
             raise PullRefused(f"its MoE kernel table is not for this model: {why}")
-    new_set = _store_tables(tables)
-    try:
-        return _checked(pulled, hw, workload, objective, against, cfg, replicas, pins, spec, reg, be, prepared,
-                        new_set)
-    except BaseException:  # refused (or stopped): a table stored for this pick alone goes with it
-        forget_tables(new_set)
-        raise
-
-
-def _store_tables(tables) -> Optional[str]:
-    """Store a pulled set, which the checks below need (a launch here stages it from the store), and return its
-    digest when it was not on this machine before; None otherwise."""
     if tables is None:
-        return None
+        return _checked(pulled, hw, workload, objective, against, cfg, replicas, pins, spec, reg, be, prepared, None)
     from rigtune import moe_tables
 
-    dig = moe_tables.digest(tables[0])
-    had = moe_tables.load(dig) is not None
-    moe_tables.save(*tables)
-    return None if had else dig
+    with moe_tables.pending(*tables):  # checked as a launch here would read it; stored only once the pull measures
+        return _checked(pulled, hw, workload, objective, against, cfg, replicas, pins, spec, reg, be, prepared,
+                        tables)
 
 
-def forget_tables(stored: Optional[str]) -> None:
-    """Remove an MoE table set a pull stored for its pick alone (Ready.stored_tables): the pull did not go on to save
-    the pick (refused, --check-only, or not recommended)."""
-    if stored is not None:
+def store_tables(ready: Ready) -> None:
+    """Store the MoE table set a pulled pick stages, for its launches here: once the pull goes on to measure it, and
+    never removed afterwards. A set is small and named by its content, so a later pull of the same set, or one running
+    at the same time, finds the same record."""
+    if ready.tables is not None:
         from rigtune import moe_tables
 
-        moe_tables.delete(stored)
+        moe_tables.save(*ready.tables)
 
 
 def _checked(pulled: Pulled, hw: HardwareDescriptor, workload: Workload, objective: str, against: Optional[str],
              cfg: Config, replicas: int, pins: Dict[str, str], spec: ModelSpec, reg: Dict[str, BaseBackend],
-             be: BaseBackend, prepared: Dict[str, PreparedModel], stored: Optional[str]) -> Ready:
+             be: BaseBackend, prepared: Dict[str, PreparedModel], tables) -> Ready:
     """check's refusals a launch here would meet, after its pick and model are prepared."""
     pm = prepared[cfg.backend]
     if why := refusal(hw, be, pm, cfg, replicas, workload):
@@ -212,7 +200,7 @@ def _checked(pulled: Pulled, hw: HardwareDescriptor, workload: Workload, objecti
     if refuse:
         raise PullRefused("; ".join(refuse))
     ready = Ready(pulled=pulled, hw=hw, workload=workload, reg=reg, prepared=prepared, profile=profile,
-                  stored_tables=stored)
+                  tables=tables)
     if against:
         ready.rival, ready.notes = _rival(ready, spec, against)
         profile.prepared_all = dict(prepared)
@@ -464,6 +452,7 @@ def measure(ready: Ready, constraints: Constraints, repeats: int,
     """The pick beside its rival through `rigtune compare`: the same prompts, the runs interleaved, every run kept."""
     from rigtune.layout import apply_replay_fraction
 
+    store_tables(ready)  # the pick launches with its MoE table staged from this machine's store
     # As serving the saved pick will: an SGLang split's memory fraction fitted to this machine's free memory now.
     apply_replay_fraction(ready.profile, ready.hw)
     label = ready.rival_label
