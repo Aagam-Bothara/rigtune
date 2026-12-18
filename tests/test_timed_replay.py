@@ -205,3 +205,60 @@ def test_absent_or_invalid_wall_time_is_not_an_unused_budget(wall):
     else:
         profile["calibration_seconds"] = wall
     assert tr.audit(cal).slack is None
+
+
+def test_start_up_diagnostics_are_counted_only_as_the_engine_reported_them(capsys):
+    cal = recording()
+    assert tr.diagnostics(cal) == []  # recorded before part J: nothing is claimed
+    rows = cal.trials
+    rows[0]["timing"] = {"startup_diagnostics": {"aot_compile": "miss", "flashinfer_autotune": "unknown",
+                                                 "weight_loader": "fastsafetensors", "io_backend": "unknown"}}
+    rows[1]["timing"] = {"startup_diagnostics": {"aot_compile": "hit", "flashinfer_autotune": "unknown",
+                                                 "weight_loader": "unknown", "io_backend": "unknown"}}
+    found = tr.diagnostics(cal)
+    assert len(found) == 2
+    totals = tr.diagnostic_totals(found)
+    assert totals["aot_compile"] == {"hit": 1, "miss": 1}
+    assert totals["flashinfer_autotune"] == {"unknown": 2}
+    assert totals["weight_loader"] == {"fastsafetensors": 1, "unknown": 1}
+    tr._diagnose([(found, True)])
+    printed = capsys.readouterr().out
+    assert "Start-up diagnostics (2 timed attempts)" in printed and "aot_compile hit=1 miss=1" in printed
+
+
+def _diagnosed_ledger(tmp_path, keep_order=True):
+    """The first recorded calibration with diagnostics on its first trial. Each changed record's id is its content's,
+    and the calibration record lists the changed trial's new id, so the recorded order still verifies; with
+    keep_order False the calibration record is left listing the old id, as an interrupted ledger would."""
+    import json
+
+    src = SESSIONS / "dropin-qwen9b-a100" / "ledger.jsonl"
+    rows = [json.loads(line) for line in src.read_text(encoding="utf-8").splitlines() if line.strip()]
+    trial = next(r for r in rows if r.get("type") == "trial")
+    old = trial["id"]
+    trial["timing"] = {"startup_diagnostics": {"aot_compile": "hit", "weight_loader": "safetensors"}}
+    trial["id"] = ledger.record_id(trial)  # a record is checked against its own content
+    if keep_order:
+        cal = next(r for r in rows if r.get("type") == "calibration")
+        cal["trials"] = [trial["id"] if t == old else t for t in cal["trials"]]
+        cal["id"] = ledger.record_id(cal)
+    path = tmp_path / "dropin-diag" / "ledger.jsonl"
+    path.parent.mkdir()
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    return path
+
+
+def test_the_report_prints_recorded_diagnostics(tmp_path, capsys):
+    assert tr.main([str(_diagnosed_ledger(tmp_path))]) == 0
+    printed = capsys.readouterr().out
+    assert "recorded order and pick verified" in printed
+    assert "Start-up diagnostics (1 timed attempts)" in printed and "weight_loader safetensors=1" in printed
+    assert "flashinfer_autotune unknown=1" in printed  # a status the record does not give is unknown, never a hit
+    assert "recorded order inconclusive" not in printed and "whose recorded order is inconclusive" not in printed
+
+
+def test_diagnostics_from_an_inconclusive_calibration_are_marked(tmp_path, capsys):
+    assert tr.main([str(_diagnosed_ledger(tmp_path, keep_order=False))]) == 1
+    printed = capsys.readouterr().out
+    assert "recorded order inconclusive" in printed
+    assert "Start-up diagnostics (1 timed attempts; 1 from calibrations whose recorded order is inconclusive)" in printed

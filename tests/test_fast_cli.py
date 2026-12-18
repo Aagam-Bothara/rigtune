@@ -48,7 +48,7 @@ def test_fast_reaches_each_calibration_without_reducing_the_budget(monkeypatch, 
     ({"layout": "tp"}, {}), ({"phases": "auto"}, {}), ({"power_mode": "clock"}, {}),
     ({"force_backend": "vllm-cpu"}, {}), ({"skip_calibration": True}, {}), ({}, {"confirm": False}),
     ({}, {"arrival_rate": 1}), ({}, {"seed": "vllm serve m --tensor-parallel-size 2"}),
-    ({}, {"seed": "vllm serve m --data-parallel-size 2"}),
+    ({}, {"seed": "vllm serve m --data-parallel-size 2"}), ({}, {"kernel": "auto", "tune_kernels": 5}),
 ])
 def test_refuse_before_cache_lookup_or_planning(hw_a100, spec, monkeypatch, change, options):
     def unexpected(*a, **kw):
@@ -148,3 +148,51 @@ def test_unverified_fast_prefix_alone_serves_original_seed(monkeypatch, hw_a100,
     assert retry[retry.index("--seed") + 1] == " ".join(seed)
     with pytest.raises(RuntimeError, match="calibration failed"):
         cli.main(["bench", spec.hf_id, "--fast"])
+
+
+@pytest.mark.usefixtures("no_network", "tmp_home")
+@pytest.mark.parametrize("fast", [True, False])
+def test_fast_tries_no_kernel_candidates_and_says_so(monkeypatch, hw_a100, spec, fast):
+    from rigtune.calibrate import deadline
+
+    monkeypatch.setattr(deadline, "deadline_supported", lambda: True)
+    seen = {}
+
+    class ReachedSearch(Exception):
+        pass
+
+    def capture(**kwargs):
+        seen.update(kwargs)
+        raise ReachedSearch
+
+    monkeypatch.setattr(pipeline, "StagedSearch", capture)
+    candidates, reg = pipeline.select(hw_a100, spec)
+    plan = pipeline.prepare_and_plan(hw_a100, spec, candidates, reg)
+    with pytest.raises(ReachedSearch):
+        pipeline.calibrate(hw_a100, spec, "throughput", plan, reg, runner=object(),
+                           options=SearchOptions(fast=fast, kernel="auto"))
+    assert (seen["kernel_variants"] is None) is fast
+    assert (pipeline.FAST_KERNEL_NOTE in pipeline.fast_kernel_notes(SearchOptions(fast=fast, kernel="auto"))) is fast
+    assert pipeline.fast_kernel_notes(SearchOptions(fast=True)) == []
+
+
+@pytest.mark.usefixtures("no_network", "tmp_home")
+@pytest.mark.parametrize("fast", [True, False])
+def test_the_kernel_note_reaches_a_fast_profile(monkeypatch, hw_a100, spec, fast):
+    from rigtune.calibrate import deadline
+    from tests.test_objectives_and_search import FakeRunner
+
+    monkeypatch.setattr(deadline, "deadline_supported", lambda: True)
+    runner = FakeRunner()
+
+    def decided(self, feasible):
+        trial = runner.run(feasible[0], "confirm")
+        self.results.append(trial)
+        return trial, []
+
+    monkeypatch.setattr(pipeline.StagedSearch, "run", decided)
+    candidates, reg = pipeline.select(hw_a100, spec, force="vllm")
+    plan = pipeline.prepare_and_plan(hw_a100, spec, candidates, reg)
+    profile = pipeline.calibrate(hw_a100, spec, "throughput", plan, reg, runner=runner,
+                                 options=SearchOptions(fast=fast, kernel="auto"))
+    assert (pipeline.FAST_KERNEL_NOTE in profile.notes) is fast

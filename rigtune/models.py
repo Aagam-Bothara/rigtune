@@ -891,6 +891,14 @@ class TrialTiming(BaseModel):
     group_exited: Optional[bool] = None
     poll_cache: bool = Field(default=False, exclude=True)
     levels: Optional[Dict[str, Dict[str, Any]]] = None
+    # Part J's passive start-up diagnostics from the trial's engine log (backends/startup_diag.py,
+    # StartupLogDiagnostics.to_portable_dict): engine-confirmed cache hits and misses, the weight loader, time to
+    # ready and to the first useful answer. None without a log.
+    startup_diagnostics: Optional[Dict[str, Any]] = None
+    # Each measured request at a level, (prompt tokens, cached tokens, first-token ms or None, output tokens, ok), for
+    # the fast proposer's long-prefill check (calibrate/prefill_limit.py). In memory only: never written to a file.
+    prefill_samples: Dict[str, List[Tuple[Optional[int], Optional[int], Optional[float], int, bool]]] = Field(
+        default_factory=dict, exclude=True)
 
     def valid_load(self, users: int) -> Optional[bool]:
         """Require every scored window at this level. A missing window cannot certify load."""

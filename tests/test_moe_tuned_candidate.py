@@ -150,6 +150,9 @@ def test_the_option_needs_kernel_auto_and_keys_its_own_profiles():
     plain = _opts("auto", "on", "on", "on", kernel="auto")
     assert tuned.tune_kernels == 5 and plain.tune_kernels is None and tuned.key() != plain.key()
     assert "tune_kernels" not in _opts("auto", "on", "on", "on").key()
+    # The minutes are part of the pick, as --budget's seconds are: a 1-minute table is never served for 10.
+    longer = _opts("auto", "on", "on", "on", kernel="auto", tune_kernels=10)
+    assert tuned.key()["tune_kernels"] == "5m" and longer.key()["tune_kernels"] == "10m"
 
 
 def test_the_cli_bounds_the_minutes():

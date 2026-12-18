@@ -74,3 +74,92 @@ def test_extension_receives_only_the_winning_result_and_selected_users():
     calls, _ = compare(hook=hook)
     assert seen == [("mtp:3", 64)]
     assert all(c.ctx == 16384 for _, c in calls)
+
+
+def _long_prefill(leader, users):
+    return leader.config.model_copy(update={"long_prefill_token_threshold": 512,
+                                            "long_prefill_token_threshold_adaptive": True})
+
+
+def test_the_long_prefill_trial_changes_only_its_two_scheduler_fields():
+    calls, notes = compare(hook=_long_prefill)
+    tried = [c for stage, c in calls if stage == "long-prefill"]
+    assert len(tried) == 1 and tried[0].long_prefill_token_threshold == 512
+    assert tried[0].long_prefill_token_threshold_adaptive
+    assert any("replaced" in note and "long-prefill" in note for note in notes)
+
+
+@pytest.mark.parametrize("keep", [True, False])
+def test_the_long_prefill_check_judges_its_trial_against_the_leader(keep):
+    base = winner().config
+    rig = Trace(35, "usage")
+    seen = []
+
+    def judge(baseline, trial, users):
+        seen.append((baseline.config.spec_decode, trial.config.long_prefill_token_threshold, users))
+        return keep, "short p95 TTFT 40% lower" if keep else "long-prompt p95 TTFT regressed by 60%"
+
+    search = StagedSearch(
+        "throughput", rig,
+        workload=Workload(n_prompts=128, concurrencies=(64,), prefill_tokens=8192, decode_tokens=256),
+        fast=True, confirm_top=3, clock=lambda: rig.clock, budget_s=110,
+        variant_stages=[("spec", lambda cfg: [cfg.model_copy(update={"spec_decode": f"mtp:{n}"}) for n in [3, 2, 1]])],
+        fast_prefill=_long_prefill, fast_prefill_judge=judge)
+    search.run([base])
+    assert seen == [("mtp:3", 512, 64)]
+    trial, = [r for r in search.results if r.stage == "long-prefill"]
+    assert trial.ok is keep
+    if not keep:
+        assert trial.failure_kind == "prefill_rejected" and "regressed" in trial.error
+    assert any(("long-prefill check" in n) and (("kept" if keep else "rejected") in n) for n in search.notes)
+
+
+def test_a_long_prefill_trial_that_cannot_be_judged_is_kept_out():
+    base = winner().config
+    rig = Trace(35, "usage")
+
+    def broken(baseline, trial, users):
+        raise KeyError("no samples")
+
+    search = StagedSearch(
+        "throughput", rig,
+        workload=Workload(n_prompts=128, concurrencies=(64,), prefill_tokens=8192, decode_tokens=256),
+        fast=True, confirm_top=3, clock=lambda: rig.clock, budget_s=110,
+        variant_stages=[("spec", lambda cfg: [cfg.model_copy(update={"spec_decode": f"mtp:{n}"}) for n in [3, 2, 1]])],
+        fast_prefill=_long_prefill, fast_prefill_judge=broken)
+    search.run([base])
+    trial, = [r for r in search.results if r.stage == "long-prefill"]
+    assert not trial.ok and trial.failure_kind == "prefill_rejected" and "could not be judged" in trial.error
+
+
+def test_a_rejected_long_prefill_trial_keeps_its_kind_when_reloaded():
+    from rigtune.calibrate.search import LONG_PREFILL_REJECTED, failure_kind
+    from rigtune.models import TrialResult
+
+    trial = winner()
+    trial.error = f"{LONG_PREFILL_REJECTED} long-prompt p95 TTFT regressed by 60%"
+    reloaded = TrialResult.model_validate_json(trial.model_dump_json())  # failure_kind is not in a dump
+    assert reloaded.failure_kind is None and failure_kind(reloaded) == "prefill_rejected"
+
+
+@pytest.mark.parametrize("keep", [True, False])
+def test_the_notes_say_the_long_prefill_trial_took_the_slot_and_whether_it_won(keep):
+    base = winner().config
+    rig = Trace(35, "usage")
+    search = StagedSearch(
+        "throughput", rig,
+        workload=Workload(n_prompts=128, concurrencies=(64,), prefill_tokens=8192, decode_tokens=256),
+        fast=True, confirm_top=3, clock=lambda: rig.clock, budget_s=110,
+        variant_stages=[("spec", lambda cfg: [cfg.model_copy(update={"spec_decode": f"mtp:{n}"}) for n in [3, 2, 1]])],
+        fast_prefill=_long_prefill, fast_prefill_judge=lambda b, t, u: (keep, "judged"))
+    pick, notes = search.run([base])
+    won = pick is not None and pick.config.long_prefill_token_threshold is not None
+    slot = [n for n in notes if "took the fast search's one replacement slot" in n]
+    assert len(slot) == 1 and (("it won the pick" in slot[0]) is won) and (("it did not win" in slot[0]) is not won)
+    if not keep:
+        assert not won
+
+
+def test_no_slot_note_without_a_long_prefill_trial():
+    _, notes = compare()
+    assert not any("replacement slot" in n for n in notes)

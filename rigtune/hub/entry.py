@@ -784,7 +784,7 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
     if (profile.config.long_prefill_token_threshold is not None
             or profile.config.long_prefill_token_threshold_adaptive):
         raise HubError(
-            "cannot share a profile with long_prefill_token_threshold in schema 1: "
+            "cannot share a profile with long_prefill_token_threshold: "
             "Hub entries do not carry vLLM adaptive long-prefill thresholds yet"
         )
     staged = kernels.parse(profile.config.kernels).get("moecfg") if profile.config.kernels else None

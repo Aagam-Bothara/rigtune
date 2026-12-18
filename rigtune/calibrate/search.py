@@ -157,7 +157,7 @@ STARTUP_CAUSES = (MM_PROFILING_FAILED, LOAD_FAILED, SUFFIX_FAILED, ARCTIC_PLUGIN
 FAILURE_KINDS = ("oom_startup", "mm_profiling", "load_failure", "suffix_unusable", "arctic_plugin", "startup_other",
                  "power_unavailable", "request_failures", "crashed", "skipped_budget", "skipped_blocked",
                  "draft_refused", "draft_unavailable", "kernel_refused", "quant_refused", "drafter_refused",
-                 "env_killed", "startup_experiment")
+                 "env_killed", "startup_experiment", "prefill_rejected")
 # The start of an env_killed trial's error. Its text names no cause the search acts on (no "out of memory", no "failed
 # to start"), so no rule that blames a configuration for its failure can read it as one.
 ENV_KILLED = "killed by the machine"
@@ -168,6 +168,8 @@ _CAUSE_KINDS = {MM_PROFILING_FAILED: "mm_profiling", LOAD_FAILED: "load_failure"
 _START_FAILURES = {*_CAUSE_KINDS.values(), "oom_startup", "draft_refused", "draft_unavailable",
                    "kernel_refused", "drafter_refused"}
 BUDGET_SKIPPED = "skipped: calibration budget reached"
+LONG_PREFILL_REJECTED = "long-prefill check:"  # the start of a long-prefill trial's error when its check rejects it
+_LONG_PREFILL_FIELDS = {"long_prefill_token_threshold", "long_prefill_token_threshold_adaptive"}
 KERNEL_REFUSED = "the engine refused a kernel setting"
 
 # How an engine says it will not start with a kernel setting. Whole phrases, read in vLLM v0.29.0 / v0.33.0:
@@ -416,6 +418,26 @@ def startup_cause(error: Optional[str]) -> Tuple[Optional[str], str]:
     return None, ""
 
 
+def _startup_diagnostics(backend: str, log: str, timing: TrialTiming,
+                         parsed: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """Part J's passive diagnostics of a timed trial's start-up, read from its engine log, with time to ready and to
+    the first useful answer from the trial's own clock (launch start to health, and to the first successful
+    request's end). A log the parser cannot read costs the diagnostics, never the trial."""
+    from rigtune.backends import startup_diag
+
+    def since_launch(end: Optional[float]) -> Optional[float]:
+        start = timing.launch_start_s
+        return round(end - start, 3) if start is not None and end is not None and end >= start else None
+
+    try:
+        return startup_diag.parse_startup_diagnostics(
+            backend, log, startup_s=since_launch(timing.health_end_s),
+            first_answer_s=since_launch(timing.first_request_end_s), parsed=parsed).to_portable_dict()
+    except Exception as exc:
+        logger.debug("start-up diagnostics not read: %s", type(exc).__name__)
+        return None
+
+
 def failure_kind(res: TrialResult) -> Optional[str]:
     """Why `res` failed (FAILURE_KINDS), or None when it succeeded: its failure_kind where the runner set one, else,
     for a result recorded without one (a profile written before it existed, another runner), what its error says."""
@@ -426,6 +448,8 @@ def failure_kind(res: TrialResult) -> Optional[str]:
     error = res.error or ""
     if error.startswith("startup experiment failed:"):
         return "startup_experiment"
+    if error.startswith(LONG_PREFILL_REJECTED):
+        return "prefill_rejected"
     if error.startswith(ENV_KILLED):
         return "env_killed"
     if error.startswith("out of memory at start-up"):
@@ -814,9 +838,12 @@ class SubprocessTrialRunner:
                 self._experiment_failed = True
         if self._stamps is not None:  # an engine process was started for this trial, ready or not
             started, ready, log, stopped = self._stamps
+            phases = parse_startup(cfg.backend, log)  # read once: the start-up record and part J's diagnostics
             result.startup = StartupCost(
                 seconds=round(ready - started, 3) if started is not None and ready is not None else None,
-                stop_s=stopped, **parse_startup(cfg.backend, log))
+                stop_s=stopped, **phases)
+            if timing is not None and log:
+                timing.startup_diagnostics = _startup_diagnostics(cfg.backend, log, timing, phases)
             result = moe_table_unloaded(cfg, result)
         model = self.models[cfg.backend]
         if self.require_load:
@@ -1306,6 +1333,12 @@ class StagedSearch:
     _quant_blocked: set = field(default_factory=set)
     fast: bool = False
     fast_prefill: Optional[Callable[[TrialResult, int], Optional[Config]]] = None
+    # Part H's own check of the long-prefill trial against the leader it was proposed on, at the same users
+    # (calibrate/prefill_limit.compare_prefill_trial): (keep, why). A rejected trial is kept out of the pick.
+    fast_prefill_judge: Optional[Callable[[TrialResult, TrialResult, int], Tuple[bool, str]]] = None
+    # The long-prefill trial's check while it runs: applied inside the runner (ledger.LedgerRunner.run), so the trial's
+    # ledger record carries the rejection and a rebuilt table agrees with the live one.
+    _review: Optional[Callable[[TrialResult], TrialResult]] = field(default=None, init=False)
     _replaced: Optional[str] = field(default=None, init=False)
     _grid: Sequence[Config] = field(default=(), init=False)
     _costs: Costs = field(default_factory=Costs, init=False)
@@ -1531,7 +1564,7 @@ class StagedSearch:
         if self._started is None:
             self._started = t0
         graded = self._grading_seconds()
-        res = self._once_more(cfg, stage, self.runner.run(cfg, stage))
+        res = self._once_more(cfg, stage, self._call(cfg, stage))
         # Grading runs inside a trial but only once per precision, so --budget's typical trial leaves it out.
         self._trial_seconds.append(self.clock() - t0 - (self._grading_seconds() - graded))
         if self.fast:
@@ -2179,8 +2212,8 @@ class StagedSearch:
         if self.fast_prefill and base.backend == "vllm" and not winner.metrics.failed:
             trial = self.fast_prefill(winner, users)
             if (trial is not None and legal(trial) and trial != base
-                    and trial.model_dump(exclude={"long_prefill_token_threshold"})
-                    == base.model_dump(exclude={"long_prefill_token_threshold"})):
+                    and trial.model_dump(exclude=_LONG_PREFILL_FIELDS)
+                    == base.model_dump(exclude=_LONG_PREFILL_FIELDS)):
                 return "long-prefill", trial, "competing uncached prompt lengths"
 
         stages = list(self.variant_stages)
@@ -2215,7 +2248,13 @@ class StagedSearch:
                 offer = self._replacement(leader, ran[-1], v)
                 if offer:
                     stage, candidate, reason = offer
-                    result = self._run(candidate, stage)
+                    if stage == "long-prefill" and self.fast_prefill_judge is not None:
+                        baseline = ran[-1]
+                        self._review = lambda res: self._judge_long_prefill(baseline, res)
+                    try:
+                        result = self._run(candidate, stage)
+                    finally:
+                        self._review = None
                     if result.failure_kind not in ("skipped_blocked", "skipped_budget"):
                         self._replaced = v.key()
                         self._variant_log.append((stage, ran[-1].config, candidate))
@@ -2225,6 +2264,34 @@ class StagedSearch:
             self._variant_log.append((name, leader.config, v))
         if name == "spec" and self.spec_refine is not None:
             self._refine_lengths(leader, ran)
+
+    def _call(self, cfg: Config, stage: str) -> TrialResult:
+        """The runner's trial, checked by the long-prefill review before anything records it: through the ledger's
+        runner, which writes the record after the review; any other runner's result is reviewed as it returns."""
+        review = self._review if stage == "long-prefill" else None
+        if review is None:
+            return self.runner.run(cfg, stage)
+        if getattr(self.runner, "reviews", False):
+            return self.runner.run(cfg, stage, review=review)
+        return review(self.runner.run(cfg, stage))
+
+    def _judge_long_prefill(self, baseline: TrialResult, trial: TrialResult) -> TrialResult:
+        """Part H's check of a long-prefill trial against the leader it was proposed on: a trial it rejects (more
+        errors, starved long prompts, a missed limit, less work done) is kept out of the pick, and either way the
+        note says why."""
+        assert self.fast_prefill_judge is not None
+        if not trial.ok:  # a trial that failed on its own keeps its own cause
+            return trial
+        users = baseline.metrics.concurrency or 0
+        try:
+            keep, why = self.fast_prefill_judge(baseline, trial, users)
+        except Exception as exc:  # a check that cannot judge keeps the trial out: a missing measurement is no win
+            keep, why = False, f"could not be judged ({type(exc).__name__})"
+        if not keep:
+            trial.error = f"{LONG_PREFILL_REJECTED} {why}"
+            trial.failure_kind = "prefill_rejected"
+        self.notes.append(f"long-prefill check {'kept' if keep else 'rejected'} the trial at {users} users: {why}")
+        return trial
 
     def _note_once(self, note: str) -> None:
         if note not in self.notes:  # a budgeted calibration runs the speculation stage twice
@@ -2670,6 +2737,19 @@ class StagedSearch:
     def run(self, feasible: Sequence[Config]) -> Tuple[Optional[TrialResult], List[str]]:
         if not self.fast:
             return self._search(feasible)
+        winner, notes = self._fast_run(feasible)
+        return winner, notes + self._long_prefill_slot(winner)
+
+    def _long_prefill_slot(self, winner: Optional[TrialResult]) -> List[str]:
+        """Say that a long-prefill trial took the fast search's one replacement slot (a trial it was run in place of
+        was not), and whether it won the pick; nothing when none ran."""
+        if not any(r.stage == "long-prefill" for r in self.results):
+            return []
+        won = winner is not None and winner.config.long_prefill_token_threshold is not None
+        return [f"the long-prefill trial took the fast search's one replacement slot, in place of a similar trial; "
+                f"{'it won the pick' if won else 'it did not win the pick'}"]
+
+    def _fast_run(self, feasible: Sequence[Config]) -> Tuple[Optional[TrialResult], List[str]]:
         self._started = self.clock()
         self._grid = feasible
         inner = getattr(self.runner, "inner", self.runner)

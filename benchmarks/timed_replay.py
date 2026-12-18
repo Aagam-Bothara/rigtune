@@ -300,6 +300,38 @@ def matched(starts):
             yield misses.pop(key), s
 
 
+DIAGNOSED = ("aot_compile", "flashinfer_autotune", "weight_loader", "io_backend")
+
+
+def diagnostics(cal):
+    """Part J's start-up diagnostics of each timed attempt, as recorded beside its timing; none before part J."""
+    return [d for r in cal.trials if (d := (r.get("timing") or {}).get("startup_diagnostics"))]
+
+
+def diagnostic_totals(found):
+    """How many attempts reported each status (an engine-confirmed hit or miss, a loader, or unknown)."""
+    totals = {}
+    for name in DIAGNOSED:
+        counts = {}
+        for d in found:
+            value = d.get(name) or "unknown"
+            counts[value] = counts.get(value, 0) + 1
+        totals[name] = dict(sorted(counts.items()))
+    return totals
+
+
+def _diagnose(groups):
+    """groups: (a calibration's diagnostics, whether its recorded order verified)."""
+    found = [d for g, _ in groups for d in g]
+    if not found:
+        return
+    unsure = sum(len(g) for g, conclusive in groups if not conclusive)
+    marked = f"; {unsure} from calibrations whose recorded order is inconclusive" if unsure else ""
+    print(f"Start-up diagnostics ({len(found)} timed attempts{marked})")
+    for name, counts in diagnostic_totals(found).items():
+        print(f"  {name} " + " ".join(f"{k}={v}" for k, v in counts.items()))
+
+
 def _seconds(value):
     return "?" if value is None else f"{value:.3f}"
 
@@ -337,7 +369,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     sessions = Path(__file__).parent / "sessions" / "2026-12"
     paths = args.paths or sorted([*sessions.glob("dropin-*/ledger.jsonl"), *sessions.glob("hc-*/calibrate.log")])
-    groups, failed = [], False
+    groups, diagnosed, failed = [], [], False
     for path in paths:
         try:
             if path.suffix == ".log":
@@ -350,6 +382,8 @@ def main(argv=None):
                 raise Missing("no ledger records")
             for cal in calibrations:
                 trace = audit(cal, args.budget)
+                # What each attempt's engine log said, kept whatever the order shows, marked where it is inconclusive.
+                diagnosed.append((diagnostics(cal), not trace.problem))
                 print(f"{path.parent.name} {cal.calibration_id[:8]}  original slack {_seconds(trace.slack)}s")
                 levels = ((row.get("timing") or {}).get("levels") or {} for row in cal.trials)
                 if polled := polling_note(level for group in levels for level in group.values()):
@@ -370,6 +404,7 @@ def main(argv=None):
             print(f"{path.name}: incomplete report ({exc})")
             failed = True
     _starts(groups)
+    _diagnose(diagnosed)
     return int(failed or not paths)
 
 

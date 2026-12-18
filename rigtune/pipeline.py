@@ -204,8 +204,8 @@ class SearchOptions:
             else:
                 from rigtune.kernels import canonical
                 out["kernel"] = hashlib.sha256(canonical(self.kernel).encode()).hexdigest()[:16]
-        if self.tune_kernels:
-            out["tune_kernels"] = "on"
+        if self.tune_kernels:  # its minutes, as --budget keys its seconds: a shorter tuning is another pick
+            out["tune_kernels"] = f"{int(self.tune_kernels)}m"
         if self.quants is not None:
             out["quant"] = "+".join(self.quants)
         if not self.kv_quant:
@@ -1916,12 +1916,14 @@ def calibrate(
                        for rule in held_back]
     fits = combination_fits(hw, reg, plan)
     room_left: List[Callable[[], Optional[float]]] = []  # the search's own budget clock, once it exists
+    prefill_hooks = fast_prefill_fns(hw, objective, constraints, workload, opts)
     search = StagedSearch(objective=objective, runner=runner, constraints=constraints, progress=progress, seed=seed_cfg,
                           seed_proposals=proposals,
                           block_failed_pairs=opts.drafts == "verified" or bool(opts.draft),
                           predictor=Predictor(hw), models=plan.prepared, workload=workload,
                           power_points=points, variant_stages=stages, combine=opts.combine,
                           fast=opts.fast, budget_s=opts.budget_s, confirm_top=3 if opts.confirm else 0,
+                          fast_prefill=prefill_hooks[0], fast_prefill_judge=prefill_hooks[1],
                           confirm_rounds=opts.confirm_rounds, final_attempts=opts.eval_attempts,
                           feasible_fn=fits if keeps is None else (lambda c: fits(c) and keeps(c)),
                           quality=probe, gate=gate,
@@ -1936,7 +1938,7 @@ def calibrate(
                           kernel_variants=(held_after(kernel_variants_fn(
                               hw, reg, plan, opts.kernel, workload, tune_minutes=opts.tune_kernels,
                               room=lambda trials=1: room_left[0](trials) if room_left else None))
-                                           if opts.kernel else None),
+                                           if opts.kernel and not opts.fast else None),  # FAST_KERNEL_NOTE
                           spec_refine=((lambda trials, done: refine_lengths(trials, done, plan.prepared))
                                        if opts.speculative_all else None),
                           on_skip=ledger.trial if ledger is not None else None)
@@ -1972,6 +1974,7 @@ def calibrate(
     notes += spec_state_notes_for(hw, reg, plan, winner.config, opts, workload)
     if winner.config.text_only:
         notes.append(TEXT_ONLY_NOTE)
+    notes += fast_kernel_notes(opts)
     trials =sum(1 for r in search.results if not r.metrics.open_loop)  # the rate check is a check, not a trial
     notes += doctor.findings([r.metrics for r in search.results])
     timed_levels = (level for r in search.results if r.timing for level in (r.timing.levels or {}).values())
@@ -2057,6 +2060,93 @@ class OptionRefused(ValueError):
     """Options a calibration could not carry out, refused before it starts."""
 
 
+def user_ttft_limit(objective: str, constraints: Constraints, workload: Optional[Workload],
+                   opts: SearchOptions) -> Tuple[Optional[float], List[str]]:
+    """The first-token limit the user set, and the metrics a custom goal names. Every calibration scores with a
+    ceiling (the workload's default when none is given), so only one that differs from that default, or a custom
+    goal's own TTFT limit, counts as the user's."""
+    if objective == CUSTOM and constraints.goal:
+        goal = resolve_goal(objective, constraints)
+        limit = goal.ttft_limit
+        return (limit.bound if limit is not None else None), [goal.optimise, *(lim.metric for lim in goal.limits)]
+    changes = constraint_changes(constraints, default_constraints(workload, opts))
+    return (constraints.ttft_ceiling_ms if "ttft_ceiling_ms" in changes else None), []
+
+
+def fast_prefill_fns(hw: Optional[HardwareDescriptor], objective: str, constraints: Constraints,
+                     workload: Optional[Workload], opts: SearchOptions):
+    """Part H in the fast search (calibrate/prefill_limit.py): (propose, judge) for StagedSearch.fast_prefill and
+    fast_prefill_judge, or (None, None) without --fast or without a first-token limit the user set. `propose` reads
+    the leader's measured requests at the selected users and offers at most one adaptive long-prefill trial with the
+    step budget held fixed; `judge` compares that trial with the leader on short and long p95 first-token time,
+    completed work, queue delay and errors."""
+    from rigtune.calibrate import prefill_limit as pl
+
+    if not opts.fast:
+        return None, None
+    limit, metrics = user_ttft_limit(objective, constraints, workload, opts)
+    if limit is None and not any(m.startswith("ttft_") for m in metrics):
+        return None, None
+    reused = workload is not None and (workload.reuses_prefix or bool(workload.shared_system))
+    proposed: Dict[str, Any] = {}
+
+    def observations(trial: TrialResult, users: int):
+        samples = trial.timing.prefill_samples.get(str(users)) if trial.timing is not None else None
+        if not samples or any(p is None for p, *_ in samples):
+            return None  # every request's prompt length is needed to split short from long
+        if reused and any(c is None for _, c, *_ in samples):
+            return None  # a cached prefix whose size the engine did not report: the uncached length is unknown
+        return [pl.PrefillObservation(prompt_tokens=p, cached_tokens=c or 0, ttft_ms=t, output_tokens=o, ok=ok,
+                                      error=None if ok else "failed") for p, c, t, o, ok in samples]
+
+    def duration(trial: TrialResult, users: int) -> Optional[float]:
+        level = trial.metrics.by_concurrency.get(str(users))
+        return level.duration_s if level is not None and level.duration_s else None
+
+    def propose(leader: TrialResult, users: int) -> Optional[Config]:
+        obs = observations(leader, users)
+        if not obs:
+            return None
+        proposal = pl.propose_long_prefill_trial(leader.config, concurrency=users, observations=obs,
+                                                 objective=objective, ttft_limit_ms=limit, goal_metrics=metrics,
+                                                 hw=hw, duration_s=duration(leader, users))
+        if proposal.candidate is not None:
+            proposed[proposal.candidate.key()] = proposal
+        return proposal.candidate
+
+    def judge(baseline: TrialResult, trial: TrialResult, users: int) -> Tuple[bool, str]:
+        proposal = proposed.get(trial.config.key())
+        before, after = observations(baseline, users), observations(trial, users)
+        if proposal is None or proposal.split_tokens is None or not before or not after:
+            raise ValueError("no proposal or measured requests to compare")
+        b = pl.summarize_prefill_groups(before, split_tokens=proposal.split_tokens, duration_s=duration(baseline, users))
+        c = pl.summarize_prefill_groups(after, split_tokens=proposal.split_tokens, duration_s=duration(trial, users))
+        verdict = pl.compare_prefill_trial(b, c, ttft_limit_ms=limit)
+
+        def ms(v: Optional[float]) -> str:
+            return "?" if v is None else f"{v:.0f}"
+
+        queue = ("queue delay p95 not measured" if b.queue_delay_p95_ms is None and c.queue_delay_p95_ms is None
+                 else f"queue delay p95 {ms(b.queue_delay_p95_ms)} -> {ms(c.queue_delay_p95_ms)} ms")
+        return verdict.keep_candidate, (
+            f"threshold {trial.config.long_prefill_token_threshold}: {verdict.reason}; short p95 "
+            f"{ms(b.short.ttft_p95_ms)} -> {ms(c.short.ttft_p95_ms)} ms, long p95 {ms(b.long.ttft_p95_ms)} -> "
+            f"{ms(c.long.ttft_p95_ms)} ms, completed {b.completed_requests} -> {c.completed_requests}, errors "
+            f"{b.errors} -> {c.errors}, {queue}")
+
+    return propose, judge
+
+
+FAST_KERNEL_NOTE = ("--fast: kernel candidates (--kernel, MoE kernel tables included) are not tried in fast mode; "
+                    "run without --fast to try them")
+
+
+def fast_kernel_notes(opts: SearchOptions) -> List[str]:
+    """What a fast search leaves out of --kernel: its kernel stage would come after the optional trials fast mode
+    allows, so its candidates are never launched; say so rather than drop them in silence."""
+    return [FAST_KERNEL_NOTE] if opts.fast and opts.kernel else []
+
+
 def check_fast_options(opts: SearchOptions, hw: HardwareDescriptor, power_mode: str, *,
                        layout: str = "single", phases: str = "unified", skip_calibration: bool = False,
                        constraints: Optional[Constraints] = None, backend: Optional[str] = None) -> None:
@@ -2076,6 +2166,10 @@ def check_fast_options(opts: SearchOptions, hw: HardwareDescriptor, power_mode: 
         raise OptionRefused("--fast needs a GPU backend, --layout single and --phases unified")
     if power_mode != "off":
         raise OptionRefused("--fast cannot tune power settings. Use --power off")
+    if opts.tune_kernels:
+        raise OptionRefused("--fast cannot run --tune-kernels: tuning runs before any trial, outside the fast "
+                            "search's per-trial deadline and the time it holds back for fresh checks. Leave out "
+                            "--tune-kernels, or --fast")
     if opts.rate_check and (opts.arrival_rate is not None or
                             (constraints is not None and constraints.arrival_rate is not None)):
         raise OptionRefused("--fast cannot run the open-loop arrival test. Use --rate-check off")
