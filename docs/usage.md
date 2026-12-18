@@ -346,6 +346,18 @@ vLLM suffix speculation and SGLang n-gram speculation.
 
 ### Search options
 
+#### Serve only the language model
+
+For text traffic on a multimodal checkpoint, use `rigtune plan MODEL --text-only` and
+`rigtune serve MODEL --text-only`. This requires a single vLLM GPU and an installed engine that
+supports `--language-model-only`. It applies to the first launch and every comparison in the search,
+including fresh confirmation. An explicit seed must already include the engine flag. The pick has
+its own cache entry. Image, audio and video inputs are incompatible with this mode.
+
+Planning still charges the ordinary weight and runtime estimates. Check actual memory observations
+and timing on your card before crediting any saving. Without this option the existing retry after
+a multimodal profiling failure is unchanged.
+
 #### Short single-GPU calibration
 
 Add `--fast` to opt into a separate search and cache entry. For example, on a dedicated Linux GPU run

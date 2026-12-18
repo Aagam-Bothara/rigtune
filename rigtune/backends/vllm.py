@@ -1507,7 +1507,7 @@ class VllmBackend(BaseBackend):
             args += ["--enable-prompt-tokens-details"]
         if cfg.kv_tier is not None:
             args += ["--kv-transfer-config", json.dumps(vllm_tier_config(cfg, port))]
-        if cfg.text_only:  # set only by the retry after multimodal profiling failed at start-up
+        if cfg.text_only:
             args += ["--language-model-only"]
         return LaunchSpec(args=args, env=env, runtime_env=kernel_cache_env())
 

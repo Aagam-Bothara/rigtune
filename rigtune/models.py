@@ -353,8 +353,7 @@ class Config(BaseModel):
     kernels: Optional[str] = None
     extra: Dict[str, Any] = Field(default_factory=dict)
     fixed_parallel: bool = False  # extra includes the complete validated seed, even omitted engine defaults
-    # Serve a multimodal model's language model alone (vLLM --language-model-only): set only by the retry after the
-    # engine's multimodal profiling failed at start-up. Such an engine accepts no image, video or audio input.
+    # Explicit --text-only or the retry after failed multimodal profiling. No image, video or audio input.
     text_only: bool = False
     # The memory fraction before a speculation setting lowered it to leave a second model room (SGLang under
     # --speculative all), so undoing or swapping the speculation restores it. Not part of the key: the launch is

@@ -154,6 +154,7 @@ class SearchOptions:
     arrival_rate: Optional[float] = None
     # --rate-check: with an arrival rate, re-measure the pick once with Poisson arrivals at it (search.py).
     rate_check: bool = True
+    text_only: bool = False
     fast: bool = False  # --fast changes the search order and verification policy, never the requested budget
 
     def key(self, objective: Optional[str] = None, constraints: Optional[Constraints] = None,
@@ -170,6 +171,8 @@ class SearchOptions:
         A custom goal (objective "custom") names what it optimises; its limits are in that fingerprint, which covers
         the goal's text. The text itself never goes into a file name: `<` and `>` are not allowed there on Windows."""
         out: Dict[str, str] = {}
+        if self.text_only:
+            out["text_only"] = "on"
         if self.fast:
             out["fast"] = "on"
         if self.drafts != "table" or self.draft:
@@ -315,6 +318,10 @@ def _usable(cached: Optional[Profile], opts: SearchOptions, force_backend: Optio
     ones, and this checks the record itself, so a workload whose default ceiling has changed is not served from a
     pick made for the old one. A profile that recorded no constraints (written before they were) is recalibrated."""
     if cached is None or (force_backend is not None and cached.backend != force_backend):
+        return False
+    if opts.text_only and (cached.backend != "vllm" or not cached.config.text_only
+                           or cached.options.get("text_only") != "on"
+                           or cached.launch_args.count("--language-model-only") != 1):
         return False
     if opts.seed:
         # Older searches could carry the command's flags onto other widths or even choose
@@ -1106,6 +1113,19 @@ def _small_batches(hw: HardwareDescriptor, model: PreparedModel, grid: List[Conf
             else c.model_copy(update={"batch": SMALLEST_BATCH // 2}) for c in grid]
 
 
+def _text_backend(candidates: List[str], reg: Dict[str, BaseBackend], layout: str = "single") -> None:
+    if layout != "single" or "vllm" not in candidates or "vllm" not in reg:
+        raise OptionRefused("--text-only requires single-GPU vLLM")
+    refusal = reg["vllm"].text_only_refusal()
+    if refusal:
+        raise OptionRefused(f"--text-only unavailable. {refusal}")
+
+
+def _text_model(pm: Optional[PreparedModel]) -> None:
+    if pm is None or not pm.arch.multimodal_arch:
+        raise OptionRefused("--text-only needs a recognized multimodal model on vLLM")
+
+
 def prepare_and_plan(
     hw: HardwareDescriptor,
     spec: ModelSpec,
@@ -1119,6 +1139,7 @@ def prepare_and_plan(
     draft: Optional[str] = None,
     hub: str = "on",
     layout: str = "single",
+    text_only: bool = False,
 ) -> PlanResult:
     """Prepare each candidate backend's model, enumerate its grid, keep what fits the workload. Under `layout` "auto"
     or "tp", a model that fits on no single GPU is planned split over the fewest that hold it.
@@ -1127,6 +1148,9 @@ def prepare_and_plan(
     `speculative_all` (--speculative all), each backend also looks up its second models on the Hub; nothing is
     looked up otherwise.
     """
+    if text_only:
+        _text_backend(candidates, reg, layout)
+        candidates = ["vllm"]
     result = PlanResult(hw=hw, spec=spec, candidates=list(candidates))
     min_ctx = workload.min_ctx if workload else 0
     verified = drafts == "verified" or bool(draft)
@@ -1141,6 +1165,8 @@ def prepare_and_plan(
             if quants is not None and allowed == []:
                 raise RuntimeError(f"none of --quant {','.join(quants)} is available on {name}")
             prepared = backend.prepare(spec, hw, quants=allowed)
+            if text_only:
+                _text_model(prepared)
             if prepared.arch.checkpoint_quant:
                 result.notes.append(f"{name}: {spec.hf_id} is stored quantized ({prepared.arch.checkpoint_quant}), "
                                     f"so it is served as stored ({prepared.arch.stored_as}) and no other precision "
@@ -1154,6 +1180,8 @@ def prepare_and_plan(
                 result.notes.append(f"{name}: Hub not asked for optional EAGLE3/MTP inspection; "
                                     "rigtune recalibrate with --hub on can add these methods")
             grid = _candidates(backend, hw, prepared, min_ctx)
+            if text_only:
+                grid = [c.model_copy(update={"text_only": True}) for c in grid]
             if not grid:
                 raise RuntimeError(
                     f"model max context {prepared.arch.max_position_embeddings} < workload minimum {min_ctx}"
@@ -1182,6 +1210,8 @@ def prepare_and_plan(
                 # Re-plan with true file sizes (GGUF sizes are estimates until downloaded).
                 result.feasible[name] = _plan_grid(result, name, backend, prepared, grid, layout)
         except Exception as exc:
+            if text_only and isinstance(exc, OptionRefused):
+                raise
             logger.exception("%s: prepare/plan failed", name)
             result.errors[name] = str(exc)
     return result
@@ -1293,6 +1323,8 @@ def seed_for(hw: HardwareDescriptor, spec: ModelSpec, plan: "PlanResult", reg: D
         raise OptionRefused(f"--seed pins revision {seed.revision}; give it to rigtune as the model's revision "
                             "instead")
     cfg, notes = seed_config(seed, hw, plan.prepared[seed.engine], reg[seed.engine].precisions(hw))
+    if opts and opts.text_only and (not cfg.text_only or explicit_parallel(cfg)):
+        raise OptionRefused("--text-only requires a single-GPU seed with --language-model-only")
     if opts is not None and opts.quants is not None and not opts.allows(cfg.quant):
         # A pick in a precision --quant excludes would never be served (the profile is checked against --quant).
         raise OptionRefused(f"--seed runs {cfg.quant}, which --quant {'+'.join(opts.quants)} excludes")
@@ -1440,6 +1472,11 @@ def calibrate(
     opts = options or SearchOptions()
     workload = workload or get_workload("default")
     check_fast_options(opts, hw, power_mode, constraints=constraints)
+    if opts.text_only:
+        _text_backend(plan.candidates, reg)
+        _text_model(plan.prepared.get("vllm"))
+        plan = dataclasses.replace(plan, candidates=["vllm"], prepared={"vllm": plan.prepared["vllm"]},
+                                   feasible={"vllm": plan.feasible.get("vllm", [])})
     if opts.fast and power_points:
         raise OptionRefused("--fast cannot tune power settings")
     if opts.confirm_rounds < 1:
@@ -1488,6 +1525,16 @@ def calibrate(
     if not fixed and seed_cfg is not None and seed_cfg.extra:
         plan, carried = with_seed_flags(hw, plan, reg, seed_cfg)
         seed_notes += carried
+    if opts.text_only:
+        # Keeping a command's context may regenerate the grid. Explicit mode covers that grid too.
+        rows = plan.feasible.get("vllm", [])
+        if any(c.tp != 1 or c.fixed_parallel or c.backend != "vllm" for c, _ in rows):
+            raise OptionRefused("--text-only requires single-GPU vLLM")
+        marked = []
+        for c, estimate in rows:
+            cfg = c.model_copy(update={"text_only": True})
+            marked.append((cfg, estimate.model_copy(update={"config_key": cfg.key()})))
+        plan = dataclasses.replace(plan, feasible={"vllm": marked})
     feasible = plan.all_feasible
     if keeps is not None and opts.eval_set and not feasible:
         # The gate decides on the planned configurations' first stage, which then never runs: nothing could be
@@ -1836,6 +1883,12 @@ def resolve_profile(
     say("probe")
     hw = hw or probe()
     opts = options or SearchOptions()
+    if opts.text_only:
+        if (force_backend not in (None, "vllm") or phases != "unified" or skip_calibration
+                or layout != "single" or plan_layout != "single"):
+            raise OptionRefused("--text-only requires single-GPU vLLM calibration")
+        force_backend = "vllm"
+        _text_backend(["vllm"], backend_registry())
     check_fast_options(opts, hw, power_mode, layout=layout if layout != "single" else plan_layout,
                        phases=phases, skip_calibration=skip_calibration, constraints=constraints,
                        backend=force_backend)
@@ -1873,7 +1926,8 @@ def resolve_profile(
     say("prepare + plan")
     plan = prepare_and_plan(hw, spec, candidates, reg, materialize=not skip_calibration, workload=workload,
                             quants=opts.search_quants(), speculative_all=opts.speculative_all,
-                            drafts=opts.drafts, draft=opts.draft, hub=opts.hub, layout=plan_layout)
+                            drafts=opts.drafts, draft=opts.draft, hub=opts.hub, layout=plan_layout,
+                            **({"text_only": True} if opts.text_only else {}))
     if skip_calibration and opts.seed:
         say("seed as given")
         return seed_profile(hw, spec, plan, reg, objective, opts, workload=workload)
