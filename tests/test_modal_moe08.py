@@ -87,3 +87,14 @@ def test_too_little_time_is_inconclusive_and_saved(tmp_path):
     job = _job(tmp_path, seconds=30)
     report = mm.run(job)
     assert report["status"] == "INCONCLUSIVE" and (job.out / "progress.json").exists()
+
+
+def test_the_card_is_freed_after_every_trial(tmp_path):
+    report = mm.run(_job(tmp_path))
+    assert [r["after"] for r in report["reaps"]] == [f"trial {t['label']}" for t in report["trials"]]
+
+
+def test_a_card_that_stays_full_stops_the_block_inconclusive(tmp_path, monkeypatch):
+    monkeypatch.setattr(mm.StandIn, "reap", lambda self: {"killed": 0, "used_mib": 90000, "free": False})
+    report = mm.run(_job(tmp_path))
+    assert report["status"] == "INCONCLUSIVE" and "not free" in report["summary"]

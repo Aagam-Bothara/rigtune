@@ -63,6 +63,24 @@ class Failed(Exception):
     """A fixed, safe message for the report."""
 
 
+class Stuck(Exception):
+    """The card could not be freed for the next step: INCONCLUSIVE, never a loss."""
+
+
+FREE_MIB = 2048  # the card counts as free below this much memory in use
+FREE_WAIT_S = 180
+
+
+def _freed(job, lab, after: str) -> None:
+    """After every engine this run started: stop whatever is left of it and wait for the card to be free, or stop
+    the run. A search stopped at its timeout leaves vLLM running in its own session, holding the GPU."""
+    record = lab.reap()
+    job_report = record | {"after": after}
+    if not record.get("free"):
+        raise Stuck(f"the GPU was not free after {after} ({record.get('used_mib')} MiB still in use)")
+    job.reaps.append(job_report)
+
+
 # ------------------------------------------------------------------------------------------------ the pass rules
 def pair_ratio(default: Dict[str, Any], fast: Dict[str, Any]) -> Dict[str, Optional[float]]:
     """Fast over default for one pair, on valid labels/s (the claim) and requests/s (shown beside it)."""
@@ -202,6 +220,7 @@ def _run(job, lab, report: Dict[str, Any]) -> None:
             controls[method] = {"seconds": None, "note": "not run: the setup allowance was spent"}
             continue
         controls[method] = lab.startup(method, be, pm, stock)
+        _freed(job, lab, f"the {method} startup control")
     report["startup"] = controls
     job.save(report)
 
@@ -216,6 +235,7 @@ def _run(job, lab, report: Dict[str, Any]) -> None:
         row = {"argv": argv, "budget": BUDGETS[arm], "home": str(home), "pick": None, "timeout_s": timeout}
         searches[arm] = row
         row.update(lab.search(arm, argv, home, timeout))
+        _freed(job, lab, f"the {arm} search")
         found = find_pick(home) if row.get("rc") == 0 else []
         row["profiles_saved"] = len(found)
         if len(found) == 1:
@@ -261,6 +281,7 @@ def _run(job, lab, report: Dict[str, Any]) -> None:
             v["launches"].append({"label": label, "ok": False, "error": "not run: too little time left"})
             continue
         result, said, outcomes, again = lab.validate(label, be, hw, cfg, model, holdout_file, graded)
+        _freed(job, lab, f"validation launch {label}")
         row = _launch_row(label, result)
         v["launches"].append(row)
         if label in ("stock", "default-1", "fast-1") and said is not None:
@@ -333,6 +354,7 @@ def _summary(report: Dict[str, Any]) -> str:
 def run(job) -> Dict[str, Any]:
     report: Dict[str, Any] = {"stage": "start", "status": "INCONCLUSIVE"}
     lab = StandIn(job) if job.dry else Real(job)
+    job.reaps = []
     try:
         _left(job)
         _run(job, lab, report)
@@ -342,8 +364,11 @@ def run(job) -> Dict[str, Any]:
         report["error"] = "too little time left"
     except Failed as exc:
         report.update(status="FAIL", error=str(exc))
+    except Stuck as exc:
+        report.update(status="INCONCLUSIVE", error=str(exc))
     except Exception as exc:  # never echo an exception's text: it can carry a command or a path
         report.update(status="INCONCLUSIVE", error=type(exc).__name__)
+    report["reaps"] = list(getattr(job, "reaps", []))
     report["summary"] = _summary(report)
     job.save(report)
     return report
@@ -422,6 +447,32 @@ class Real:
         note = "vLLM switched fork back to spawn: not a fork observation" if method == "fork" and overridden else ""
         return {"seconds": None if overridden and method == "fork" else seconds, "note": note or None}
 
+    def reap(self) -> Dict[str, Any]:
+        """Kill every engine or rigtune process this single-use container still runs (never this worker or its
+        parents), then wait for the card's memory to drop. Safe here: nothing else runs in the container."""
+        import psutil
+
+        mine = {os.getpid(), *(p.pid for p in psutil.Process().parents())}
+        killed = 0
+        for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+            if proc.info["pid"] in mine:
+                continue
+            words = " ".join([proc.info.get("name") or "", *(proc.info.get("cmdline") or [])]).lower()
+            if "vllm" in words or "rigtune" in words:
+                try:
+                    proc.kill()
+                    killed += 1
+                except psutil.Error:
+                    pass
+        until = time.monotonic() + min(FREE_WAIT_S, max(0.0, self.job.left()))
+        used = None
+        while True:
+            used = _gpu_used_mib()
+            if used is not None and used < FREE_MIB or time.monotonic() >= until:
+                break
+            time.sleep(2)
+        return {"killed": killed, "used_mib": used, "free": used is not None and used < FREE_MIB}
+
     def search(self, arm, argv, home, timeout) -> Dict[str, Any]:
         home.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ, RIGTUNE_HOME=str(home))
@@ -452,6 +503,15 @@ class Real:
                                        log_dir=self.job.out / "engine-logs", gate=gate)
         result = runner.run(cfg, f"validate {label}")
         return result, gate.labels, gate.outcomes, gate.again
+
+
+def _gpu_used_mib() -> Optional[int]:
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=30).stdout.split()
+        return int(out[0]) if out else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
 
 
 class _Gate:
@@ -509,6 +569,16 @@ class StandIn:
 
     def __init__(self, job):
         self.job = job
+        self.held = False  # like the real card: an engine a step started is still there until reap()
+
+    def _start(self) -> None:
+        if self.held:
+            raise RuntimeError("the GPU is still held by an earlier engine")
+        self.held = True
+
+    def reap(self) -> Dict[str, Any]:
+        killed, self.held = int(self.held), False
+        return {"killed": killed, "used_mib": 300, "free": True}
 
     def seed(self) -> int:
         return 8
@@ -538,12 +608,14 @@ class StandIn:
         return "vllm", None, Config(backend="vllm", quant="ckpt-fp8", ctx=16384, text_only=True)
 
     def startup(self, method, be, pm, cfg):
+        self._start()
         return {"seconds": {"spawn": 95.0, "fork": 66.0}[method], "note": None}
 
     def search(self, arm, argv, home, timeout):
         from rigtune.calibrate.workload import workload_from_file
         from rigtune.models import Config
 
+        self._start()
         home.mkdir(parents=True, exist_ok=True)
         workload_from_file(Path(argv[argv.index("--workload-file") + 1]))  # rigtune must read what we wrote
         batch = 128 if arm == "default" else 96
@@ -576,6 +648,7 @@ class StandIn:
 
         from rigtune.models import TrialMetrics
 
+        self._start()
         lines = holdout_file.read_text(encoding="utf-8").splitlines()
         fault = self.job.fault
         if fault == "timeout" and label == "fast-2":

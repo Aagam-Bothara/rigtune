@@ -74,6 +74,7 @@ def _run(job, lab, report: Dict[str, Any]) -> None:
         report["stage"] = f"trial {label}"
         job.save(report)
         result = moe_table_unloaded(cfg, lab.trial(label, be, hw, cfg, pm, holdout))
+        mp._freed(job, lab, f"trial {label}")
         row = _row(label, cfg, result)
         trials.append(row)
         job.save(report)
@@ -147,6 +148,7 @@ def _summary(report: Dict[str, Any]) -> str:
 def run(job) -> Dict[str, Any]:
     report: Dict[str, Any] = {"stage": "start", "status": "INCONCLUSIVE", "finalist": None, "confirmed": None}
     lab = StandIn(job) if job.dry else Real(job)
+    job.reaps = []
     try:
         mp._left(job)
         _run(job, lab, report)
@@ -155,8 +157,11 @@ def run(job) -> Dict[str, Any]:
         report["error"] = "too little time left"
     except mp.Failed as exc:
         report.update(status="FAIL", error=str(exc))
+    except mp.Stuck as exc:
+        report.update(status="INCONCLUSIVE", error=str(exc))
     except Exception as exc:  # never echo an exception's text
         report.update(status="INCONCLUSIVE", error=type(exc).__name__)
+    report["reaps"] = list(job.reaps)
     report["summary"] = _summary(report)
     job.save(report)
     return report
@@ -220,7 +225,11 @@ class StandIn:
     def __init__(self, job):
         self.job = job
         self.configs: List[Any] = []
-        self.fresh = False
+        self.held = False  # like the real card: a trial's engine is still there until reap()
+
+    def reap(self) -> Dict[str, Any]:
+        killed, self.held = int(self.held), False
+        return {"killed": killed, "used_mib": 300, "free": True}
 
     def seed(self) -> int:
         return 8
@@ -267,6 +276,9 @@ class StandIn:
         from rigtune import kernels, moe_tables
         from rigtune.models import StartupCost, TrialMetrics, TrialResult
 
+        if self.held:
+            raise RuntimeError("the GPU is still held by an earlier engine")
+        self.held = True
         if self.job.fault == "start" and label == "control":
             return TrialResult(config=cfg, stage=label, error="engine did not start", metrics=TrialMetrics())
         dig = kernels.parse(cfg.kernels).get("moecfg") if cfg.kernels else None

@@ -202,3 +202,22 @@ def test_a_search_that_saved_two_profiles_is_not_a_pick(tmp_path, monkeypatch):
     report = mp.run(_job(tmp_path))
     assert report["searches"]["fast"]["profiles_saved"] == 2 and not report["searches"]["fast"]["pick"]
     assert report["status"] == "INCONCLUSIVE"
+
+
+def test_the_card_is_freed_after_every_engine_the_run_started(tmp_path):
+    report = mp.run(_job(tmp_path))
+    after = [r["after"] for r in report["reaps"]]
+    assert len(after) == 2 + 2 + 7 and all(r["free"] for r in report["reaps"])
+    assert after[:2] == [f"the {m} startup control" for m in report["startup"]["order"]]
+
+
+def test_a_card_that_stays_full_stops_the_run_inconclusive(tmp_path, monkeypatch):
+    monkeypatch.setattr(mp.StandIn, "reap", lambda self: {"killed": 1, "used_mib": 90000, "free": False})
+    report = mp.run(_job(tmp_path))
+    assert report["status"] == "INCONCLUSIVE" and "not free" in report["summary"]
+
+
+def test_a_missing_reap_would_be_caught_by_the_stand_in(tmp_path, monkeypatch):
+    monkeypatch.setattr(mp, "_freed", lambda job, lab, after: None)
+    report = mp.run(_job(tmp_path))
+    assert report["status"] == "INCONCLUSIVE"
