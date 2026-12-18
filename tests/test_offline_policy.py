@@ -139,3 +139,22 @@ def test_direct_snapshot_single_file_and_vllm_module(snapshot):
     spec.args = ["python", "-m", "vllm.entrypoints.openai.api_server", "--model", str(root)]
     apply(*trial)
     assert spec.runtime_env == {"HF_HUB_OFFLINE": "1"}
+
+
+@pytest.mark.parametrize("mode,warm,offline", [
+    ("offline", False, False), ("offline", True, True), ("offline-control", True, False)
+])
+def test_vllm_offline_arms_share_one_compile_path(snapshot, mode, warm, offline):
+    from rigtune.backends import startup_policy
+    from rigtune.models import TrialTiming
+
+    root, model = snapshot
+    spec, cfg, model, backend = launch(model, pinned=True)
+    timing = TrialTiming()
+    startup_policy.prepare(spec, mode, timing, cfg, model, backend, warm)
+    assert spec.args[2] == str(root)
+    assert spec.args[4] == "org/model"  # the served name stays the same
+    assert spec.runtime_env == ({"HF_HUB_OFFLINE": "1"} if offline else {})
+    assert timing.startup_trial == ("offline" if offline else "offline-control")
+    assert timing.compile_key_changed is True
+    assert str(root) not in timing.model_dump_json()

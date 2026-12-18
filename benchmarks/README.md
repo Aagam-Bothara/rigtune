@@ -92,6 +92,10 @@ received the change. Check the engine log for overrides. Skips and failed checks
   Caller settings win. An unknown device, launcher or IPC mode keeps the ordinary command.
 - `offline` limits Hub access in a later child only after a successful control of that model and precision
   and a complete local text checkpoint check. Use a local snapshot or an immutable revision.
+  For pinned vLLM Hub IDs compare against `RIGTUNE_STARTUP_TRIAL=offline-control`.
+  Both arms use the verified snapshot path, including the initial online launch.
+  `timing.compile_key_changed` marks a change from the ordinary repo-ID compile key.
+  Compare only matched cache states and identical launch arguments between these arms.
 - `prefetch` requires network-mounted safetensors and at least twice the weight footprint available in RAM.
   vLLM already considers NFS and Lustre automatically. On SGLang 0.5.23 prefetch may change loading
   parallelism. Compare end-to-end time and peak memory.

@@ -46,7 +46,7 @@ def _complete(root: Path, expected: int) -> bool:
     return isinstance(template, str) and bool(template.strip()) and _weights(root, expected)
 
 
-def apply_offline(spec: LaunchSpec, cfg: Config, model: PreparedModel, backend: BaseBackend) -> None:
+def apply_offline(spec: LaunchSpec, cfg: Config, model: PreparedModel, backend: BaseBackend) -> Path | None:
     """After a healthy measurement of this model, restrict just this child's Hub lookups.
 
     Only backend-generated launches are eligible. The default tokenizer follows --revision
@@ -95,5 +95,7 @@ def apply_offline(spec: LaunchSpec, cfg: Config, model: PreparedModel, backend: 
             root = snapshot
         if _complete(root, model.arch.checkpoint_bytes or 0):
             spec.runtime_env["HF_HUB_OFFLINE"] = "1"
+            if backend.name == "vllm" and revision:
+                return root
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         return  # Unreadable, incomplete or changing cache. Leave normal Hub resolution alone.

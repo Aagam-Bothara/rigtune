@@ -851,6 +851,7 @@ class TrialTiming(BaseModel):
     released: Optional[bool] = None  # False on timeout, unknown without telemetry
 
     startup_trial: Optional[str] = None  # requested policy only when applied to this child
+    compile_key_changed: Optional[bool] = None  # both arms use a snapshot instead of a Hub ID
     group_exited: Optional[bool] = None
     poll_cache: bool = Field(default=False, exclude=True)
     levels: Optional[Dict[str, Dict[str, Any]]] = None
