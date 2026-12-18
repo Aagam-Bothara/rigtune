@@ -27,6 +27,10 @@ from rigtune.pairing import is_local
 from rigtune.quantized import PREQUANTIZED
 
 SCHEMA = 1
+# An entry that carries an MoE kernel table set (rigtune.moe_tables), and only such an entry, is schema 2: every other
+# pick still packs as schema 1, byte for byte, and a reader of schema 1 alone refuses schema 2 as "newer".
+SCHEMA_TABLES = 2
+SCHEMA_MAX = SCHEMA_TABLES
 MAX_ENTRY_BYTES = 64 * 1024  # 64 KiB hard ceiling before JSON parsing
 MAX_JSON_DEPTH = 12
 MAX_KV_TIER_HOST_GIB = 1024
@@ -300,8 +304,6 @@ class EntrySettings(_StrictModel):
             return None
         _check_clean_text(v, "kernels", max_len=160)
         parsed = kernels.parse(v)
-        if "moecfg" in parsed:
-            raise ValueError(f"kernel setting 'moecfg' (a staged MoE kernel table) cannot be shared in schema {SCHEMA}")
         for key, val in parsed.items():
             if val.startswith("-"):
                 raise ValueError(f"kernel setting {key!r} value must not start with '-' ({val!r})")
@@ -475,7 +477,7 @@ class EntryAccuracy(_StrictModel):
 class HubEntry(_StrictModel):
     """Immutable, strictly-validated Hub entry for one measured rigtune pick."""
 
-    schema_version: Literal[1] = Field(default=SCHEMA, alias="schema")  # type: ignore[assignment]
+    schema_version: Literal[1, 2] = Field(default=SCHEMA, alias="schema")  # type: ignore[assignment]
     rigtune_version: str
     created_at: str
     title: str = ""
@@ -487,6 +489,18 @@ class HubEntry(_StrictModel):
     metrics: EntryMetrics
     accuracy: Optional[EntryAccuracy] = None
     artifacts: Dict[str, Any] = Field(default_factory=dict)
+    # Schema 2 only: the MoE kernel table set the pick stages (kernels `moecfg`), as rigtune.moe_tables.
+    # transport_record writes it: tables by name, each tuned rows or a sibling card's shipped table by name and sha256.
+    moe_tables: Optional[Dict[str, Any]] = None
+
+    @field_validator("moe_tables")
+    @classmethod
+    def _v_moe_tables(cls, v: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        if v is not None:
+            from rigtune import moe_tables
+
+            moe_tables.check_record(v)
+        return v
 
     @field_validator("rigtune_version")
     @classmethod
@@ -521,6 +535,30 @@ class HubEntry(_StrictModel):
         return v
 
     @model_validator(mode="after")
+    def _v_tables_match_schema(self) -> "HubEntry":
+        """Schema 2 exactly when the pick stages an MoE table set, carrying that set, for one vLLM engine on the card
+        the entry names."""
+        from rigtune import moe_tables
+
+        staged = kernels.parse(self.settings.kernels).get("moecfg") if self.settings.kernels else None
+        if self.schema_version == SCHEMA:
+            if staged is not None or self.moe_tables is not None:
+                raise ValueError(f"a pick that stages an MoE kernel table (moecfg) is schema {SCHEMA_TABLES}")
+            return self
+        if staged is None or self.moe_tables is None:
+            raise ValueError(f"schema {SCHEMA_TABLES} is for a pick that stages an MoE kernel table, with its tables")
+        if self.moe_tables["set"] != staged:
+            raise ValueError(f"the entry's MoE tables are set {self.moe_tables['set']}, and its pick stages {staged}")
+        if self.engine.name != "vllm" or self.settings.replicas != 1:
+            raise ValueError("an MoE kernel table is carried for one vLLM engine")
+        card = moe_tables.vllm_device_name(self.hardware.gpu_name)
+        for name in self.moe_tables["files"]:
+            parsed = moe_tables.parse_name(name)
+            if parsed is None or parsed.device != card:
+                raise ValueError(f"MoE table {name} is not for the entry's card ({card})")
+        return self
+
+    @model_validator(mode="after")
     def _v_hardware_matches_engine(self) -> "HubEntry":
         if self.engine.name.endswith("-cpu"):
             if self.hardware.gpu_count != 0:
@@ -547,6 +585,8 @@ class HubEntry(_StrictModel):
     def to_json(self) -> bytes:
         """Canonical UTF-8 JSON bytes with sorted keys (deterministic for hashing and diffs)."""
         data = self.model_dump(mode="json", by_alias=True)
+        if data.get("moe_tables") is None:  # schema 1: the same bytes as before the field existed
+            data.pop("moe_tables", None)
         return (json.dumps(data, sort_keys=True, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
 
 
@@ -603,14 +643,14 @@ def parse(data: bytes) -> HubEntry:
         raise HubError("refused Hub entry: top-level JSON must be an object")
     _check_depth(raw)
     raw_schema = raw.get("schema")
-    if isinstance(raw_schema, int) and not isinstance(raw_schema, bool) and raw_schema > SCHEMA:
+    if isinstance(raw_schema, int) and not isinstance(raw_schema, bool) and raw_schema > SCHEMA_MAX:
         raise HubSchemaVersionError(
-            f"refused Hub entry: schema {raw_schema} is newer than supported schema {SCHEMA}; update rigtune"
+            f"refused Hub entry: schema {raw_schema} is newer than supported schema {SCHEMA_MAX}; update rigtune"
         )
-    if raw_schema != SCHEMA:
+    if raw_schema not in range(SCHEMA, SCHEMA_MAX + 1) or isinstance(raw_schema, bool):
         raise HubError(
             f"refused Hub entry: schema {_short_repr(raw_schema)} is not supported "
-            f"(this rigtune reads schema {SCHEMA})"
+            f"(this rigtune reads schemas {SCHEMA} to {SCHEMA_MAX})"
         )
     try:
         return HubEntry.model_validate(raw)
@@ -741,9 +781,17 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
             "cannot share a profile calibrated with GPU power_limit_w or sm_clock_mhz locks: "
             "Hub entries do not apply device power or clock limits"
         )
-    if profile.config.kernels and "moecfg" in kernels.parse(profile.config.kernels):
-        raise HubError(f"cannot share a pick that stages an MoE kernel table in schema {SCHEMA}: the Hub carries "
-                       "no tables; carry it with `rigtune bundle export` instead")
+    staged = kernels.parse(profile.config.kernels).get("moecfg") if profile.config.kernels else None
+    tables: Optional[Dict[str, Any]] = None
+    if staged is not None:
+        from rigtune import moe_tables
+
+        if profile.replicas != 1:
+            raise HubError("cannot share an MoE kernel table for replicas: a table is carried for one engine")
+        try:
+            tables = moe_tables.transport_record(staged)
+        except ValueError as exc:
+            raise HubError(f"cannot share this pick's MoE kernel table: {exc}") from None
     models = [profile.prepared, *profile.prepared_all.values()]
     if any(pm is not None and pm.spec.trust_remote_code for pm in models):
         raise HubError("cannot share a profile calibrated with --trust-remote-code")
@@ -891,7 +939,7 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
 
     try:
         entry = HubEntry(
-            schema_version=SCHEMA,
+            schema_version=SCHEMA if tables is None else SCHEMA_TABLES,
             rigtune_version=profile.rigtune_version,
             created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(profile.created_at)),
             title=title,
@@ -951,6 +999,7 @@ def pack(profile: Profile, title: str = "") -> HubEntry:
             ),
             accuracy=_pick_accuracy(profile),
             artifacts={},
+            moe_tables=tables,
         )
     except ValidationError as exc:
         first = exc.errors()[0]
