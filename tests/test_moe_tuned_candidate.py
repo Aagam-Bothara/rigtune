@@ -262,3 +262,25 @@ def test_two_routed_experts_groups_are_refused(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps({**GEMMA_TEXT, "quantization_config": groups}))
     with pytest.raises(ValueError, match="experts"):
         moe_shape(str(tmp_path), SERVER)
+
+
+@pytest.mark.parametrize("where", ["start", "defaults"])
+def test_a_deadline_before_any_row_is_reported_as_the_deadline(setup, monkeypatch, where, tmp_path):
+    fn, leader, _ = setup
+
+    class Late(FakeWorker):
+        def __init__(self, *a, **k):
+            if where == "start":
+                raise tu.WorkerDeadline("the tuning deadline passed")
+            super().__init__(*a, **k)
+
+        def defaults(self, grid):
+            raise tu.WorkerDeadline("the tuning deadline passed")
+    monkeypatch.setattr(tu, "WorkerClient", Late)
+    if where == "defaults":  # no sibling table: the controls come from the worker's defaults
+        import glob
+        import os
+        for path in glob.glob(str(tmp_path / "vllm" / "fused_moe" / "configs" / "*")):
+            os.remove(path)
+    admitted, note = fn()(leader)
+    assert "deadline" in note and "failed" not in note

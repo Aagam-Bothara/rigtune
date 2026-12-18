@@ -743,6 +743,9 @@ def moe_tuned_variant(leader: TrialResult, be: BaseBackend, pm: PreparedModel, m
             notes.append(f"{name}: {res.note}")
             files[name] = res.table
             moe_tune.remember(key, moe_tables.save({name: res.table}, {name: "tuned"}))
+    except moe_tune.WorkerDeadline:  # while the worker started or gave its defaults, before any row was measured
+        return None, (f"{lead}: the tuning deadline passed before any batch size was measured "
+                      f"({time.monotonic() - start:.0f} s spent)")
     except moe_tune.WorkerError as exc:  # refused or failed: nothing is kept, nothing remembered
         return None, f"MoE kernel tuning failed and was discarded: {exc} ({time.monotonic() - start:.0f} s spent)"
     except (ValueError, OSError) as exc:
