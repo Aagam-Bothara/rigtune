@@ -22,7 +22,6 @@ timing claim of the base pilot.
 from __future__ import annotations
 
 import random
-from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List
 
@@ -189,12 +188,9 @@ class Real(mp.Real):
 
     def trial(self, label, be, hw, cfg, pm, holdout):
         from rigtune.calibrate.search import SubprocessTrialRunner
-        from rigtune.calibrate.workload import get_workload, workload_from_file
 
-        template = replace(get_workload("classify-shared"), concurrencies=(mp.USERS,))
         runner = SubprocessTrialRunner(backends={"vllm": be}, models={"vllm": pm}, hw=hw,
-                                       workload=workload_from_file(holdout, template=template),
-                                       log_dir=self.job.out / "engine-logs")
+                                       workload=mp.validation_workload(holdout), log_dir=self.job.out / "engine-logs")
         return runner.run(cfg, f"moe {label}")
 
     def sibling(self, leader, be, pm):

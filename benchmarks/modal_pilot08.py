@@ -47,6 +47,10 @@ MODEL = "RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic"
 REVISION = "24225d6fc3613bb4367d1b48953d2c35722c9135"  # resolved from the Hub on 17 December 2026
 GPU = "RTX PRO 6000 Blackwell Server Edition"
 SEED = f"vllm serve {MODEL} --language-model-only --max-model-len 16384"
+SEED_CTX = 16384
+# The prompts are about 12,451 Gemma tokens (system and excerpt); sized at 4 characters a token, rigtune would plan
+# 16,960 and look past the seed's 16,384 for room. Told the real bound, it plans 13,376, inside the seed's context.
+MAX_PROMPT = 12800
 USERS, HOLDOUT = 64, 300
 BUDGETS = {"default": "30m", "fast": "15m"}
 CAPS = {"setup": 600, "default": 1800, "fast": 900, "validate": 4200}  # seconds, as the plan reserves them
@@ -147,7 +151,8 @@ def _sha(path: Path) -> str:
 
 def _search_argv(arm: str, search_file: Path) -> List[str]:
     argv = ["rigtune", "bench", MODEL, "--seed", SEED, "--text-only", "--optimise", "req_s",
-            "--workload", "classify-shared", "--workload-file", str(search_file), "--budget", BUDGETS[arm], "--save"]
+            "--workload", "classify-shared", "--workload-file", str(search_file), "--max-prompt-tokens", str(MAX_PROMPT),
+            "--budget", BUDGETS[arm], "--save"]
     return argv + ["--fast"] if arm == "fast" else argv
 
 
@@ -164,6 +169,15 @@ def _launch_row(label: str, result) -> Dict[str, Any]:
             "ttft_p95_ms": level.ttft_p95_ms, "prefix_reuse": level.prefix_reuse,
             "reuse_source": level.reuse_source, "cold_pass": dict(m.cold_pass or {}),
             "overlap": (timing.levels if timing is not None and timing.levels else None)}
+
+
+def validation_workload(path: Path):
+    """The held-out lines as every validation launch and MoE trial sends them, with the prompt bound the searches
+    were given."""
+    from rigtune.calibrate.workload import get_workload, workload_from_file
+
+    template = replace(get_workload("classify-shared"), concurrencies=(USERS,))
+    return workload_from_file(path, template=template, max_prompt_tokens=MAX_PROMPT)
 
 
 def find_pick(home: Path) -> List[Path]:
@@ -513,10 +527,8 @@ class Real:
 
     def validate(self, label, be, hw, cfg, model, holdout_file, graded):
         from rigtune.calibrate.search import SubprocessTrialRunner
-        from rigtune.calibrate.workload import get_workload, workload_from_file
 
-        template = replace(get_workload("classify-shared"), concurrencies=(USERS,))
-        workload = workload_from_file(holdout_file, template=template)
+        workload = validation_workload(holdout_file)
         gate = _Gate(self, holdout_file, graded, twice=label == "stock")
         os.environ["RIGTUNE_TRIAL_TIMING"] = "1"  # overlap and valid-load evidence on every launch alike
         runner = SubprocessTrialRunner(backends={"vllm": be}, models={"vllm": model}, hw=hw, workload=workload,
@@ -612,9 +624,9 @@ class StandIn:
     def reports(self):
         class Tok:
             class Enc:
-                def __init__(self, text):
-                    self.ids = range(len(text) // 5)
-                    self.offsets = [(5 * i, 5 * i + 5) for i in range(len(text) // 5)]
+                def __init__(self, text):  # 6 characters a token: long enough to overflow, as the reports do
+                    self.ids = range(len(text) // 6)
+                    self.offsets = [(6 * i, 6 * i + 6) for i in range(len(text) // 6)]
 
             def encode(self, text, add_special_tokens=False):
                 return Tok.Enc(text)
@@ -632,14 +644,18 @@ class StandIn:
         return {"seconds": {"spawn": 95.0, "fork": 66.0}[method], "note": None}
 
     def search(self, arm, argv, home, timeout):
-        from rigtune.calibrate.workload import workload_from_file
+        from rigtune.calibrate.workload import get_workload, workload_from_file
         from rigtune.models import Config
 
         self._start()
         home.mkdir(parents=True, exist_ok=True)
-        workload_from_file(Path(argv[argv.index("--workload-file") + 1]))  # rigtune must read what we wrote
+        cap = int(argv[argv.index("--max-prompt-tokens") + 1]) if "--max-prompt-tokens" in argv else None
+        workload = workload_from_file(Path(argv[argv.index("--workload-file") + 1]),
+                                      template=get_workload("classify-shared"), max_prompt_tokens=cap)
+        # As rigtune plans: a workload needing more context than the seed's makes it try a larger one.
+        ctx = SEED_CTX if workload.min_ctx <= SEED_CTX else 2 * SEED_CTX
         batch = 128 if arm == "default" else 96
-        cfg = Config(backend="vllm", quant="ckpt-fp8", ctx=16384, text_only=True, batch=batch)
+        cfg = Config(backend="vllm", quant="ckpt-fp8", ctx=ctx, text_only=True, batch=batch)
         # Where `rigtune bench --save` puts it: the nested path cache.profile_path gives under that search's home.
         from unittest.mock import patch
 
@@ -669,6 +685,8 @@ class StandIn:
         from rigtune.models import TrialMetrics
 
         self._start()
+        if validation_workload(holdout_file).min_ctx > cfg.ctx:
+            raise RuntimeError("the held-out prompts do not fit the pick's context")
         lines = holdout_file.read_text(encoding="utf-8").splitlines()
         fault = self.job.fault
         if fault == "timeout" and label == "fast-2":

@@ -253,3 +253,21 @@ def test_a_missing_reap_would_be_caught_by_the_stand_in(tmp_path, monkeypatch):
     monkeypatch.setattr(mp, "_freed", lambda job, lab, after: None)
     report = mp.run(_job(tmp_path))
     assert report["status"] == "INCONCLUSIVE"
+
+
+def test_both_searches_and_validation_bound_prompts_so_the_seeds_context_holds(tmp_path):
+    report = mp.run(_job(tmp_path))
+    for arm in ("default", "fast"):
+        argv = report["searches"][arm]["argv"]
+        assert argv[argv.index("--max-prompt-tokens") + 1] == str(mp.MAX_PROMPT) == "12800"
+        assert "/ctx16384/" in report["searches"][arm]["pick"]
+    assert report["status"] == "PASS"
+
+
+def test_without_the_bound_rigtune_would_plan_past_the_seeds_context(tmp_path, monkeypatch):
+    # The stand-in plans context as rigtune does, so a missing --max-prompt-tokens shows in the dry run.
+    real = mp._search_argv
+    monkeypatch.setattr(mp, "_search_argv", lambda arm, f: [a for a in real(arm, f)
+                                                           if a not in ("--max-prompt-tokens", str(mp.MAX_PROMPT))])
+    report = mp.run(_job(tmp_path))
+    assert "/ctx32768/" in report["searches"]["default"]["pick"]
