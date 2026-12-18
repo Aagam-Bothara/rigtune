@@ -826,6 +826,11 @@ class StartupCost(BaseModel):
     after_pools_gib: Optional[float] = None
     after_capture_gib: Optional[float] = None
     rewrites: List[str] = Field(default_factory=list)  # settings the engine said it changed, "cudagraph_mode=NAME"
+    # vLLM's fused-MoE kernel tables (memlog._MOE_MISS / _MOE_HIT): every path it looked in before falling back to
+    # its default kernel config, and every table it loaded. None when no such line was found, so a record without
+    # them is written as before.
+    moe_default: Optional[List[str]] = None
+    moe_loaded: Optional[List[str]] = None
     parsed: List[str] = Field(default_factory=list)  # which lines were found: an empty list read nothing
 
 
