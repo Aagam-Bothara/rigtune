@@ -199,3 +199,201 @@ def test_hub_export_refuses_long_prefill_threshold_in_schema_1():
     )
     with pytest.raises(HubError, match="long_prefill_token_threshold"):
         pack(non_adaptive_profile)
+
+
+# --------------------------------------------------------------------------- H2: proposer, eligibility, and report
+
+
+def _mixed_observations(
+    *,
+    short_ttft_p50: float = 110.0,
+    short_ttft_tail: float = 480.0,
+    long_ttft: float = 650.0,
+    cached_tokens: int = 0,
+    queue_delay: bool = True,
+) -> list:
+    from rigtune.calibrate.prefill_limit import PrefillObservation
+
+    obs = []
+    # 6 short uncached prompts (180..240 tokens, median 210 -> ceil to 16 = 224)
+    short_lens = [180, 195, 205, 215, 230, 240]
+    short_ttfts = [short_ttft_p50 * 0.9, short_ttft_p50, short_ttft_p50 * 1.05, short_ttft_p50 * 1.2, short_ttft_tail * 0.85, short_ttft_tail]
+    for plen, ttft in zip(short_lens, short_ttfts):
+        obs.append(
+            PrefillObservation(
+                prompt_tokens=plen + cached_tokens,
+                cached_tokens=cached_tokens,
+                ttft_ms=ttft,
+                output_tokens=64,
+                queue_delay_ms=ttft * 0.4 if queue_delay else None,
+            )
+        )
+    # 6 long uncached prompts (2400..3600 tokens)
+    long_lens = [2400, 2600, 2900, 3100, 3400, 3600]
+    for i, plen in enumerate(long_lens):
+        obs.append(
+            PrefillObservation(
+                prompt_tokens=plen + cached_tokens,
+                cached_tokens=cached_tokens,
+                ttft_ms=long_ttft + i * 25.0,
+                output_tokens=64,
+                queue_delay_ms=80.0 + i * 10.0 if queue_delay else None,
+            )
+        )
+    return obs
+
+
+def test_propose_long_prefill_trial_mixed_trace_and_fixed_budget():
+    from rigtune.calibrate.search import propose_long_prefill_trial
+
+    base = Config(backend="vllm", quant="bf16", ctx=8192, batch=64, prefill_budget=4096, gpu_memory_utilization=0.9)
+    obs = _mixed_observations(cached_tokens=1000)
+
+    proposal = propose_long_prefill_trial(
+        base,
+        concurrency=8,
+        observations=obs,
+        objective="balanced",
+        ttft_limit_ms=300.0,
+        block_size=16,
+        duration_s=10.0,
+        flags_supported=True,
+    )
+    assert proposal.candidate is not None
+    # Median of [180, 195, 205, 215, 230, 240] is 210 -> ceil(210 / 16) * 16 = 224.
+    assert proposal.threshold == 224
+    assert proposal.candidate.long_prefill_token_threshold == 224
+    assert proposal.candidate.long_prefill_token_threshold_adaptive is True
+    # Total step token budget must stay fixed.
+    assert proposal.candidate.prefill_budget == base.prefill_budget == 4096
+    assert proposal.baseline_report is not None
+    assert proposal.baseline_report.short.count == 6
+    assert proposal.baseline_report.long.count == 6
+    assert proposal.baseline_report.short.ttft_p95_ms is not None
+    assert proposal.baseline_report.long.ttft_p95_ms is not None
+    assert proposal.baseline_report.queue_delay_p95_ms is not None
+    assert proposal.baseline_report.req_s == pytest.approx(1.2)
+
+
+def test_propose_long_prefill_trial_skips_ineligible_workloads():
+    from rigtune.calibrate.prefill_limit import PrefillObservation
+    from rigtune.calibrate.search import propose_long_prefill_trial
+
+    base = Config(backend="vllm", quant="bf16", ctx=8192, batch=64, prefill_budget=4096, gpu_memory_utilization=0.9)
+    mixed = _mixed_observations()
+
+    # 1. Lone request (concurrency == 1): vLLM bypasses the cap (scheduler.py:757-769).
+    p_lone = propose_long_prefill_trial(
+        base, concurrency=1, observations=mixed, objective="balanced", ttft_limit_ms=300.0, flags_supported=True
+    )
+    assert p_lone.candidate is None
+    assert "concurrent" in p_lone.reason.lower()
+
+    # 2. Uniform prompt lengths.
+    uniform = [
+        PrefillObservation(prompt_tokens=1000 + i * 5, ttft_ms=150.0 + i * 40.0, output_tokens=64)
+        for i in range(12)
+    ]
+    p_uniform = propose_long_prefill_trial(
+        base, concurrency=8, observations=uniform, objective="balanced", ttft_limit_ms=300.0, flags_supported=True
+    )
+    assert p_uniform.candidate is None
+
+    # 3. Ambiguous / trimodal prompt lengths.
+    ambiguous = [
+        PrefillObservation(prompt_tokens=t, ttft_ms=120.0 + i * 50.0, output_tokens=64)
+        for i, t in enumerate([200, 210, 220, 950, 980, 1000, 3800, 3900, 4000])
+    ]
+    p_ambig = propose_long_prefill_trial(
+        base, concurrency=8, observations=ambiguous, objective="balanced", ttft_limit_ms=300.0, flags_supported=True
+    )
+    assert p_ambig.candidate is None
+
+    # 4. No first-token objective or limit (throughput without ttft_limit_ms).
+    p_tput = propose_long_prefill_trial(
+        base, concurrency=8, observations=mixed, objective="throughput", ttft_limit_ms=None, flags_supported=True
+    )
+    assert p_tput.candidate is None
+
+    # 5. User lock in Config.extra.
+    locked = base.model_copy(update={"extra": {"long_prefill_token_threshold": 512}})
+    p_locked = propose_long_prefill_trial(
+        locked, concurrency=8, observations=mixed, objective="balanced", ttft_limit_ms=300.0, flags_supported=True
+    )
+    assert p_locked.candidate is None
+
+    # 6. No short-request TTFT delay (flat fast short requests well under limit).
+    fast_short = _mixed_observations(short_ttft_p50=35.0, short_ttft_tail=42.0)
+    p_fast = propose_long_prefill_trial(
+        base, concurrency=8, observations=fast_short, objective="balanced", ttft_limit_ms=300.0, flags_supported=True
+    )
+    assert p_fast.candidate is None
+
+    # 7. Threshold >= effective budget (no meaningful split below budget).
+    tiny_budget = base.model_copy(update={"prefill_budget": 192})
+    p_budget = propose_long_prefill_trial(
+        tiny_budget, concurrency=8, observations=mixed, objective="balanced", ttft_limit_ms=300.0, flags_supported=True
+    )
+    assert p_budget.candidate is None
+
+    # 8. Encoder-decoder or unsupported flags or non-vllm backend.
+    assert propose_long_prefill_trial(
+        base, concurrency=8, observations=mixed, objective="balanced", ttft_limit_ms=300.0, flags_supported=False
+    ).candidate is None
+    assert propose_long_prefill_trial(
+        base, concurrency=8, observations=mixed, objective="balanced", ttft_limit_ms=300.0,
+        flags_supported=True, is_encoder_decoder=True,
+    ).candidate is None
+    sgl = base.model_copy(update={"backend": "sglang"})
+    assert propose_long_prefill_trial(
+        sgl, concurrency=8, observations=mixed, objective="balanced", ttft_limit_ms=300.0, flags_supported=True
+    ).candidate is None
+
+
+def test_compare_prefill_trial_accepts_win_and_rejects_starvation_limit_and_tie():
+    from rigtune.calibrate.prefill_limit import (
+        PrefillObservation,
+        compare_prefill_trial,
+        summarize_prefill_groups,
+    )
+
+    base_obs = _mixed_observations(short_ttft_p50=120.0, short_ttft_tail=520.0, long_ttft=680.0)
+    base_rep = summarize_prefill_groups(base_obs, split_tokens=1000, duration_s=10.0)
+
+    # Clear win: short p95 drops from ~500ms to ~180ms, long p95 stays ~700ms, same completed work & 0 errors.
+    win_obs = _mixed_observations(short_ttft_p50=95.0, short_ttft_tail=185.0, long_ttft=710.0)
+    win_rep = summarize_prefill_groups(win_obs, split_tokens=1000, duration_s=10.0)
+    res_win = compare_prefill_trial(base_rep, win_rep, ttft_limit_ms=300.0)
+    assert res_win.keep_candidate is True
+    assert res_win.verdict == "accept"
+    assert res_win.short_ttft_p95_ratio is not None and res_win.short_ttft_p95_ratio < 0.5
+
+    # Tie (within noise: <10% short improvement): rejected.
+    tie_obs = _mixed_observations(short_ttft_p50=118.0, short_ttft_tail=495.0, long_ttft=680.0)
+    tie_rep = summarize_prefill_groups(tie_obs, split_tokens=1000, duration_s=10.0)
+    res_tie = compare_prefill_trial(base_rep, tie_rep, ttft_limit_ms=600.0)
+    assert res_tie.keep_candidate is False
+    assert res_tie.verdict == "reject_tie"
+
+    # Missed user TTFT limit: short p95 improved from 520ms to 360ms, but still misses 300ms ceiling.
+    miss_obs = _mixed_observations(short_ttft_p50=100.0, short_ttft_tail=360.0, long_ttft=700.0)
+    miss_rep = summarize_prefill_groups(miss_obs, split_tokens=1000, duration_s=10.0)
+    res_miss = compare_prefill_trial(base_rep, miss_rep, ttft_limit_ms=300.0)
+    assert res_miss.keep_candidate is False
+    assert res_miss.verdict == "reject_limit"
+
+    # Starvation: short p95 wins, but long p95 doubles (1500ms vs ~800ms).
+    starve_obs = _mixed_observations(short_ttft_p50=90.0, short_ttft_tail=180.0, long_ttft=1500.0)
+    starve_rep = summarize_prefill_groups(starve_obs, split_tokens=1000, duration_s=10.0)
+    res_starve = compare_prefill_trial(base_rep, starve_rep, ttft_limit_ms=300.0)
+    assert res_starve.keep_candidate is False
+    assert res_starve.verdict == "reject_starvation"
+
+    # Error regression: candidate introduces a failed request.
+    err_obs = list(win_obs)
+    err_obs[-1] = PrefillObservation(prompt_tokens=3600, ttft_ms=None, output_tokens=0, ok=False, error="timeout")
+    err_rep = summarize_prefill_groups(err_obs, split_tokens=1000, duration_s=10.0)
+    res_err = compare_prefill_trial(base_rep, err_rep, ttft_limit_ms=300.0)
+    assert res_err.keep_candidate is False
+    assert res_err.verdict == "reject_errors"
+    assert err_rep.errors == 1
