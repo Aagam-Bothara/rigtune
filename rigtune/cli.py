@@ -2966,7 +2966,6 @@ def pull(
         for note in ready.notes:
             say(f"your command: {note}", "dim")
         if check_only:
-            pl.forget_tables(ready.stored_tables)  # kept only by a pull that goes on to measure
             say("The pick passed every check a launch here would make. Nothing was started; leave out --check-only to "
                 "measure it.")
             return
@@ -2987,7 +2986,6 @@ def pull(
     for line in said:
         say(line)
     if not won:
-        pl.forget_tables(ready.stored_tables)  # a pick that is not saved needs no table here
         raise typer.Exit(1)
     path = pl.save(ready, result, cons, repeats, time.monotonic() - started)
     say(f"saved {path}; nothing is served until you run")

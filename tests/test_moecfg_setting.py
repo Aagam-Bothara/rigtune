@@ -207,3 +207,15 @@ def test_compare_records_the_tables_folder_it_launched_with(monkeypatch, stored,
     env = bc.launch_env_shown(Config(backend="vllm", quant="bf16", kernels=f"moecfg={stored}"), {"A": "1"})
     assert env == {"A": "1", mt.ENV: str(mt.store_dir() / "staged" / stored)}
     assert bc.launch_env_shown(Config(backend="vllm", quant="bf16"), {"A": "1"}) == {"A": "1"}
+
+
+def test_a_failed_staging_step_is_a_launch_prep_error_and_spawns_nothing(monkeypatch, spawn_sees):
+    from rigtune.backends.base import LaunchPrepError, LaunchSpec, Process
+
+    def boom():
+        raise PermissionError("C:/private/path is read-only")
+    spec = LaunchSpec(args=["vllm"], prestart=[boom])
+    with pytest.raises(LaunchPrepError) as exc:
+        Process(spec, 8000, "http://127.0.0.1:8000/health").start()
+    assert isinstance(exc.value, OSError) and "PermissionError" in str(exc.value)
+    assert spawn_sees[0] == []

@@ -83,6 +83,11 @@ class LaunchSpec:
 _trial_launch: ContextVar[Callable[[Process], ContextManager]] = ContextVar("trial_launch", default=nullcontext)
 
 
+class LaunchPrepError(OSError):
+    """A LaunchSpec.prestart step failed (staging an MoE table set): nothing was spawned. An OSError, so every caller
+    that treats a failed start as one still does; one that can say more names it."""
+
+
 class Process:
     """A launched backend server: subprocess + readiness probe + logs."""
 
@@ -104,7 +109,10 @@ class Process:
 
     def start(self) -> "Process":
         for step in self.spec.prestart:  # before anything is spawned: a failed step starts nothing
-            step()
+            try:
+                step()
+            except Exception as exc:  # noqa: BLE001  its own message may name private paths: only its kind
+                raise LaunchPrepError(f"staging the MoE kernel table failed ({type(exc).__name__})") from exc
         env = dict(os.environ)
         env.update(self.spec.env)
         for name, value in self.spec.runtime_env.items():

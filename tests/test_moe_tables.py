@@ -197,3 +197,10 @@ def test_a_shipped_entry_must_name_a_listed_sibling(shipped):
 
 def test_a_name_with_a_trailing_newline_is_not_a_table_name():
     assert mt.parse_name(SERVER + "\n") is None and mt.sibling_name(SERVER + "\n") is None
+
+
+def test_a_pending_set_is_read_but_never_written(tmp_home):
+    with mt.pending({SERVER: TABLE}, {SERVER: "tuned"}) as dig:
+        assert mt.load(dig)["files"] == {SERVER: mt.validate_table(TABLE)}
+        assert not (mt.store_dir() / f"{dig}.json").exists()
+    assert mt.load(dig) is None

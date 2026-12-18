@@ -213,9 +213,9 @@ class WorkerClient:
         # original sit rigtune's modules (memory.py, models.py, ...), which would shadow what vLLM imports.
         self._dir = tempfile.mkdtemp(prefix="rigtune-moe-worker-")
         copy = os.path.join(self._dir, os.path.basename(script))
-        shutil.copyfile(script, copy)
         kwargs: Dict[str, object] = {"start_new_session": True} if os.name == "posix" else {}
         try:
+            shutil.copyfile(script, copy)
             self._proc = subprocess.Popen([python, copy], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                           stderr=subprocess.DEVNULL, text=True, encoding="utf-8", **kwargs)
         except BaseException:  # nothing started: nothing else would remove the copy

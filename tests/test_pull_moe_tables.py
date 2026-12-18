@@ -49,8 +49,10 @@ def test_a_tuned_table_is_checked_stored_and_launched(world, engine):  # noqa: F
     record = _record({A100: {"tuned": TABLE}})
     assert mt.load(record["set"]) is None  # published elsewhere: not on this machine yet
     ready = _check(world, **_tables(record))
-    assert mt.load(record["set"])["files"] == {A100: mt.validate_table(TABLE)}
+    assert mt.load(record["set"]) is None  # checked, not stored: only a pull that measures the pick stores it
     assert ready.profile.config.kernels == f"moecfg={record['set']}"
+    pulled.store_tables(ready)
+    assert mt.load(record["set"])["files"] == {A100: mt.validate_table(TABLE)}
 
 
 def test_a_shipped_table_is_rebuilt_from_this_machines_vllm(world, engine, tmp_path, monkeypatch):  # noqa: F811
@@ -59,7 +61,7 @@ def test_a_shipped_table_is_rebuilt_from_this_machines_vllm(world, engine, tmp_p
     (tmp_path / H100).write_text(json.dumps(TABLE))
     record = {"format": 1, "set": mt.digest({A100: TABLE}),
               "files": {A100: {"shipped": H100, "sha256": mt.table_sha256(TABLE)}}}
-    _check(world, **_tables(record))
+    pulled.store_tables(_check(world, **_tables(record)))
     assert mt.load(record["set"])["sources"] == {A100: f"shipped:{H100}"}
     (tmp_path / H100).write_text(json.dumps({"1": ROW}))  # this vLLM ships something else under that name
     mt.store_dir().joinpath(f"{record['set']}.json").unlink()
@@ -151,7 +153,7 @@ def test_a_table_this_machine_had_already_is_kept_on_a_refusal(world, engine, mo
     assert mt.load(record["set"]) is not None
 
 
-def test_check_only_and_a_pick_not_recommended_leave_no_table_behind(world, engine):  # noqa: F811
+def test_check_only_stores_nothing_and_a_measured_pick_keeps_its_table(world, engine):  # noqa: F811
     record = _record({A100: {"tuned": TABLE}})
     ref = world.publish(**_tables(record))
     out = world.invoke(ref, "--check-only")
@@ -160,4 +162,4 @@ def test_check_only_and_a_pick_not_recommended_leave_no_table_behind(world, engi
     world.speeds["rigtune"] = [600.0, 600.0]  # slower than the stock set-up: not recommended
     out = world.invoke(ref)
     assert out.exit_code == 1 and "not recommended" in out.output
-    assert mt.load(record["set"]) is None
+    assert mt.load(record["set"]) is not None  # stored when it was measured, and never removed: small and shared

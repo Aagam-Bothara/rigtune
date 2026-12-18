@@ -20,13 +20,14 @@ folder lacks theirs; the LoRA path is taken only with LoRA, which rigtune never 
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from rigtune import paths
 
@@ -177,6 +178,8 @@ def load(dig: str) -> Optional[Dict[str, Any]]:
     """The stored record of a table set, checked against its digest, or None when this machine does not have it.
     Raises ValueError for a record whose content no longer matches its name."""
     path = _record_path(dig)
+    if dig in _PENDING:
+        return _PENDING[dig]
     if not path.is_file():
         return None
     record = json.loads(path.read_text(encoding="utf-8"))
@@ -187,12 +190,20 @@ def load(dig: str) -> Optional[Dict[str, Any]]:
     return record
 
 
-def delete(dig: str) -> None:
-    """Remove set `dig` and its staged folder from this machine's store; nothing when it is not there."""
-    import shutil
+_PENDING: Dict[str, Dict[str, Any]] = {}  # sets being checked, read as stored without being written (pending)
 
-    _record_path(dig).unlink(missing_ok=True)
-    shutil.rmtree(staged_dir(dig), ignore_errors=True)
+
+@contextlib.contextmanager
+def pending(files: Dict[str, Any], sources: Dict[str, str]) -> Iterator[str]:
+    """Set (`files`, `sources`) as `load` reads it while the block runs, without writing it: a pull checks a pick that
+    stages it before deciding to keep it. Yields its digest."""
+    tables = canonical_files(files)
+    dig = digest(tables)
+    _PENDING[dig] = {"format": FORMAT, "files": tables, "sources": {n: sources.get(n, "unknown") for n in tables}}
+    try:
+        yield dig
+    finally:
+        _PENDING.pop(dig, None)
 
 
 def stage(dig: str) -> Path:

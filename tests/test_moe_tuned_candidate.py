@@ -262,3 +262,40 @@ def test_two_routed_experts_groups_are_refused(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps({**GEMMA_TEXT, "quantization_config": groups}))
     with pytest.raises(ValueError, match="experts"):
         moe_shape(str(tmp_path), SERVER)
+
+
+@pytest.mark.parametrize("where", ["start", "defaults"])
+def test_a_deadline_before_any_row_is_reported_as_the_deadline(setup, monkeypatch, where, tmp_path):
+    fn, leader, _ = setup
+
+    class Late(FakeWorker):
+        def __init__(self, *a, **k):
+            if where == "start":
+                raise tu.WorkerDeadline("the tuning deadline passed")
+            super().__init__(*a, **k)
+
+        def defaults(self, grid):
+            raise tu.WorkerDeadline("the tuning deadline passed")
+    monkeypatch.setattr(tu, "WorkerClient", Late)
+    if where == "defaults":  # no sibling table: the controls come from the worker's defaults
+        import glob
+        import os
+        for path in glob.glob(str(tmp_path / "vllm" / "fused_moe" / "configs" / "*")):
+            os.remove(path)
+    admitted, note = fn()(leader)
+    assert "deadline" in note and "failed" not in note
+
+
+@pytest.mark.parametrize("groups, said", [
+    (_quant(dict(CHANNEL, targets=["re:.*(shared_)?experts.*"]), dict(TENSOR, targets=["re:.*self_attn.*"])),
+     "group_0 targets re:.*(shared_)?experts.*, which names shared experts too"),
+    (_quant(dict(CHANNEL, targets=["re:.*experts.0.*"]), dict(TENSOR, targets=["re:.*experts.1.*"])),
+     "group_0 and group_1 both target routed experts"),
+    (_quant(dict(CHANNEL, targets=["Linear"]), dict(TENSOR, targets=["Embedding"])),
+     "none of its 2 quantization groups names the experts"),
+])
+def test_why_the_experts_group_is_not_known_is_said(tmp_path, groups, said):
+    (tmp_path / "config.json").write_text(json.dumps({**GEMMA_TEXT, "quantization_config": groups}))
+    with pytest.raises(ValueError) as exc:
+        moe_shape(str(tmp_path), SERVER)
+    assert said in str(exc.value)

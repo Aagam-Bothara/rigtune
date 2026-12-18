@@ -9,6 +9,7 @@ from typing import Iterator, Tuple
 
 from rigtune import cache, seed
 from rigtune.backends import Process, free_port, get_backend
+from rigtune.backends.base import LaunchPrepError
 from rigtune.hardware import probe
 from rigtune.models import PreparedModel, Profile, flag_name
 
@@ -119,6 +120,9 @@ def agent_engine(model: str, profile_path: Path, deadline: float) -> Iterator[Tu
             ready = proc.wait_ready(timeout=_remaining(deadline))
         except TimeoutError:
             raise
+        except LaunchPrepError as exc:  # before the engine: its installation is not the problem
+            raise ValueError(f"could not start {profile.backend}: {exc}; see rigtune's MoE table store and {log}"
+                             ) from None
         except OSError:
             raise ValueError(f"could not start {profile.backend}, check the engine installation and {log}") from None
         _remaining(deadline)
