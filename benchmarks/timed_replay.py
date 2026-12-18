@@ -321,10 +321,13 @@ def diagnostic_totals(found):
 
 
 def _diagnose(groups):
-    found = [d for g in groups for d in g]
+    """groups: (a calibration's diagnostics, whether its recorded order verified)."""
+    found = [d for g, _ in groups for d in g]
     if not found:
         return
-    print(f"Start-up diagnostics ({len(found)} timed attempts)")
+    unsure = sum(len(g) for g, conclusive in groups if not conclusive)
+    marked = f"; {unsure} from calibrations whose recorded order is inconclusive" if unsure else ""
+    print(f"Start-up diagnostics ({len(found)} timed attempts{marked})")
     for name, counts in diagnostic_totals(found).items():
         print(f"  {name} " + " ".join(f"{k}={v}" for k, v in counts.items()))
 
@@ -379,7 +382,8 @@ def main(argv=None):
                 raise Missing("no ledger records")
             for cal in calibrations:
                 trace = audit(cal, args.budget)
-                diagnosed.append(diagnostics(cal))  # what each attempt's engine log said, whatever its order
+                # What each attempt's engine log said, kept whatever the order shows, marked where it is inconclusive.
+                diagnosed.append((diagnostics(cal), not trace.problem))
                 print(f"{path.parent.name} {cal.calibration_id[:8]}  original slack {_seconds(trace.slack)}s")
                 levels = ((row.get("timing") or {}).get("levels") or {} for row in cal.trials)
                 if polled := polling_note(level for group in levels for level in group.values()):
