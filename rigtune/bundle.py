@@ -190,7 +190,10 @@ def import_(bundle: Path, hw: HardwareDescriptor, cache_dir: Optional[Path] = No
 
         if record is None or moe is None or not isinstance(record, dict) or record.get("set") != moe:
             raise BundleError(f"refused: the bundle's {MOE_TABLES!r} does not match its pick's MoE table set")
-        device = moe_tables.vllm_device_name(hw.gpu.name) if hw.gpu is not None else None
+        if hw.gpu is None:  # a table is for one card: with none to check against, none is accepted
+            return ImportResult(profile=profile, refusals=["its MoE kernel table is for a GPU, and this machine has no "
+                                                           "GPU"])
+        device = moe_tables.vllm_device_name(hw.gpu.name)
         try:
             moe_files = moe_tables.check_transport(record, device)
         except ValueError as exc:

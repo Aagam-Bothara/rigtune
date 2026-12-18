@@ -173,3 +173,12 @@ def test_a_record_nested_too_deep_is_refused_cleanly(tmp_home, tmp_path, a100_pr
             new.addfile(m, io.BytesIO(data))
     with pytest.raises(bd.BundleError, match="not JSON"):
         bd.import_(out, make_hw("a100"), cache_dir=tmp_path / "dst")
+
+
+def test_a_machine_without_a_gpu_refuses_a_table(tmp_home, tmp_path, monkeypatch, a100_profile):
+    dig = mt.save({A100: {"1": ROW}}, {A100: "tuned"})
+    bd.export(_with_table(a100_profile, dig), tmp_path / "b.tar", cache_dir=tmp_path / "empty")
+    _move_home(monkeypatch, tmp_path, "other")
+    cpu = make_hw("a100").model_copy(update={"gpus": []})
+    res = bd.import_(tmp_path / "b.tar", cpu, cache_dir=tmp_path / "dst")
+    assert any("no GPU" in r for r in res.refusals) and mt.load(dig) is None
