@@ -27,7 +27,7 @@ from rigtune.backends.base import BaseBackend
 from rigtune.calibrate import doctor
 from rigtune.bench.references import OllamaReference, ollama_tag_for, reference_configs
 from rigtune.bench.rows import ExtraRow
-from rigtune.calibrate.objectives import CUSTOM, Constraints, parse_goal, resolve_goal
+from rigtune.calibrate.objectives import CUSTOM, METRICS, Constraints, Goal, parse_goal, resolve_goal
 from rigtune.calibrate.search import SubprocessTrialRunner, TrialRunner
 from rigtune.calibrate.workload import Workload, get_workload
 from rigtune.hardware import hardware_hash
@@ -71,6 +71,8 @@ class RunRecord(BaseModel):
     scored_tok_s: Optional[float] = None
     scored_ttft_p95_ms: Optional[float] = None
     scored_tpot_ms: Optional[float] = None
+    # Completed requests per second at the scored level, under a goal that names req_s; else left out of the file.
+    scored_req_s: Optional[float] = None
     error: Optional[str] = None  # the first line, for a run that failed
     started_at: Optional[float] = None  # wall clock, seconds since the epoch
     ended_at: Optional[float] = None
@@ -78,6 +80,13 @@ class RunRecord(BaseModel):
     level_answers: Dict[str, AnswerStats] = Field(default_factory=dict)  # every level's, by number of users
     gpu_state: List[Dict[str, Any]] = Field(default_factory=list)  # each GPU's power limit, temperature
     engine_logs: List[str] = Field(default_factory=list)  # the engine log files it wrote, by name
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_req_s(self, handler) -> Dict[str, Any]:
+        data = handler(self)
+        if data.get("scored_req_s") is None:
+            data.pop("scored_req_s", None)
+        return data
 
 
 class AnswerCheck(BaseModel):
@@ -125,6 +134,9 @@ class ComparisonRow(BaseModel):
     # A custom goal's optimised metric at the scored level (objectives.Goal.reader); unset under a preset, and then
     # left out of the file, so a preset comparison is written exactly as before goals.
     scored_objective: Optional[float] = None
+    # Completed requests per second at the scored level, under a goal that names req_s (as optimised or limited);
+    # else unset and left out of the file.
+    scored_req_s: Optional[float] = None
     meets_slo: Optional[bool] = None
     calibration_seconds: float = 0.0
     calibration_trials: int = 0
@@ -144,7 +156,7 @@ class ComparisonRow(BaseModel):
     @model_serializer(mode="wrap")
     def _omit_unset_provenance(self, handler) -> Dict[str, Any]:
         data = _drop(handler(self), ("kind", "source", "run_records", "answer_check", "launch_env",
-                                     "scored_objective"))
+                                     "scored_objective", "scored_req_s"))
         if self.gpus == 1:  # written only for a multi-GPU row, so a one-GPU row reads as it always did
             data.pop("gpus", None)
         return data
@@ -220,6 +232,11 @@ def results_path(hw_hash: str, spec: ModelSpec, workload: str, objective: str, o
     return (out or results_dir()) / f"{hw_hash}__{spec.safe_id}__{workload}__{objective}.json"
 
 
+def _names_req_s(goal: Goal) -> bool:
+    """Whether a goal optimises or limits completed requests per second, so its rows record them."""
+    return goal.optimise == "req_s" or any(lim.metric == "req_s" for lim in goal.limits)
+
+
 def _score_row(row: ComparisonRow, objective: str, cons: Constraints) -> None:
     """Fill the scored_* fields from the concurrency level the objective would pick."""
     from rigtune.calibrate.objectives import rank
@@ -243,6 +260,8 @@ def _score_row(row: ComparisonRow, objective: str, cons: Constraints) -> None:
     if objective == CUSTOM:
         goal = resolve_goal(objective, cons).for_trial(tr)
         row.scored_objective = goal.reader(goal.optimise)(m)
+        if _names_req_s(goal):
+            row.scored_req_s = METRICS["req_s"].read(m)
     row.meets_slo = ranked[0].feasible
 
 
@@ -255,7 +274,7 @@ def run_record(row: ComparisonRow, repeat: int, position: int, started: Optional
                      scored_concurrency=row.scored_concurrency,
                      scored_tok_s=row.scored_tok_s if row.ok else None,
                      scored_ttft_p95_ms=row.scored_ttft_p95_ms, scored_tpot_ms=row.scored_tpot_ms,
-                     error=error, started_at=started, ended_at=ended,
+                     scored_req_s=row.scored_req_s if row.ok else None, error=error, started_at=started, ended_at=ended,
                      answers=level.answers if level is not None else row.metrics.answers,
                      level_answers={k: m.answers for k, m in row.metrics.by_concurrency.items()
                                     if m.answers is not None})
@@ -1208,17 +1227,21 @@ def to_markdown(result: ComparisonResult) -> str:
     if result.goal is not None:  # a custom goal names its own limits; the TTFT field is only the workload's
         limits = f"`{result.goal}`" + (f" (TPOT ≤ {result.tpot_ceiling_ms:.0f} ms)" if result.tpot_ceiling_ms
                                        else "")
+    # req/s is a column only for a goal that names it, so every other report reads exactly as before.
+    req = result.goal is not None and _names_req_s(parse_goal(result.goal))
     lines = [
         f"**{result.gpu or result.cpu}** · {result.model_id} · workload `{result.workload}` · objective "
         f"`{result.objective}` {limits}",
         "",
-        "| runtime / config | tok/s | TTFT p50 | TTFT p95 | TPOT | peak mem | W | J/tok | SLO | calib |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        f"| runtime / config | tok/s |{' req/s |' if req else ''} TTFT p50 | TTFT p95 | TPOT | peak mem | W | J/tok "
+        "| SLO | calib |",
+        "|---|---|---|---|---|---|---|---|---|---|" + ("---|" if req else ""),
     ]
     for r in result.rows:
         name = f"**rigtune** → {r.config_key}" if r.label == "rigtune" else f"{r.label} ({r.config_key})"
         if not r.ok:
-            lines.append(f"| {name} | failed: {(r.error or '').splitlines()[0][:60]} | | | | | | | | |")
+            lines.append(f"| {name} | failed: {(r.error or '').splitlines()[0][:60]} | | | | | | | | |"
+                         + (" |" if req else ""))
             continue
         m = r.metrics
         calib = f"{r.calibration_seconds:.0f}s / {r.calibration_trials}" if r.label == "rigtune" else "-"
@@ -1226,7 +1249,8 @@ def to_markdown(result: ComparisonResult) -> str:
         spread = (f" (median of {r.repeats}, spread {r.tok_s_spread_pct:.1f}%)"
                   if r.repeats > 1 and r.tok_s_spread_pct is not None else "")
         lines.append(
-            f"| {name} | {_f(r.scored_tok_s)} @c{r.scored_concurrency}{spread} | {_f(r.scored_ttft_ms)} | "
+            f"| {name} | {_f(r.scored_tok_s)} @c{r.scored_concurrency}{spread} | "
+            + (f"{_f(r.scored_req_s, 2)} | " if req else "") + f"{_f(r.scored_ttft_ms)} | "
             f"{_f(r.scored_ttft_p95_ms)} | {_f(r.scored_tpot_ms, 1)} | {mem} GB | {_f(m.power_w)} | "
             f"{_f(r.scored_joules_per_token, 3)} | {'yes' if r.meets_slo else 'no'} | {calib} |"
         )
