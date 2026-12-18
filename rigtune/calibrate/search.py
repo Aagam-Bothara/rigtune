@@ -157,7 +157,7 @@ STARTUP_CAUSES = (MM_PROFILING_FAILED, LOAD_FAILED, SUFFIX_FAILED, ARCTIC_PLUGIN
 FAILURE_KINDS = ("oom_startup", "mm_profiling", "load_failure", "suffix_unusable", "arctic_plugin", "startup_other",
                  "power_unavailable", "request_failures", "crashed", "skipped_budget", "skipped_blocked",
                  "draft_refused", "draft_unavailable", "kernel_refused", "quant_refused", "drafter_refused",
-                 "env_killed", "startup_experiment")
+                 "env_killed", "startup_experiment", "prefill_rejected")
 # The start of an env_killed trial's error. Its text names no cause the search acts on (no "out of memory", no "failed
 # to start"), so no rule that blames a configuration for its failure can read it as one.
 ENV_KILLED = "killed by the machine"
@@ -168,6 +168,7 @@ _CAUSE_KINDS = {MM_PROFILING_FAILED: "mm_profiling", LOAD_FAILED: "load_failure"
 _START_FAILURES = {*_CAUSE_KINDS.values(), "oom_startup", "draft_refused", "draft_unavailable",
                    "kernel_refused", "drafter_refused"}
 BUDGET_SKIPPED = "skipped: calibration budget reached"
+_LONG_PREFILL_FIELDS = {"long_prefill_token_threshold", "long_prefill_token_threshold_adaptive"}
 KERNEL_REFUSED = "the engine refused a kernel setting"
 
 # How an engine says it will not start with a kernel setting. Whole phrases, read in vLLM v0.29.0 / v0.33.0:
@@ -1306,6 +1307,9 @@ class StagedSearch:
     _quant_blocked: set = field(default_factory=set)
     fast: bool = False
     fast_prefill: Optional[Callable[[TrialResult, int], Optional[Config]]] = None
+    # Part H's own check of the long-prefill trial against the leader it was proposed on, at the same users
+    # (calibrate/prefill_limit.compare_prefill_trial): (keep, why). A rejected trial is kept out of the pick.
+    fast_prefill_judge: Optional[Callable[[TrialResult, TrialResult, int], Tuple[bool, str]]] = None
     _replaced: Optional[str] = field(default=None, init=False)
     _grid: Sequence[Config] = field(default=(), init=False)
     _costs: Costs = field(default_factory=Costs, init=False)
@@ -2179,8 +2183,8 @@ class StagedSearch:
         if self.fast_prefill and base.backend == "vllm" and not winner.metrics.failed:
             trial = self.fast_prefill(winner, users)
             if (trial is not None and legal(trial) and trial != base
-                    and trial.model_dump(exclude={"long_prefill_token_threshold"})
-                    == base.model_dump(exclude={"long_prefill_token_threshold"})):
+                    and trial.model_dump(exclude=_LONG_PREFILL_FIELDS)
+                    == base.model_dump(exclude=_LONG_PREFILL_FIELDS)):
                 return "long-prefill", trial, "competing uncached prompt lengths"
 
         stages = list(self.variant_stages)
@@ -2216,6 +2220,8 @@ class StagedSearch:
                 if offer:
                     stage, candidate, reason = offer
                     result = self._run(candidate, stage)
+                    if stage == "long-prefill" and result.ok and self.fast_prefill_judge is not None:
+                        self._judge_long_prefill(ran[-1], result)
                     if result.failure_kind not in ("skipped_blocked", "skipped_budget"):
                         self._replaced = v.key()
                         self._variant_log.append((stage, ran[-1].config, candidate))
@@ -2225,6 +2231,21 @@ class StagedSearch:
             self._variant_log.append((name, leader.config, v))
         if name == "spec" and self.spec_refine is not None:
             self._refine_lengths(leader, ran)
+
+    def _judge_long_prefill(self, baseline: TrialResult, trial: TrialResult) -> None:
+        """Part H's check of a long-prefill trial against the leader it was proposed on: a trial it rejects (more
+        errors, starved long prompts, a missed limit, less work done) is kept out of the pick, and either way the
+        note says why."""
+        assert self.fast_prefill_judge is not None
+        users = baseline.metrics.concurrency or 0
+        try:
+            keep, why = self.fast_prefill_judge(baseline, trial, users)
+        except Exception as exc:  # a check that cannot judge keeps the trial out: a missing measurement is no win
+            keep, why = False, f"could not be judged ({type(exc).__name__})"
+        if not keep:
+            trial.error = f"long-prefill check: {why}"
+            trial.failure_kind = "prefill_rejected"
+        self.notes.append(f"long-prefill check {'kept' if keep else 'rejected'} the trial at {users} users: {why}")
 
     def _note_once(self, note: str) -> None:
         if note not in self.notes:  # a budgeted calibration runs the speculation stage twice
