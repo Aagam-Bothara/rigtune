@@ -168,7 +168,7 @@ class CacheWatch:
             out["preempted"] = int(sum(counts[-1].values()) - sum(counts[0].values()))
         return out
 
-    def paired(self, windows: Sequence[Window]) -> Dict[str, int]:
+    def paired(self, windows: Sequence[Window]) -> Dict[str, float]:
         """Count complete single-engine polls with both high KV occupancy and queued work.
 
         The two peaks in summary() can come from different times. Use its completeness and
@@ -182,6 +182,7 @@ class CacheWatch:
             return {}
 
         samples = high = 0
+        peaks = {}
         for r in self._readings:
             if not any(start <= r.sent and r.answered <= end for start, end in windows):
                 continue
@@ -197,11 +198,16 @@ class CacheWatch:
             waiting = next(iter(series["waiting_peak"].values()))
             if not 0 <= cache <= 1 or waiting < 0 or int(waiting) != waiting:
                 return {}
+            # Keep the other gauge at each peak, using the earliest poll on ties.
+            if not samples or cache > peaks["peak_cache"]:
+                peaks.update(peak_cache=cache, waiting_at_peak_cache=int(waiting))
+            if not samples or waiting > peaks["peak_waiting"]:
+                peaks.update(peak_waiting=int(waiting), cache_at_peak_waiting=cache)
             samples += 1
             if cache >= 0.9 and waiting > 0:
                 high += 1
 
-        result = {"samples": samples, "high_and_waiting": high}
+        result = {"samples": samples, "high_and_waiting": high, **peaks}
         if "preempted" in summary:
             result["preempted"] = int(summary["preempted"])
         return result

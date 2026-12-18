@@ -74,7 +74,8 @@ requests in flight between first send and last completion. `time_at_target_s` is
 two requests per user, a peak reaching the requested users and at least 90% overlap for half the middle 80%.
 `TrialTiming.valid_load(users)` requires every window to pass. Missing evidence is unknown.
 `pressure.samples` counts complete in-window polls and `high_and_waiting` counts simultaneous KV use
-of at least 90% and queued work. An empty pressure object means no usable evidence.
+of at least 90% and queued work. Each peak is paired with the other gauge in that poll
+(`waiting_at_peak_cache` and `cache_at_peak_waiting`). An empty object means no usable evidence.
 
 For loader diagnostics (J), extend the existing `parse_startup(backend, log)` call in `SubprocessTrialRunner.run`
 with bounded aggregate fields. It sees the stopped process log even on failed starts. Keep engine timers

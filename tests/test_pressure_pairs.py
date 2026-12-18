@@ -18,7 +18,10 @@ def test_disjoint_peaks_cannot_trigger_a_cache_trial():
     watch._readings = [_at(1, 1, 5), _at(3, .99, 0), _at(5, .4, 6), _at(7, .89999, 2), _at(10, .96, 3)]
     windows = [(3, 8)]
     assert watch.summary(windows) == {"cache_peak": .99, "waiting_peak": 6}
-    assert watch.paired(windows) == {"samples": 3, "high_and_waiting": 0}
+    assert watch.paired(windows) == {
+        "samples": 3, "high_and_waiting": 0, "peak_cache": .99, "waiting_at_peak_cache": 0,
+        "peak_waiting": 6, "cache_at_peak_waiting": .4,
+    }
 
 
 def test_vllm_series_for_one_engine_and_only_complete_polls_within_each_run():
@@ -35,7 +38,10 @@ def test_vllm_series_for_one_engine_and_only_complete_polls_within_each_run():
 
     watch._readings = [scrape(0, 1, 2, 7), scrape(2, .90, 1, 8), scrape(4, .96, 8, 8),
                        scrape(6, .95, 2, 8), scrape(8, .5, 0, 9), scrape(10, 1, 4, 10)]
-    assert watch.paired([(2, 4.5), (7, 10)]) == {"samples": 2, "high_and_waiting": 1, "preempted": 3}
+    assert watch.paired([(2, 4.5), (7, 10)]) == {
+        "samples": 2, "high_and_waiting": 1, "preempted": 3, "peak_cache": .9, "waiting_at_peak_cache": 1,
+        "peak_waiting": 1, "cache_at_peak_waiting": .9,
+    }
     assert watch.paired([(2, 4.5), (6, 6.5)]) == {}
 
 
@@ -68,3 +74,12 @@ def test_interrupted_preemption_counter_cannot_supply_evidence(middle):
     watch = CacheWatch("http://unused", None)
     watch._readings = [_at(0, 0, 0, 5), _at(2, 1, 3, middle), _at(4, .5, 0, 6)]
     assert watch.paired([(1, 4)]) == {}
+
+
+def test_record_occupancy_and_queue_at_the_same_instant_without_crossing_peaks():
+    watch = CacheWatch("http://unused", None)
+    watch._readings = [_at(0, 1, 400), _at(2, .90004, 2), _at(4, .9, 30), _at(6, .3, 60)]
+    row = watch.paired([(2, 7)])
+    assert (row["peak_cache"], row["waiting_at_peak_cache"]) == (.90004, 2)
+    assert (row["peak_waiting"], row["cache_at_peak_waiting"]) == (60, .3)
+    assert row["high_and_waiting"] == 2
