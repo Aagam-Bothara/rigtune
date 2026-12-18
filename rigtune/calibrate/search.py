@@ -1224,6 +1224,7 @@ class StagedSearch:
     _done: Dict[str, TrialResult] = field(default_factory=dict)
     _started: Optional[float] = None
     _confirming: bool = False  # the confirm stage has begun: the budget it held back is its own
+    fast_interrupted: bool = False  # no further grading or confirmation launches after a failed check
     _trial_seconds: List[float] = field(default_factory=list)
     _skipped: List[str] = field(default_factory=list)
     _budget_skipped_keys: set = field(default_factory=set)
@@ -2265,6 +2266,8 @@ class StagedSearch:
 
     def _remeasure(self, cfg: Config) -> Optional[TrialResult]:
         """A fresh trial of a config already measured, bypassing the cache; None once the budget is spent."""
+        if self.fast_interrupted:
+            return None
         skip = not self._fast_room(cfg, "confirm") if self.fast else self._over_budget()
         if skip:
             self._skipped.append(f"confirm {cfg.key()}")
@@ -2315,7 +2318,8 @@ class StagedSearch:
                 if self.gate is not None:
                     self.gate.final_target = cfg.base_key()
                 result = self._remeasure(cfg)
-                if result is None:
+                if result is None or not result.ok:
+                    self.fast_interrupted = True
                     break
                 runs[cfg.key()].append(result)
             else:

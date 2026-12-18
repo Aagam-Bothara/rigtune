@@ -178,11 +178,11 @@ def _calibrating(view, fn, *args, **kwargs):
     """Run a calibration, and turn an eval-set problem found during it (an item too long for every feasible
     context, which needs the plan to see) into a one-line error instead of a traceback under the live view."""
     from rigtune.evalset import EvalSetError
-    from rigtune.pipeline import OptionRefused, ParallelTrialFailed
+    from rigtune.pipeline import FastVerificationFailed, OptionRefused, ParallelTrialFailed
 
     try:
         return fn(*args, **kwargs)
-    except ParallelTrialFailed:
+    except (FastVerificationFailed, ParallelTrialFailed):
         view.stop()
         raise
     except EvalSetError as exc:
@@ -3302,10 +3302,17 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         raise SystemExit(2)
     for line in said:
         err.print(line, markup=False, highlight=False, soft_wrap=True)
-    from rigtune.pipeline import ParallelTrialFailed
+    from rigtune.pipeline import FastVerificationFailed, ParallelTrialFailed
 
     try:
         app(args=dropped if dropped is not None else args, prog_name="rigtune")
+    except FastVerificationFailed:
+        if dropped is None:
+            raise
+        # Replay the sanitized seed, including any --language-model-only flag it carried.
+        err.print("Fast verification failed. Serving your command uncalibrated.")
+        retry = [arg for arg in dropped if arg not in ("--fast", "--text-only")]
+        app(args=[*retry, "--as-is"], prog_name="rigtune")
     except ParallelTrialFailed:
         if dropped is None:
             raise

@@ -110,3 +110,41 @@ def test_unsupported_capped_fast_refuses_before_cache_or_download(hw_a100, spec,
         pipeline.resolve_profile(spec, hw=hw_a100, options=SearchOptions(fast=True, budget_s=20))
     pipeline.check_fast_options(SearchOptions(fast=True), hw_a100, "off")
     pipeline.check_fast_options(SearchOptions(budget_s=20), hw_a100, "off")
+
+
+@pytest.mark.usefixtures("no_network", "tmp_home")
+def test_unverified_fast_prefix_alone_serves_original_seed(monkeypatch, hw_a100, spec):
+    from rigtune.calibrate import deadline
+
+    monkeypatch.setattr(deadline, "deadline_supported", lambda: True)
+    monkeypatch.setattr(hardware, "probe", lambda: hw_a100)
+    candidates, reg = pipeline.select(hw_a100, spec, force="vllm")
+    plan = pipeline.prepare_and_plan(hw_a100, spec, candidates, reg)
+
+    def unavailable(search, *args):
+        search.fast_interrupted = True
+        return None, ["fast search has no verified choice"]
+
+    monkeypatch.setattr(pipeline.StagedSearch, "run", unavailable)
+    seed = ["vllm", "serve", spec.hf_id, "--max-num-seqs", "8"]
+
+    def fail():
+        opts = SearchOptions(fast=True, seed=" ".join(seed))
+        pipeline.calibrate(hw_a100, spec, "throughput", plan, reg, runner=object(), options=opts)
+
+    with pytest.raises(RuntimeError, match="calibration failed"):
+        fail()
+    seen = []
+
+    def app(args, prog_name):
+        seen.append(args)
+        if "--as-is" not in args:
+            fail()
+
+    monkeypatch.setattr(type(cli.app), "__call__", lambda self, **kw: app(**kw))
+    cli.main(["--fast", *seed])
+    first, retry = seen
+    assert retry == [arg for arg in first if arg != "--fast"] + ["--as-is"]
+    assert retry[retry.index("--seed") + 1] == " ".join(seed)
+    with pytest.raises(RuntimeError, match="calibration failed"):
+        cli.main(["bench", spec.hf_id, "--fast"])

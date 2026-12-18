@@ -1675,6 +1675,8 @@ def calibrate(
         if controller is not None and getattr(controller, "applied", None) is not None:
             controller.restore()  # type: ignore[attr-defined]
     if winner is None:
+        if opts.fast and search.fast_interrupted:
+            raise FastVerificationFailed("calibration failed: " + "; ".join(notes))
         error = ParallelTrialFailed if fixed and not constraints.strict else RuntimeError
         raise error("calibration failed: " + "; ".join(notes))
     elapsed = time.monotonic() - t0
@@ -1751,6 +1753,10 @@ def distributed_arrangement(hw: HardwareDescriptor, layout: str = "single", phas
     if phases != "unified" and (phases != "auto" or two):
         return f"--phases {phases}"
     return None
+
+
+class FastVerificationFailed(RuntimeError):
+    """No verified fast result. Only a prefixed engine command can fall back to the original seed."""
 
 
 class ParallelTrialFailed(RuntimeError):

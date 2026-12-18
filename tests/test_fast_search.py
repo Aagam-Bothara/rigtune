@@ -124,3 +124,13 @@ def test_failing_required_round_invalidates_the_pair():
     rig = Rig(scores=[100, 170, 100, 180, 100, 0])
     winner, _ = search(rig, seed=SEED, confirm_rounds=2).run([BASE])
     assert winner.config == SEED and winner.stage == "confirm"
+
+
+@pytest.mark.parametrize("rounds", [1, 2])
+def test_failed_fresh_seed_stops_every_later_launch(rounds):
+    rig = Rig(scores=[100, 130, 0, 130])
+    trial = search(rig, seed=SEED, confirm_rounds=rounds)
+    pick, notes = trial.run([BASE])
+    assert rig.calls == [("seed", SEED.key()), ("batch", BASE.key()), ("confirm", SEED.key())]
+    assert pick is None and any("incomplete" in n for n in notes)
+    assert trial._remeasure(BASE) is None  # a later grading check cannot restart the round
