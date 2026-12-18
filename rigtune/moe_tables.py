@@ -315,7 +315,7 @@ def check_record(record: Any) -> Dict[str, Any]:
     where it is rebuilt). Returns the record's `files`. Raises ValueError naming the first thing refused."""
     if not isinstance(record, dict) or set(record) != {"format", "set", "files"}:
         raise ValueError("an MoE table record holds format, set and files, and nothing else")
-    if record["format"] != FORMAT:
+    if type(record["format"]) is not int or record["format"] != FORMAT:  # True == 1, and is not a format
         raise ValueError(f"MoE table record format {record['format']!r} is not one this rigtune reads")
     dig, entries = record["set"], record["files"]
     _record_path(dig if isinstance(dig, str) else "")

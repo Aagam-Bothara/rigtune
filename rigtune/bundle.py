@@ -139,8 +139,8 @@ def _moe_record(tar: tarfile.TarFile) -> Optional[object]:
                           f"{MAX_MOE_RECORD_BYTES} bytes")
     try:
         return json.loads(tar.extractfile(info).read())  # type: ignore[union-attr]
-    except ValueError as exc:
-        raise BundleError(f"refused: {MOE_TABLES!r} is not JSON ({exc})") from None
+    except (ValueError, RecursionError) as exc:  # nesting too deep for the parser is not a record either
+        raise BundleError(f"refused: {MOE_TABLES!r} is not JSON ({type(exc).__name__})") from None
 
 
 def _member_path(member: tarfile.TarInfo) -> PurePosixPath:

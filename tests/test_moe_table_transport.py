@@ -159,3 +159,17 @@ def test_a_shipped_entry_may_name_only_the_listed_sibling(tmp_home, tmp_path, mo
     _move_home(monkeypatch, tmp_path, "other")
     res = bd.import_(out, make_hw("a100"), cache_dir=tmp_path / "dst")
     assert res.refusals and "sibling" in res.refusals[0] and mt.load(dig) is None
+
+
+def test_a_record_nested_too_deep_is_refused_cleanly(tmp_home, tmp_path, a100_profile):
+    dig = mt.save({A100: {"1": ROW}}, {A100: "tuned"})
+    bd.export(_with_table(a100_profile, dig), tmp_path / "b.tar", cache_dir=tmp_path / "empty")
+    deep = ("[" * 100_000 + "]" * 100_000).encode()
+    out = tmp_path / "deep.tar"
+    with tarfile.open(tmp_path / "b.tar") as tar, tarfile.open(out, "w") as new:
+        for m in tar.getmembers():
+            data = deep if m.name == bd.MOE_TABLES else tar.extractfile(m).read()
+            m.size = len(data)
+            new.addfile(m, io.BytesIO(data))
+    with pytest.raises(bd.BundleError, match="not JSON"):
+        bd.import_(out, make_hw("a100"), cache_dir=tmp_path / "dst")

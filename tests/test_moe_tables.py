@@ -158,3 +158,10 @@ def test_a_rebuilt_shipped_set_must_match_the_records_digest(tmp_path, monkeypat
     assert mt.check_transport(good, None)[0] == {SERVER: mt.validate_table(TABLE)}
     with pytest.raises(ValueError, match="do not match set"):
         mt.check_transport(dict(good, set="0123456789abcdef"), None)
+
+
+def test_a_record_whose_format_is_true_is_refused():
+    r = _record({SERVER: {"tuned": {"1": ROW}}})
+    r["format"] = True  # equal to 1 in Python, and not the number 1
+    with pytest.raises(ValueError, match="format"):
+        mt.check_record(r)
