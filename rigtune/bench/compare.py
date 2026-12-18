@@ -951,6 +951,8 @@ def compare(
                 logger.warning("ollama reference skipped: %s", exc)
         else:
             logger.info("ollama binary not found; skipping the ollama-default row")
+    text_stock = profile.config.text_only and profile.options.get("text_only") == "on"
+    full = refs.get("vllm-default")
     kept_note = None
     if include:
         need = f"{profile.backend}-default" if grader is not None else None  # rigtune's answers' reference
@@ -958,6 +960,12 @@ def compare(
             kept_note = (f"{need} is measured although --include leaves it out: --check-answers grades "
                          "rigtune's answers against it, and without it they could not be checked")
         refs = {k: v for k, v in refs.items() if k in include or k == need}
+    if text_stock and full is not None:
+        if "vllm-text-only-default" in (extra or {}) or "vllm-default" in (extra or {}):
+            raise ValueError("the vLLM stock labels are reserved for the text-only comparison")
+        # Always retain the pair for this explicit comparison, even with --include.
+        refs["vllm-default"] = full
+        refs["vllm-text-only-default"] = full.model_copy(update={"text_only": True})
     bare: Dict[str, Config] = {}
     if bare_stock:  # asked for by name, so --include does not filter them
         from rigtune.bench.references import BareStock, bare_configs
@@ -1031,6 +1039,14 @@ def compare(
         result.notes.append(f"{s.label} ({s.kind}) was not measured: {s.reason}")
     if kept_note:
         result.notes.append(kept_note)
+    if text_stock:
+        result.notes.append("The original stock rows keep the image encoder. Rigtune runs --text-only.")
+        if full is not None:
+            result.notes.append("Compare vllm-default with vllm-text-only-default for the effect of "
+                                "--language-model-only, then compare that row with rigtune for tuning alone. "
+                                "Use successful rows at the same load.")
+        else:
+            result.notes.append("No vLLM stock control was available to separate these effects.")
 
     if profile.config.ctx < workload.min_ctx:
         result.notes.append(f"rigtune's pick was calibrated for a context of {profile.config.ctx:,} tokens, and "

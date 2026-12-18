@@ -843,7 +843,7 @@ TEXT_ONLY_OPT = typer.Option(
     False, "--text-only",
     help="Use only the language model of a multimodal model on single-GPU vLLM. For a seed, include "
          "--language-model-only in its command. Images, video and audio are rejected. "
-         "Stock compare rows stay unchanged.")
+         "Compare keeps stock rows and adds a text-only vLLM control.")
 FAST_OPT = typer.Option(False, "--fast", help="Try the experimental single-GPU search with fresh confirmation. "
                                              "Uses its own cached picks and respects --budget.")
 BUDGET_OPT = typer.Option(None, "--budget", callback=_duration,
