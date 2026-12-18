@@ -166,3 +166,103 @@ def remember(key: str, dig: str) -> None:
     tmp.write_text(json.dumps(index, sort_keys=True, indent=1), encoding="utf-8", newline="")
     os.replace(tmp, path)
 
+
+# ---------------------------------------------------------------------------- the worker, from the parent's side
+
+WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "moe_tune_worker.py")
+
+
+class WorkerError(RuntimeError):
+    """The worker refused, failed, or did not answer by the deadline; it has been stopped."""
+
+
+class WorkerClient:
+    """rigtune.moe_tune_worker in `python`, answering one request at a time, stopped on any error and at the
+    deadline (time.monotonic): nothing it starts outlives a request it did not answer in time."""
+
+    def __init__(self, python: str, spec: Dict[str, object], deadline: float, script: str = WORKER):
+        import queue
+        import subprocess
+        import threading
+
+        self.deadline = deadline
+        self._lines: "queue.Queue[Optional[str]]" = queue.Queue()
+        kwargs: Dict[str, object] = {"start_new_session": True} if os.name == "posix" else {}
+        self._proc = subprocess.Popen([python, script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL, text=True, encoding="utf-8", **kwargs)
+
+        def pump() -> None:
+            assert self._proc.stdout is not None
+            for line in self._proc.stdout:
+                self._lines.put(line)
+            self._lines.put(None)
+
+        threading.Thread(target=pump, daemon=True).start()
+        answer = self._ask({"spec": spec})
+        if "software" not in answer:
+            self.close()
+            raise WorkerError(str(answer.get("refused") or "the worker gave no software report"))
+        self.software: Dict[str, str] = {str(k): str(v) for k, v in dict(answer["software"]).items()}
+
+    def _ask(self, request: Dict[str, object]) -> Dict[str, object]:
+        import queue
+
+        try:
+            assert self._proc.stdin is not None
+            self._proc.stdin.write(json.dumps(request) + "\n")
+            self._proc.stdin.flush()
+        except (OSError, ValueError):
+            self.close()
+            raise WorkerError("the worker stopped") from None
+        while True:
+            left = self.deadline - time.monotonic()
+            if left <= 0:
+                self.close()
+                raise WorkerError("the tuning deadline passed")
+            try:
+                line = self._lines.get(timeout=left)
+            except queue.Empty:
+                continue
+            if line is None:
+                self.close()
+                raise WorkerError("the worker exited")
+            try:
+                answer = json.loads(line)
+            except ValueError:
+                continue  # a stray line a library printed: not an answer
+            if isinstance(answer, dict):
+                if "refused" in answer:
+                    self.close()
+                    raise WorkerError(str(answer["refused"]))
+                return answer
+
+    def defaults(self, grid: Sequence[int]) -> Dict[int, Row]:
+        rows = dict(self._ask({"defaults": list(grid)}).get("defaults") or {})
+        return {int(m): moe_tables.validate_table({"1": r})["1"] for m, r in rows.items()}
+
+    def measure(self, m: int, control: Row, candidates: List[Row]) -> Tuple[Optional[float], List[Optional[float]]]:
+        answer = self._ask({"row": m, "control": control, "candidates": candidates})
+        times = list(answer.get("times") or [])  # type: ignore[call-overload]
+        if answer.get("row") != m or len(times) != len(candidates):
+            self.close()
+            raise WorkerError(f"the worker answered row {answer.get('row')} with {len(times)} times")
+        clean = [float(t) if isinstance(t, (int, float)) and t > 0 else None for t in times]
+        base = answer.get("control_s")
+        return (float(base) if isinstance(base, (int, float)) and base > 0 else None), clean
+
+    def close(self) -> None:
+        proc = self._proc
+        if proc.poll() is None:
+            try:
+                if os.name == "posix":
+                    import signal
+
+                    os.killpg(proc.pid, signal.SIGKILL)  # its own session: the worker and anything it started
+                else:
+                    proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=10)
+        except Exception:  # noqa: BLE001
+            pass
