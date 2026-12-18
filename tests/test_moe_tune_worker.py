@@ -132,3 +132,17 @@ def test_a_worker_that_cannot_start_leaves_no_folder_behind(tmp_path, monkeypatc
     with pytest.raises(OSError):
         tu.WorkerClient(str(tmp_path / "no-such-python"), SPEC, time.monotonic() + 30, script=_script(tmp_path, GOOD))
     assert made and not Path(made[0]).exists()
+
+
+def test_a_worker_whose_copy_fails_leaves_no_folder_behind(tmp_path, monkeypatch):
+    import shutil
+    import tempfile
+    from pathlib import Path
+
+    made = []
+    real = tempfile.mkdtemp
+    monkeypatch.setattr(tempfile, "mkdtemp", lambda **kw: made.append(real(**kw)) or made[-1])
+    monkeypatch.setattr(shutil, "copyfile", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(OSError, match="disk full"):
+        tu.WorkerClient(sys.executable, SPEC, time.monotonic() + 30, script=_script(tmp_path, GOOD))
+    assert made and not Path(made[0]).exists()
