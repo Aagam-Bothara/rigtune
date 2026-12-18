@@ -171,12 +171,44 @@ def test_neither_search_is_stopped_before_its_own_budget_even_when_setup_took_it
     assert t1 >= mp.CAPS[first]
     t2 = mp.search_timeout(second, [], left - mp.CAPS[first])
     assert t2 >= mp.CAPS[second]
-    assert left - mp.CAPS[first] - mp.CAPS[second] >= mp.VALIDATE_MIN
+    assert left - mp.CAPS[first] - mp.CAPS[second] >= mp.VALIDATE_NEED
 
 
-def test_validation_fits_the_seventy_minutes_the_plan_reserves():
-    assert 7 * mp.LAUNCH_S + 4 * mp.GSM8K_S <= mp.CAPS["validate"]
+def test_the_whole_plan_fits_the_cap_with_setup_searches_and_validations_real_need():
+    assert mp.VALIDATE_NEED == 7 * mp.LAUNCH_S + 4 * mp.GSM8K_S <= mp.CAPS["validate"]
     assert sum(mp.CAPS.values()) == 7500
+    used = mp.CAPS["setup"] + mp.CAPS["default"] + mp.CAPS["fast"] + mp.VALIDATE_NEED + gpu08.GRACE
+    assert used <= 7500
+
+
+def test_the_launch_loop_needs_exactly_what_validation_reserves():
+    need = sum(mp.LAUNCH_S + (mp.GSM8K_S * (2 if a == "stock" else 1) if a == "stock" or i == 1 else 0)
+               for a, i in [("stock", 0)] + [(arm, i) for i in (1, 2, 3) for arm in ("default", "fast")])
+    assert need == mp.VALIDATE_NEED
+
+
+def test_slack_is_one_pool_the_second_search_gets_what_the_first_left():
+    left = 7500 - gpu08.GRACE - 300  # setup took five minutes
+    t1 = mp.search_timeout("default", ["fast"], left)
+    assert t1 == left - mp.CAPS["fast"] - mp.VALIDATE_NEED > mp.CAPS["default"]
+    with pytest.raises(TimeoutError):  # had the first used the whole pool and more, the second cannot run
+        mp.search_timeout("fast", [], left - t1 - 1)
+
+
+def test_setup_that_overruns_its_ten_minutes_stops_before_any_search(tmp_path, monkeypatch):
+    real = mp.StandIn.prepare
+    clock = {"t": 0.0}
+    monkeypatch.setattr(mp.time, "monotonic", lambda: clock["t"])
+
+    def slow(self, hw):
+        clock["t"] += mp.CAPS["setup"] + 1
+        return real(self, hw)
+
+    monkeypatch.setattr(mp.StandIn, "prepare", slow)
+    job = gpu08.Job("pilot", True, tmp_path, 7500, {}, None)
+    tmp_path.mkdir(exist_ok=True)
+    report = mp.run(job)
+    assert report["status"] == "INCONCLUSIVE" and "searches" not in report
 
 
 def test_a_pick_is_found_where_rigtune_saves_it_and_only_when_there_is_exactly_one(tmp_path):

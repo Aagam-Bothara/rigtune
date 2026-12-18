@@ -50,12 +50,11 @@ SEED = f"vllm serve {MODEL} --language-model-only --max-model-len 16384"
 USERS, HOLDOUT = 64, 300
 BUDGETS = {"default": "30m", "fast": "15m"}
 CAPS = {"setup": 600, "default": 1800, "fast": 900, "validate": 4200}  # seconds, as the plan reserves them
-SEARCH_SLACK = 300  # a search may overrun its budget by this much before it is stopped
-LAUNCH_S = 480  # a validation launch needs about this long: start, 256 requests, agreement, cleanup
+LAUNCH_S = 480  # a validation launch needs about this long: start, its requests, agreement, cleanup
 GSM8K_S = 180  # and this much more for each GSM8K pass (stock twice, each pick's first launch once)
-# What validation is guaranteed before a search may run on: 7 launches and 4 GSM8K passes, a little under the 70
-# minutes the plan reserves, so neither search is stopped before its own budget is spent.
-VALIDATE_MIN = 7 * 420 + 4 * 150
+# What validation needs, exactly as its launch loop counts it: 7 launches and 4 GSM8K passes (68 min of the 70 the
+# plan reserves). Every search's hard stop leaves this, so validation is never squeezed by a search.
+VALIDATE_NEED = 7 * LAUNCH_S + 4 * GSM8K_S
 WALL_RATIO, MATCHED, AGREE, TOLERANCE = .55, .97, .97, .03
 
 
@@ -174,12 +173,13 @@ def find_pick(home: Path) -> List[Path]:
 
 
 def search_timeout(arm: str, later: List[str], left: float) -> float:
-    """The hard stop for one search: its budget plus SEARCH_SLACK, less whatever the searches after it and validation
-    are owed. Raises TimeoutError when that leaves nothing."""
-    owed = sum(CAPS[a] for a in later) + VALIDATE_MIN
-    if left - owed <= 0:
+    """The hard stop for one search: everything left once the searches after it get their budgets and validation its
+    need. The slack is one pool: whatever setup did not use, the first search may use, and the second gets the rest.
+    Raises TimeoutError when that is not even this search's own budget."""
+    stop = left - sum(CAPS[a] for a in later) - VALIDATE_NEED
+    if stop < CAPS[arm]:
         raise TimeoutError
-    return min(CAPS[arm] + SEARCH_SLACK, left - owed)
+    return stop
 
 
 def _pairs_order(rng: random.Random) -> List[str]:
@@ -202,7 +202,7 @@ def _run(job, lab, report: Dict[str, Any]) -> None:
     # 1. setup and startup controls
     report["stage"] = "setup"
     job.save(report)
-    setup_end = time.monotonic() + min(CAPS["setup"], _left(job))
+    setup_end = time.monotonic() + min(CAPS["setup"], _left(job))  # a hard cap, downloads included
     hw = lab.hardware()
     report["pin"] = {"revision": REVISION, "hub_now": lab.hub_revision()}
     docs, tokenizer = lab.reports()
@@ -214,12 +214,14 @@ def _run(job, lab, report: Dict[str, Any]) -> None:
     search_file = folder / "search.jsonl"
     pl.write_lines(search_file, search)
     be, pm, stock = lab.prepare(hw)
+    if time.monotonic() >= setup_end:
+        raise TimeoutError  # the downloads and preparation alone took the whole setup allowance
     controls = {"order": rng.sample(["spawn", "fork"], 2)}
     for method in controls["order"]:
-        if time.monotonic() > setup_end:
+        if setup_end - time.monotonic() < 60:
             controls[method] = {"seconds": None, "note": "not run: the setup allowance was spent"}
             continue
-        controls[method] = lab.startup(method, be, pm, stock)
+        controls[method] = lab.startup(method, be, pm, stock, setup_end)
         _freed(job, lab, f"the {method} startup control")
     report["startup"] = controls
     job.save(report)
@@ -423,7 +425,7 @@ class Real:
         cfg, _ = seed.seed_config(seed.parse_command(SEED), hw, pm, be.precisions(hw))
         return be, pm, cfg
 
-    def startup(self, method, be, pm, cfg) -> Dict[str, Any]:
+    def startup(self, method, be, pm, cfg, until: float) -> Dict[str, Any]:
         from rigtune.backends import Process, free_port
         from rigtune.backends.fork_policy import apply_fork
 
@@ -439,7 +441,7 @@ class Real:
         started = time.monotonic()
         try:
             proc.start()
-            ok = proc.wait_ready(timeout=min(400, _left(self.job)))
+            ok = proc.wait_ready(timeout=max(1.0, until - time.monotonic()))
             seconds = time.monotonic() - started if ok else None
         finally:
             proc.stop()
@@ -607,7 +609,7 @@ class StandIn:
 
         return "vllm", None, Config(backend="vllm", quant="ckpt-fp8", ctx=16384, text_only=True)
 
-    def startup(self, method, be, pm, cfg):
+    def startup(self, method, be, pm, cfg, until):
         self._start()
         return {"seconds": {"spawn": 95.0, "fork": 66.0}[method], "note": None}
 
