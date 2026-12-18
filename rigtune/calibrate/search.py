@@ -811,6 +811,7 @@ class SubprocessTrialRunner:
                 f"http://127.0.0.1:{port}", hooks, self.workload, pid=proc.pid,
                 request_timeout=self.request_timeout, enough=self.enough, close_call=self.close_call,
                 idle_tail_s=self.idle_tail_s, arrival_rate=arrival_rate, answers=self.answers, redo=self.redos,
+                first_start=True,  # this trial launched the engine above
                 **({"on_level": self.on_level} if self.on_level is not None else {}),
                 # one engine over several GPUs: a layout's, or a search's whose model no single GPU holds (compare's
                 # rows, "compare:...", are measured alike, so none is read unless all are, under --overload)
@@ -912,7 +913,8 @@ class SubprocessTrialRunner:
                     try:
                         metrics = run_trial(f"http://127.0.0.1:{port}", hooks,
                                             _point_workload(self.workload, i, len(settings)), pid=proc.pid,
-                                            request_timeout=self.request_timeout, idle_tail_s=self.idle_tail_s)
+                                            request_timeout=self.request_timeout, idle_tail_s=self.idle_tail_s,
+                                            first_start=i == 0)  # later points reuse the warm engine
                         # No measuring again inside a sweep: a level's fresh prompts are the next point's.
                         err = None if metrics.ok else metrics.failure_summary()
                         res = TrialResult(config=cfg, stage=stage, metrics=metrics, error=err,

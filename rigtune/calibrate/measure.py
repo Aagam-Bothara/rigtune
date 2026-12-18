@@ -1977,6 +1977,7 @@ def run_trial(
     on_level: Optional[Callable[[int, List[RequestOutcome]], None]] = None,
     redo: Optional[doctor.Redos] = None,
     watch: Sequence[str] = (),
+    first_start: bool = False,
 ) -> TrialMetrics:
     """Run the workload at each concurrency level and fold into one TrialMetrics.
 
@@ -2045,7 +2046,9 @@ def run_trial(
         try:
             started = time.perf_counter()
             sent = asyncio.run(_drive(base_url, hooks, small, top, request_timeout, counter))
-            if workload.shared_prefix_tokens > 0 and not workload.sessions:
+            # Only an engine this trial launched, on its first warm-up, starts with its cache cold: an engine
+            # measured again (a sweep's later points) or one rigtune did not start (compare --endpoint) is warm.
+            if first_start and workload.shared_prefix_tokens > 0 and not workload.sessions:
                 cold = _cold_pass(sent, time.perf_counter() - started, top)
         except Exception as exc:
             logger.debug("warmup failed: %s", exc)

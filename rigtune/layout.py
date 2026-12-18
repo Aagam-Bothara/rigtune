@@ -233,7 +233,7 @@ class LayoutTrialRunner:
             if stage == "layout" or self.workload.overload:  # compare: as its other rows, only under --overload
                 more["watch"] = rs.urls  # each engine's KV cache, which the balancer does not report
             m = run_trial(lb.url, hooks, self.workload, pid=None, request_timeout=self.request_timeout, redo=self.redos,
-                          clients=GENERATORS_PER_REPLICA * len(groups), **more)
+                          clients=GENERATORS_PER_REPLICA * len(groups), first_start=True, **more)
             if self.gate is not None and m.ok:  # the replicas are up and warm: grade them here
                 self.gate.record(lb.url, hooks.model_name, cfg)
             return TrialResult(config=cfg, stage=stage, metrics=m, replicas=len(groups), memory=memory,

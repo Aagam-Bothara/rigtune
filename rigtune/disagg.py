@@ -469,7 +469,8 @@ class DisaggTrialRunner:
                             more["on_level"] = self.on_level
                         m = run_trial(router.url, hooks, _point_workload(self.workload, i, len(settings)), pid=None,
                                       request_timeout=self.request_timeout, clients=clients,
-                                      redo=self.redos if len(settings) == 1 else None, **more)  # not in a sweep
+                                      redo=self.redos if len(settings) == 1 else None,  # not in a sweep
+                                      first_start=i == 0, **more)  # a sweep's later points reuse the warm pair
                         res = TrialResult(config=variant.decode, stage=stage, metrics=m, disagg=variant,
                                           error=None if m.ok else m.failure_summary())
                         if self.gate is not None and m.ok:  # the pair is up and warm: grade it here
