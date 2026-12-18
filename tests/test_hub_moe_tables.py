@@ -105,3 +105,10 @@ def test_a_schema_1_entry_naming_moecfg_is_refused(tuned):
     raw["settings"]["kernels"] = f"moecfg={tuned}"
     with pytest.raises(HubError, match="schema 2"):
         parse(json.dumps(raw).encode())
+
+
+def test_a_shipped_null_entry_is_refused_not_a_crash(tuned):
+    raw = json.loads(pack(_with_table(tuned)).to_json())
+    raw["moe_tables"]["files"][A100] = {"shipped": None, "sha256": "a" * 64}
+    with pytest.raises(HubError, match="sibling"):
+        parse(json.dumps(raw).encode())

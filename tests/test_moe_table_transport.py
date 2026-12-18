@@ -182,3 +182,15 @@ def test_a_machine_without_a_gpu_refuses_a_table(tmp_home, tmp_path, monkeypatch
     cpu = make_hw("a100").model_copy(update={"gpus": []})
     res = bd.import_(tmp_path / "b.tar", cpu, cache_dir=tmp_path / "dst")
     assert any("no GPU" in r for r in res.refusals) and mt.load(dig) is None
+
+
+def test_a_bundled_shipped_null_entry_is_refused_not_a_crash(tmp_home, tmp_path, monkeypatch, a100_profile):
+    dig = mt.save({A100: {"1": ROW}}, {A100: "tuned"})
+    bd.export(_with_table(a100_profile, dig), tmp_path / "b.tar", cache_dir=tmp_path / "empty")
+    with tarfile.open(tmp_path / "b.tar") as tar:
+        record = json.loads(tar.extractfile(bd.MOE_TABLES).read())
+    record["files"][A100] = {"shipped": None, "sha256": "a" * 64}
+    out, _ = _tampered(tmp_path, record)
+    _move_home(monkeypatch, tmp_path, "other")
+    res = bd.import_(out, make_hw("a100"), cache_dir=tmp_path / "dst")
+    assert res.refusals and "sibling" in res.refusals[0]

@@ -182,3 +182,13 @@ def test_a_relative_home_gives_absolute_store_paths(tmp_path, monkeypatch):
     monkeypatch.setenv("RIGTUNE_HOME", "rel-home")
     assert mt.store_dir().is_absolute() and mt.staged_dir("0123456789abcdef").is_absolute()
     assert mt.store_dir() == (tmp_path / "rel-home" / "moe-tables").resolve()
+
+
+@pytest.mark.parametrize("shipped", [None, 7, ["x"]])
+def test_a_shipped_entry_must_name_a_listed_sibling(shipped):
+    h100 = "E=128,N=704,device_name=NVIDIA_H100,dtype=fp8_w8a8.json"  # a card with no listed sibling
+    r = {"format": 1, "set": "0123456789abcdef", "files": {h100: {"shipped": shipped, "sha256": "a" * 64}}}
+    with pytest.raises(ValueError, match="sibling"):
+        mt.check_record(r)
+    with pytest.raises(ValueError, match="sibling"):
+        mt.check_transport(r, None)

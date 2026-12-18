@@ -116,3 +116,21 @@ def test_a_pick_whose_trial_did_not_load_its_table_is_not_recommended(world, eng
     assert any(c.kernels == f"moecfg={record['set']}" for c in world.launched)
     recommended, lines = pulled.outcome(ready, result, 1)
     assert not recommended and "did not run here" in lines[-1]
+
+
+def test_a_published_shipped_null_entry_is_refused_by_pull_not_a_crash(world, engine):  # noqa: F811
+    from rigtune.hub import HubError, pull
+    from rigtune.hub.client import build_index, render_card_readme
+    from tests.test_pull import MODEL, REPO
+
+    record = _record({A100: {"tuned": TABLE}})
+    good = world.pulled(**_tables(record)).entry
+    raw = json.loads(good.to_json())
+    raw["moe_tables"]["files"][A100] = {"shipped": None, "sha256": "a" * 64}
+    world.hub.sealed = False
+    world.hub.commit_files(REPO, {"picks/bad.json": json.dumps(raw).encode(),
+                                  "index.json": build_index(MODEL, {"a100": good, "bad": good}),
+                                  "README.md": render_card_readme(REPO, MODEL, {"a100": good})},
+                           message="hostile", public=True, parent_commit=world.hub.resolve_commit(REPO, "main"))
+    with pytest.raises(HubError, match="sibling"):
+        pull(f"{REPO}:bad", world.hw, world.hub, allow_third_party_draft=True)

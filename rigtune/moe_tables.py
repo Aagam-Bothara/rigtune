@@ -341,7 +341,8 @@ def check_record(record: Any) -> Dict[str, Any]:
         if set(entry) == {"tuned"}:
             tuned[name] = validate_table(entry["tuned"])
         elif set(entry) == {"shipped", "sha256"}:
-            if entry["shipped"] != sibling_name(name):
+            sibling = sibling_name(name)
+            if sibling is None or not isinstance(entry["shipped"], str) or entry["shipped"] != sibling:
                 raise ValueError(f"MoE table {name}: {entry['shipped']!r} is not its listed sibling card's table")
             if not isinstance(entry["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]):
                 raise ValueError(f"MoE table {name}: sha256 is 64 lowercase hex digits")
