@@ -109,3 +109,34 @@ def test_the_shown_environment_names_the_tables_folder(monkeypatch, stored, prep
     assert line is not None and line[0] == mt.ENV and line[1].endswith(stored)
     assert "rigtune serve" in moe_tables.shown_note(f"moecfg={stored}")
     assert moe_tables.shown_env("cg=FULL") is None and moe_tables.shown_env(None) is None
+
+
+def test_a_shown_pick_names_its_tables_folder(monkeypatch, stored, spec, prepared_vllm):
+    from rich.console import Console
+
+    from rigtune import cli
+    from tests.conftest import make_hw
+    from tests.test_cache_and_pipeline import _profile
+
+    p = _profile(make_hw("a100"), spec, prepared_vllm)
+    p = p.model_copy(update={"config": p.config.model_copy(update={"kernels": f"moecfg={stored}"})})
+    out = Console(record=True, width=400)
+    monkeypatch.setattr(cli, "console", out)
+    cli._print_profile(p)
+    text = out.export_text()
+    assert f"{mt.ENV}={mt.store_dir() / 'staged' / stored}" in text and "rigtune serve" in text
+    plain = _profile(make_hw("a100"), spec, prepared_vllm)
+    out = Console(record=True, width=400)
+    monkeypatch.setattr(cli, "console", out)
+    cli._print_profile(plain)
+    assert mt.ENV not in out.export_text()
+
+
+def test_compare_records_the_tables_folder_it_launched_with(monkeypatch, stored, prepared_vllm):
+    import importlib
+
+    bc = importlib.import_module("rigtune.bench.compare")  # the package binds the function to this name
+
+    env = bc.launch_env_shown(Config(backend="vllm", quant="bf16", kernels=f"moecfg={stored}"), {"A": "1"})
+    assert env == {"A": "1", mt.ENV: str(mt.store_dir() / "staged" / stored)}
+    assert bc.launch_env_shown(Config(backend="vllm", quant="bf16"), {"A": "1"}) == {"A": "1"}

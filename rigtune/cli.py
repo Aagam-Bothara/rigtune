@@ -116,8 +116,16 @@ def _print_profile(p: Profile) -> None:
     if p.options:
         console.print(f"[bold]options[/]: {', '.join(f'{k}={v}' for k, v in sorted(p.options.items()))}")
     _print_field("launch", " ".join(p.launch_args))
-    if p.launch_env:
-        _print_field("env", " ".join(f"{k}={v}" for k, v in p.launch_env.items()))
+    from rigtune import moe_tables
+
+    env = dict(p.launch_env)
+    shown = moe_tables.shown_env(p.config.kernels)  # without it the launch line runs vLLM's default MoE kernels
+    if shown is not None:
+        env[shown[0]] = shown[1]
+    if env:
+        _print_field("env", " ".join(f"{k}={v}" for k, v in env.items()))
+    if shown is not None:
+        console.print(f"note: {moe_tables.shown_note(p.config.kernels)}", style="yellow", markup=False)
     from rigtune.explain import explain as explain_lines
     from rigtune.memory import mla_size_note
 

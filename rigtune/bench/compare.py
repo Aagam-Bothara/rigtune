@@ -507,6 +507,19 @@ def name_only(arg: str) -> str:
     return last_part(arg) if is_path(arg) else arg
 
 
+def launch_env_shown(cfg: Config, env: Dict[str, str]) -> Dict[str, str]:
+    """The environment a row's engine was launched with, as a report shows it: `env`, and the staged folder of an MoE
+    table set the config names (VLLM_TUNED_CONFIG_FOLDER), without which its launch line runs vLLM's default MoE
+    kernels."""
+    from rigtune import moe_tables
+
+    out = dict(env)
+    shown = moe_tables.shown_env(cfg.kernels)
+    if shown is not None:
+        out[shown[0]] = shown[1]
+    return out
+
+
 def scrub_text(text: str) -> str:
     """Free text, an engine's error or traceback, with every absolute path in it cut to `<path>/` and its last
     part, so the message stays readable without naming the folders it ran from."""
@@ -1103,7 +1116,7 @@ def compare(
             from rigtune.pairing import redact_paths
             row.launch_args = [redact_paths(arg, models[cfg.backend].spec_paths) for arg in launch.args]
             if origin is not None:  # with provenance, the environment each engine was launched with too
-                row.launch_env = dict(launch.env)
+                row.launch_env = launch_env_shown(cfg, launch.env)
         except Exception:
             pass
         tr = runner.run(cfg, f"compare:{label}")
