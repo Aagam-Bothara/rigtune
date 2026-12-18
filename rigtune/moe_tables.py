@@ -137,7 +137,22 @@ def digest(files: Dict[str, Any]) -> str:
 
 
 def store_dir() -> Path:
-    return paths.home() / "moe-tables"
+    """rigtune's MoE table store, absolute: vLLM reads the staged folder from its own working directory."""
+    return (paths.home() / "moe-tables").resolve()
+
+
+def _write(path: Path, text: str) -> None:
+    """`text` into `path` through a temporary file of its own in the same folder, replaced in one step."""
+    import tempfile
+
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name[:40]}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def _record_path(dig: str) -> Path:
@@ -154,9 +169,7 @@ def save(files: Dict[str, Any], sources: Dict[str, str]) -> str:
     record = {"format": FORMAT, "files": tables, "sources": {n: sources.get(n, "unknown") for n in tables}}
     path = _record_path(dig)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(record, sort_keys=True, indent=1), encoding="utf-8", newline="")
-    os.replace(tmp, path)
+    _write(path, json.dumps(record, sort_keys=True, indent=1))
     return dig
 
 
@@ -186,11 +199,9 @@ def stage(dig: str) -> Path:
         target = folder / name
         text = json.dumps(table, sort_keys=True, indent=1)
         if not target.is_file() or target.read_text(encoding="utf-8") != text:
-            tmp = folder / f".{name}.tmp"
-            tmp.write_text(text, encoding="utf-8", newline="")
-            os.replace(tmp, target)
-    for extra in folder.iterdir():  # only this set's tables: anything else would be read by vLLM too
-        if extra.name not in record["files"]:
+            _write(target, text)
+    for extra in folder.iterdir():  # only this set's table files: any other file would be read by vLLM too
+        if extra.name not in record["files"] and (extra.is_file() or extra.is_symlink()):
             extra.unlink()
     return folder
 

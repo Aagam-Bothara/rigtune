@@ -165,3 +165,20 @@ def test_a_record_whose_format_is_true_is_refused():
     r["format"] = True  # equal to 1 in Python, and not the number 1
     with pytest.raises(ValueError, match="format"):
         mt.check_record(r)
+
+
+def test_staging_leaves_directories_alone_and_writes_through_unique_temp_files(tmp_home):
+    dig = mt.save({SERVER: TABLE}, {})
+    folder = mt.store_dir() / "staged" / dig
+    (folder / "a-directory").mkdir(parents=True)
+    (folder / f".{SERVER}.tmp").write_text("left by a crashed write")
+    assert mt.stage(dig) == folder
+    names = sorted(p.name for p in folder.iterdir())
+    assert names == sorted([SERVER, "a-directory"]) and (folder / "a-directory").is_dir()
+
+
+def test_a_relative_home_gives_absolute_store_paths(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RIGTUNE_HOME", "rel-home")
+    assert mt.store_dir().is_absolute() and mt.staged_dir("0123456789abcdef").is_absolute()
+    assert mt.store_dir() == (tmp_path / "rel-home" / "moe-tables").resolve()
