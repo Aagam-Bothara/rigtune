@@ -109,6 +109,40 @@ eligibility checks. Return `None` on insufficient evidence. Do not run an engine
 Search rechecks identity, fit, locks, deadline and deduplication. The ordinary fast proposer receives
 only generated variants. Never read a subsequent ledger row to justify a proposal.
 
+## Manual vLLM admission comparison
+
+Only after hardware time is authorized, run on a dedicated Linux GPU from the checkout.
+
+```sh
+python -m benchmarks.active_seqs --profile pick.json --trace arrivals.jsonl --ttft-ms 500 --tpot-ms 22 --budget 1800
+```
+
+This separate experiment needs a matching single-GPU vLLM 0.33.0 profile and the installed
+`--max-num-active-seqs` flag. Use a local checkpoint or a recorded immutable revision.
+It skips extra flags, manual caps, host KV tiers, speculative decoding, labelled accuracy gates,
+and settings that cannot be reproduced. The budget is in seconds. The Linux worker timer
+covers startup through shutdown. Use a local JSONL file containing one flat completion per line,
+for example `{"at_s":0,"prompt":"Summarize this function","max_tokens":128}`. Start at zero,
+use nondecreasing seconds, include enough requests to sustain concurrent decoding and schedule
+arrivals over several seconds. The same requests and fixed output lengths run each time.
+The temporary engine log is local and may contain private data. Do not upload it.
+
+The baseline must spend most aggregate request time after first tokens and exceed the p95
+per-token limit. Try 75% of median observed running requests, rounded down, keeping
+`--max-num-seqs`, memory settings and graph configuration unchanged. Running includes prefill.
+Median running and the queue-growth test use polls in the middle 80% of the arrival span.
+An arrival more than 50 ms late, any request failure, missing metrics, deferred queueing,
+changed graph settings or unverified cleanup invalidates a comparison.
+
+Latency and TTFT include dispatch delay and engine waiting. TPOT measures time after first token
+divided by remaining output tokens for each request. Report the nearest-rank p95 across requests.
+Throughput includes the drain. A cap needs two polls with queued work at the cap, no growing
+queue, both limits met, a clear TPOT improvement and no loss in output rate or p95 completion
+time. Repeat a promising pair on fresh launches in reverse order. Exit 0 recommends the measured
+engine flag, 1 keeps the control and 2 means incomplete evidence. No profile is overwritten.
+Use the same command with that flag as a manual seed. The automatic search never proposes it.
+Schema 1 Hub exports refuse these extra flags.
+
 ## Explain a budget cutoff without launching an engine
 
 Run `python -m benchmarks.decision_replay` from the checkout. The defaults are the December drop-in ledgers
