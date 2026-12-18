@@ -53,3 +53,22 @@ def test_small_fast_search_even_without_cap():
     rig = Rig()
     search(rig, seed=SEED).run([BASE.model_copy(update={"batch": b}) for b in range(16, 110, 8)])
     assert [name for name, _ in rig.calls].count("batch") == 3
+
+
+def test_losing_candidate_cannot_spend_displaced_incumbents_check():
+    # At 140s the cost estimates are 144 and 24. Allowing another 24s for a KV trial
+    # would only leave 149s to recheck both existing finalists (plus cleanup).
+    other = BASE.model_copy(update={"quant": "fp8"})
+
+    class ByKey(Rig):
+        def run(self, cfg, stage):
+            cost, score = (24, 110) if stage == "kv" else (120, 100) if cfg == BASE else (20, 150)
+            self.costs, self.scores = iter([cost]), iter([score])
+            return super().run(cfg, stage)
+
+    rig = ByKey()
+    variants = [("kv", lambda c: [c.model_copy(update={"kv_dtype": "fp8"})])]
+    winner, _ = search(rig, budget_s=313, variant_stages=variants).run([BASE, other])
+    assert rig.calls == [("quant", BASE.key()), ("quant", other.key()),
+                         ("confirm", BASE.key()), ("confirm", other.key())]
+    assert winner is not None and winner.stage == "confirm" and winner.config == other

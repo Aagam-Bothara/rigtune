@@ -1353,18 +1353,24 @@ class StagedSearch:
             return False
         if not optional:
             return remaining >= cost
-        leader = self._leader()
+        leader, _ = pick(self._eligible(self.results), self.objective, self.constraints, self._prefer())
         if not leader:
             return False
         controls = {leader.config.key(): leader.config}
         seed = self._seed_result()
         if seed and seed.ok:
             controls[seed.config.key()] = seed.config
-        checks = [cost] + [self._costs.estimate(c) for c in controls.values()]
-        if not all(checks):
+        # A loss leaves the previous incumbent in the comparison. It can cost much more than
+        # rechecking the new candidate, especially when the two use different weight formats.
+        promoted = [cost] + [self._costs.estimate(c) for c in controls.values()]
+        unchanged = [self._costs.estimate(c) for c in self._fast_finalists()]
+        if not all(promoted + unchanged):
             return False
-        # Each ungraded configuration may need its own labelled grading pass. Time it separately.
-        reserved = sum(checks) * max(1, self.confirm_rounds) + self._costs.grading * len(checks)
+
+        def reserve(checks):
+            return sum(checks) * max(1, self.confirm_rounds) + self._costs.grading * len(checks)
+
+        reserved = max(reserve(promoted), reserve(unchanged))
         if isinstance(inner, SubprocessTrialRunner):
             inner.deadline = end - reserved
         return remaining >= cost + reserved
