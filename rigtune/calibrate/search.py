@@ -168,6 +168,30 @@ _CG_UNSUPPORTED = re.compile(r"CUDAGraphMode\.[A-Z_]+ is not supported with [^\n
 _ARG_ERROR = re.compile(r"error: argument (--[a-z0-9-]+)(?:/\S+)?: [^\n]{0,300}")
 
 
+def moe_table_unloaded(cfg: Config, result: TrialResult) -> TrialResult:
+    """`result`, failed as a refused kernel setting when its config stages an MoE table set (kernels `moecfg`) that
+    the engine's log does not say it loaded from the staged folder: it then ran vLLM's default kernel config, and its
+    numbers are not the table's. Any other result is returned as it is."""
+    if not result.ok or not cfg.kernels or result.startup is None:
+        return result
+    from rigtune import kernels, moe_tables
+
+    dig = kernels.parse(cfg.kernels).get("moecfg")
+    if dig is None:
+        return result
+    try:
+        record = moe_tables.load(dig)
+    except ValueError:
+        record = None
+    files = list(record["files"]) if record else []
+    if moe_tables.loaded(dig, files, result.startup.moe_loaded):
+        return result
+    return result.model_copy(update={
+        "error": f"{KERNEL_REFUSED} (vLLM did not log loading MoE table set {dig} from its staged folder, so the "
+                 "trial ran its default kernel config and is not credited to the table)",
+        "failure_kind": "kernel_refused"})
+
+
 def kernel_startup_refusal(cfg: Config, log: str) -> Optional[str]:
     """The line in which the engine refused one of `cfg`'s kernel settings at start-up, or None. Never looked for
     on a config without kernel settings, so every other failure keeps the kind it had."""
@@ -714,6 +738,7 @@ class SubprocessTrialRunner:
             result.startup = StartupCost(
                 seconds=round(ready - started, 3) if started is not None and ready is not None else None,
                 stop_s=stopped, **parse_startup(cfg.backend, log))
+            result = moe_table_unloaded(cfg, result)
         model = self.models[cfg.backend]
         return redact_trial(result, getattr(model, "spec_paths", {}))
 
