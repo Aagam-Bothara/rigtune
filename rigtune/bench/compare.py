@@ -145,6 +145,10 @@ class ComparisonRow(BaseModel):
     # carry labels; else unset and left out of the file. Reported, never weighed.
     scored_valid_labels_s: Optional[float] = None
     scored_on_time_labels_s: Optional[float] = None
+    # The prefix-cache hits a flat level of a shared-prefix workload measured at the scored level (prefix_reuse, from
+    # the replies or the engine's counters as scored_reuse_source says); unset, and left out, where none was measured.
+    scored_prefix_reuse: Optional[float] = None
+    scored_reuse_source: Optional[str] = None
     meets_slo: Optional[bool] = None
     calibration_seconds: float = 0.0
     calibration_trials: int = 0
@@ -165,7 +169,7 @@ class ComparisonRow(BaseModel):
     def _omit_unset_provenance(self, handler) -> Dict[str, Any]:
         data = _drop(handler(self), ("kind", "source", "run_records", "answer_check", "launch_env",
                                      "scored_objective", "scored_req_s", "scored_valid_labels_s",
-                                     "scored_on_time_labels_s"))
+                                     "scored_on_time_labels_s", "scored_prefix_reuse", "scored_reuse_source"))
         if self.gpus == 1:  # written only for a multi-GPU row, so a one-GPU row reads as it always did
             data.pop("gpus", None)
         return data
@@ -267,6 +271,8 @@ def _score_row(row: ComparisonRow, objective: str, cons: Constraints) -> None:
     row.scored_tpot_ms = m.tpot_ms
     row.scored_joules_per_token = m.joules_per_token
     row.scored_valid_labels_s, row.scored_on_time_labels_s = m.valid_labels_s, m.on_time_labels_s
+    if m.prefix_reuse is not None and not m.sessions:  # a session level's reuse has its own fields and report
+        row.scored_prefix_reuse, row.scored_reuse_source = m.prefix_reuse, m.reuse_source
     if objective == CUSTOM:
         goal = resolve_goal(objective, cons).for_trial(tr)
         row.scored_objective = goal.reader(goal.optimise)(m)
@@ -1229,6 +1235,13 @@ def save(result: ComparisonResult, out: Optional[Path] = None, path: Optional[Pa
     return path
 
 
+def _hits(r: ComparisonRow) -> str:
+    """A row's measured prefix-cache hits and where they were read, or "-" where none were measured."""
+    if r.scored_prefix_reuse is None:
+        return "-"
+    return f"{r.scored_prefix_reuse * 100:.0f}% ({r.scored_reuse_source})"
+
+
 def _f(x: Optional[float], nd: int = 0) -> str:
     return "-" if x is None else f"{x:.{nd}f}"
 
@@ -1244,7 +1257,9 @@ def to_markdown(result: ComparisonResult) -> str:
     # Valid and on-time labels per second, likewise only when some row measured them (its lines carry labels).
     valid = any(r.ok and r.scored_valid_labels_s is not None for r in result.rows)
     timed = any(r.ok and r.scored_on_time_labels_s is not None for r in result.rows)
-    extra = (" req/s |" if req else "") + (" valid labels/s |" if valid else "") + (" on-time labels/s |" if timed else "")
+    hits = any(r.ok and r.scored_prefix_reuse is not None for r in result.rows)  # measured, never estimated
+    extra = ((" req/s |" if req else "") + (" valid labels/s |" if valid else "")
+             + (" on-time labels/s |" if timed else "") + (" prefix hits |" if hits else ""))
     lines = [
         f"**{result.gpu or result.cpu}** · {result.model_id} · workload `{result.workload}` · objective "
         f"`{result.objective}` {limits}",
@@ -1267,7 +1282,8 @@ def to_markdown(result: ComparisonResult) -> str:
             f"| {name} | {_f(r.scored_tok_s)} @c{r.scored_concurrency}{spread} | "
             + (f"{_f(r.scored_req_s, 2)} | " if req else "")
             + (f"{_f(r.scored_valid_labels_s, 2)} | " if valid else "")
-            + (f"{_f(r.scored_on_time_labels_s, 2)} | " if timed else "") + f"{_f(r.scored_ttft_ms)} | "
+            + (f"{_f(r.scored_on_time_labels_s, 2)} | " if timed else "")
+            + (f"{_hits(r)} | " if hits else "") + f"{_f(r.scored_ttft_ms)} | "
             f"{_f(r.scored_ttft_p95_ms)} | {_f(r.scored_tpot_ms, 1)} | {mem} GB | {_f(m.power_w)} | "
             f"{_f(r.scored_joules_per_token, 3)} | {'yes' if r.meets_slo else 'no'} | {calib} |"
         )

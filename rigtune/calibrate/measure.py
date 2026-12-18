@@ -1481,6 +1481,12 @@ def spec_counters(base_url: str, hooks: LlmtraceHooks) -> Optional[Tuple[float, 
     return (sums[0], sums[1], sums[2], *(by_position[i] for i in range(len(by_position))))
 
 
+def _reads_prefix_counters(workload: Workload) -> bool:
+    """Whether a level reads the engine's prefix-cache counters around itself (_engine_reuse): a session file's, whose
+    history is the prefix, and a workload whose prompts share one, where the hits are what it measures."""
+    return bool(workload.sessions or workload.shared_prefix_tokens > 0)
+
+
 def _engine_reuse(m: TrialMetrics, before: Optional[Counters], after: Optional[Counters]) -> None:
     """Fall back to vLLM's prefix-cache counters for a level whose replies reported no cached tokens."""
     if m.reuse_source != "none" or before is None or after is None:
@@ -1789,7 +1795,7 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
 
     resampled = False
     tailed = False
-    counters = _prefix_counters(base_url, hooks) if workload.sessions else None  # outside the measured window
+    counters = _prefix_counters(base_url, hooks) if _reads_prefix_counters(workload) else None  # outside the window
     windows: List[Any] = []  # one telemetry window per run of requests, each opened as its requests go out
     closed: List[Any] = []
     watch: Union[CacheWatch, LayoutWatch, None] = None
