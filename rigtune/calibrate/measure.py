@@ -753,7 +753,8 @@ async def _drive(
 # What may wrap a classifier's answer, or end it as a sentence, and is stripped from the answer (never from a label)
 # when it is not one exactly: ASCII and the common Unicode forms. Nothing that can be part of a label's meaning (+ - #
 # * / % @ & and the rest) is in it, so "-1" never matches "+1", nor "C" "C++".
-_WRAPPING = ".,;:!?'\"()[]{}" + "\u201c\u201d\u2018\u2019\u3002\u3001\uff0c\uff01\uff1f\uff1a\uff1b\uff08\uff09\u300c\u300d\u300e\u300f"
+_WRAPPING = (".,;:!?'\"()[]{}" + "\u201c\u201d\u2018\u2019\u3002\u3001\uff0c\uff01\uff1f\uff1a\uff1b\uff08\uff09\u300c\u300d\u300e\u300f"
+             + "\u00ab\u00bb\u201e\u2026\uff0e")  # \u00ab \u00bb guillemets, \u201e low quote, \u2026 ellipsis, \uff0e full stop
 
 
 def label_matches(answer: str, labels: Sequence[str]) -> bool:
