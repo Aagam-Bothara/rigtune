@@ -1406,13 +1406,16 @@ def prepare_and_plan(
     hub: str = "on",
     layout: str = "single",
     text_only: bool = False,
+    language_seed: bool = False,
 ) -> PlanResult:
     """Prepare each candidate backend's model, enumerate its grid, keep what fits the workload. Under `layout` "auto"
     or "tp", a model that fits on no single GPU is planned split over the fewest that hold it.
 
     `quants` restricts weight precisions (the --quant option); None allows everything supported. With
     `speculative_all` (--speculative all), each backend also looks up its second models on the Hub; nothing is
-    looked up otherwise.
+    looked up otherwise. With `language_seed` (a single-GPU --language-model-only vLLM seed without --text-only),
+    a multimodal model is calibrated on vLLM alone (calibrate's text-only promotion), so another engine is dropped
+    once its prepared model shows that, before it is planned or downloaded; a text model plans every engine as before.
     """
     if text_only:
         _text_backend(candidates, reg, layout)
@@ -1431,6 +1434,9 @@ def prepare_and_plan(
             if quants is not None and allowed == []:
                 raise RuntimeError(f"none of --quant {','.join(quants)} is available on {name}")
             prepared = backend.prepare(spec, hw, quants=allowed)
+            if language_seed and name != "vllm" and "vllm" in candidates and prepared.arch.multimodal_arch:
+                logger.info("%s: not planned: a language-only vLLM seed calibrates this multimodal model on vLLM", name)
+                continue
             if text_only:
                 _text_model(prepared)
             if prepared.arch.checkpoint_quant:
@@ -2228,7 +2234,9 @@ def resolve_profile(
     plan = prepare_and_plan(hw, spec, candidates, reg, materialize=not skip_calibration, workload=workload,
                             quants=opts.search_quants(), speculative_all=opts.speculative_all,
                             drafts=opts.drafts, draft=opts.draft, hub=opts.hub, layout=plan_layout,
-                            **({"text_only": True} if opts.text_only and not skip_calibration else {}))
+                            **({"text_only": True} if opts.text_only and not skip_calibration else {}),
+                            **({"language_seed": True} if not opts.text_only and not skip_calibration
+                               and _single_language_seed(opts.seed) else {}))
     if skip_calibration and opts.seed:
         say("seed as given")
         return seed_profile(hw, spec, plan, reg, objective, opts, workload=workload)

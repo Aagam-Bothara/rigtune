@@ -251,3 +251,53 @@ def test_disaggregated_phases_over_a_language_only_seed_are_found_again(monkeypa
     for role in ("prefill", "decode"):
         spec = vllm.disagg_launch_spec(pairs[0], pm, 8000, role, {"kv_connector": "NixlConnector"}, 0, 5600)
         assert spec.args.count("--language-model-only") == 1
+
+
+@pytest.mark.usefixtures("tmp_home", "lmo")
+@pytest.mark.parametrize("model", [gemma4, qwen25])
+def test_a_language_only_seed_plans_no_other_engine_for_a_multimodal_model(monkeypatch, hw_a100, model):
+    """calibrate keeps only vLLM for a single-GPU language-only seed on a multimodal model, so planning SGLang (and
+    downloading what it needs) is wasted: it is dropped once its model is read. A text model plans every engine, in
+    the same order as before."""
+    pm = model()
+    reg = registry()
+    monkeypatch.setattr(reg["vllm"], "prepare", lambda *a, **kw: pm)
+    monkeypatch.setattr(reg["sglang"], "prepare", lambda *a, **kw: pm)
+    plan = prepare_and_plan(hw_a100, pm.spec, ["sglang", "vllm"], reg, language_seed=True)
+    plain = prepare_and_plan(hw_a100, pm.spec, ["sglang", "vllm"], reg)
+    if pm.arch.multimodal_arch:
+        assert list(plan.feasible) == ["vllm"] and "sglang" not in plan.prepared
+        assert plan.feasible["vllm"] == plain.feasible["vllm"]
+    else:
+        assert list(plan.feasible) == list(plain.feasible) == ["sglang", "vllm"]
+        assert plan.all_feasible == plain.all_feasible
+
+
+@pytest.mark.usefixtures("tmp_home", "lmo", "no_network")
+@pytest.mark.parametrize("seed,expected", [
+    ("vllm serve {m} --language-model-only", True),
+    ("vllm serve {m}", False),
+    ("vllm serve {m} --language-model-only --tensor-parallel-size 2", False),
+])
+def test_resolve_tells_planning_about_a_language_only_seed(monkeypatch, hw_a100, seed, expected):
+    pm = gemma4()
+    seen = []
+
+    def plan(*a, **kw):
+        seen.append(kw.get("language_seed", False))
+        raise RuntimeError("planned")
+
+    monkeypatch.setattr(pipeline, "probe", lambda: hw_a100)
+    monkeypatch.setattr(pipeline, "prepare_and_plan", plan)
+    with pytest.raises(RuntimeError, match="planned"):
+        pipeline.resolve_profile(pm.spec, hw=hw_a100, options=SearchOptions(seed=seed.format(m=pm.spec.hf_id)))
+    assert seen == [expected]
+
+
+@pytest.mark.usefixtures("tmp_home", "lmo")
+def test_a_language_only_seed_drops_nothing_when_vllm_is_not_a_candidate(monkeypatch, hw_a100):
+    pm = gemma4()
+    reg = registry()
+    monkeypatch.setattr(reg["sglang"], "prepare", lambda *a, **kw: pm)
+    plan = prepare_and_plan(hw_a100, pm.spec, ["sglang"], reg, language_seed=True)
+    assert list(plan.feasible) == ["sglang"] and plan.feasible["sglang"]
