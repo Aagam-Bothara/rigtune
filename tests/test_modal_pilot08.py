@@ -271,3 +271,11 @@ def test_without_the_bound_rigtune_would_plan_past_the_seeds_context(tmp_path, m
                                                            if a not in ("--max-prompt-tokens", str(mp.MAX_PROMPT))])
     report = mp.run(_job(tmp_path))
     assert "/ctx32768/" in report["searches"]["default"]["pick"]
+
+
+def test_each_startup_control_compiles_from_its_own_empty_cache(tmp_path):
+    report = mp.run(_job(tmp_path))
+    c = report["startup"]
+    assert c["spawn"]["cold"] and c["fork"]["cold"]  # neither found the other's compiled kernels
+    assert c["spawn"]["home"] != c["fork"]["home"]
+    assert c["fork"]["seconds"] < c["spawn"]["seconds"]

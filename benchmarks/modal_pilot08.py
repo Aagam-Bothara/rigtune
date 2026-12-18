@@ -37,8 +37,10 @@ import shutil
 import statistics
 import subprocess
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 from typing import Any, Dict, List, Optional
 
 from benchmarks import pilot08_labels as pl
@@ -180,6 +182,14 @@ def validation_workload(path: Path):
     return workload_from_file(path, template=template, max_prompt_tokens=MAX_PROMPT)
 
 
+@contextmanager
+def _home(path: Path):
+    """rigtune's home, and with it every kernel and compile cache it gives an engine, for the duration."""
+    path.mkdir(parents=True, exist_ok=True)
+    with patch.dict(os.environ, RIGTUNE_HOME=str(path)):
+        yield
+
+
 def find_pick(home: Path) -> List[Path]:
     """Every profile a search saved: rigtune saves one at profiles/<hardware>/<model>/<name>.json under its home
     (cache.profile_path), so the whole tree is searched. A search counts only when it saved exactly one."""
@@ -235,7 +245,11 @@ def _run(job, lab, report: Dict[str, Any]) -> None:
         if setup_end - time.monotonic() < 60:
             controls[method] = {"seconds": None, "note": "not run: the setup allowance was spent"}
             continue
-        controls[method] = lab.startup(method, be, pm, stock, setup_end)
+        # Each control from its own empty rigtune home, so neither finds the other's compiled kernels.
+        home = Path(job.out) / f"home-startup-{method}"
+        with _home(home):
+            controls[method] = lab.startup(method, be, pm, stock, setup_end)
+        controls[method]["home"] = home.name
         _freed(job, lab, f"the {method} startup control")
     report["startup"] = controls
     job.save(report)
@@ -641,7 +655,13 @@ class StandIn:
 
     def startup(self, method, be, pm, cfg, until):
         self._start()
-        return {"seconds": {"spawn": 95.0, "fork": 66.0}[method], "note": None}
+        # Like vLLM's compile caches under rigtune's home: the first start in a home compiles, a later one is warm.
+        marker = Path(os.environ["RIGTUNE_HOME"]) / "kernels" / "compiled"
+        cold = not marker.exists()
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+        out = {"seconds": {"spawn": 95.0, "fork": 66.0}[method] if cold else 30.0, "cold": cold, "note": None}
+        return out
 
     def search(self, arm, argv, home, timeout):
         from rigtune.calibrate.workload import get_workload, workload_from_file
