@@ -18,7 +18,6 @@ from rigtune.spec_length import graph_cap_for, probe_tokens
 from rigtune.backends.base import (
     BaseBackend,
     LaunchSpec,
-    Process,
     LlmtraceHooks,
     ctx_grid,
     remote_code_allowed,
@@ -1535,20 +1534,14 @@ class VllmBackend(BaseBackend):
         if cfg.text_only:  # set only by the retry after multimodal profiling failed at start-up
             args += ["--language-model-only"]
         runtime_env = kernel_cache_env()
+        prestart: List[Callable[[], object]] = []
         shown = moe_tables_env(cfg)
-        if shown is not None:  # a machine-local folder: changes no recorded command; staged by launch, not here
-            runtime_env[shown[0]] = shown[1]
-        return LaunchSpec(args=args, env=env, runtime_env=runtime_env)
-
-    def launch(self, cfg: Config, model: PreparedModel, port: int, log_path: Optional[Path] = None) -> Process:
-        """As any engine launches, after staging the MoE table set the config names, if any: only a launch writes
-        the staged folder, never a command rendered to be shown."""
-        moe = kernels.parse(cfg.kernels).get("moecfg") if cfg.kernels else None
-        if moe is not None:
+        if shown is not None:  # a machine-local folder: changes no recorded command; staged at start, not here
             from rigtune import moe_tables
 
-            moe_tables.stage(moe)
-        return super().launch(cfg, model, port, log_path=log_path)
+            runtime_env[shown[0]] = shown[1]
+            prestart.append(functools.partial(moe_tables.stage, kernels.parse(cfg.kernels)["moecfg"]))
+        return LaunchSpec(args=args, env=env, runtime_env=runtime_env, prestart=prestart)
 
     def launch_note(self) -> Optional[str]:
         return arctic_plugin_note()

@@ -86,20 +86,87 @@ def test_a_launch_without_it_is_unchanged(monkeypatch, prepared_vllm):
     assert mt.ENV not in spec.runtime_env and mt.ENV not in spec.env
 
 
-def test_rendering_a_launch_writes_nothing_and_launching_stages(monkeypatch, stored, prepared_vllm):
+class _Spawned(Exception):
+    pass
+
+
+@pytest.fixture
+def spawn_sees(monkeypatch):
+    """subprocess.Popen as Process.start calls it, recording whether the staged folder held its table then."""
+    from rigtune.backends import base
+
+    seen = []
+
+    def popen(args, **kw):
+        seen.append(sorted(p.name for p in seen_folder[0].iterdir()) if seen_folder[0].exists() else None)
+        raise _Spawned()
+    seen_folder = [None]
+    monkeypatch.setattr(base.subprocess, "Popen", popen)
+    return seen, seen_folder
+
+
+def _staged_cfg(monkeypatch, stored, spawn_sees):
     import shutil
 
-    v = _vllm(monkeypatch)
+    _vllm(monkeypatch)
     monkeypatch.delenv("VLLM_TUNED_CONFIG_FOLDER", raising=False)
-    cfg = Config(backend="vllm", quant="bf16", kernels=f"moecfg={stored}")
     folder = mt.store_dir() / "staged" / stored
     shutil.rmtree(folder, ignore_errors=True)
-    spec = v.VllmBackend().launch_spec(cfg, prepared_vllm, 8000)
-    assert spec.runtime_env[mt.ENV] == str(folder) and not folder.exists()  # a command shown is not a launch
-    started = []
-    monkeypatch.setattr(v.Process, "start", lambda self: started.append(self) or self)
-    v.VllmBackend().launch(cfg, prepared_vllm, 8000)
-    assert started and [p.name for p in folder.iterdir()] == [SERVER]
+    spawn_sees[1][0] = folder
+    return Config(backend="vllm", quant="bf16", kernels=f"moecfg={stored}"), folder
+
+
+def test_rendering_a_launch_writes_nothing(monkeypatch, stored, prepared_vllm, spawn_sees):
+    v = _vllm(monkeypatch)
+    cfg, folder = _staged_cfg(monkeypatch, stored, spawn_sees)
+    for spec in (v.VllmBackend().launch_spec(cfg, prepared_vllm, 8000),
+                 v.VllmBackend().replica_launch_spec(cfg, prepared_vllm, 8000, 0),
+                 v.VllmBackend().disagg_launch_spec(cfg, prepared_vllm, 8000, "prefill", {}, 0, 9000)):
+        assert spec.runtime_env[mt.ENV] == str(folder) and spec.prestart
+    assert not folder.exists()  # a command shown is not a launch
+
+
+def test_a_single_engine_launch_stages_before_spawning(monkeypatch, stored, prepared_vllm, spawn_sees):
+    v = _vllm(monkeypatch)
+    cfg, _ = _staged_cfg(monkeypatch, stored, spawn_sees)
+    with pytest.raises(_Spawned):
+        v.VllmBackend().launch(cfg, prepared_vllm, 8000)
+    assert spawn_sees[0] == [[SERVER]]
+
+
+def test_replicas_stage_before_spawning(monkeypatch, stored, prepared_vllm, spawn_sees):
+    from rigtune import layout
+
+    v = _vllm(monkeypatch)
+    cfg, _ = _staged_cfg(monkeypatch, stored, spawn_sees)
+    with pytest.raises(_Spawned):
+        layout.launch_replicas(v.VllmBackend(), cfg, prepared_vllm, [0, 1])
+    assert spawn_sees[0] and spawn_sees[0][0] == [SERVER]
+
+
+def test_a_served_replica_stages_before_spawning(monkeypatch, stored, prepared_vllm, spawn_sees):
+    from rigtune.serve.supervisor import Supervisor
+
+    v = _vllm(monkeypatch)
+    cfg, _ = _staged_cfg(monkeypatch, stored, spawn_sees)
+    sup = Supervisor(v.VllmBackend(), cfg, prepared_vllm, port=8000, gpu_index=1)
+    try:
+        sup._launch()
+    except _Spawned:
+        pass
+    assert spawn_sees[0] == [[SERVER]]
+
+
+def test_split_prefill_and_decode_stage_before_spawning(monkeypatch, stored, prepared_vllm, spawn_sees):
+    from rigtune import disagg
+    from rigtune.models import DisaggSpec
+
+    v = _vllm(monkeypatch)
+    cfg, _ = _staged_cfg(monkeypatch, stored, spawn_sees)
+    spec = DisaggSpec(prefill=cfg, decode=cfg, prefill_pool=[0], decode_pool=[1], kv_transfer_config={})
+    with pytest.raises(_Spawned):
+        disagg.launch_pair(v.VllmBackend(), spec, prepared_vllm)
+    assert spawn_sees[0] and spawn_sees[0][0] == [SERVER]
 
 
 def test_the_shown_environment_names_the_tables_folder(monkeypatch, stored, prepared_vllm):
