@@ -99,4 +99,37 @@ def test_short_stop_must_prove_exit_and_release(setup, monkeypatch, exited, rele
     result = runner.run(cfg, "batch")
     assert result.timing.startup_trial == "drain"
     assert result.timing.group_exited is exited and result.timing.released is released
-    assert result.ok is bool(exited and released)
+    assert result.ok and result.failure_kind is None
+    info = result.model_dump()["startup_experiment"]
+    assert info == {"name": "drain", "status": "measured" if exited and released else "unverified"}
+
+
+@pytest.mark.parametrize("mode", ["fork", "offline", "prefetch"])
+def test_failed_start_belongs_to_experiment_in_ledger_and_profile(
+        setup, monkeypatch, hw_a100, spec, tmp_path, mode):
+    from rigtune import ledger
+    from rigtune.backends import startup_policy as policy
+    from rigtune.models import TrialResult
+    from tests.test_startup_record import _ledger
+
+    build, seen = setup
+    monkeypatch.setattr(policy, "linux", lambda: True)
+    monkeypatch.setattr(policy, "apply_" + mode, lambda spec, *a: spec.runtime_env.update(EXPERIMENT="1"))
+    runner, cfg = build("vllm", mode)
+    if mode == "offline":
+        assert runner.run(cfg, "batch").ok
+    monkeypatch.setattr(_Live, "wait_ready", lambda self, timeout: False)
+    monkeypatch.setattr(_Live, "tail_log", lambda *a: "CUDA out of memory")
+    result = runner.run(cfg, "batch")
+    assert not result.ok and search.failure_kind(result) == "startup_experiment"
+    assert "out of memory" not in result.error and mode in result.error
+    book = _ledger(hw_a100, spec, tmp_path)
+    book.trial(result, 12)
+    row = next(ledger.read(book.path))
+    stored = TrialResult.model_validate_json(result.model_dump_json())
+    assert row["outcome"]["kind"] == search.failure_kind(stored) == "startup_experiment"
+    assert row["trial"]["startup_experiment"] == {"name": mode, "status": "failed"}
+    assert stored.startup_experiment.name == mode
+    monkeypatch.setattr(_Live, "wait_ready", lambda self, timeout: True)
+    assert runner.run(cfg, "batch").ok
+    assert "EXPERIMENT" not in seen[-1].runtime_env

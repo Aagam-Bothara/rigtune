@@ -147,7 +147,7 @@ STARTUP_CAUSES = (MM_PROFILING_FAILED, LOAD_FAILED, SUFFIX_FAILED, ARCTIC_PLUGIN
 FAILURE_KINDS = ("oom_startup", "mm_profiling", "load_failure", "suffix_unusable", "arctic_plugin", "startup_other",
                  "power_unavailable", "request_failures", "crashed", "skipped_budget", "skipped_blocked",
                  "draft_refused", "draft_unavailable", "kernel_refused", "quant_refused", "drafter_refused",
-                 "env_killed")
+                 "env_killed", "startup_experiment")
 # The start of an env_killed trial's error. Its text names no cause the search acts on (no "out of memory", no "failed
 # to start"), so no rule that blames a configuration for its failure can read it as one.
 ENV_KILLED = "killed by the machine"
@@ -388,6 +388,8 @@ def failure_kind(res: TrialResult) -> Optional[str]:
     if res.ok:
         return None
     error = res.error or ""
+    if error.startswith("startup experiment failed:"):
+        return "startup_experiment"
     if error.startswith(ENV_KILLED):
         return "env_killed"
     if error.startswith("out of memory at start-up"):
@@ -657,6 +659,7 @@ class SubprocessTrialRunner:
         self.sleep: Callable[[float], None] = time.sleep
         self.deadline: Optional[float] = None
         self.require_load = False
+        self._experiment_failed = False
         self._warmed: set = set()  # successful controls for an offline lookup experiment
         self._drafters_started: set = set()  # (engine, spec kind, repo) of drafters that started in this calibration
 
@@ -727,7 +730,7 @@ class SubprocessTrialRunner:
         self._stamps = None
         timing = None
         trial = None
-        if os.getenv("RIGTUNE_STARTUP_TRIAL") and arrival_rate is None:
+        if not self._experiment_failed and os.getenv("RIGTUNE_STARTUP_TRIAL") and arrival_rate is None:
             from rigtune.backends import startup_policy
             trial = startup_policy.requested(cfg, self.models[cfg.backend], self.hw)
         if ((self.require_load or trial or os.getenv("RIGTUNE_TRIAL_TIMING") == "1") and cfg.tp == 1
@@ -751,10 +754,20 @@ class SubprocessTrialRunner:
         result.timing = timing
         if timing is not None and trial == "offline" and result.ok:
             self._warmed.add((cfg.backend, cfg.quant, id(self.models[cfg.backend])))
-        if timing is not None and timing.startup_trial == "drain" and (
-                not timing.group_exited or not timing.released) and result.ok:
-            result.error = "short SGLang stop could not verify process exit and memory release"
-            result.failure_kind = "crashed"
+        if timing is not None and timing.startup_trial:
+            from rigtune.models import StartupExperiment
+
+            name = timing.startup_trial
+            status = "measured" if result.ok else "failed"
+            if name == "drain" and not (timing.group_exited and timing.released):
+                status = "unverified"
+            if not timing.healthy and not result.ok:
+                # A treated launch cannot establish an OOM, precision or kernel refusal.
+                result.error = f"startup experiment failed: {name}"
+                result.failure_kind = "startup_experiment"
+            result.startup_experiment = StartupExperiment(name=name, status=status)
+            if status != "measured":
+                self._experiment_failed = True
         if self._stamps is not None:  # an engine process was started for this trial, ready or not
             started, ready, log, stopped = self._stamps
             result.startup = StartupCost(
@@ -1468,7 +1481,7 @@ class StagedSearch:
             if stage not in ("seed", "quant"):
                 self._costs.optional += 1
         self._done[key] = res
-        if failure_kind(res) == "env_killed":  # the machine's, twice: on record, and nothing is learned from it
+        if failure_kind(res) in ("env_killed", "startup_experiment"):  # neither failure indicts the settings
             self.results.append(res)
             if self.progress:
                 self.progress(stage, cfg, res)

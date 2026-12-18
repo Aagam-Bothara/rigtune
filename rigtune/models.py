@@ -868,6 +868,13 @@ class TrialTiming(BaseModel):
         return round(time.monotonic() - self._origin, 6)
 
 
+class StartupExperiment(BaseModel):
+    """Keep the treatment and outcome in the profile without logging child paths or environment values."""
+
+    name: Literal["fork", "offline", "offline-control", "prefetch", "drain"]
+    status: Literal["measured", "failed", "unverified"]
+
+
 class TrialResult(BaseModel):
     config: Config
     stage: str
@@ -888,6 +895,14 @@ class TrialResult(BaseModel):
     # beside the trial, not inside it.
     startup: Optional[StartupCost] = Field(default=None, exclude=True)
     timing: Optional[TrialTiming] = Field(default=None, exclude=True)
+    startup_experiment: Optional[StartupExperiment] = None
+
+    @model_serializer(mode="wrap")
+    def _without_absent_experiment(self, handler):
+        data = handler(self)
+        if self.startup_experiment is None:
+            data.pop("startup_experiment", None)
+        return data
 
     @property
     def ok(self) -> bool:

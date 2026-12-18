@@ -102,6 +102,13 @@ received the change. Check the engine log for overrides. Skips and failed checks
 - `drain` tests shorter SGLang shutdown after scoring. The private server must appear idle and acknowledge
   a synchronous cache flush. Verify both `group_exited` and `released`. Count probe time in teardown.
 
+Applied trials also carry a small `startup_experiment` record in the profile's calibration
+table and in the ledger. A failed experimental start disables that experiment for the
+remaining calibration. Count its time and failure against the experiment. A late exit
+or release check leaves a valid measurement intact and the drain experiment unverified.
+Only compare measured arms with matched checks. A recorded measurement alone does not
+prove the requested change took effect.
+
 All four are calibration experiments. None changes the saved serving command. Before adopting one, verify
 identical answers, cache capacity and steady-state performance on fresh launches.
 
