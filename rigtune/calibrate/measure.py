@@ -1151,6 +1151,7 @@ async def _drive_sessions(base_url: str, hooks: LlmtraceHooks, workload: Workloa
             started = time.perf_counter()
             out = await _one_request(client, url, body, timeout, counter, keep_text=True)
             out.started_s = started
+            judge_label(out, step.labels, step.deadline_ms)  # its text is the history, kept for that anyway
             return out
 
         pending: Dict[asyncio.Future, Tuple[_LiveSession, Messages, RequestOutcome]] = {}
@@ -1242,7 +1243,7 @@ def _label_stats(m: TrialMetrics, outcomes: List[RequestOutcome], wall_s: float)
     """A level's labelled answers (judge_label): how many requests had labels, how many answered one, and per second of
     the level; then of those with a deadline too, how many answered one in time. Unset without labels, so a level of
     any other workload is recorded as before; the on-time figures likewise without deadlines."""
-    judged = [o for o in outcomes if o.label_ok is not None]
+    judged = [o for o in outcomes if o.label_ok is not None and not o.primer]  # a primer is not measured
     if not judged or not wall_s > 0:
         return
     m.labelled_requests, m.valid_labels = len(judged), sum(o.label_ok for o in judged)

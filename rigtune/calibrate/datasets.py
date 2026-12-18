@@ -189,6 +189,10 @@ class Step:
     chain: bool = False
     tag: str = ""
     max_tokens: Optional[int] = None
+    # An explicit request's allowed answers and its caller's wait ("labels", "deadline_ms"), judged as a flat line's
+    # are (measure.judge_label): the form a classifier with a system prompt keeps its roles in.
+    labels: Optional[Tuple[str, ...]] = None
+    deadline_ms: Optional[float] = None
     primer: bool = False  # sent to warm a window's prefix, and not measured (see window)
     # An explicit step against the one before it in its session (see request_kind and prefix_shares): how it changed
     # the prompt, and the shares of its rendered messages before the first change and new past it.
@@ -378,7 +382,9 @@ def _explicit_session(sid: str, requests: List[Tuple[object, str]]) -> Session:
         prev = steps[-1].messages if steps else None
         kind = request_kind(prev, messages)
         lcp, new = prefix_shares(prev or (), messages)
-        steps.append(Step(messages=messages, tag=tag or kind, max_tokens=cap, kind=kind, lcp=lcp, new=new))
+        judged = _line_extras({k: req[k] for k in ("labels", "deadline_ms") if k in req}, where)
+        steps.append(Step(messages=messages, tag=tag or kind, max_tokens=cap, kind=kind, lcp=lcp, new=new,
+                          labels=judged.get("labels"), deadline_ms=judged.get("deadline_ms")))
     role, text = steps[0].messages[0]
     return Session(id=sid, system=text if role == "system" else "", steps=tuple(steps))
 
