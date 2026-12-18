@@ -646,8 +646,9 @@ MIN_TUNE_ROOM_S = 120  # with less of the calibration budget left, --tune-kernel
 
 
 def moe_tuned_variant(leader: TrialResult, be: BaseBackend, pm: PreparedModel, minutes: Optional[int],
-                      room: Optional[Callable[[], Optional[float]]] = None,
-                      engine_version: Optional[str] = None) -> Tuple[Optional[Config], Optional[str]]:
+                      room: Optional[Callable[..., Optional[float]]] = None,
+                      engine_version: Optional[str] = None, trials_after: int = 1
+                      ) -> Tuple[Optional[Config], Optional[str]]:
     """--tune-kernels: (one config staging MoE tables tuned here for the leader's missing shapes, a note), when vLLM
     fell back to its default MoE kernel config on `leader`; (None, a note saying why not and what it cost) when
     tuning could not finish; (None, None) without the option or without a fallback. A table tuned earlier for the
@@ -673,7 +674,7 @@ def moe_tuned_variant(leader: TrialResult, be: BaseBackend, pm: PreparedModel, m
     if os.environ.get(moe_tables.ENV):
         return None, f"{lead}: {moe_tables.ENV} is set here, so vLLM would read that folder, not a tuned table"
     allowance = float(min(minutes * 60, moe_tune.TUNE_SECONDS))
-    left = room() if room is not None else None
+    left = room(trials_after) if room is not None else None  # the MoE candidates still to be measured
     if left is not None:
         allowance = min(allowance, left)
         if allowance < MIN_TUNE_ROOM_S:
@@ -769,7 +770,7 @@ def moe_table_variant(leader: TrialResult, be: BaseBackend, pm: PreparedModel) -
 
 def kernel_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: "PlanResult", setting: str,
                        workload: Optional[Workload] = None, tune_minutes: Optional[int] = None,
-                       room: Optional[Callable[[], Optional[float]]] = None):
+                       room: Optional[Callable[..., Optional[float]]] = None):
     """--kernel: (leader trial) -> (leader configs with kernel setting(s), optional note).
 
     When `setting == "auto"`, proposes up to MAX_AUTO_KERNELS high-signal compiler/attention/CUDA-graph settings
@@ -793,7 +794,8 @@ def kernel_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan
             admitted: List[Config] = []
             skipped: List[str] = []
             moe, moe_note = moe_table_variant(leader, be, pm)  # one launch beside the cap, tried first
-            tuned, tuned_note = moe_tuned_variant(leader, be, pm, tune_minutes, room, be.version(hw))
+            tuned, tuned_note = moe_tuned_variant(leader, be, pm, tune_minutes, room, be.version(hw),
+                                                  trials_after=1 + (moe is not None))
             for item in proposed:
                 if len(admitted) >= MAX_AUTO_KERNELS:
                     break
@@ -1776,7 +1778,7 @@ def calibrate(
                           tier_variants=held_after(tier_fn), startup_failure=startup_failure_fn(hw, reg, plan),
                           kernel_variants=(held_after(kernel_variants_fn(
                               hw, reg, plan, opts.kernel, workload, tune_minutes=opts.tune_kernels,
-                              room=lambda: room_left[0]() if room_left else None))
+                              room=lambda trials=1: room_left[0](trials) if room_left else None))
                                            if opts.kernel else None),
                           spec_refine=((lambda trials, done: refine_lengths(trials, done, plan.prepared))
                                        if opts.speculative_all else None),

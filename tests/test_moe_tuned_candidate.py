@@ -122,7 +122,7 @@ def test_without_the_option_nothing_is_tuned(setup):
 
 def test_too_little_budget_left_skips_tuning_and_says_so(setup):
     fn, leader, _ = setup
-    admitted, note = fn(room=lambda: 30.0)(leader)
+    admitted, note = fn(room=lambda trials=1: 30.0)(leader)
     assert len(_tables(admitted)) == 1 and FakeWorker.made == [] and "budget" in note
 
 
@@ -181,3 +181,20 @@ def test_a_worker_stopped_at_the_deadline_keeps_what_it_tuned(setup, monkeypatch
     tuned = _tables(admitted)[-1]
     rows = mt.load(tuned.split("=")[1])["files"][SERVER]
     assert rows["1"] != ROW and rows["2"] != ROW and rows["4"] == ROW and "stopped at the deadline" in note
+
+
+def test_the_budget_keeps_a_trial_for_each_moe_candidate(setup):
+    fn, leader, _ = setup
+    asked = []
+    fn(room=lambda trials=1: asked.append(trials) or 10_000.0)(leader)
+    assert asked == [2]  # the sibling's table and the tuned one are each measured after the tuning
+
+
+def test_time_left_reserves_the_trials_it_is_asked_for():
+    from rigtune.calibrate.search import StagedSearch
+    from tests.test_accuracy_gate import GradingRunner
+
+    s = StagedSearch(objective="throughput", runner=GradingRunner(), budget_s=1000.0, confirm_top=0,
+                     clock=lambda: 0.0)
+    s._trial_seconds = [100.0]
+    assert s.time_left() == 900.0 and s.time_left(2) == 800.0 and s.time_left(0) == 1000.0

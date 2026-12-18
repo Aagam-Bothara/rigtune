@@ -1269,16 +1269,16 @@ class StagedSearch:
         held = 0.0 if self._confirming or self.confirm_top <= 0 else typical * max(1, self.confirm_rounds)
         return self.clock() + typical + held > self._started + self.budget_s
 
-    def time_left(self) -> Optional[float]:
-        """Seconds of the budget left for work other than trials, after a typical trial and the pick's held-back
-        re-measurement (as _over_budget counts them); None without a budget."""
+    def time_left(self, trials: int = 1) -> Optional[float]:
+        """Seconds of the budget left for work other than trials, after `trials` typical trials still to run and the
+        pick's held-back re-measurement (as _over_budget counts them); None without a budget."""
         if self.budget_s is None:
             return None
         if self._started is None:
             self._started = self.clock()
         typical = sum(self._trial_seconds) / len(self._trial_seconds) if self._trial_seconds else 0.0
         held = 0.0 if self._confirming or self.confirm_top <= 0 else typical * max(1, self.confirm_rounds)
-        return self._started + self.budget_s - self.clock() - typical - held
+        return self._started + self.budget_s - self.clock() - typical * trials - held
 
     def _skip(self, res: TrialResult) -> TrialResult:
         """A trial the search did not launch, passed to on_skip."""
