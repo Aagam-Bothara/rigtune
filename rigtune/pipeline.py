@@ -599,21 +599,31 @@ MAX_AUTO_KERNELS = 4  # cap auto kernel search trials per engine so calibration 
 _TOPK_KEYS = ("num_experts_per_tok", "top_k_experts", "moe_topk", "num_experts_per_token")
 
 
-def _experts_group(groups: List[Any]) -> Dict[str, Any]:
+def _experts_group(groups: Dict[str, Any]) -> Dict[str, Any]:
     """The compressed-tensors quantization group the routed experts use: the one whose targets name experts and not
     the shared ones (a shared expert is a plain MLP, not the fused-MoE kernel), else the only group. Raises
-    ValueError when the groups do not say which."""
-    groups = [g for g in groups if isinstance(g, dict)]
+    ValueError saying why when the groups do not say which: failing safe, as the scale layout would be a guess."""
+    groups = {str(k): g for k, g in groups.items() if isinstance(g, dict)}
 
-    def routed(target: object) -> bool:
-        text = str(target).lower()
-        return "expert" in text and "shared" not in text
-    named = [g for g in groups if any(routed(t) for t in (g.get("targets") or []))]
+    def targets(g: Dict[str, Any]) -> List[str]:
+        return [str(t) for t in (g.get("targets") or [])]
+
+    def routed(target: str) -> bool:
+        return "expert" in target.lower() and "shared" not in target.lower()
+    named = [k for k, g in groups.items() if any(routed(t) for t in targets(g))]
     if len(named) == 1:
-        return named[0]
+        return groups[named[0]]
     if not named and len(groups) == 1:
-        return groups[0]
-    raise ValueError("the model's quantization groups do not say which one its experts use")
+        return next(iter(groups.values()))
+    lead = "the model's quantization groups do not say which one its routed experts use"
+    if len(named) > 1:
+        raise ValueError(f"{lead}: {' and '.join(sorted(named))} both target routed experts")
+    mixed = [(k, t) for k, g in groups.items() for t in targets(g) if "expert" in t.lower()]
+    if mixed:
+        k, t = mixed[0]
+        raise ValueError(f"{lead}: {k} targets {t}, which names shared experts too, beside "
+                         f"{len(groups) - 1} other group(s)")
+    raise ValueError(f"{lead}: none of its {len(groups)} quantization groups names the experts")
 
 
 def moe_shape(model_dir: str, file_name: str) -> Dict[str, Any]:
@@ -651,7 +661,7 @@ def moe_shape(model_dir: str, file_name: str) -> Dict[str, Any]:
     if name.dtype == "fp8_w8a8" and name.block_shape is None:
         quant = outer.get("quantization_config") or {}
         groups = quant.get("config_groups") if isinstance(quant, dict) else None
-        group = _experts_group(list(groups.values())) if isinstance(groups, dict) and groups else {}
+        group = _experts_group(groups) if isinstance(groups, dict) and groups else {}
         weights = group.get("weights") or {}
         acts = group.get("input_activations") or {}
         per_channel = weights.get("strategy") == "channel"

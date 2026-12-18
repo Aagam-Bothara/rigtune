@@ -284,3 +284,18 @@ def test_a_deadline_before_any_row_is_reported_as_the_deadline(setup, monkeypatc
             os.remove(path)
     admitted, note = fn()(leader)
     assert "deadline" in note and "failed" not in note
+
+
+@pytest.mark.parametrize("groups, said", [
+    (_quant(dict(CHANNEL, targets=["re:.*(shared_)?experts.*"]), dict(TENSOR, targets=["re:.*self_attn.*"])),
+     "group_0 targets re:.*(shared_)?experts.*, which names shared experts too"),
+    (_quant(dict(CHANNEL, targets=["re:.*experts.0.*"]), dict(TENSOR, targets=["re:.*experts.1.*"])),
+     "group_0 and group_1 both target routed experts"),
+    (_quant(dict(CHANNEL, targets=["Linear"]), dict(TENSOR, targets=["Embedding"])),
+     "none of its 2 quantization groups names the experts"),
+])
+def test_why_the_experts_group_is_not_known_is_said(tmp_path, groups, said):
+    (tmp_path / "config.json").write_text(json.dumps({**GEMMA_TEXT, "quantization_config": groups}))
+    with pytest.raises(ValueError) as exc:
+        moe_shape(str(tmp_path), SERVER)
+    assert said in str(exc.value)
