@@ -81,3 +81,19 @@ def test_constraint_crossing_still_needs_a_clear_gain():
 
     assert improves(sample(), sample(tpot=19, running=6, waiting=1), 6, 22, 500)
     assert not improves(sample(tpot=22.1), sample(tpot=22, running=6, waiting=1), 6, 22, 500)
+
+
+@pytest.mark.parametrize("tail,growing", [
+    ([0, 1, 2, 3, 4], True),
+    ([0, 1, 1, 2, 2], True),  # polling can see the same scheduler update twice
+    ([1, 2, 2, 3, 2], False),  # a transient rise followed by recovery
+    ([1, 2, 3, 3, 3], False),  # settled at a constant depth
+])
+def test_end_of_arrivals_can_veto_a_win_hidden_by_equal_half_medians(tail, growing):
+    from rigtune.calibrate.admission import improves
+
+    polls = [(i / 4, 6, q) for i, q in enumerate([tail[0]] * 10 + tail, 1)]
+    limited = sample(tpot=18, polls=polls)
+    assert limited.queued_at_peak >= 2
+    assert limited.growing is growing
+    assert improves(sample(), limited, 6, 22, 500) is not growing

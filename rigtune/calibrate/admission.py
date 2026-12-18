@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import statistics
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import TYPE_CHECKING, Sequence
 
 from rigtune.models import Config
@@ -63,10 +64,21 @@ def observe(trace: Sequence[Prompt], origin: float, outcomes: Sequence[RequestOu
         raise ValueError("insufficient running and waiting observations")
     waiting = [q for _, _, q in middle]
     half = len(waiting) // 2
+    # Equal half medians can hide a queue building at the very end of arrivals.
+    # Two increases without a drop count even if one poll repeats each update.
+    # Two consecutive repeats mean the queue has settled. Exclude later drain.
+    rises = repeats = 0
+    for before, after in pairwise(q for t, _, q in polls if 0 <= t <= span):
+        repeats = repeats + 1 if before == after else 0
+        if after < before or repeats > 1:
+            rises = 0
+        elif after > before:
+            rises += 1
+    growing = rises >= 2 or statistics.median(waiting[-half:]) > statistics.median(waiting[:half])
     peak = max(n for _, n, _ in polls)
     return Observation(_p95(elapsed), _p95(first), _p95(per_token), sum(o.tokens for o in outcomes) / duration,
                        statistics.median_low(n for _, n, _ in middle), peak, max(q for _, _, q in polls),
-                       statistics.median(waiting[-half:]) > statistics.median(waiting[:half]),
+                       growing,
                        sum(n == peak and q > 0 for _, n, q in middle), len(middle))
 
 
