@@ -170,3 +170,53 @@ def test_as_is_language_only_command_has_no_single_gpu_comparison(monkeypatch, h
     profile = pipeline.seed_profile(hw_a100, spec, plan, reg, "throughput", SearchOptions(seed=seed))
     assert profile.config.text_only and profile.config.fixed_parallel
     assert "--language-model-only" in profile.launch_args and "--data-parallel-size" in profile.launch_args
+
+
+def _two_gpu_resolve(monkeypatch, pm, stand_in):
+    """resolve_profile on two A100s with `pm` planned and calibrated by stand-ins: returns a counted runner of
+    (calibrations, the stand-in's calls) and the hardware."""
+    from tests.conftest import make_hw
+
+    hw = make_hw("a100")
+    hw.gpus = hw.gpus + [hw.gpus[0].model_copy(update={"index": 1})]
+    plan = pipeline.PlanResult(hw, pm.spec, ["vllm"], prepared={"vllm": pm})
+    calibrate = pipeline.calibrate
+    calls = {"calibrate": 0, "stand_in": 0}
+
+    def counted(*a, **kw):
+        calls["calibrate"] += 1
+        return calibrate(*a, **kw, runner=FakeRunner())
+
+    def standing(*a, **kw):
+        calls["stand_in"] += 1
+        return stand_in(*a, **kw)
+
+    monkeypatch.setattr(pipeline, "probe", lambda: hw)
+    monkeypatch.setattr(pipeline, "prepare_and_plan", lambda *a, **kw: plan)
+    monkeypatch.setattr(pipeline, "calibrate", counted)
+    return calls, hw, standing
+
+
+@pytest.mark.usefixtures("tmp_home", "lmo", "no_network")
+@pytest.mark.parametrize("model", [gemma4, qwen25])
+def test_a_layout_over_a_language_only_seed_is_found_again(monkeypatch, model):
+    """A single-GPU language-only seed on a multimodal model is calibrated text-only (its profile's options carry
+    text_only), so the layout built on it is saved under that key: the next run must find it there, not measure the
+    layout again. A text model's seed is not promoted and is found under its ordinary key, as before."""
+    import rigtune.layout as layout_mod
+
+    pm = model()
+
+    def layout(hw, objective, base, reg, layout, **kw):
+        out = base.model_copy(deep=True)
+        out.options = {**base.options, "layout": layout}
+        return out
+
+    calls, hw, standing = _two_gpu_resolve(monkeypatch, pm, layout)
+    monkeypatch.setattr(layout_mod, "calibrate_layout", standing)
+    seed = f"vllm serve {pm.spec.hf_id} --language-model-only"
+    runs = [pipeline.resolve_profile(pm.spec, hw=hw, options=SearchOptions(seed=seed), layout="replicas")
+            for _ in range(2)]
+    assert calls == {"calibrate": 1, "stand_in": 1}
+    assert ("text_only" in runs[1].options) == pm.arch.multimodal_arch
+    assert runs[1].options == runs[0].options

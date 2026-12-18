@@ -328,6 +328,24 @@ def constraint_changes(constraints: Union[Constraints, Dict[str, Any]], baseline
     return out
 
 
+def _cached_in_mode(opts: SearchOptions, force_backend: Optional[str], constraints: Optional[Constraints],
+                    workload: Workload, load: Callable[["SearchOptions"], Optional[Profile]]) -> Optional[Profile]:
+    """The usable cached profile `load` finds for these options, else None. A single-GPU language-only seed without
+    --text-only is promoted to text-only by calibrate when its model is multimodal, and its profiles (and a layout or
+    phases built on one) are saved under the text-only key: that key is looked up too, and each cached profile must
+    match its own mode's model kind, which only a profile records (the command alone cannot tell)."""
+    implicit = not opts.text_only and _single_language_seed(opts.seed)
+    for mode in (opts, dataclasses.replace(opts, text_only=True)) if implicit else (opts,):
+        cached = load(mode)
+        if implicit and cached is not None:
+            pm = cached.prepared_all.get("vllm") or cached.prepared
+            if pm is None or pm.arch.multimodal_arch != mode.text_only:
+                continue
+        if _usable(cached, mode, force_backend, constraints, workload):
+            return cached
+    return None
+
+
 def _usable(cached: Optional[Profile], opts: SearchOptions, force_backend: Optional[str],
             constraints: Optional[Constraints] = None, workload: Optional[Workload] = None) -> bool:
     """Serve a cached profile only if it matches the forced backend and the current --quant: a
@@ -2190,18 +2208,11 @@ def resolve_profile(
     if not recalibrate and not skip_calibration:
         # A language-only seed needs the architecture, which we can read from a cached
         # profile without fetching the checkpoint. Reject older mixed-mode calibrations.
-        implicit = not opts.text_only and _single_language_seed(opts.seed)
-        modes = (opts, dataclasses.replace(opts, text_only=True)) if implicit else (opts,)
-        for mode in modes:
-            cached = profile_cache.load(hw, spec, objective, workload.name, power_mode,
-                                        options=mode.key(objective, constraints, workload))
-            if implicit and cached is not None:
-                pm = cached.prepared_all.get("vllm") or cached.prepared
-                if pm is None or pm.arch.multimodal_arch != mode.text_only:
-                    continue
-            if _usable(cached, mode, force_backend, constraints, workload):
-                say("cache hit")
-                return cached
+        cached = _cached_in_mode(opts, force_backend, constraints, workload, lambda mode: profile_cache.load(
+            hw, spec, objective, workload.name, power_mode, options=mode.key(objective, constraints, workload)))
+        if cached is not None:
+            say("cache hit")
+            return cached
     if not skip_calibration:  # about to measure: a goal that reads power needs it (a cache hit measures nothing)
         check_goal_measurable(objective, constraints, opts, hw)
     say("select")
@@ -2296,10 +2307,12 @@ def _resolve_layout(spec: ModelSpec, objective: str, force_backend: Optional[str
     from rigtune.layout import calibrate_layout
 
     say = on_stage or (lambda s: None)
-    key = {**options.key(objective, constraints, workload), "layout": layout}
     if not recalibrate:
-        cached = profile_cache.load(hw, spec, objective, workload.name, power_mode, options=key)
-        if _usable(cached, options, force_backend, constraints, workload):
+        # Under the key the layout was saved with: a language-only seed's text-only one when calibrate promoted it.
+        cached = _cached_in_mode(options, force_backend, constraints, workload, lambda mode: profile_cache.load(
+            hw, spec, objective, workload.name, power_mode,
+            options={**mode.key(objective, constraints, workload), "layout": layout}))
+        if cached is not None:
             say("cache hit")
             return cached
     gpus = [g for g in hw.gpus if g.vendor == "nvidia"]
