@@ -78,6 +78,14 @@ def test_the_tuning_allowance_is_ten_minutes_and_leaves_room_for_the_trials(tmp_
     assert room(2) < room(1) <= job.left()
 
 
+def test_tuning_gets_its_whole_ten_minutes_after_setup_the_control_and_the_sibling(tmp_path):
+    # When tuning starts: the cap less the watchdog's grace, setup, and two trials already run.
+    left = 1800 - gpu08.GRACE - mm.SETUP_S - 2 * mm.TRIAL_S
+    job = gpu08.Job("moe", True, tmp_path, time.monotonic() + left, {}, None)
+    assert mm.room_for(job)(1) >= mm.TUNE_MINUTES * 60  # the tuned trial and the fresh pair still fit after it
+    assert mm.SETUP_S + 5 * mm.TRIAL_S + mm.TUNE_MINUTES * 60 + gpu08.GRACE <= 1800
+
+
 def test_the_block_never_reports_anything_about_fast_search(tmp_path):
     report = mm.run(_job(tmp_path))
     assert "fast" not in str(report).lower()

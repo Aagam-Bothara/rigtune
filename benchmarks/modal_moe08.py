@@ -30,7 +30,11 @@ from benchmarks import pilot08_labels as pl
 
 TIE = 0.02  # rigtune's tie band (recipes.TIE, as calibration counts one)
 TUNE_MINUTES = 10
-TRIAL_S = 300  # one trial: start, warm-up, 256 requests and stop
+# One trial: start from the volume's weights and a warm compile cache, warm-up, 300 requests at 64 users, stop and
+# reap. The plan's 30 minutes: 10 to observe the shape (the control) and tune, 20 for the sibling, tuned and fresh
+# pair trials. With setup within SETUP_S and the control and sibling done, tuning still gets its whole 10 minutes.
+TRIAL_S = 210
+SETUP_S = 100
 
 
 def room_for(job) -> Callable[[int], float]:
