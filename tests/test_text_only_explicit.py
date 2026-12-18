@@ -89,26 +89,76 @@ def test_language_model_seed_defines_the_whole_grid_and_key(source):
     assert all(row.config.text_only for row in profile.calibration_table)
     assert any(row.stage == "confirm" for row in profile.calibration_table)
     assert profile.options["text_only"] == "on"
-    assert SearchOptions(seed=seed).key() == SearchOptions(seed=seed, text_only=True).key()
+    assert not SearchOptions(seed=seed).text_only  # a command alone cannot identify the model architecture
     assert profile.launch_args.count("--language-model-only") == 1
     assert not SearchOptions(seed="vllm serve org/language-model-only").text_only
 
 
 @pytest.mark.usefixtures("tmp_home", "lmo")
-def test_implicit_text_mode_cannot_mix_a_tp_seed_with_the_single_gpu_grid():
-    pm = gemma4()
-    seed = f"vllm serve {pm.spec.hf_id} --language-model-only --tensor-parallel-size 2"
-    runner = FakeRunner()
-    with pytest.raises(OptionRefused, match="single-GPU"):
-        _calibrate(pm, runner, seed=seed)
-    assert not runner.calls
+@pytest.mark.parametrize("model,parallel", [
+    (qwen25, ""), (gemma4, "--tensor-parallel-size 2"), (gemma4, "--data-parallel-size 2"),
+])
+def test_language_only_seed_outside_implicit_mode_keeps_ordinary_search(model, parallel):
+    pm = model()
+    seed = f"vllm serve {pm.spec.hf_id} --language-model-only {parallel}".strip()
+    profile = _calibrate(pm, FakeRunner(), seed=seed)
+    assert "text_only" not in profile.options
+    trial, = [row for row in profile.calibration_table if row.stage == "seed"]
+    assert trial.config.text_only
+    if "data-parallel" in parallel:
+        assert len(profile.calibration_table) == 1 and trial.config.fixed_parallel
+        assert "--data-parallel-size" in profile.launch_args
+    else:
+        assert trial.config.tp == (2 if parallel else 1)
+        assert any(not row.config.text_only for row in profile.calibration_table)
 
 
-def test_implicit_parallel_text_seed_must_fail_before_cache_or_probe(monkeypatch, hw_a100, spec):
-    monkeypatch.setattr(pipeline, "backend_registry", lambda: pytest.fail("should reject before backend lookup"))
-    seed = f"vllm serve {spec.hf_id} --language-model-only --tensor-parallel-size 2"
-    with pytest.raises(OptionRefused, match="single-GPU"):
-        pipeline.resolve_profile(spec, hw=hw_a100, options=SearchOptions(seed=seed))
+@pytest.mark.usefixtures("tmp_home", "lmo")
+@pytest.mark.parametrize("model", [qwen25, gemma4])
+def test_implicit_seed_cache_requires_the_matching_model_mode(monkeypatch, model):
+    from rigtune.calibrate.workload import get_workload
+
+    pm = model()
+    seed = f"vllm serve {pm.spec.hf_id} --language-model-only"
+    profile = _calibrate(pm, FakeRunner(), seed=seed)
+    mm = pm.arch.multimodal_arch
+    stale = profile.model_copy(deep=True)
+    stale.options.pop("text_only", None)
+
+    def lookup(*args, options, **kwargs):
+        if ("text_only" in options) == mm:
+            return profile
+        return stale if mm else None
+
+    monkeypatch.setattr(pipeline.profile_cache, "load", lookup)
+    monkeypatch.setattr(pipeline, "select", lambda *a, **k: pytest.fail("missed a valid cached pick"))
+    assert pipeline.resolve_profile(pm.spec, hw=profile.hardware, options=SearchOptions(seed=seed),
+                                    workload=get_workload("chat")) is profile
+
+
+@pytest.mark.usefixtures("tmp_home", "lmo", "no_network")
+def test_language_only_prefix_serves_text_model_command(monkeypatch, hw_a100):
+    from rigtune import cli
+
+    pm = qwen25()
+    plan = pipeline.PlanResult(hw_a100, pm.spec, ["vllm"], prepared={"vllm": pm})
+    calibrate = pipeline.calibrate
+    monkeypatch.setattr(pipeline, "probe", lambda: hw_a100)
+    monkeypatch.setattr(pipeline, "prepare_and_plan", lambda *a, **kw: plan)
+    monkeypatch.setattr(pipeline, "calibrate", lambda *a, **kw: calibrate(*a, **kw, runner=FakeRunner()))
+    served = []
+
+    def stop(profile):
+        served.append(profile)
+        raise SystemExit(0)
+
+    monkeypatch.setattr(cli, "_print_profile", stop)
+    with pytest.raises(SystemExit) as done:
+        cli.main(["vllm", "serve", pm.spec.hf_id, "--language-model-only"])
+    assert done.value.code == 0 and len(served) == 1
+    assert "text_only" not in served[0].options
+    assert served[0].launch_args.count("--language-model-only") == 1
+
 
 @pytest.mark.usefixtures("tmp_home", "lmo")
 def test_as_is_language_only_command_has_no_single_gpu_comparison(monkeypatch, hw_a100):

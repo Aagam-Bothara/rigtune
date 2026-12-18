@@ -1386,11 +1386,9 @@ def bench(
         check_distributed_options,
         check_fast_options,
         check_goal_measurable,
-        language_only_seed,
         select,
     )
 
-    text_only = text_only or language_only_seed(seed)
     if text_only:
         _check_text_only(backend, layout, phases, seed)
         backend = "vllm"

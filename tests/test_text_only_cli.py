@@ -147,3 +147,18 @@ def test_text_only_recipe_api_stops_before_profile_lookup(hw_a100, spec, monkeyp
     monkeypatch.setattr(pipeline, "backend_registry", lambda: pytest.fail("checked engine before seed"))
     with pytest.raises(pipeline.OptionRefused, match="recipe"):
         pipeline.resolve_profile(spec, hw=hw_a100, options=pipeline.SearchOptions(seed="recipe", text_only=True))
+
+
+def test_bench_does_not_promote_a_parallel_language_seed_before_planning(monkeypatch, hw_a100, spec):
+    seen = []
+
+    def plan(*args, **kwargs):
+        seen.append(kwargs.get("text_only", False))
+        raise typer.Exit(0)
+
+    monkeypatch.setattr(hardware, "probe", lambda: hw_a100)
+    monkeypatch.setattr(pipeline, "select", lambda *a, **kw: (["vllm"], {}))
+    monkeypatch.setattr(pipeline, "prepare_and_plan", plan)
+    seed = f"vllm serve {spec.hf_id} --tensor-parallel-size 2 --language-model-only"
+    result = CliRunner().invoke(cli.app, ["bench", spec.hf_id, "--seed", seed])
+    assert result.exit_code == 0 and seen == [False], result.output

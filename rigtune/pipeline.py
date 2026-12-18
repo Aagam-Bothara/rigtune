@@ -96,8 +96,8 @@ class PlanResult:
 KEEPS = ("precision", "kv", "context")  # --keep: what of the seed command the pick keeps
 
 
-def language_only_seed(command: Optional[str]) -> bool:
-    """Use the seed parser so model names and quoted values cannot turn on a flag."""
+def _single_language_seed(command: Optional[str]) -> bool:
+    """Only a single-GPU vLLM seed can opt a multimodal model into text-only calibration."""
     if not command or command == "recipe":
         return False
     from rigtune.seed import parse_command
@@ -106,7 +106,8 @@ def language_only_seed(command: Optional[str]) -> bool:
         seed = parse_command(command)
     except ValueError:
         return False  # seed_for supplies the ordinary actionable error
-    return seed.engine == "vllm" and bool(seed.fields.get("text_only"))
+    return (seed.engine == "vllm" and bool(seed.fields.get("text_only"))
+            and seed.fields.get("tp", 1) == 1 and seed.fixed_args is None)
 
 
 @dataclass
@@ -169,11 +170,6 @@ class SearchOptions:
     rate_check: bool = True
     text_only: bool = False
     fast: bool = False  # --fast changes the search order and verification policy, never the requested budget
-
-    def __post_init__(self):
-        # The seed's language-only flag affects every trial and the cache identity.
-        if self.seed and not self.text_only:
-            self.text_only = language_only_seed(self.seed)
 
     def key(self, objective: Optional[str] = None, constraints: Optional[Constraints] = None,
             workload: Optional[Workload] = None) -> Dict[str, str]:
@@ -1505,6 +1501,9 @@ def calibrate(
     opts = options or SearchOptions()
     workload = workload or get_workload("default")
     check_fast_options(opts, hw, power_mode, constraints=constraints)
+    pm = plan.prepared.get("vllm")
+    if not opts.text_only and pm and pm.arch.multimodal_arch and _single_language_seed(opts.seed):
+        opts = dataclasses.replace(opts, text_only=True)
     if opts.text_only:
         _check_text_seed(opts.seed)
         _text_backend(plan.candidates, reg)
@@ -1934,7 +1933,7 @@ def resolve_profile(
     opts = options or SearchOptions()
     if opts.text_only and opts.seed == "recipe":
         raise OptionRefused("--seed recipe omits --language-model-only. Use an explicit seed with --text-only")
-    if opts.text_only and not (skip_calibration and language_only_seed(opts.seed)):
+    if opts.text_only:
         _check_text_seed(opts.seed)
         if (force_backend not in (None, "vllm") or phases != "unified" or skip_calibration
                 or layout != "single" or plan_layout != "single"):
@@ -1959,11 +1958,20 @@ def resolve_profile(
         return _resolve_layout(spec, objective, force_backend, recalibrate, workload, constraints, progress, hw,
                                on_stage, power_mode, opts, layout)
     if not recalibrate and not skip_calibration:
-        cached = profile_cache.load(hw, spec, objective, workload.name, power_mode,
-                                    options=opts.key(objective, constraints, workload))
-        if _usable(cached, opts, force_backend, constraints, workload):
-            say("cache hit")
-            return cached
+        # A language-only seed needs the architecture, which we can read from a cached
+        # profile without fetching the checkpoint. Reject older mixed-mode calibrations.
+        implicit = not opts.text_only and _single_language_seed(opts.seed)
+        modes = (opts, dataclasses.replace(opts, text_only=True)) if implicit else (opts,)
+        for mode in modes:
+            cached = profile_cache.load(hw, spec, objective, workload.name, power_mode,
+                                        options=mode.key(objective, constraints, workload))
+            if implicit and cached is not None:
+                pm = cached.prepared_all.get("vllm") or cached.prepared
+                if pm is None or pm.arch.multimodal_arch != mode.text_only:
+                    continue
+            if _usable(cached, mode, force_backend, constraints, workload):
+                say("cache hit")
+                return cached
     if not skip_calibration:  # about to measure: a goal that reads power needs it (a cache hit measures nothing)
         check_goal_measurable(objective, constraints, opts, hw)
     say("select")
