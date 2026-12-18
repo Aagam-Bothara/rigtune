@@ -438,3 +438,52 @@ def test_compare_prefill_trial_accepts_win_and_rejects_starvation_limit_and_tie(
     assert res_err.keep_candidate is False
     assert res_err.verdict == "reject_errors"
     assert err_rep.errors == 1
+
+
+def test_propose_uses_vllm_default_batched_tokens_instead_of_ctx(hw_a100):
+    """Finding 4: when prefill_budget is unset, effective budget comes from vllm_default_batched_tokens(hw), not ctx."""
+    from rigtune.calibrate.prefill_limit import PrefillObservation
+    from rigtune.calibrate.search import propose_long_prefill_trial
+
+    base = Config(backend="vllm", quant="bf16", ctx=32768, batch=64, prefill_budget=None, gpu_memory_utilization=0.9)
+    # Short median ~2200 -> threshold 2208: >= A100 default 2048 (must skip!), < H100 default 8192 (must propose!).
+    obs = [
+        *[
+            PrefillObservation(prompt_tokens=2180 + i * 8, ttft_ms=120.0 if i < 4 else 520.0, output_tokens=64)
+            for i in range(6)
+        ],
+        *[
+            PrefillObservation(prompt_tokens=9600 + i * 200, ttft_ms=900.0 + i * 30.0, output_tokens=64)
+            for i in range(6)
+        ],
+    ]
+
+    p_a100 = propose_long_prefill_trial(
+        base, concurrency=8, observations=obs, objective="balanced", ttft_limit_ms=300.0, hw=hw_a100, flags_supported=True
+    )
+    assert p_a100.candidate is None
+    assert p_a100.effective_budget == 2048
+
+    # Without hw either, never fall back to ctx (32768); default conservatively to 2048.
+    p_no_hw = propose_long_prefill_trial(
+        base, concurrency=8, observations=obs, objective="balanced", ttft_limit_ms=300.0, flags_supported=True
+    )
+    assert p_no_hw.candidate is None
+    assert p_no_hw.effective_budget == 2048
+
+    # On an H100 80 GiB (default batched tokens = 8192), threshold 2208 < 8192 is eligible.
+    hw_h100 = hw_a100.model_copy(
+        update={
+            "gpus": [
+                hw_a100.gpus[0].model_copy(
+                    update={"name": "NVIDIA H100 80GB HBM3", "compute_capability": (9, 0)}
+                )
+            ]
+        }
+    )
+    p_h100 = propose_long_prefill_trial(
+        base, concurrency=8, observations=obs, objective="balanced", ttft_limit_ms=300.0, hw=hw_h100, flags_supported=True
+    )
+    assert p_h100.candidate is not None
+    assert p_h100.effective_budget == 8192
+    assert p_h100.threshold == 2208

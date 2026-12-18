@@ -19,9 +19,10 @@ import statistics
 from dataclasses import dataclass
 from typing import Optional, Sequence, Tuple
 
-from rigtune.models import Config
+from rigtune.models import Config, HardwareDescriptor
 
 DEFAULT_BLOCK_SIZE = 16
+DEFAULT_VLLM_BATCHED_TOKENS = 2048
 MIN_GROUP_SIZE = 3
 MIN_GAP_RATIO = 2.0
 MIN_MEDIAN_RATIO = 3.0
@@ -263,6 +264,7 @@ def propose_long_prefill_trial(
     objective: str,
     ttft_limit_ms: Optional[float] = None,
     goal_metrics: Sequence[str] = (),
+    hw: Optional[HardwareDescriptor] = None,
     effective_budget: Optional[int] = None,
     block_size: int = DEFAULT_BLOCK_SIZE,
     duration_s: Optional[float] = None,
@@ -323,7 +325,16 @@ def propose_long_prefill_trial(
     assert report.long.median_uncached_tokens is not None
     block = max(1, int(block_size))
     threshold = int(math.ceil(report.short.median_uncached_tokens / block) * block)
-    budget = effective_budget if effective_budget is not None else (base.prefill_budget or base.ctx)
+    if effective_budget is not None:
+        budget = effective_budget
+    elif base.prefill_budget is not None:
+        budget = base.prefill_budget
+    elif hw is not None:
+        from rigtune.backends.vllm import vllm_default_batched_tokens
+
+        budget = vllm_default_batched_tokens(hw)
+    else:
+        budget = DEFAULT_VLLM_BATCHED_TOKENS
 
     if threshold <= 0:
         return PrefillLimitProposal(None, "computed long_prefill_token_threshold is <= 0", split_tokens=split_tokens, baseline_report=report)
