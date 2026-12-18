@@ -1287,6 +1287,23 @@ def to_markdown(result: ComparisonResult) -> str:
             f"{_f(r.scored_ttft_p95_ms)} | {_f(r.scored_tpot_ms, 1)} | {mem} GB | {_f(m.power_w)} | "
             f"{_f(r.scored_joules_per_token, 3)} | {'yes' if r.meets_slo else 'no'} | {calib} |"
         )
+    colds = [_cold_line(r) for r in result.rows if r.ok and r.metrics.cold_pass]
+    if colds:
+        lines += ["", "_cold first pass (the warm-up, one request per user before the shared prefix was cached; it also "
+                      "pays for kernels compiling on first use), then the primed scored level: " + "; ".join(colds)
+                  + "_"]
     if result.notes:
         lines += [""] + [f"_{n}_" for n in result.notes]
     return "\n".join(lines)
+
+
+def _cold_line(r: ComparisonRow) -> str:
+    """One row's cold first pass beside its primed scored level, for the report."""
+    c = r.metrics.cold_pass
+    rate = f" ({c['req_s']:.2f} req/s)" if c.get("req_s") is not None else ""
+    level = r.metrics.by_concurrency.get(str(r.scored_concurrency)) if r.scored_concurrency else None
+    done = (level.requests - level.failed) / level.duration_s if level and level.duration_s > 0 else None
+    primed = (f"{done:.2f} req/s at {r.scored_concurrency} users, first token p95 {_f(r.scored_ttft_p95_ms)} ms"
+              if done is not None else "not measured")
+    return (f"{r.label}: {c['requests']} requests at {c['concurrency']} users in {c['wall_s']:.1f} s{rate}, first "
+            f"token p95 {_f(c.get('ttft_p95_ms'))} ms; primed: {primed}")

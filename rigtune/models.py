@@ -705,6 +705,11 @@ class TrialMetrics(BaseModel):
     deadline_requests: Optional[int] = None
     on_time_labels: Optional[int] = None
     on_time_labels_s: Optional[float] = None
+    # A trial of a shared-prefix workload (calibrate/measure.py _cold_pass): its warm-up as the first cold pass, one
+    # request per user at the busiest level before the shared prefix was cached, kernels compiling on first use
+    # included: concurrency, requests, failed, wall_s, req_s, ttft_ms, ttft_p95_ms. Reported beside the primed levels,
+    # never scored; left out of the file when empty, so every other trial is written as before.
+    cold_pass: Dict[str, Any] = Field(default_factory=dict)
 
     @model_serializer(mode="wrap")
     def _omit_unset_answers(self, handler) -> Dict[str, Any]:
@@ -722,6 +727,8 @@ class TrialMetrics(BaseModel):
             data.pop("suspect", None)
         if not data.get("cache_pressure"):
             data.pop("cache_pressure", None)
+        if not data.get("cold_pass"):
+            data.pop("cold_pass", None)
         return data
 
     # A trial is not invalidated by a couple of degenerate requests. Small models sometimes emit

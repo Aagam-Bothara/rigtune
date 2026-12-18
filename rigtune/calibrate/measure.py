@@ -1481,6 +1481,17 @@ def spec_counters(base_url: str, hooks: LlmtraceHooks) -> Optional[Tuple[float, 
     return (sums[0], sums[1], sums[2], *(by_position[i] for i in range(len(by_position))))
 
 
+def _cold_pass(outcomes: List[RequestOutcome], wall_s: float, users: int) -> Dict[str, Any]:
+    """The warm-up of a shared-prefix workload as its first cold pass (TrialMetrics.cold_pass): one request per user at
+    the busiest level, sent before the shared prefix is cached. It also pays for kernels compiling on first use."""
+    m = _metrics_from(outcomes, wall_s, users)
+    done = m.requests - m.failed
+    return {"concurrency": users, "requests": m.requests, "failed": m.failed, "wall_s": round(wall_s, 3),
+            "req_s": round(done / wall_s, 3) if wall_s > 0 and done else None,
+            "ttft_ms": round(m.ttft_ms, 1) if m.ttft_ms is not None else None,
+            "ttft_p95_ms": round(m.ttft_p95_ms, 1) if m.ttft_p95_ms is not None else None}
+
+
 def _reads_prefix_counters(workload: Workload) -> bool:
     """Whether a level reads the engine's prefix-cache counters around itself (_engine_reuse): a session file's, whose
     history is the prefix, and a workload whose prompts share one, where the hits are what it measures."""
@@ -2006,6 +2017,7 @@ def run_trial(
     if not workload.fitted:
         workload.fit_prompts(counter)
     prompt_tokens = workload.measured_prompt_tokens(counter) or 0
+    cold: Dict[str, Any] = {}
     if warmup:
         # One short request per slot at the busiest level. Kernels that compile on first use (Triton attention,
         # the sampler, speculative decoding) otherwise compile during the first batched level measured: on an
@@ -2022,7 +2034,10 @@ def run_trial(
         if workload.sessions:
             small = _session_warmup(workload, small)
         try:
-            asyncio.run(_drive(base_url, hooks, small, top, request_timeout, counter))
+            started = time.perf_counter()
+            sent = asyncio.run(_drive(base_url, hooks, small, top, request_timeout, counter))
+            if workload.shared_prefix_tokens > 0 and not workload.sessions:
+                cold = _cold_pass(sent, time.perf_counter() - started, top)
         except Exception as exc:
             logger.debug("warmup failed: %s", exc)
 
@@ -2105,6 +2120,7 @@ def run_trial(
         token_count_source=worst_source(x.token_count_source for x in per_level.values()),
         prompt_tokens=prompt_tokens,
         by_concurrency=per_level,
+        cold_pass=cold,
         # The doctor's doubts about any level, the level the summary reports first; the worst share of any level.
         suspect=doctor.merge_suspects([best.suspect] + [x.suspect for x in per_level.values()]),
         host=_worst_host(x.host for x in per_level.values()),
