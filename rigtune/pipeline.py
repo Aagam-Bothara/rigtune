@@ -599,6 +599,18 @@ MAX_AUTO_KERNELS = 4  # cap auto kernel search trials per engine so calibration 
 _TOPK_KEYS = ("num_experts_per_tok", "top_k_experts", "moe_topk", "num_experts_per_token")
 
 
+def _experts_group(groups: List[Any]) -> Dict[str, Any]:
+    """The compressed-tensors quantization group the routed experts use: the one whose targets name experts, else
+    the only group. Raises ValueError when the groups do not say which."""
+    groups = [g for g in groups if isinstance(g, dict)]
+    named = [g for g in groups if any("expert" in str(t).lower() for t in (g.get("targets") or []))]
+    if len(named) == 1:
+        return named[0]
+    if not named and len(groups) == 1:
+        return groups[0]
+    raise ValueError("the model's quantization groups do not say which one its experts use")
+
+
 def moe_shape(model_dir: str, file_name: str) -> Dict[str, Any]:
     """The tuning worker's spec for one missing MoE table (rigtune.moe_tune_worker): the expert count, width and
     weight type from the table's name, and the hidden size, top-k, activation and fp8 scale layout from the model's
@@ -634,7 +646,7 @@ def moe_shape(model_dir: str, file_name: str) -> Dict[str, Any]:
     if name.dtype == "fp8_w8a8" and name.block_shape is None:
         quant = outer.get("quantization_config") or {}
         groups = quant.get("config_groups") if isinstance(quant, dict) else None
-        group = next(iter(groups.values()), {}) if isinstance(groups, dict) and groups else {}
+        group = _experts_group(list(groups.values())) if isinstance(groups, dict) and groups else {}
         weights = group.get("weights") or {}
         acts = group.get("input_activations") or {}
         per_channel = weights.get("strategy") == "channel"

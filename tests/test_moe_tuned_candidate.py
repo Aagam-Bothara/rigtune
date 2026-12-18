@@ -205,3 +205,25 @@ def test_time_left_reserves_the_trials_it_is_asked_for():
 def test_the_activation_is_vllms_name_for_it(tmp_path, act, want):
     (tmp_path / "config.json").write_text(json.dumps(dict(GEMMA_TEXT, hidden_activation=act)))
     assert moe_shape(str(tmp_path), SERVER)["activation"] == want
+
+
+def _quant(*groups):
+    return {"quant_method": "compressed-tensors", "config_groups": {f"group_{i}": g for i, g in enumerate(groups)}}
+
+
+TENSOR = {"weights": {"strategy": "tensor"}, "input_activations": {"strategy": "tensor", "dynamic": False}}
+CHANNEL = {"weights": {"strategy": "channel"}, "input_activations": {"strategy": "token", "dynamic": True}}
+
+
+def test_the_scales_are_the_experts_quant_groups(tmp_path):
+    groups = _quant(dict(TENSOR, targets=["re:.*self_attn.*"]), dict(CHANNEL, targets=["re:.*experts.*"]))
+    (tmp_path / "config.json").write_text(json.dumps({**GEMMA_TEXT, "quantization_config": groups}))
+    shape = moe_shape(str(tmp_path), SERVER)
+    assert shape["per_channel"] and shape["per_token"]
+
+
+def test_groups_that_do_not_say_which_the_experts_use_are_refused(tmp_path):
+    groups = _quant(dict(TENSOR, targets=["Linear"]), dict(CHANNEL, targets=["Linear"]))
+    (tmp_path / "config.json").write_text(json.dumps({**GEMMA_TEXT, "quantization_config": groups}))
+    with pytest.raises(ValueError, match="experts"):
+        moe_shape(str(tmp_path), SERVER)
