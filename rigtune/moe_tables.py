@@ -208,9 +208,10 @@ def stage(dig: str) -> Path:
         text = json.dumps(table, sort_keys=True, indent=1)
         if not target.is_file() or target.read_text(encoding="utf-8") != text:
             _write(target, text)
-    for extra in folder.iterdir():  # only this set's table files: any other file would be read by vLLM too
-        if extra.name not in record["files"] and (extra.is_file() or extra.is_symlink()):
-            extra.unlink()
+    for extra in folder.iterdir():  # only this set's table files: another table file would be read by vLLM too
+        if (extra.name not in record["files"] and extra.name.endswith(".json")
+                and (extra.is_file() or extra.is_symlink())):
+            extra.unlink(missing_ok=True)  # a temporary file (another run's write in flight) is never a table
     return folder
 
 

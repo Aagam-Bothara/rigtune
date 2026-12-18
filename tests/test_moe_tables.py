@@ -171,10 +171,11 @@ def test_staging_leaves_directories_alone_and_writes_through_unique_temp_files(t
     dig = mt.save({SERVER: TABLE}, {})
     folder = mt.store_dir() / "staged" / dig
     (folder / "a-directory").mkdir(parents=True)
-    (folder / f".{SERVER}.tmp").write_text("left by a crashed write")
+    (folder / f".{SERVER}.abc123.tmp").write_text("another run's write, still in flight")
+    (folder / "E=1,N=2,device_name=X.json").write_text("{}")  # a stray table: vLLM would read it
     assert mt.stage(dig) == folder
     names = sorted(p.name for p in folder.iterdir())
-    assert names == sorted([SERVER, "a-directory"]) and (folder / "a-directory").is_dir()
+    assert names == sorted([SERVER, "a-directory", f".{SERVER}.abc123.tmp"]) and (folder / "a-directory").is_dir()
 
 
 def test_a_relative_home_gives_absolute_store_paths(tmp_path, monkeypatch):
