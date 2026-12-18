@@ -204,8 +204,8 @@ class SearchOptions:
             else:
                 from rigtune.kernels import canonical
                 out["kernel"] = hashlib.sha256(canonical(self.kernel).encode()).hexdigest()[:16]
-        if self.tune_kernels:
-            out["tune_kernels"] = "on"
+        if self.tune_kernels:  # its minutes, as --budget keys its seconds: a shorter tuning is another pick
+            out["tune_kernels"] = f"{int(self.tune_kernels)}m"
         if self.quants is not None:
             out["quant"] = "+".join(self.quants)
         if not self.kv_quant:
