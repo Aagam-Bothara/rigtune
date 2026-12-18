@@ -1503,8 +1503,28 @@ def _cold_pass(outcomes: List[RequestOutcome], wall_s: float, users: int) -> Dic
 
 def _reads_prefix_counters(workload: Workload) -> bool:
     """Whether a level reads the engine's prefix-cache counters around itself (_engine_reuse): a session file's, whose
-    history is the prefix, and a workload whose prompts share one, where the hits are what it measures."""
-    return bool(workload.sessions or workload.shared_prefix_tokens > 0)
+    history is the prefix, and a workload whose prompts share one (a synthetic prefix, or a file's system prompt
+    every line starts with), where the hits are what it measures."""
+    return bool(workload.sessions or workload.shared_prefix_tokens > 0 or workload.shared_system)
+
+
+def _cold_prefix(workload: Workload) -> bool:
+    """Whether a workload's warm-up primes a prefix its prompts share, so it is the first cold pass: a synthetic shared
+    prefix, a flat file's shared system prompt, or the system prompt a session file's sessions share."""
+    if workload.sessions:
+        return bool(_shared_system(workload))
+    return workload.shared_prefix_tokens > 0 or bool(workload.shared_system)
+
+
+def _system_warmup(workload: Workload, synthetic: Workload, counter: TokenCounter) -> Workload:
+    """The warm-up of a flat file whose lines share a system prompt: the synthetic prompts, each starting with it as a
+    flat line's joined prompt does, so the engine caches it, and about as long as the file's longest prompt."""
+    prefix = (workload.shared_system or "").strip() + "\n\n"
+    n = counter.count(prefix) if counter.available else None
+    shared = min(n if n is not None else len(prefix) // CHARS_PER_TOKEN, max(1, synthetic.prefill_tokens - 8))
+    return Workload(n_prompts=synthetic.n_prompts, prefill_tokens=synthetic.prefill_tokens,
+                    decode_tokens=synthetic.decode_tokens, concurrencies=synthetic.concurrencies, seed=synthetic.seed,
+                    shared_prefix_tokens=shared, prefix_text=prefix, prefix_fixed=True)
 
 
 def _engine_reuse(m: TrialMetrics, before: Optional[Counters], after: Optional[Counters]) -> None:
@@ -2043,12 +2063,14 @@ def run_trial(
         )
         if workload.sessions:
             small = _session_warmup(workload, small)
+        elif workload.shared_system:  # a file's shared system prompt, primed as a synthetic shared prefix is
+            small = _system_warmup(workload, small, counter)
         try:
             started = time.perf_counter()
             sent = asyncio.run(_drive(base_url, hooks, small, top, request_timeout, counter))
             # Only an engine this trial launched, on its first warm-up, starts with its cache cold: an engine
             # measured again (a sweep's later points) or one rigtune did not start (compare --endpoint) is warm.
-            if first_start and workload.shared_prefix_tokens > 0 and not workload.sessions:
+            if first_start and _cold_prefix(workload):
                 cold = _cold_pass(sent, time.perf_counter() - started, top)
         except Exception as exc:
             logger.debug("warmup failed: %s", exc)

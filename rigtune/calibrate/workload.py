@@ -149,6 +149,11 @@ class Workload:
     # what the level's valid and on-time labels per second are judged by. Reported, never optimised.
     prompt_labels: List[Optional[Tuple[str, ...]]] = field(default_factory=list)
     prompt_deadlines_ms: List[Optional[float]] = field(default_factory=list)
+    # A flat --workload-file every line of which starts with this system message (datasets.common_system): a shared
+    # prefix the warm-up primes and whose hits each level reads, as a synthetic shared prefix's. The prompts sent are
+    # the file's, as before. Never written to a profile: it is the file's own text (the ledger's fingerprint holds
+    # its hash, and only when set, so every other workload's fingerprint is as before). None for any other workload.
+    shared_system: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.shared_prefix_tokens and not self.prefix_text:
@@ -582,6 +587,7 @@ def workload_from_file(path, template: Optional[Workload] = None, session_pool: 
             left_out.append(line + " and are cut there, keeping their start; --max-prompt-tokens N sends longer ones")
             logger.warning("%s: %s", p.name, left_out[0])
     return replace(t, name=f"file-{stem}-{digest}" + (f"-p{max_prompt_tokens}" if max_prompt_tokens else ""),
+                   shared_system=datasets.common_system(p) or None,
                    source=FILE_PREFIX + str(p), natural_stop=True, n_prompts=per_level, prefill_tokens=cap,
                    left_out=left_out, max_prompt_tokens=max_prompt_tokens,
                    longest_prompt=longest if max_prompt_tokens else None,

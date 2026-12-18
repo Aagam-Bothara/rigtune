@@ -131,6 +131,28 @@ def read_prompt_items(path) -> List[PromptLine]:
     return out
 
 
+def common_system(path) -> str:
+    """The system message every line of a flat prompt file starts with, when each is a "messages" line whose first
+    message is that same system message; else "". It is a shared prefix like a synthetic workload's: a flat line is
+    joined into one prompt starting with it, so the engine's prefix cache can serve it to every request."""
+    common: Optional[str] = None
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                return ""
+            messages = item.get("messages") if isinstance(item, dict) else None
+            first = messages[0] if isinstance(messages, list) and messages else None
+            if not isinstance(first, dict) or first.get("role") != "system" or not isinstance(first.get("content"), str) \
+                    or not first["content"].strip() or common not in (None, first["content"]):
+                return ""
+            common = first["content"]
+    return common or ""
+
+
 def _prompt_text(item: object) -> str:
     if isinstance(item, str):
         return item.strip()
