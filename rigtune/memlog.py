@@ -499,6 +499,26 @@ def parse_startup(backend: str, text: str) -> Dict[str, object]:
     return out
 
 
+def parse_startup_diagnostics(
+    backend: str,
+    text: str,
+    *,
+    cache_roots=None,
+    startup_s: Optional[float] = None,
+    first_answer_s: Optional[float] = None,
+):
+    """Passive cache-hit, loader, and first-answer diagnostics from an engine log (Part J0)."""
+    from rigtune.backends.startup_diag import parse_startup_diagnostics as _parse_diag
+
+    return _parse_diag(
+        backend,
+        text,
+        cache_roots=cache_roots,
+        startup_s=startup_s,
+        first_answer_s=first_answer_s,
+    )
+
+
 # Speculative decoding's acceptance as each engine logs it:
 #   vLLM, v1/spec_decode/metrics.py SpecDecodingLogging.log (v0.33.0), every logging interval:
 #     "SpecDecoding metrics: Mean acceptance length: %.2f, ... Accepted: %d tokens, Drafted: %d tokens, ..."

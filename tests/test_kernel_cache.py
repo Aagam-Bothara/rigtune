@@ -217,3 +217,80 @@ def test_probe_engines_json_includes_passive_startup_diagnostics(hw_a100, tmp_pa
     assert "triton" in data["startup_diagnostics"]["vllm"]["caches"]["uncaptured_external_roots"]
     # No local path leaks in the JSON output.
     assert "secret-triton-path" not in json.dumps(data["startup_diagnostics"])
+
+
+
+def test_log_diagnostics_distinguish_confirmed_hit_miss_and_no_hit_evidence(tmp_path):
+    """Part J0: engine logs confirm hits/misses; a warm directory or warm-up interval never proves a hit."""
+    from rigtune.backends.startup_diag import inspect_cache_roots, parse_startup_diagnostics
+
+    warm_triton = tmp_path / "warm-triton-dir"
+    warm_triton.mkdir()
+    (warm_triton / "cached.ptx").write_bytes(b"ptx")
+    caches = inspect_cache_roots("vllm", env={"TRITON_CACHE_DIR": str(warm_triton)}, launch_runtime_env={})
+
+    # 1. Warm directory + warm-up interval only -> NO confirmed hit (must stay unknown).
+    warmup_only_log = (
+        "(EngineCore pid=42) Model loading took 12.50 GiB memory and 29.80 seconds\n"
+        "(EngineCore pid=42) Initial profiling/warmup run took 23.40 s\n"
+        "(EngineCore pid=42) Graph capturing finished in 8 secs, took 1.10 GiB\n"
+    )
+    diag_unknown = parse_startup_diagnostics(
+        "vllm",
+        warmup_only_log,
+        cache_roots=caches,
+        startup_s=90.0,
+        first_answer_s=91.4,
+    )
+    assert diag_unknown.aot_compile == "unknown"
+    assert diag_unknown.confirmed_hits == []
+    assert "aot_compile" in diag_unknown.unknowns
+    assert diag_unknown.warmup_profile_s == pytest.approx(23.4)
+    assert diag_unknown.time_to_ready_s == pytest.approx(90.0)
+    assert diag_unknown.time_to_first_useful_answer_s == pytest.approx(91.4)
+    assert any("warm directory" in n.lower() or "populated" in n.lower() for n in diag_unknown.notes)
+
+    # 2. Engine-confirmed AOT cache hit + portable path privacy.
+    hit_log = (
+        "(EngineCore pid=42) Model loading took 12.50 GiB memory and 8.10 seconds\n"
+        "(EngineCore pid=42) Directly load AOT compilation from path /home/alice/private_cache/vllm/aot_123\n"
+        "(EngineCore pid=42) torch.compile took 0.54 s in total\n"
+    )
+    diag_hit = parse_startup_diagnostics("vllm", hit_log, cache_roots=caches, startup_s=40.0, first_answer_s=41.2)
+    assert diag_hit.aot_compile == "hit"
+    assert "aot_compile" in diag_hit.confirmed_hits
+    assert "aot_compile" not in diag_hit.confirmed_misses
+    portable = diag_hit.to_portable_dict()
+    assert "/home/alice" not in str(portable)
+    assert "warm-triton-dir" not in str(portable)
+
+    # 3. Engine-confirmed cold compile miss.
+    miss_log = (
+        "(EngineCore pid=42) Compiling a graph for compile range (1, 2048) takes 18.50 s\n"
+        "(EngineCore pid=42) torch.compile took 41.20 s in total\n"
+    )
+    diag_miss = parse_startup_diagnostics("vllm", miss_log, cache_roots=caches)
+    assert diag_miss.aot_compile == "miss"
+    assert "aot_compile" in diag_miss.confirmed_misses
+    assert diag_miss.compile_s == pytest.approx(41.2)
+
+
+def test_log_diagnostics_keep_io_backend_unknown_for_loader_name_alone():
+    """Part J0: a loader name (e.g. InstantTensor) never proves direct vs buffered I/O without log evidence."""
+    from rigtune.backends.startup_diag import parse_startup_diagnostics
+
+    it_log = (
+        "Loading safetensors using InstantTensor loader: 100%|##########|\n"
+        "Model loading took 16.00 GiB memory and 4.20 seconds\n"
+    )
+    diag = parse_startup_diagnostics("vllm", it_log)
+    assert diag.weight_loader == "instanttensor"
+    assert diag.io_backend == "unknown"
+    assert "io_backend" in diag.unknowns
+    assert diag.weights_s == pytest.approx(4.2)
+
+    # Explicit direct I/O evidence in log is recorded; buffered I/O likewise.
+    direct_log = it_log + "InstantTensor backend selected: DirectIO (O_DIRECT)\n"
+    assert parse_startup_diagnostics("vllm", direct_log).io_backend == "direct"
+    buffered_log = it_log + "InstantTensor falling back to buffered IO\n"
+    assert parse_startup_diagnostics("vllm", buffered_log).io_backend == "buffered"

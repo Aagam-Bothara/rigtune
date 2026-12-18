@@ -23,6 +23,7 @@ from __future__ import annotations
 import importlib.metadata
 import json
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -555,4 +556,193 @@ def probe_engine_startup(
         engine=engine,
         loaders=inspect_loaders(engine, facts=facts, python=python, launch_args=launch_args, model_path=model_path),
         caches=inspect_cache_roots(engine, env=env, launch_runtime_env=launch_runtime_env),
+    )
+
+
+# --------------------------------------------------------------------------- passive log diagnostics (Part J0)
+
+_FI_AUTOTUNE_HIT = re.compile(r"(?:Loaded|Using)\s+FlashInfer\s+autotune\s+(?:configs?|cache)", re.IGNORECASE)
+_FI_AUTOTUNE_MISS = re.compile(r"(?:Running|Profiling|Saved)\s+FlashInfer\s+autotune", re.IGNORECASE)
+
+_LOADER_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("instanttensor", re.compile(r"Loading safetensors using InstantTensor loader|\binstanttensor\b", re.IGNORECASE)),
+    ("fastsafetensors", re.compile(r"\bfastsafetensors\b", re.IGNORECASE)),
+    ("runai_streamer", re.compile(r"\brunai[_ -](?:model[_ -])?streamer\b", re.IGNORECASE)),
+    ("modelexpress", re.compile(r"\bmodelexpress\b", re.IGNORECASE)),
+    ("ipc_cache", re.compile(r"\bipc_cache\b|weight_cache.*ipc", re.IGNORECASE)),
+    ("safetensors", re.compile(r"Loading safetensors checkpoint shards", re.IGNORECASE)),
+)
+
+_IO_BUFFERED = re.compile(r"\bbuffered(?:[\s_-]+io)?\b|fallback\s+to\s+buffered|os\s+page\s+cache", re.IGNORECASE)
+_IO_DIRECT = re.compile(r"\b(?:O_DIRECT|DirectIO|direct[\s_-]+io|cuFile|GDS)\b", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class StartupLogDiagnostics:
+    """Passive cache-hit, loader, and time-to-first-answer diagnostics parsed from an engine log."""
+
+    backend: str
+    aot_compile: str  # "hit" | "partial" | "miss" | "unknown"
+    flashinfer_autotune: str  # "hit" | "miss" | "unknown"
+    weight_loader: str  # loader name or "unknown"
+    io_backend: str  # "direct" | "buffered" | "unknown"
+    weights_s: Optional[float] = None
+    compile_s: Optional[float] = None
+    warmup_profile_s: Optional[float] = None
+    capture_s: Optional[float] = None
+    engine_init_s: Optional[float] = None
+    time_to_ready_s: Optional[float] = None
+    time_to_first_useful_answer_s: Optional[float] = None
+    confirmed_hits: List[str] = field(default_factory=list)
+    confirmed_misses: List[str] = field(default_factory=list)
+    unknowns: List[str] = field(default_factory=list)
+    cache_scopes: Dict[str, str] = field(default_factory=dict)
+    uncaptured_external_roots: List[str] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
+
+    def to_portable_dict(self) -> Dict[str, Any]:
+        from rigtune.bench.compare import scrub_text
+
+        return {
+            "backend": self.backend,
+            "aot_compile": self.aot_compile,
+            "flashinfer_autotune": self.flashinfer_autotune,
+            "weight_loader": self.weight_loader,
+            "io_backend": self.io_backend,
+            "weights_s": self.weights_s,
+            "compile_s": self.compile_s,
+            "warmup_profile_s": self.warmup_profile_s,
+            "capture_s": self.capture_s,
+            "engine_init_s": self.engine_init_s,
+            "time_to_ready_s": self.time_to_ready_s,
+            "time_to_first_useful_answer_s": self.time_to_first_useful_answer_s,
+            "confirmed_hits": list(self.confirmed_hits),
+            "confirmed_misses": list(self.confirmed_misses),
+            "unknowns": list(self.unknowns),
+            "cache_scopes": dict(self.cache_scopes),
+            "uncaptured_external_roots": list(self.uncaptured_external_roots),
+            "notes": [scrub_text(n) for n in self.notes],
+        }
+
+
+def _detect_weight_loader(text: str) -> str:
+    for name, pattern in _LOADER_PATTERNS:
+        if pattern.search(text):
+            return name
+    return "unknown"
+
+
+def _detect_io_backend(text: str) -> str:
+    """Only classify direct vs buffered I/O when the log states it; never guess from a loader name."""
+    if _IO_BUFFERED.search(text):
+        return "buffered"
+    if _IO_DIRECT.search(text):
+        return "direct"
+    return "unknown"
+
+
+def parse_startup_diagnostics(
+    backend: str,
+    log_text: str,
+    *,
+    cache_roots: Optional[CacheDiagnostics] = None,
+    startup_s: Optional[float] = None,
+    first_answer_s: Optional[float] = None,
+) -> StartupLogDiagnostics:
+    """Parse passive startup cache-hit, miss, unknown, and loader diagnostics from an engine log.
+
+    Never treats an existing or populated cache directory as proof of a hit without engine log
+    confirmation, and never assumes direct I/O from a weight loader's name alone.
+    """
+    from rigtune.memlog import parse_startup
+
+    text = log_text or ""
+    parsed_startup = parse_startup(backend, text)
+    parsed_keys = set(parsed_startup.get("parsed", []))  # type: ignore[arg-type]
+
+    compile_cached = parsed_startup.get("compile_cached")
+    if compile_cached is True:
+        aot_status = "hit"
+    elif compile_cached is False:
+        aot_status = "partial" if "compile_cache" in parsed_keys else "miss"
+    else:
+        aot_status = "unknown"
+
+    if _FI_AUTOTUNE_HIT.search(text):
+        fi_status = "hit"
+    elif _FI_AUTOTUNE_MISS.search(text):
+        fi_status = "miss"
+    else:
+        fi_status = "unknown"
+
+    loader = _detect_weight_loader(text)
+    io_backend = _detect_io_backend(text)
+
+    confirmed_hits: List[str] = []
+    confirmed_misses: List[str] = []
+    unknowns: List[str] = []
+
+    if aot_status == "hit":
+        confirmed_hits.append("aot_compile")
+    elif aot_status == "partial":
+        confirmed_hits.append("aot_compile")
+        confirmed_misses.append("aot_compile")
+    elif aot_status == "miss":
+        confirmed_misses.append("aot_compile")
+    else:
+        unknowns.append("aot_compile")
+
+    if fi_status == "hit":
+        confirmed_hits.append("flashinfer_autotune")
+    elif fi_status == "miss":
+        confirmed_misses.append("flashinfer_autotune")
+    else:
+        unknowns.append("flashinfer_autotune")
+
+    if io_backend == "unknown":
+        unknowns.append("io_backend")
+
+    cache_scopes: Dict[str, str] = {}
+    uncaptured: List[str] = []
+    notes: List[str] = []
+    if cache_roots is not None:
+        cache_scopes = {r.name: r.scope for r in cache_roots.roots}
+        uncaptured = list(cache_roots.uncaptured_external_roots)
+        populated_names = [r.name for r in cache_roots.roots if r.populated]
+        if populated_names and not confirmed_hits:
+            notes.append(
+                f"Populated cache directories ({', '.join(populated_names)}) exist, "
+                "but a warm directory does not establish a cache hit without engine log evidence."
+            )
+
+    warmup_s = parsed_startup.get("warmup_s")
+    if isinstance(warmup_s, (int, float)) and aot_status == "unknown":
+        notes.append(
+            f"Observed profiling/warm-up interval ({float(warmup_s):.2f} s) without compile-cache log events; "
+            "attribute to kernel cache only after inspecting compile keys and kernel events."
+        )
+
+    def _opt_float(key: str) -> Optional[float]:
+        val = parsed_startup.get(key)
+        return float(val) if isinstance(val, (int, float)) else None
+
+    return StartupLogDiagnostics(
+        backend=backend,
+        aot_compile=aot_status,
+        flashinfer_autotune=fi_status,
+        weight_loader=loader,
+        io_backend=io_backend,
+        weights_s=_opt_float("weights_s"),
+        compile_s=_opt_float("compile_s"),
+        warmup_profile_s=_opt_float("warmup_s"),
+        capture_s=_opt_float("capture_s"),
+        engine_init_s=_opt_float("engine_init_s"),
+        time_to_ready_s=float(startup_s) if startup_s is not None else None,
+        time_to_first_useful_answer_s=float(first_answer_s) if first_answer_s is not None else None,
+        confirmed_hits=confirmed_hits,
+        confirmed_misses=confirmed_misses,
+        unknowns=unknowns,
+        cache_scopes=cache_scopes,
+        uncaptured_external_roots=uncaptured,
+        notes=notes,
     )
