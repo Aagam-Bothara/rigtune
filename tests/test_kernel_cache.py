@@ -294,3 +294,18 @@ def test_log_diagnostics_keep_io_backend_unknown_for_loader_name_alone():
     assert parse_startup_diagnostics("vllm", direct_log).io_backend == "direct"
     buffered_log = it_log + "InstantTensor falling back to buffered IO\n"
     assert parse_startup_diagnostics("vllm", buffered_log).io_backend == "buffered"
+
+
+
+def test_log_diagnostics_never_marks_vllm_flashinfer_cache_banner_as_hit():
+    """Finding 3: vLLM 0.33 logs 'Using FlashInfer autotune cache file/managed' on every start, hit or miss."""
+    from rigtune.backends.startup_diag import parse_startup_diagnostics
+
+    for banner in (
+        "Using FlashInfer autotune cache file: /tmp/cache/autotune_configs.json. Pass --disable-flashinfer-autotune to skip autotuning.\n",
+        "Using FlashInfer managed autotune cache (root=flashinfer default). Pass --disable-flashinfer-autotune to skip autotuning.\n",
+    ):
+        diag = parse_startup_diagnostics("vllm", banner)
+        assert diag.flashinfer_autotune == "unknown"
+        assert "flashinfer_autotune" not in diag.confirmed_hits
+        assert "flashinfer_autotune" in diag.unknowns

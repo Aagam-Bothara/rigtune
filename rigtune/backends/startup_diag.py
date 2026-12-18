@@ -561,8 +561,11 @@ def probe_engine_startup(
 
 # --------------------------------------------------------------------------- passive log diagnostics (Part J0)
 
-_FI_AUTOTUNE_HIT = re.compile(r"(?:Loaded|Using)\s+FlashInfer\s+autotune\s+(?:configs?|cache)", re.IGNORECASE)
-_FI_AUTOTUNE_MISS = re.compile(r"(?:Running|Profiling|Saved)\s+FlashInfer\s+autotune", re.IGNORECASE)
+# vLLM 0.33 logs "Using FlashInfer [managed] autotune cache ..." on EVERY start, hit or miss
+# (vllm/model_executor/warmup/kernel_warmup.py:486, 497), and _load_shared_autotune_cache is silent on hit.
+# Never treat that startup banner as a cache hit; report hit/miss only on explicit cache-hit/miss confirmation.
+_FI_AUTOTUNE_HIT = re.compile(r"FlashInfer\s+autotune\s+cache\s+hit\b", re.IGNORECASE)
+_FI_AUTOTUNE_MISS = re.compile(r"FlashInfer\s+autotune\s+cache\s+miss\b", re.IGNORECASE)
 
 _LOADER_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("instanttensor", re.compile(r"Loading safetensors using InstantTensor loader|\binstanttensor\b", re.IGNORECASE)),
