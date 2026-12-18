@@ -12,9 +12,30 @@ from typing import Optional, Sequence, Set, Union
 import httpx
 
 from rigtune.backends.base import BaseBackend, Process, free_port
-from rigtune.models import Config, PreparedModel, StartupCost
+from rigtune.models import Config, PreparedModel, Profile, StartupCost, flag_name
 
 logger = logging.getLogger(__name__)
+
+
+def check_text_only_profile(profile: Profile) -> None:
+    """Recheck an explicit text-only pick on this install before replaying it."""
+    if profile.options.get("text_only") != "on":
+        return  # This includes the older automatic retry after multimodal profiling failed.
+    from rigtune.backends.vllm import VllmBackend
+    from rigtune.parallel import explicit_parallel
+
+    cfg, model = profile.config, profile.prepared
+    if (not cfg.text_only or profile.backend != "vllm" or cfg.backend != "vllm"
+            or not model or model.backend != "vllm" or not model.arch.multimodal_arch
+            or cfg.tp != 1 or cfg.fixed_parallel or explicit_parallel(cfg) or profile.replicas != 1
+            or profile.layout != "single" or profile.phases != "unified" or profile.disagg is not None):
+        raise ValueError("--text-only needs a single-GPU vLLM profile for a multimodal model")
+    names = {"language_model_only", "no_language_model_only"}
+    flags = [arg for arg in profile.launch_args if arg.startswith("--") and flag_name(arg) in names]
+    if flags != ["--language-model-only"] or any(flag_name(key) in names for key in cfg.extra):
+        raise ValueError("--text-only profile disagrees with the recorded --language-model-only setting")
+    if reason := VllmBackend().text_only_refusal():
+        raise ValueError(f"cannot restore --text-only: {reason}")
 
 
 def startup_summary(backend: str, s: StartupCost) -> str:
