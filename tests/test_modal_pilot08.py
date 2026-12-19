@@ -354,3 +354,10 @@ def test_a_pick_carrying_any_part_g_to_i_setting_is_refused(tmp_path, monkeypatc
     report = mp.run(_job(tmp_path))
     assert report["status"] == "INCONCLUSIVE" and not report["searches"]["fast"]["pick"]
     assert "refused" in report["searches"]["fast"]["error"]
+
+
+def test_both_startup_controls_start_with_the_weights_in_the_page_cache(tmp_path):
+    report = mp.run(_job(tmp_path))
+    c = report["startup"]
+    assert c["page_cache"]["complete"] and "page cache" in c["note"]
+    assert c["spawn"]["page_cache"] == c["fork"]["page_cache"] == "warm"

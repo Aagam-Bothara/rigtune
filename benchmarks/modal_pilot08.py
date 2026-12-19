@@ -270,7 +270,11 @@ def _run(job, lab, report: Dict[str, Any]) -> None:
     be, pm, stock = lab.prepare(hw)
     if time.monotonic() >= setup_end:
         raise TimeoutError  # the downloads and preparation alone took the whole setup allowance
-    controls = {"order": rng.sample(["spawn", "fork"], 2)}
+    controls = {"order": rng.sample(["spawn", "fork"], 2),
+                # Read once before both, so neither control reads the 26 GB of weights from the volume while the
+                # other finds them in the page cache: both start warm, and fork against spawn is all they differ in.
+                "page_cache": lab.warm_page_cache(setup_end),
+                "note": "both controls start with the weights already in the page cache"}
     for method in controls["order"]:
         if setup_end - time.monotonic() < 60:
             controls[method] = {"seconds": None, "note": "not run: the setup allowance was spent"}
@@ -529,6 +533,22 @@ class Real:
         cfg, _ = seed.seed_config(seed.parse_command(SEED), hw, pm, be.precisions(hw))
         return be, pm, cfg
 
+    def warm_page_cache(self, until: float) -> Dict[str, Any]:
+        """Read every file of the pinned snapshot once, so the startup controls both find it in the page cache."""
+        from huggingface_hub import snapshot_download
+
+        folder = Path(snapshot_download(MODEL, revision=REVISION, local_files_only=True))
+        started, total = time.monotonic(), 0
+        for path in sorted(folder.rglob("*")):
+            if not path.is_file():
+                continue
+            with open(path, "rb") as f:
+                while chunk := f.read(64 << 20):
+                    total += len(chunk)
+                    if time.monotonic() >= until:
+                        return {"bytes": total, "seconds": time.monotonic() - started, "complete": False}
+        return {"bytes": total, "seconds": time.monotonic() - started, "complete": True}
+
     def startup(self, method, be, pm, cfg, until: float) -> Dict[str, Any]:
         from rigtune.backends import Process, free_port
         from rigtune.backends.fork_policy import apply_fork
@@ -674,6 +694,7 @@ class StandIn:
     def __init__(self, job):
         self.job = job
         self.held = False  # like the real card: an engine a step started is still there until reap()
+        self.page_warm = False  # like the host: weights read once stay in the page cache
 
     def _start(self) -> None:
         if self.held:
@@ -711,14 +732,21 @@ class StandIn:
 
         return "vllm", None, Config(backend="vllm", quant="ckpt-fp8", ctx=16384, text_only=True)
 
+    def warm_page_cache(self, until):
+        self.page_warm = True
+        return {"bytes": 26 << 30, "seconds": 70.0, "complete": True}
+
     def startup(self, method, be, pm, cfg, until):
         self._start()
+        page = "warm" if self.page_warm else "cold"
+        self.page_warm = True  # whichever control goes first leaves the weights cached for the other
         # Like vLLM's compile caches under rigtune's home: the first start in a home compiles, a later one is warm.
         marker = Path(os.environ["RIGTUNE_HOME"]) / "kernels" / "compiled"
         cold = not marker.exists()
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.touch()
-        out = {"seconds": {"spawn": 95.0, "fork": 66.0}[method] if cold else 30.0, "cold": cold, "note": None}
+        out = {"seconds": ({"spawn": 95.0, "fork": 66.0}[method] if cold else 30.0) + (60.0 if page == "cold" else 0),
+               "cold": cold, "page_cache": page, "note": None}
         return out
 
     def search(self, arm, argv, home, timeout):
