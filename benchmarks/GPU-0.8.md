@@ -13,6 +13,7 @@ python -m benchmarks.modal_pilot08 --dry-run
 python -m benchmarks.modal_pilot08 --dry-run --fault telemetry   # diagnostics missing: reported unknown
 python -m benchmarks.modal_pilot08 --dry-run --fault timeout     # a validation level times out: INCONCLUSIVE
 python -m benchmarks.modal_pilot08 --dry-run --fault start       # an engine never starts: INCONCLUSIVE
+python -m benchmarks.modal_pilot08 --dry-run --fault overrun     # a search runs past budget + 4 min: no pick
 python -m benchmarks.modal_moe08 --dry-run
 python -m benchmarks.modal_moe08 --dry-run --fault table         # vLLM never logs loading a table: not credited
 python -m benchmarks.modal_moe08 --dry-run --fault timeout       # no time to tune: skipped, with the reason
@@ -28,11 +29,11 @@ is kept and the run reports FAIL.
 ## The paid runs (only after approval)
 
 ```powershell
-python -m benchmarks.modal_pilot08 --execute     # 125 min cap, $10.18 at the cap
+python -m benchmarks.modal_pilot08 --execute     # 135 min cap, $10.99 at the cap
 # it prints a folder and returns once the GPU run is started; pull when it ends:
 modal volume get rigtune-triton-cache runs/08-pilot-<id> .
 # read its results, then, only if approved:
-python -m benchmarks.modal_moe08 --execute       # 30 min cap, $2.44 at the cap
+python -m benchmarks.modal_moe08 --execute       # 47 min cap, $3.83 at the cap
 ```
 
 Each `--execute` first runs a CPU-only function that fetches the pinned weights, tokenizer and reports into the
@@ -50,15 +51,17 @@ into search lines and 300 held-out lines; no report text is committed or saved t
 
 1. Setup and startup controls, hard-capped at 10 min: the card, engine and pin (a Hub revision that moved stops the
    run here, before anything is tuned); the weights, tokenizer and reports read from the volume, where the CPU
-   fetch put them; the stock command's start to healthy timed with spawn and, where rigtune's fork policy calls it
-   safe, with fork, in a random order, each from its own empty rigtune home so both compile cold.
+   fetch put them; the weights read once, so both startup controls find them in the page cache; then the stock
+   command's start to healthy timed with spawn and, where rigtune's fork policy calls it safe, with fork, in a random
+   order, each from its own empty rigtune home so both compile cold.
 2. The default search (30 min) and `--fast` (15 min), in a random order, each from an empty rigtune home and the
    same command, both `--text-only --optimise req_s --workload classify-shared --max-prompt-tokens 12800` on the
    search lines (12,800 keeps the planned context inside the seed's 16,384; the prompts are about 12,451 tokens).
    Each must save exactly one profile. Kernel tables, tuning, long-prefill and admission work stay off, and a pick
-   carrying any of them is refused. Both picks are frozen and hashed before the held-out lines exist. Whatever
-   setup leaves unused is one shared slack pool for the two searches; validation's need is never touched.
-3. Validation, 68 of its 70 min: stock, then three fresh pairs of the two picks in alternating order, each sending
+   carrying any of them is refused. Both picks are frozen and hashed before the held-out lines exist. Each search is
+   stopped at its budget plus 4 minutes, the time `rigtune bench` spends outside its budget (probing, preparing,
+   tokenizing the reports, saving); validation's need is never touched.
+3. Validation, 68 min: stock, then three fresh pairs of the two picks in alternating order, each sending
    all 300 held-out lines at 64 users with no re-measure. Each launch also answers every held-out line once for
    label agreement; stock (twice) and each pick's first launch answer GSM8K.
 
@@ -74,14 +77,20 @@ It **passes** when all of these hold on complete measurements:
 | Each pick's labels agreeing with stock's valid labels on the held-out lines | at least 97% |
 | Each pick's GSM8K against stock (paired) | certified within 3 points (95% lower bound); a point estimate past −3 fails; a bound this many items cannot settle is INCONCLUSIVE |
 
+The wall-time rule is end to end, what a user waits for, including the time `rigtune bench` spends outside its budget
+(probing, preparing, tokenizing, saving). Because that overhead O is about the same for both searches, the end-to-end
+ratio is (900 + O) / (1800 + O): at O = 180 s it is exactly 55%, and above that the rule can be missed on fixed
+overhead alone. So the result also reports each search's measured O (its wall time less the calibration time rigtune
+records) and the search-only ratio with O taken out, as a diagnostic, never the verdict; when the end-to-end rule is
+missed but the search-only ratio meets 55%, the summary says the miss comes from fixed overhead.
+
 Valid labels/s, not requests/s, so invalid, missing or late answers cannot raise a ratio. Anything incomplete is
 INCONCLUSIVE, never a pass or a loss. Agreement is not accuracy, and one model on one card cannot make `--fast` the
 default; that needs the wider runs after 0.8.
 
 **MoE block** (`modal_moe08.py`): on one locked configuration (the pilot's command, text-only, 64 users, the held-out
 lines), the control as vLLM runs it, which must log its default-MoE-config fallback; the sibling card's shipped
-table (G1); a table tuned here for the missing shapes, with its whole 10 minutes (G2; each trial is held to about
-210 s so the plan's 30 minutes divide as 10 for the control and tuning and 20 for four more trials); then the better
+table (G1); a table tuned here for the missing shapes, with its whole 10 minutes (G2); then the better
 of the two that vLLM is shown to have loaded, on valid labels/s, if it beat the control by more than 2%, against a
 fresh control in a random order. PASS:
 the finalist held in the fresh pair. FAIL: no table helped, or the fresh pair did not hold. INCONCLUSIVE: no
@@ -95,19 +104,25 @@ $0.00135716` a second.
 
 | Run | Cap | GPU | CPU | RAM | Compute at the cap |
 |---|---:|---:|---:|---:|---:|
-| Base pilot | 7,500 s (125 min) | $7.0650 | $0.9825 | $2.1312 | **$10.18** |
-| MoE block | 1,800 s (30 min) | $1.6956 | $0.2358 | $0.5115 | **$2.44** |
-| Both | 155 min | | | | **$12.62** |
+| Base pilot | 8,100 s (135 min) | $7.6302 | $1.0611 | $2.3017 | **$10.99** |
+| MoE block | 2,820 s (47 min) | $2.6564 | $0.3694 | $0.8013 | **$3.83** |
+| Both | 182 min | | | | **$14.82** |
 | CPU fetch before each run (2 cores, 8 GiB) | 1,800 s cap | | $0.0472 | $0.0320 | $0.08 each |
-| **Both, with their fetches** | | | | | **$12.78** |
+| **Both, with their fetches** | | | | | **$14.98** |
+
+The base pilot's 135 minutes: setup 10, the two searches 30 and 15 plus 4 minutes each of rigtune's own overhead,
+validation 68 and the watchdog's 45 s, 7,905 of 8,100 s. The MoE block's 47: setup 150 s, five trials of 400 s each
+(a cold start every time, as the block starts from an empty rigtune home), 10 minutes of tuning and the 45 s grace,
+2,795 of 2,820 s. Each run's clock starts in its container when the GPU function starts, as Modal's execution timeout
+does, so queueing and container start-up never come out of it.
 
 The fetch is `1,800 x (2 x 0.0000131 + 8 x 0.00000222) = $0.0791` at its cap; it usually ends in minutes.
 The command prints the worst case beside the cap: the fetch at its cap plus the GPU run's 600 s start-up allowance,
-which Modal does not count in the execution cap: `0.0791 + (7,500 + 600) x 0.00135716 =` **$11.07** for the base
-pilot and `0.0791 + (1,800 + 600) x 0.00135716 =` **$3.34** for the MoE block, **$14.41** for both.
+which Modal does not count in the execution cap: `0.0791 + (8,100 + 600) x 0.00135716 =` **$11.89** for the base
+pilot and `0.0791 + (2,820 + 600) x 0.00135716 =` **$4.72** for the MoE block, **$16.61** for both.
 
-With the three 0.7 checks ($37.10, `GPU-0.7.md` on the 0.7 test branch) the session is **$49.88** of compute at the
-caps ($49.72 for the GPU runs and $0.16 for the two fetches).
+With the three 0.7 checks ($37.10, `GPU-0.7.md` on the 0.7 test branch) the session is **$52.08** of compute at the
+caps ($51.92 for the GPU runs and $0.16 for the two fetches).
 The execution cap excludes container start-up, image builds, storage and transfer, so a cap does not guarantee the
 invoice; $57 leaves about 14.6% for those.
 
@@ -118,8 +133,10 @@ invoice; $57 leaves about 14.6% for those.
 - **By hand:** the GPU run is detached, so closing the terminal does not stop it. `modal app list` shows it as
   `rigtune-08-pilot` or `rigtune-08-moe`; `modal app stop <app id>` stops it. Ctrl+C during the CPU fetch stops
   before any GPU starts.
-- A preemption or crash never buys a second attempt: the clock starts before the call, and a rerun into an existing
-  folder refuses.
+- A preemption or crash never buys a second attempt: zero retries and a single-use container.
+- **Running the command again never pays twice:** before anything starts, `--execute` lists the running Modal apps
+  (`modal app list`, no cost) and refuses while a `rigtune-08-pilot` or `rigtune-08-moe` run is still going, or when
+  the list cannot be read. Any failure after the launch began prints how to stop a run that may have started.
 
 ## What comes back
 
@@ -136,7 +153,9 @@ Fetch it with `modal volume get rigtune-triton-cache runs/08-pilot-<id> .` and r
 - MoE block: each trial's row, with the tables vLLM reported loading or falling back from, and `engine-logs/`.
 
 Everything is copied through a scrubber that removes the token, account names and credential-shaped strings; the
-report lines (`prompts/`) and model weights are never copied.
+report lines (`prompts/`), rigtune's `kernel-cache` and model weights are never copied. A file that could not be read
+whole when the run ended (cut short by the kill, say) is left out and named in `snapshot-skipped.json`, rather than
+failing the run.
 
 ## Before anything paid
 
