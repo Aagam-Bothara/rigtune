@@ -163,3 +163,91 @@ def test_the_notes_say_the_long_prefill_trial_took_the_slot_and_whether_it_won(k
 def test_no_slot_note_without_a_long_prefill_trial():
     _, notes = compare()
     assert not any("replacement slot" in n for n in notes)
+
+
+@pytest.mark.parametrize("model,expected", [("qwen25", 16), ("qwen35", "hybrid"), (None, 16)])
+def test_the_proposer_gets_the_leaders_engine_and_model_block(monkeypatch, model, expected):
+    from rigtune.calibrate import fast_proposal
+    from tests import test_hybrid_memory
+
+    seen = []
+    real = fast_proposal.propose
+
+    def spy(leader, users, workload, variants, block_tokens=None):
+        seen.append(block_tokens)
+        return real(leader, users, workload, variants, block_tokens=block_tokens)
+
+    monkeypatch.setattr(fast_proposal, "propose", spy)
+    base = winner().config
+    rig = Trace(35, "usage")
+    models = {"vllm": getattr(test_hybrid_memory, model)()} if model else {}
+    StagedSearch(
+        "throughput", rig, models=models,
+        workload=Workload(n_prompts=128, concurrencies=(64,), prefill_tokens=8192, decode_tokens=256),
+        fast=True, confirm_top=3, clock=lambda: rig.clock, budget_s=110,
+        variant_stages=[("spec", lambda cfg: [cfg.model_copy(update={"spec_decode": f"mtp:{n}"}) for n in [3, 2, 1]])],
+        prefill_variants=lambda cfg: [cfg.model_copy(update={"prefill_budget": 8192})]).run([base])
+    assert seen
+    if expected == "hybrid":
+        assert all(b > 16 for b in seen)
+    else:
+        assert all(b == expected for b in seen)
+
+
+def test_a_long_prefill_trial_without_verified_load_is_never_judged_kept():
+    from rigtune.models import TrialTiming
+
+    class Unloaded(Trace):
+        def run(self, cfg, stage):
+            result = super().run(cfg, stage)
+            if stage == "long-prefill":
+                result.timing = TrialTiming()  # no level evidence: its load cannot be verified
+            return result
+
+    base = winner().config
+    rig = Unloaded(35, "usage")
+    judged = []
+    search = StagedSearch(
+        "throughput", rig,
+        workload=Workload(n_prompts=128, concurrencies=(64,), prefill_tokens=8192, decode_tokens=256),
+        fast=True, confirm_top=3, clock=lambda: rig.clock, budget_s=110,
+        variant_stages=[("spec", lambda cfg: [cfg.model_copy(update={"spec_decode": f"mtp:{n}"}) for n in [3, 2, 1]])],
+        fast_prefill=_long_prefill, fast_prefill_judge=lambda b, t, u: judged.append(t) or (True, "judged"))
+    search.run([base])
+    trial, = [r for r in search.results if r.stage == "long-prefill"]
+    assert not trial.ok and "sustained client load" in trial.error
+    assert judged == [] and not any("long-prefill check kept" in n for n in search.notes)
+
+
+def test_a_runner_with_a_catch_all_attribute_still_has_its_trial_reviewed():
+    class Proxy(Trace):
+        def __getattr__(self, name):  # answers anything, as a wrapper forwarding to another object might
+            return lambda *a, **k: None
+
+    base = winner().config
+    rig = Proxy(35, "usage")
+    judged = []
+    search = StagedSearch(
+        "throughput", rig,
+        workload=Workload(n_prompts=128, concurrencies=(64,), prefill_tokens=8192, decode_tokens=256),
+        fast=True, confirm_top=3, clock=lambda: rig.clock, budget_s=110,
+        variant_stages=[("spec", lambda cfg: [cfg.model_copy(update={"spec_decode": f"mtp:{n}"}) for n in [3, 2, 1]])],
+        fast_prefill=_long_prefill, fast_prefill_judge=lambda b, t, u: judged.append(t) or (False, "rejected"))
+    search.run([base])
+    trial, = [r for r in search.results if r.stage == "long-prefill"]
+    assert len(judged) == 1 and trial.failure_kind == "prefill_rejected"
+
+
+def test_the_slot_note_comes_before_the_winners_closing_line():
+    base = winner().config
+    rig = Trace(35, "usage")
+    search = StagedSearch(
+        "throughput", rig,
+        workload=Workload(n_prompts=128, concurrencies=(64,), prefill_tokens=8192, decode_tokens=256),
+        fast=True, confirm_top=3, clock=lambda: rig.clock, budget_s=110,
+        variant_stages=[("spec", lambda cfg: [cfg.model_copy(update={"spec_decode": f"mtp:{n}"}) for n in [3, 2, 1]])],
+        fast_prefill=_long_prefill, fast_prefill_judge=lambda b, t, u: (False, "judged"))
+    _, notes = search.run([base])
+    slot = next(i for i, n in enumerate(notes) if "replacement slot" in n)
+    closing = next(i for i, n in enumerate(notes) if n.startswith("winner scored at"))
+    assert slot < closing

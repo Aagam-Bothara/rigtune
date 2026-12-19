@@ -4,12 +4,41 @@ from __future__ import annotations
 
 import math
 
+from typing import Optional
+
 from rigtune.calibrate.workload import Workload
-from rigtune.models import Config, TrialResult
+from rigtune.models import ArchInfo, Config, TrialResult
+
+# MLA's block in vLLM 0.33 depends on the kernel: FlashMLA 64 (v1/attention/backends/mla/flashmla.py:57-58),
+# FlashInfer MLA 32 or 64 (flashinfer_mla.py:204-205), CUTLASS 128 (cutlass_mla.py:49-50), Triton a multiple of 16
+# (triton_mla.py:114-115). FlashMLA's, the usual one on Hopper, stands for them.
+VLLM_MLA_BLOCK = 64
+
+
+def prefix_block_tokens(cfg: Config, arch: Optional[ArchInfo]) -> int:
+    """The tokens one prefix-cache block of this engine and model holds, below which a shared prefix shares nothing
+    an engine can cache. SGLang pages a token at a time by default (backends/sglang.py); vLLM's attention block is 16
+    tokens (VLLM_BLOCK) but larger for hybrid layouts, whose linear-attention state raises it
+    (backends/vllm.vllm_hybrid_kv, platforms/interface._align_hybrid_block_size), and for MLA. Anything not known
+    falls back to 16."""
+    from rigtune.backends.vllm import VLLM_BLOCK, vllm_hybrid_kv
+
+    if cfg.backend == "sglang":
+        return 1
+    if cfg.backend != "vllm" or arch is None:
+        return VLLM_BLOCK
+    if arch.mla_head_dim:
+        return VLLM_MLA_BLOCK
+    if arch.linear_layers or (arch.sliding_layers and arch.full_attention_layers):
+        try:
+            return max(VLLM_BLOCK, int(vllm_hybrid_kv(cfg, arch).full_block))
+        except Exception:
+            return VLLM_BLOCK
+    return VLLM_BLOCK
 
 
 def propose(leader: TrialResult, users: int, workload: Workload,
-            variants: dict[str, list[Config]]) -> tuple[str, Config, str] | None:
+            variants: dict[str, list[Config]], block_tokens: Optional[int] = None) -> tuple[str, Config, str] | None:
     """After a clear win, pick from the caller's legal, affordable variants at the selected load.
 
     The result is a comparison worth running, never a diagnosis or a prediction of a win.
@@ -58,13 +87,15 @@ def propose(leader: TrialResult, users: int, workload: Workload,
         return None
     mean_output = level.output_tokens / level.requests
     tiny = mean_output <= 2
-    # A shared prefix: a synthetic workload's, or the system prompt every line of a --workload-file starts with, when
-    # it fills at least one KV block (an engine caches whole blocks only), by the rough characters-per-token estimate.
+    # A shared prefix: a synthetic workload's, or the system prompt every line of a --workload-file starts with (by
+    # the rough characters-per-token estimate), when it fills at least one prefix-cache block of this engine and
+    # model (prefix_block_tokens): an engine caches whole blocks only.
     from rigtune.backends.vllm import VLLM_BLOCK
     from rigtune.calibrate.datasets import CHARS_PER_TOKEN
 
+    block = block_tokens if block_tokens is not None else VLLM_BLOCK
     system = workload.shared_system or ""
-    shared = workload.shared_prefix_tokens > 0 or len(system) >= VLLM_BLOCK * CHARS_PER_TOKEN
+    shared = workload.shared_prefix_tokens >= block or len(system) >= block * CHARS_PER_TOKEN
     if tiny and shared and base.prefix_cache is False:
         for c in choices("prefix", "prefix_cache"):
             if c.prefix_cache is True:

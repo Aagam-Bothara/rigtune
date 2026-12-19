@@ -2188,7 +2188,7 @@ class StagedSearch:
 
     def _replacement(self, original: TrialResult, winner: TrialResult, next_cfg: Config):
         """One already funded turn after a clear win. Use only the evidence prefix at this decision."""
-        from rigtune.calibrate.fast_proposal import propose
+        from rigtune.calibrate.fast_proposal import prefix_block_tokens, propose
 
         base = winner.config
         if (self._replaced or not winner.ok or not self.workload or next_cfg.key() in self._done
@@ -2226,7 +2226,9 @@ class StagedSearch:
                 options[name] = [c for c in generate(base) if legal(c)]
             except Exception as exc:
                 logger.debug("fast %s variants unavailable (%s)", name, type(exc).__name__)
-        return propose(winner, users, self.workload, options)
+        model = (self.models or {}).get(base.backend)
+        block = prefix_block_tokens(base, getattr(model, "arch", None))
+        return propose(winner, users, self.workload, options, block_tokens=block)
 
     def stage_variants(self, name: str, fn: Callable[[Config], List[Config]], backend: Optional[str] = None,
                        spec: Any = _ANY) -> None:
@@ -2271,7 +2273,10 @@ class StagedSearch:
         review = self._review if stage == "long-prefill" else None
         if review is None:
             return self.runner.run(cfg, stage)
-        if getattr(self.runner, "reviews", False):
+        if self.fast:  # the load check first, as the subprocess runner makes it: an unverified load is never judged
+            judge = review
+            review = lambda res: judge(_checked_load(res))  # noqa: E731
+        if getattr(self.runner, "reviews", False) is True:  # declared, not answered by a catch-all __getattr__
             return self.runner.run(cfg, stage, review=review)
         return review(self.runner.run(cfg, stage))
 
@@ -2738,7 +2743,10 @@ class StagedSearch:
         if not self.fast:
             return self._search(feasible)
         winner, notes = self._fast_run(feasible)
-        return winner, notes + self._long_prefill_slot(winner)
+        slot = self._long_prefill_slot(winner)
+        # Before the pick's closing "winner scored at ..." line, which ends what the search says about it.
+        at = next((i for i, n in enumerate(notes) if n.startswith("winner scored at")), len(notes))
+        return winner, notes[:at] + slot + notes[at:]
 
     def _long_prefill_slot(self, winner: Optional[TrialResult]) -> List[str]:
         """Say that a long-prefill trial took the fast search's one replacement slot (a trial it was run in place of
