@@ -389,7 +389,9 @@ def running_apps(name: str) -> Optional[list]:
     """The ids of Modal apps called `name` that have not stopped, from `modal app list --json` (no cost); None when
     the list cannot be read, which refuses a launch as surely as a running app does."""
     try:
-        out = subprocess.run(["modal", "app", "list", "--json"], capture_output=True, text=True, timeout=60)
+        # Through this Python, so a Modal installed here works even when its script is not on PATH.
+        out = subprocess.run([sys.executable, "-m", "modal", "app", "list", "--json"], capture_output=True, text=True,
+                             timeout=60)
         rows = json.loads(out.stdout) if out.returncode == 0 else None
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None

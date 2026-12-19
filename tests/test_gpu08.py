@@ -342,3 +342,11 @@ def test_a_gpu_run_that_starts_over_an_hour_after_submission_does_nothing(monkey
     result = g.execute("pilot", "late", 8100, g.time.time() - g.LATE_S - 60)
     assert result["status"] == "INCONCLUSIVE" and "after it was submitted" in result["summary"]
     assert json.loads((tmp_path / "vol" / "late" / "summary.json").read_text()) == result
+
+
+def test_the_app_list_is_read_through_this_python(monkeypatch):
+    seen = []
+    monkeypatch.setattr(g.subprocess, "run", lambda argv, **k: seen.append(argv) or SimpleNamespace(returncode=0,
+                                                                                                   stdout="[]"))
+    assert g.running_apps("rigtune-08-pilot") == []
+    assert seen == [[sys.executable, "-m", "modal", "app", "list", "--json"]]
