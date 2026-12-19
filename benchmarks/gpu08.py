@@ -364,8 +364,11 @@ def launch(kind: str, hours: float, folder: str) -> dict:
         ready = fetcher.remote(kind, folder)  # no GPU is held while this runs
         if ready.get("status") != "READY":
             return _failure(f"not started: {ready.get('summary', 'the fetch failed')}", ready.get("status", "FAIL"))
-        # The run's clock starts in the container (execute). Zero retries and a single-use container mean a
-        # preemption never buys a second attempt. Detached: the run goes on if this machine sleeps or disconnects.
+        # The run's clock starts in the container (execute). Modal may start a preempted input again whatever
+        # `retries` says; what stops that second start from running the pilot again is execute's guard on the
+        # run's summary.json, which supervise writes and commits within seconds of starting. A restart that is
+        # refused still pays its container start-up, up to STARTUP_S (about $0.81). Detached: the run goes on if
+        # this machine sleeps or disconnects.
         call = remote.spawn(kind, folder, opts["timeout"])
         return {"status": "SUBMITTED", "call": call.object_id,
                 "summary": f"running detached as {call.object_id}; results in {VOLUME}/runs/{folder}"}

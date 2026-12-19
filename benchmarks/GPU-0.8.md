@@ -133,7 +133,10 @@ invoice; $57 leaves about 14.6% for those.
 - **By hand:** the GPU run is detached, so closing the terminal does not stop it. `modal app list` shows it as
   `rigtune-08-pilot` or `rigtune-08-moe`; `modal app stop <app id>` stops it. Ctrl+C during the CPU fetch stops
   before any GPU starts.
-- A preemption or crash never buys a second attempt: zero retries and a single-use container.
+- A preemption or crash never runs the pilot twice. Modal may start a preempted run's input again whatever the
+  retry setting says; the restarted container finds the run's `summary.json`, which the first one writes and commits
+  within seconds of starting, and stops without doing anything. That refused restart still pays its container
+  start-up, up to 600 s, about **$0.81** each time.
 - **Running the command again never pays twice:** before anything starts, `--execute` lists the running Modal apps
   (`modal app list`, no cost) and refuses while a `rigtune-08-pilot` or `rigtune-08-moe` run is still going, or when
   the list cannot be read. Any failure after the launch began prints how to stop a run that may have started.
