@@ -134,15 +134,18 @@ def scrub(text: str, private) -> str:
 
 def snapshot(raw: Path, safe: Path, private, final: bool) -> None:
     """Copy results to the volume, scrubbed on the way: never copy first and scrub in place, since a volume may
-    commit between writes. Weights, caches and anything but text results are left behind."""
+    commit between writes. Weights, caches (rigtune's kernel-cache among them) and anything but text results are left
+    behind. A file that cannot be read whole (cut short, unreadable, renamed away) is skipped, and on the final copy
+    named in snapshot-skipped.json, so one bad file never turns a finished run into a failure."""
     safe.mkdir(parents=True, exist_ok=True)
+    skipped = []
     for src in raw.rglob("*"):
         rel = src.relative_to(raw)
         if (src.suffix.lower() not in {".json", ".jsonl", ".md", ".txt", ".log", ".csv"}
                 or not src.is_file() or src.is_symlink() or scrub(str(rel), private) != str(rel)):
             continue
-        if any(part in rel.parts for part in ("kernels", ".cache", "__pycache__", "triton", "torchinductor", "hf",
-                                              "prompts")):
+        if any(part in rel.parts for part in ("kernel-cache", "kernels", ".cache", "__pycache__", "triton",
+                                              "torchinductor", "hf", "prompts")):
             continue
         dest = safe / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -160,9 +163,13 @@ def snapshot(raw: Path, safe: Path, private, final: bool) -> None:
                         if final or line.endswith("\n"):
                             out.write(scrub(line, private))
             tmp.replace(dest)
-        except (ValueError, FileNotFoundError):
-            if final:  # a worker may rename an in-progress file while it is read; only the last copy must hold
-                raise
+        except (ValueError, OSError):  # cut short, unreadable, or renamed while read
+            tmp.unlink(missing_ok=True)
+            if final:
+                skipped.append(scrub(str(rel), private))
+    if final and skipped:
+        _write(safe / "snapshot-skipped.json", {"skipped": sorted(skipped),
+                                                "why": "could not be read whole when the run ended"})
 
 
 def worker_cmd(kind: str) -> list:

@@ -302,3 +302,24 @@ def test_a_failure_after_the_launch_began_says_how_to_stop_the_run(monkeypatch, 
     monkeypatch.setattr(g, "launch", boom)
     assert g.main("pilot", None, ["--execute"]) == 1
     assert "modal app stop" in capsys.readouterr().out
+
+
+def test_rigtunes_kernel_cache_never_reaches_the_volume(tmp_path):
+    raw, safe = tmp_path / "raw", tmp_path / "safe"
+    (raw / "home" / "kernel-cache" / "triton").mkdir(parents=True)
+    (raw / "home" / "kernel-cache" / "autotune.json").write_text("{}")
+    (raw / "home" / "kernel-cache" / "triton" / "k.json").write_text("{}")
+    (raw / "result.json").write_text("{}")
+    g.snapshot(raw, safe, (), final=True)
+    assert (safe / "result.json").exists() and not (safe / "home" / "kernel-cache").exists()
+
+
+def test_a_file_cut_short_is_skipped_and_named_never_a_failure(tmp_path):
+    raw, safe = tmp_path / "raw", tmp_path / "safe"
+    raw.mkdir()
+    (raw / "result.json").write_text('{"status": "PASS", "summary": "ok"}')
+    (raw / "ledger.json").write_text('{"cut short')  # a worker killed mid-write
+    g.snapshot(raw, safe, (), final=True)
+    assert json.loads((safe / "result.json").read_text())["status"] == "PASS"
+    assert json.loads((safe / "snapshot-skipped.json").read_text())["skipped"] == ["ledger.json"]
+    assert not list(safe.glob("*.part"))
