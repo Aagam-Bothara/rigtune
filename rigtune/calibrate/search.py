@@ -2743,7 +2743,10 @@ class StagedSearch:
         if not self.fast:
             return self._search(feasible)
         winner, notes = self._fast_run(feasible)
-        return winner, notes + self._long_prefill_slot(winner)
+        slot = self._long_prefill_slot(winner)
+        # Before the pick's closing "winner scored at ..." line, which ends what the search says about it.
+        at = next((i for i, n in enumerate(notes) if n.startswith("winner scored at")), len(notes))
+        return winner, notes[:at] + slot + notes[at:]
 
     def _long_prefill_slot(self, winner: Optional[TrialResult]) -> List[str]:
         """Say that a long-prefill trial took the fast search's one replacement slot (a trial it was run in place of

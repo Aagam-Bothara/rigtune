@@ -236,3 +236,18 @@ def test_a_runner_with_a_catch_all_attribute_still_has_its_trial_reviewed():
     search.run([base])
     trial, = [r for r in search.results if r.stage == "long-prefill"]
     assert len(judged) == 1 and trial.failure_kind == "prefill_rejected"
+
+
+def test_the_slot_note_comes_before_the_winners_closing_line():
+    base = winner().config
+    rig = Trace(35, "usage")
+    search = StagedSearch(
+        "throughput", rig,
+        workload=Workload(n_prompts=128, concurrencies=(64,), prefill_tokens=8192, decode_tokens=256),
+        fast=True, confirm_top=3, clock=lambda: rig.clock, budget_s=110,
+        variant_stages=[("spec", lambda cfg: [cfg.model_copy(update={"spec_decode": f"mtp:{n}"}) for n in [3, 2, 1]])],
+        fast_prefill=_long_prefill, fast_prefill_judge=lambda b, t, u: (False, "judged"))
+    _, notes = search.run([base])
+    slot = next(i for i, n in enumerate(notes) if "replacement slot" in n)
+    closing = next(i for i, n in enumerate(notes) if n.startswith("winner scored at"))
+    assert slot < closing
