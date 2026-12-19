@@ -220,3 +220,42 @@ def test_each_run_offers_only_the_faults_its_stand_ins_rehearse(monkeypatch, kin
         with pytest.raises(SystemExit) as err:
             g.main(kind, None, ["--dry-run", "--fault", fault])
         assert err.value.code == 2
+
+
+def test_the_runs_clock_starts_in_the_container_not_at_submission(monkeypatch, tmp_path):
+    seen = {}
+
+    class Volume:
+        @staticmethod
+        def from_name(name):
+            return SimpleNamespace(commit=lambda: None)
+
+    monkeypatch.setitem(sys.modules, "modal", SimpleNamespace(Volume=Volume))
+    monkeypatch.setattr(g, "Path", lambda *a: tmp_path / "vol" if a == ("/vol/runs",) else Path(*a))
+    monkeypatch.setattr(g.os, "chdir", lambda path: None)
+    monkeypatch.setattr(g, "supervise", lambda kind, out, seconds, commit: seen.setdefault("s", seconds) and {})
+    g.execute("pilot", "f", 7500)
+    assert 7499 < seen["s"] <= 7500  # the whole cap, however long the queue and container start took
+
+
+def test_spawn_passes_the_cap_in_seconds_not_a_laptop_deadline(monkeypatch):
+    registered, uploads, calls = [], [], []
+    fake = _fake_modal(registered, uploads, calls=calls)
+    args = []
+    real_app = fake.App
+
+    class App(real_app):
+        def function(self, **kw):
+            register = super().function(**kw)
+
+            def wrap(fn):
+                handle = register(fn)
+                spawn = handle.spawn
+                handle.spawn = lambda *a: (args.append(a), spawn(*a))[1]
+                return handle
+            return wrap
+
+    fake.App = App
+    monkeypatch.setitem(sys.modules, "modal", fake)
+    g.launch("pilot", g.PLANS["pilot"].hours, "x")
+    assert args == [("pilot", "x", g.PLANS["pilot"].seconds(g.PLANS["pilot"].hours))]

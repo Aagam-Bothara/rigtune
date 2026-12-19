@@ -315,8 +315,11 @@ def fetch(kind: str, folder: str) -> dict:
     return result
 
 
-def execute(kind: str, folder: str, until: float) -> dict:
-    """Runs in the image. Modal imports this module there; client bytecode is never unpickled."""
+def execute(kind: str, folder: str, seconds: float) -> dict:
+    """Runs in the image. Modal imports this module there; client bytecode is never unpickled. The run's clock starts
+    here, on the container's own clock, when the function starts, as Modal's execution timeout does: queueing and
+    container start-up, which the timeout does not count, never come out of the run's time."""
+    started = time.monotonic()
     import modal
 
     os.chdir("/root")
@@ -326,7 +329,7 @@ def execute(kind: str, folder: str, until: float) -> dict:
         return _failure("run interrupted or duplicate, see prior snapshot")
     out.mkdir(parents=True, exist_ok=True)
     try:
-        return supervise(kind, out, until - time.time(), volume.commit)
+        return supervise(kind, out, seconds - (time.monotonic() - started), volume.commit)
     except Exception:  # an exception can carry a command or header: never echo it
         result = _failure("supervisor, scan or checkpoint failure, inspect last saved snapshot", "FAIL")
         _write(out / "summary.json", result)
@@ -351,9 +354,9 @@ def launch(kind: str, hours: float, folder: str) -> dict:
         ready = fetcher.remote(kind, folder)  # no GPU is held while this runs
         if ready.get("status") != "READY":
             return _failure(f"not started: {ready.get('summary', 'the fetch failed')}", ready.get("status", "FAIL"))
-        # The clock starts before submitting, so queueing or preemption can never buy a second full attempt. Detached:
-        # the run goes on if this machine sleeps or disconnects.
-        call = remote.spawn(kind, folder, time.time() + opts["timeout"])
+        # The run's clock starts in the container (execute). Zero retries and a single-use container mean a
+        # preemption never buys a second attempt. Detached: the run goes on if this machine sleeps or disconnects.
+        call = remote.spawn(kind, folder, opts["timeout"])
         return {"status": "SUBMITTED", "call": call.object_id,
                 "summary": f"running detached as {call.object_id}; results in {VOLUME}/runs/{folder}"}
 
