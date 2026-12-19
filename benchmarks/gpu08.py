@@ -71,7 +71,8 @@ class Plan:
 
 # The base pilot: 10 min setup, two searches each with 4 min of rigtune's own overhead beyond its budget, 68 min of
 # validation and the watchdog's grace, 7,905 of 8,100 s.
-PLANS = {"pilot": Plan("RTX-PRO-6000", 10, 128, 135 / 60), "moe": Plan("RTX-PRO-6000", 10, 128, 0.5)}
+# The MoE block: setup, five 400 s trials, 10 min of tuning and the grace, 2,795 of 2,820 s.
+PLANS = {"pilot": Plan("RTX-PRO-6000", 10, 128, 135 / 60), "moe": Plan("RTX-PRO-6000", 10, 128, 47 / 60)}
 # The CPU-only fetch before each GPU run: 2 cores, 8 GiB, at most 30 minutes.
 FETCH_CPU, FETCH_GIB, FETCH_S = 2, 8, 1800
 STARTUP_S = 600  # Modal's container start-up allowance, outside the execution cap

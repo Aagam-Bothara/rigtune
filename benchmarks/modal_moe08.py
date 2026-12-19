@@ -1,4 +1,4 @@
-"""The 0.8 pilot's MoE block (PLAN-0.8.md, "Paid pilot proposal", item 3), a separate 30-minute run. Not yet run on a
+"""The 0.8 pilot's MoE block (PLAN-0.8.md, "Paid pilot proposal", item 3), a separate 47-minute run. Not yet run on a
 GPU.
 
 All 22 starts of Gemma 4 26B FP8 on the RTX PRO 6000 Server Edition in December ran vLLM's default fused-MoE kernel
@@ -30,11 +30,12 @@ from benchmarks import pilot08_labels as pl
 
 TIE = 0.02  # rigtune's tie band (recipes.TIE, as calibration counts one)
 TUNE_MINUTES = 10
-# One trial: start from the volume's weights and a warm compile cache, warm-up, 300 requests at 64 users, stop and
-# reap. The plan's 30 minutes: 10 to observe the shape (the control) and tune, 20 for the sibling, tuned and fresh
-# pair trials. With setup within SETUP_S and the control and sibling done, tuning still gets its whole 10 minutes.
-TRIAL_S = 210
-SETUP_S = 100
+# One trial: a cold start from the volume's weights (the block starts from an empty rigtune home, so every trial
+# compiles), warm-up, 300 requests at 64 users, stop and reap. The block's 47 minutes: setup within SETUP_S, five
+# trials (control, sibling, tuned, and a fresh control and finalist pair) and 10 minutes of tuning, so tuning still
+# gets its whole 10 minutes after the control and the sibling, and the watchdog's grace.
+TRIAL_S = 400
+SETUP_S = 150
 
 
 def room_for(job) -> Callable[[int], float]:

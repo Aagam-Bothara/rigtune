@@ -11,13 +11,13 @@ import pytest
 from benchmarks import gpu08 as g
 
 
-@pytest.mark.parametrize("kind,cost,seconds", [("pilot", 10.992996, 8100), ("moe", 2.442888, 1800)])
+@pytest.mark.parametrize("kind,cost,seconds", [("pilot", 10.992996, 8100), ("moe", 3.8271912, 2820)])
 def test_caps_and_costs_match_the_plan(kind, cost, seconds):
-    # Modal list rates: $0.000942 + 10 x $0.0000131 + 128 x $0.00000222 = $0.00135716/s; 135 min $10.99, 30 min $2.44.
+    # Modal list rates: $0.000942 + 10 x $0.0000131 + 128 x $0.00000222 = $0.00135716/s; 135 min $10.99, 47 min $3.83.
     plan = g.PLANS[kind]
     assert plan.rate() == pytest.approx(0.00135716)
     assert plan.cost(plan.hours) == pytest.approx(cost)
-    assert round(plan.cost(plan.hours), 2) == {"pilot": 10.99, "moe": 2.44}[kind]
+    assert round(plan.cost(plan.hours), 2) == {"pilot": 10.99, "moe": 3.83}[kind]
     opts = plan.options(plan.hours)
     assert opts["timeout"] == seconds and opts["retries"] == 0 and opts["single_use_containers"]
     assert opts["gpu"] == "RTX-PRO-6000" and opts["cpu"] == (10, 10) and opts["memory"] == (128 * 1024,) * 2
@@ -25,7 +25,7 @@ def test_caps_and_costs_match_the_plan(kind, cost, seconds):
 
 
 def test_the_whole_pilot_at_its_caps():
-    assert round(sum(p.cost(p.hours) for p in g.PLANS.values()), 2) == 13.44
+    assert round(sum(p.cost(p.hours) for p in g.PLANS.values()), 2) == 14.82
 
 
 @pytest.mark.parametrize("args", [[], ["--dry-run", "--execute"], ["--execute", "--hours", "nan"],
@@ -188,7 +188,7 @@ def test_the_fetch_and_the_start_up_allowance_are_in_the_worst_case():
     assert g.fetch_cost() == pytest.approx(1800 * (2 * .0000131 + 8 * .00000222))
     assert round(g.fetch_cost(), 2) == .08
     assert round(g.worst_case("pilot", g.PLANS["pilot"].hours), 2) == round(.0791 + 8700 * .00135716, 2) == 11.89
-    assert round(g.worst_case("moe", .5), 2) == round(.0791 + 2400 * .00135716, 2) == 3.34
+    assert round(g.worst_case("moe", 47 / 60), 2) == round(.0791 + 3420 * .00135716, 2) == 4.72
 
 
 def test_a_moved_hub_revision_stops_before_anything_paid(monkeypatch, capsys):
