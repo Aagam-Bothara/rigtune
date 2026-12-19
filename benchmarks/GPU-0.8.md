@@ -121,10 +121,11 @@ The command prints the worst case beside the cap: the fetch at its cap plus the 
 which Modal does not count in the execution cap: `0.0791 + (8,100 + 600) x 0.00135716 =` **$11.89** for the base
 pilot and `0.0791 + (2,820 + 600) x 0.00135716 =` **$4.72** for the MoE block, **$16.61** for both.
 
-With the three 0.7 checks ($37.10, `GPU-0.7.md` on the 0.7 test branch) the session is **$52.08** of compute at the
-caps ($51.92 for the GPU runs and $0.16 for the two fetches).
-The execution cap excludes container start-up, image builds, storage and transfer, so a cap does not guarantee the
-invoice; $57 leaves about 14.6% for those.
+With the three 0.7 checks ($37.10, `GPU-0.7.md` on the 0.7 test branch), on the same worst-case basis as the lines
+above, the session is **$53.71**: the 0.7 checks' $37.10 and the two 0.8 runs' $16.61, their start-up allowances
+included. At the caps alone it is $52.08 ($51.92 for the GPU runs and $0.16 for the two fetches). Image builds,
+storage, transfer, the 0.7 checks' own start-up and any refused restart after a preemption (about $0.81 each) are on
+top, so a cap does not guarantee the invoice: a $57 budget leaves about $3.29 (6.1%) above the worst case for them.
 
 ## How it stops
 
