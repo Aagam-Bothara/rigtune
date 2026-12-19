@@ -362,3 +362,31 @@ def test_both_startup_controls_start_with_the_weights_in_the_page_cache(tmp_path
     c = report["startup"]
     assert c["page_cache"]["complete"] and "page cache" in c["note"]
     assert c["spawn"]["page_cache"] == c["fork"]["page_cache"] == "warm"
+
+
+def test_each_searchs_overhead_is_measured_and_the_search_only_ratio_reported_as_a_diagnostic(tmp_path):
+    report = mp.run(_job(tmp_path))
+    s = report["searches"]
+    assert s["default"]["overhead_s"] == s["fast"]["overhead_s"] == mp.StandIn.overhead
+    assert report["verdict"]["search_only_ratio"] == pytest.approx(0.5)
+    assert "diagnostic, not the verdict" in report["summary"]
+
+
+def test_a_wall_miss_from_fixed_overhead_alone_still_fails_and_says_so(tmp_path, monkeypatch):
+    # 4 minutes outside each budget: (900 + 240) / (1800 + 240) = 56% end to end, 50% for the searches alone.
+    monkeypatch.setattr(mp.StandIn, "overhead", mp.OVERHEAD_S)
+    report = mp.run(_job(tmp_path))
+    assert report["status"] == "FAIL" and report["verdict"]["wall_ratio"] == pytest.approx(1140 / 2040)
+    assert report["verdict"]["search_only_ratio"] == pytest.approx(0.5)
+    assert "comes from fixed overhead" in report["summary"]
+
+
+def test_a_miss_that_is_not_overhead_does_not_blame_overhead():
+    r = {"searches": {"default": {"wall_s": 1950.0, "overhead_s": 150.0, "pick": "a"},
+                      "fast": {"wall_s": 1350.0, "overhead_s": 150.0, "pick": "b"}},
+         "validation": {"launches": [{"label": "x", "ok": True}] * 7, "pairs": [{"valid_labels_ratio": 1.0}] * 3,
+                        "agreement": {"default": {"share": 1.0}, "fast": {"share": 1.0}},
+                        "gsm8k": {"default": {"verdict": "certified"}, "fast": {"verdict": "certified"}}},
+         "pin": {"same": True}}
+    v = mp.verdict(r)
+    assert v["status"] == "FAIL" and "overhead_note" not in v and v["search_only_ratio"] == pytest.approx(1200 / 1800)

@@ -134,14 +134,28 @@ def verdict(report: Dict[str, Any]) -> Dict[str, Any]:
     if missing:
         return {"status": "INCONCLUSIVE", "reasons": missing}
     wall = s["fast"]["wall_s"] / s["default"]["wall_s"]
+    search_only = search_only_ratio(s)
     median = statistics.median(pairs)
     rules = {"fast wall at most 55% of default": wall <= WALL_RATIO + 1e-9,
              "median matched valid labels/s at least 0.97": median >= MATCHED,
              "label agreement at least 97% for both picks": all(a >= AGREE for a in agree.values()),
              "GSM8K no worse than 3 points below stock for both picks": "worse" not in gsm.values()}
     failed = [name for name, ok in rules.items() if not ok]
-    return {"status": "FAIL" if failed else "PASS", "wall_ratio": wall, "median_ratio": median,
-            "rules": rules, "reasons": failed}
+    out = {"status": "FAIL" if failed else "PASS", "wall_ratio": wall, "median_ratio": median, "rules": rules,
+           "reasons": failed, "search_only_ratio": search_only}  # a diagnostic, never part of the verdict
+    if "fast wall at most 55% of default" in failed and search_only is not None and search_only <= WALL_RATIO + 1e-9:
+        out["overhead_note"] = (f"the wall-time miss comes from fixed overhead outside the search budgets: the "
+                                f"search-only ratio is {search_only:.0%}")
+    return out
+
+
+def search_only_ratio(searches: Dict[str, Any]) -> Optional[float]:
+    """Fast over default with each search's overhead (time outside its budget) taken out: a diagnostic beside the
+    end-to-end rule, which is what a user waits for and stays the verdict."""
+    d, f = searches.get("default", {}), searches.get("fast", {})
+    if not all(x.get("wall_s") and x.get("overhead_s") is not None for x in (d, f)):
+        return None
+    return (f["wall_s"] - f["overhead_s"]) / (d["wall_s"] - d["overhead_s"])
 
 
 # ------------------------------------------------------------------------------------------------ the flow
@@ -326,6 +340,12 @@ def _run(job, lab, report: Dict[str, Any]) -> None:
             del picks[arm]
             continue
         searches[arm]["pick"] = p.config.key()
+        # The overhead: the search's wall time outside the calibration rigtune timed (calibration_seconds), before its
+        # budget clock starts and after it ends. Shown beside the verdict, never in it.
+        calibration = getattr(p, "calibration_seconds", None) or None
+        searches[arm]["calibration_s"] = calibration
+        wall = searches[arm].get("wall_s")
+        searches[arm]["overhead_s"] = round(wall - calibration, 1) if wall and calibration else None
 
     # 3. validation on the held-out lines, written only now
     holdout_file = folder / "holdout.jsonl"
@@ -397,6 +417,13 @@ def _summary(report: Dict[str, Any]) -> str:
     if s.get("default", {}).get("wall_s") and s.get("fast", {}).get("wall_s"):
         parts.append(f"fast wall {s['fast']['wall_s'] / 60:.1f} min vs default {s['default']['wall_s'] / 60:.1f} "
                      f"({s['fast']['wall_s'] / s['default']['wall_s']:.0%}, needs <=55%)")
+        only = search_only_ratio(s)
+        if only is not None:
+            parts.append(f"diagnostic, not the verdict: search-only ratio {only:.0%} with the overhead outside the "
+                         f"budgets taken out ({s['default']['overhead_s']:.0f} s default, {s['fast']['overhead_s']:.0f} s "
+                         f"fast)")
+    if verdict_.get("overhead_note"):
+        parts.append(verdict_["overhead_note"])
     v = report.get("validation", {})
     ratios = [p["valid_labels_ratio"] for p in v.get("pairs", []) if p.get("valid_labels_ratio") is not None]
     if ratios:
@@ -695,6 +722,8 @@ class StandIn:
         self.held = False  # like the real card: an engine a step started is still there until reap()
         self.page_warm = False  # like the host: weights read once stay in the page cache
 
+    overhead = 150  # seconds each stand-in search spends outside its budget, as `rigtune bench` does
+
     def _start(self) -> None:
         if self.held:
             raise RuntimeError("the GPU is still held by an earlier engine")
@@ -762,7 +791,7 @@ class StandIn:
         batch = 128 if arm == "default" else 96
         cfg = Config(backend="vllm", quant="ckpt-fp8", ctx=ctx, text_only=True, batch=batch)
         # Like `rigtune bench`: its budget plus what it spends outside it, more when the overrun fault is on.
-        wall = CAPS[arm] + (OVERHEAD_S + 120 if self.job.fault == "overrun" and arm == "fast" else 150)
+        wall = CAPS[arm] + (OVERHEAD_S + 120 if self.job.fault == "overrun" and arm == "fast" else self.overhead)
         if wall > timeout:  # stopped at its hard stop, as subprocess.run(timeout=) stops the real one: no pick saved
             return {"rc": None, "wall_s": None, "timed_out": True}
         # Where `rigtune bench --save` puts it: the nested path cache.profile_path gives under that search's home.
@@ -775,8 +804,8 @@ class StandIn:
             path = cache.profile_path("standin-hw", ModelSpec(hf_id=MODEL), "custom", workload="classify-shared",
                                       options={"text_only": "on", **({"fast": "on"} if arm == "fast" else {})})
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"model_revision": REVISION, "config": cfg.model_dump(mode="json")}),
-                        encoding="utf-8")
+        path.write_text(json.dumps({"model_revision": REVISION, "config": cfg.model_dump(mode="json"),
+                                    "calibration_seconds": float(CAPS[arm])}), encoding="utf-8")
         return {"rc": 0, "wall_s": float(wall), "timed_out": False}
 
     def load_pick(self, path):
@@ -786,7 +815,8 @@ class StandIn:
 
         data = json.loads(path.read_text(encoding="utf-8"))
         return SimpleNamespace(model_revision=data["model_revision"], prepared=None,
-                               config=Config.model_validate(data["config"]))
+                               config=Config.model_validate(data["config"]),
+                               calibration_seconds=data.get("calibration_seconds", 0.0))
 
     def validate(self, label, be, hw, cfg, model, holdout_file, graded):
         from types import SimpleNamespace
