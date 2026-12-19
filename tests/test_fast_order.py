@@ -217,3 +217,22 @@ def test_a_long_prefill_trial_without_verified_load_is_never_judged_kept():
     trial, = [r for r in search.results if r.stage == "long-prefill"]
     assert not trial.ok and "sustained client load" in trial.error
     assert judged == [] and not any("long-prefill check kept" in n for n in search.notes)
+
+
+def test_a_runner_with_a_catch_all_attribute_still_has_its_trial_reviewed():
+    class Proxy(Trace):
+        def __getattr__(self, name):  # answers anything, as a wrapper forwarding to another object might
+            return lambda *a, **k: None
+
+    base = winner().config
+    rig = Proxy(35, "usage")
+    judged = []
+    search = StagedSearch(
+        "throughput", rig,
+        workload=Workload(n_prompts=128, concurrencies=(64,), prefill_tokens=8192, decode_tokens=256),
+        fast=True, confirm_top=3, clock=lambda: rig.clock, budget_s=110,
+        variant_stages=[("spec", lambda cfg: [cfg.model_copy(update={"spec_decode": f"mtp:{n}"}) for n in [3, 2, 1]])],
+        fast_prefill=_long_prefill, fast_prefill_judge=lambda b, t, u: judged.append(t) or (False, "rejected"))
+    search.run([base])
+    trial, = [r for r in search.results if r.stage == "long-prefill"]
+    assert len(judged) == 1 and trial.failure_kind == "prefill_rejected"

@@ -2276,7 +2276,7 @@ class StagedSearch:
         if self.fast:  # the load check first, as the subprocess runner makes it: an unverified load is never judged
             judge = review
             review = lambda res: judge(_checked_load(res))  # noqa: E731
-        if getattr(self.runner, "reviews", False):
+        if getattr(self.runner, "reviews", False) is True:  # declared, not answered by a catch-all __getattr__
             return self.runner.run(cfg, stage, review=review)
         return review(self.runner.run(cfg, stage))
 
