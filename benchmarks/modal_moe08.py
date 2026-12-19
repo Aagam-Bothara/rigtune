@@ -74,6 +74,9 @@ def _run(job, lab, report: Dict[str, Any]) -> None:
     report["stage"] = "setup"
     job.save(report)
     hw = lab.hardware()
+    now = lab.hub_revision()  # in the container too: a moved revision stops the block before any trial
+    if mp.moved(now):
+        raise mp.Stuck(mp.moved(now))
     be, pm, locked = lab.prepare(hw)
     report["locked"] = locked.key()
     holdout = lab.lines(Path(job.out) / "prompts")
@@ -158,7 +161,8 @@ def _summary(report: Dict[str, Any]) -> str:
 
 
 def run(job) -> Dict[str, Any]:
-    report: Dict[str, Any] = {"stage": "start", "status": "INCONCLUSIVE", "finalist": None, "confirmed": None}
+    report: Dict[str, Any] = {"stage": "start", "status": "INCONCLUSIVE", "finalist": None, "confirmed": None,
+                              "trials": [], "skipped": []}
     lab = StandIn(job) if job.dry else Real(job)
     job.reaps = []
     try:
@@ -191,7 +195,6 @@ class Real(mp.Real):
         return path
 
     def prepare(self, hw):
-        self.hub_revision()  # the weights, cached on the volume by the base pilot or fetched here
         be, pm, cfg = super().prepare(hw)
         self.configs = [cfg]
         return be, pm, cfg
@@ -247,6 +250,9 @@ class StandIn:
 
     def hardware(self):
         return "stand-in card"
+
+    def hub_revision(self):
+        return mp.REVISION
 
     def prepare(self, hw):
         from rigtune.models import Config

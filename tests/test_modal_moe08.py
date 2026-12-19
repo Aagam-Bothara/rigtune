@@ -157,3 +157,9 @@ def test_beating_the_control_is_judged_on_valid_labels_not_requests():
     control = {"ok": True, "req_s": 10.0, "valid_labels_s": 10.0}
     assert not mm._beats({"ok": True, "req_s": 12.0, "valid_labels_s": 10.1}, control)
     assert mm._beats({"ok": True, "req_s": 10.0, "valid_labels_s": 10.3}, control)
+
+
+def test_a_hub_revision_that_moved_stops_the_block_before_any_trial(tmp_path, monkeypatch):
+    monkeypatch.setattr(mm.StandIn, "hub_revision", lambda self: "f" * 40)
+    report = mm.run(_job(tmp_path))
+    assert report["status"] == "INCONCLUSIVE" and not report["trials"] and "pinned" in report["summary"]
