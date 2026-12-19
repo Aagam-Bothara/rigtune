@@ -261,7 +261,9 @@ def test_spawn_passes_the_cap_in_seconds_not_a_laptop_deadline(monkeypatch):
     fake.App = App
     monkeypatch.setitem(sys.modules, "modal", fake)
     g.launch("pilot", g.PLANS["pilot"].hours, "x")
-    assert args == [("pilot", "x", g.PLANS["pilot"].seconds(g.PLANS["pilot"].hours))]
+    (kind, folder, seconds, submitted), = args
+    assert (kind, folder, seconds) == ("pilot", "x", g.PLANS["pilot"].seconds(g.PLANS["pilot"].hours))
+    assert abs(submitted - g.time.time()) < 60
 
 
 def _apps(monkeypatch, stdout, code=0):
@@ -325,3 +327,18 @@ def test_a_file_cut_short_is_skipped_and_named_never_a_failure(tmp_path):
     assert json.loads((safe / "result.json").read_text())["status"] == "PASS"
     assert json.loads((safe / "snapshot-skipped.json").read_text())["skipped"] == ["ledger.json"]
     assert not list(safe.glob("*.part"))
+
+
+def test_a_gpu_run_that_starts_over_an_hour_after_submission_does_nothing(monkeypatch, tmp_path):
+    class Volume:
+        @staticmethod
+        def from_name(name):
+            return SimpleNamespace(commit=lambda: None)
+
+    monkeypatch.setitem(sys.modules, "modal", SimpleNamespace(Volume=Volume))
+    monkeypatch.setattr(g, "Path", lambda *a: tmp_path / "vol" if a == ("/vol/runs",) else Path(*a))
+    monkeypatch.setattr(g.os, "chdir", lambda path: None)
+    monkeypatch.setattr(g, "supervise", lambda *a: pytest.fail("ran a run nobody was waiting for"))
+    result = g.execute("pilot", "late", 8100, g.time.time() - g.LATE_S - 60)
+    assert result["status"] == "INCONCLUSIVE" and "after it was submitted" in result["summary"]
+    assert json.loads((tmp_path / "vol" / "late" / "summary.json").read_text()) == result

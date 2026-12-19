@@ -76,6 +76,7 @@ PLANS = {"pilot": Plan("RTX-PRO-6000", 10, 128, 135 / 60), "moe": Plan("RTX-PRO-
 # The CPU-only fetch before each GPU run: 2 cores, 8 GiB, at most 30 minutes.
 FETCH_CPU, FETCH_GIB, FETCH_S = 2, 8, 1800
 STARTUP_S = 600  # Modal's container start-up allowance, outside the execution cap
+LATE_S = 3600  # a GPU run that starts this long after it was submitted is refused: nobody is waiting for it
 
 
 def fetch_cost() -> float:
@@ -325,7 +326,7 @@ def fetch(kind: str, folder: str) -> dict:
     return result
 
 
-def execute(kind: str, folder: str, seconds: float) -> dict:
+def execute(kind: str, folder: str, seconds: float, submitted: Optional[float] = None) -> dict:
     """Runs in the image. Modal imports this module there; client bytecode is never unpickled. The run's clock starts
     here, on the container's own clock, when the function starts, as Modal's execution timeout does: queueing and
     container start-up, which the timeout does not count, never come out of the run's time."""
@@ -338,6 +339,12 @@ def execute(kind: str, folder: str, seconds: float) -> dict:
     if (out / "summary.json").exists():
         return _failure("run interrupted or duplicate, see prior snapshot")
     out.mkdir(parents=True, exist_ok=True)
+    if submitted is not None and time.time() - submitted > LATE_S:
+        late = _failure(f"not run: the GPU started {(time.time() - submitted) / 60:.0f} min after it was submitted, "
+                        f"over the {LATE_S // 60} min limit")
+        _write(out / "summary.json", late)
+        volume.commit()
+        return late
     try:
         return supervise(kind, out, seconds - (time.monotonic() - started), volume.commit)
     except Exception:  # an exception can carry a command or header: never echo it
@@ -369,7 +376,7 @@ def launch(kind: str, hours: float, folder: str) -> dict:
         # run's summary.json, which supervise writes and commits within seconds of starting. A restart that is
         # refused still pays its container start-up, up to STARTUP_S (about $0.81). Detached: the run goes on if
         # this machine sleeps or disconnects.
-        call = remote.spawn(kind, folder, opts["timeout"])
+        call = remote.spawn(kind, folder, opts["timeout"], time.time())
         return {"status": "SUBMITTED", "call": call.object_id,
                 "summary": f"running detached as {call.object_id}; results in {VOLUME}/runs/{folder}"}
 
