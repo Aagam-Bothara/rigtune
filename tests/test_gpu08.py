@@ -11,21 +11,21 @@ import pytest
 from benchmarks import gpu08 as g
 
 
-@pytest.mark.parametrize("kind,cost,seconds", [("pilot", 10.1787, 7500), ("moe", 2.442888, 1800)])
+@pytest.mark.parametrize("kind,cost,seconds", [("pilot", 10.992996, 8100), ("moe", 2.442888, 1800)])
 def test_caps_and_costs_match_the_plan(kind, cost, seconds):
-    # PLAN-0.8.md: $0.000942 + 10 x $0.0000131 + 128 x $0.00000222 = $0.00135716/s; 125 min $10.18, 30 min $2.44.
+    # Modal list rates: $0.000942 + 10 x $0.0000131 + 128 x $0.00000222 = $0.00135716/s; 135 min $10.99, 30 min $2.44.
     plan = g.PLANS[kind]
     assert plan.rate() == pytest.approx(0.00135716)
     assert plan.cost(plan.hours) == pytest.approx(cost)
-    assert round(plan.cost(plan.hours), 2) == {"pilot": 10.18, "moe": 2.44}[kind]
+    assert round(plan.cost(plan.hours), 2) == {"pilot": 10.99, "moe": 2.44}[kind]
     opts = plan.options(plan.hours)
     assert opts["timeout"] == seconds and opts["retries"] == 0 and opts["single_use_containers"]
     assert opts["gpu"] == "RTX-PRO-6000" and opts["cpu"] == (10, 10) and opts["memory"] == (128 * 1024,) * 2
     assert opts["max_containers"] == 1
 
 
-def test_the_whole_pilot_at_its_caps_is_twelve_dollars_sixty_two():
-    assert round(sum(p.cost(p.hours) for p in g.PLANS.values()), 2) == 12.62
+def test_the_whole_pilot_at_its_caps():
+    assert round(sum(p.cost(p.hours) for p in g.PLANS.values()), 2) == 13.44
 
 
 @pytest.mark.parametrize("args", [[], ["--dry-run", "--execute"], ["--execute", "--hours", "nan"],
@@ -48,7 +48,7 @@ def test_dry_run_uses_no_modal_no_secret_and_a_private_home(monkeypatch, capsys)
 
     def fake(job):
         seen.append(job.fault)
-        assert job.dry and 0 < job.left() <= 7500
+        assert job.dry and 0 < job.left() <= 8100
         assert "HF_TOKEN" not in job.env and os.environ["RIGTUNE_HOME"] == str(job.out / "home")
         assert os.environ["HF_HUB_OFFLINE"] == "1" and os.environ["RIGTUNE_ENGINE_PROBE"] == "off"
         job.save({"a": 1})
@@ -59,7 +59,7 @@ def test_dry_run_uses_no_modal_no_secret_and_a_private_home(monkeypatch, capsys)
     assert g.main("pilot", fake, ["--dry-run", "--fault", "timeout"]) == 0
     assert seen == [None, "timeout"]
     out = capsys.readouterr().out
-    assert "DRY RUN" in out and "USD 10.18" in out and "stand-in" in out
+    assert "DRY RUN" in out and "USD 10.99" in out and "stand-in" in out
 
 
 def test_snapshots_keep_results_and_drop_secrets_weights_and_partial_lines(tmp_path):
@@ -187,7 +187,7 @@ def test_a_failed_fetch_never_starts_the_gpu(monkeypatch):
 def test_the_fetch_and_the_start_up_allowance_are_in_the_worst_case():
     assert g.fetch_cost() == pytest.approx(1800 * (2 * .0000131 + 8 * .00000222))
     assert round(g.fetch_cost(), 2) == .08
-    assert round(g.worst_case("pilot", g.PLANS["pilot"].hours), 2) == round(.0791 + 8100 * .00135716, 2) == 11.07
+    assert round(g.worst_case("pilot", g.PLANS["pilot"].hours), 2) == round(.0791 + 8700 * .00135716, 2) == 11.89
     assert round(g.worst_case("moe", .5), 2) == round(.0791 + 2400 * .00135716, 2) == 3.34
 
 
@@ -210,7 +210,8 @@ def test_a_submitted_run_exits_zero_and_says_how_to_pull_and_stop_it(monkeypatch
     assert "modal volume get" in out and "modal app stop" in out and "worst case" in out
 
 
-@pytest.mark.parametrize("kind,fault,ok", [("pilot", "telemetry", True), ("pilot", "table", False),
+@pytest.mark.parametrize("kind,fault,ok", [("pilot", "telemetry", True), ("pilot", "overrun", True),
+                                           ("pilot", "table", False),
                                            ("moe", "table", True), ("moe", "telemetry", False)])
 def test_each_run_offers_only_the_faults_its_stand_ins_rehearse(monkeypatch, kind, fault, ok):
     monkeypatch.setitem(sys.modules, "modal", None)

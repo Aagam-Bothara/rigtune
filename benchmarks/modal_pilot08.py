@@ -2,7 +2,7 @@
 
 One RTX PRO 6000 Blackwell Server Edition serves RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic (pinned) as a classifier:
 a 10k-token shared system prompt, 2.5k tokens of a US government report, one topic letter capped at 2 tokens, 64
-users (benchmarks/pilot08_labels.py). Within a 125-minute cap:
+users (benchmarks/pilot08_labels.py). Within a 135-minute cap:
 
 1. Setup and startup controls (10 min): check the card and engine, pin the model, cache its weights, build the
    report lines, and time the stock command's start to healthy with spawn and, where rigtune's fork policy calls
@@ -57,6 +57,9 @@ MAX_PROMPT = 12800
 USERS, HOLDOUT = 64, 300
 BUDGETS = {"default": "30m", "fast": "15m"}
 CAPS = {"setup": 600, "default": 1800, "fast": 900, "validate": 4200}  # seconds, as the plan reserves them
+# What `rigtune bench` spends outside its --budget (probe, model preparation, tokenizing about 700 reports, the
+# confirmation it finishes, saving): a search stopped at its budget alone would end with no pick.
+OVERHEAD_S = 240
 LAUNCH_S = 480  # a validation launch needs about this long: start, its requests, agreement, cleanup
 GSM8K_S = 180  # and this much more for each GSM8K pass (stock twice, each pick's first launch once)
 # What validation needs, exactly as its launch loop counts it: 7 launches and 4 GSM8K passes (68 min of the 70 the
@@ -222,11 +225,11 @@ def find_pick(home: Path) -> List[Path]:
 
 
 def search_timeout(arm: str, later: List[str], left: float) -> float:
-    """The hard stop for one search: everything left once the searches after it get their budgets and validation its
-    need. The slack is one pool: whatever setup did not use, the first search may use, and the second gets the rest.
-    Raises TimeoutError when that is not even this search's own budget."""
-    stop = left - sum(CAPS[a] for a in later) - VALIDATE_NEED
-    if stop < CAPS[arm]:
+    """The hard stop for one search: its --budget plus OVERHEAD_S, the time `rigtune bench` spends outside its budget
+    (probing the card, preparing the model, tokenizing the reports, saving the pick). Raises TimeoutError when that
+    and the later searches' stops and validation's need do not all fit in what is left."""
+    stop = CAPS[arm] + OVERHEAD_S
+    if left - sum(CAPS[a] + OVERHEAD_S for a in later) - VALIDATE_NEED < stop:
         raise TimeoutError
     return stop
 
@@ -731,6 +734,10 @@ class StandIn:
         ctx = SEED_CTX if workload.min_ctx <= SEED_CTX else 2 * SEED_CTX
         batch = 128 if arm == "default" else 96
         cfg = Config(backend="vllm", quant="ckpt-fp8", ctx=ctx, text_only=True, batch=batch)
+        # Like `rigtune bench`: its budget plus what it spends outside it, more when the overrun fault is on.
+        wall = CAPS[arm] + (OVERHEAD_S + 120 if self.job.fault == "overrun" and arm == "fast" else 150)
+        if wall > timeout:  # stopped at its hard stop, as subprocess.run(timeout=) stops the real one: no pick saved
+            return {"rc": None, "wall_s": None, "timed_out": True}
         # Where `rigtune bench --save` puts it: the nested path cache.profile_path gives under that search's home.
         from unittest.mock import patch
 
@@ -743,7 +750,7 @@ class StandIn:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"model_revision": REVISION, "config": cfg.model_dump(mode="json")}),
                         encoding="utf-8")
-        return {"rc": 0, "wall_s": {"default": 1800.0, "fast": 900.0}[arm], "timed_out": False}
+        return {"rc": 0, "wall_s": float(wall), "timed_out": False}
 
     def load_pick(self, path):
         from types import SimpleNamespace

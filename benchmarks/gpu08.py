@@ -43,7 +43,7 @@ INTERVAL = 180
 GPU_RATE = {"RTX-PRO-6000": .000942}  # https://modal.com/pricing, checked 17 December 2026
 CPU, RAM = .0000131, .00000222  # one physical core and one GiB, per second
 # Failures a dry run can rehearse, each injected into that run's stand-ins (modal_pilot08.py, modal_moe08.py).
-FAULTS = {"pilot": ("telemetry", "timeout", "start"), "moe": ("table", "timeout", "start")}
+FAULTS = {"pilot": ("telemetry", "timeout", "start", "overrun"), "moe": ("table", "timeout", "start")}
 FILES = ("gpu08.py", "modal_pilot08.py", "modal_moe08.py", "pilot08_labels.py", "pilot08_system.txt")
 
 
@@ -69,7 +69,9 @@ class Plan:
                     startup_timeout=600, retries=0, max_containers=1, single_use_containers=True)
 
 
-PLANS = {"pilot": Plan("RTX-PRO-6000", 10, 128, 125 / 60), "moe": Plan("RTX-PRO-6000", 10, 128, 0.5)}
+# The base pilot: 10 min setup, two searches each with 4 min of rigtune's own overhead beyond its budget, 68 min of
+# validation and the watchdog's grace, 7,905 of 8,100 s.
+PLANS = {"pilot": Plan("RTX-PRO-6000", 10, 128, 135 / 60), "moe": Plan("RTX-PRO-6000", 10, 128, 0.5)}
 # The CPU-only fetch before each GPU run: 2 cores, 8 GiB, at most 30 minutes.
 FETCH_CPU, FETCH_GIB, FETCH_S = 2, 8, 1800
 STARTUP_S = 600  # Modal's container start-up allowance, outside the execution cap

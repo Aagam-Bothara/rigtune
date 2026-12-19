@@ -10,7 +10,7 @@ from benchmarks import gpu08
 from benchmarks import modal_pilot08 as mp
 
 
-def _job(tmp_path, fault=None, seconds=7500):
+def _job(tmp_path, fault=None, seconds=8100):
     out = tmp_path / "results"
     out.mkdir(exist_ok=True)
     env = {"RIGTUNE_HOME": str(out / "home")}
@@ -164,21 +164,22 @@ def test_the_summary_names_the_claims_and_never_a_report_text(tmp_path):
 
 
 @pytest.mark.parametrize("order", [["default", "fast"], ["fast", "default"]])
-def test_neither_search_is_stopped_before_its_own_budget_even_when_setup_took_its_ten_minutes(order):
-    left = 7500 - gpu08.GRACE - mp.CAPS["setup"]
+def test_each_search_gets_its_budget_plus_four_minutes_even_when_setup_took_its_ten(order):
+    left = gpu08.PLANS["pilot"].seconds(gpu08.PLANS["pilot"].hours) - gpu08.GRACE - mp.CAPS["setup"]
     first, second = order
     t1 = mp.search_timeout(first, [second], left)
-    assert t1 >= mp.CAPS[first]
-    t2 = mp.search_timeout(second, [], left - mp.CAPS[first])
-    assert t2 >= mp.CAPS[second]
-    assert left - mp.CAPS[first] - mp.CAPS[second] >= mp.VALIDATE_NEED
+    assert t1 == mp.CAPS[first] + mp.OVERHEAD_S == mp.CAPS[first] + 240
+    t2 = mp.search_timeout(second, [], left - t1)
+    assert t2 == mp.CAPS[second] + mp.OVERHEAD_S
+    assert left - t1 - t2 >= mp.VALIDATE_NEED
 
 
-def test_the_whole_plan_fits_the_cap_with_setup_searches_and_validations_real_need():
-    assert mp.VALIDATE_NEED == 7 * mp.LAUNCH_S + 4 * mp.GSM8K_S <= mp.CAPS["validate"]
-    assert sum(mp.CAPS.values()) == 7500
-    used = mp.CAPS["setup"] + mp.CAPS["default"] + mp.CAPS["fast"] + mp.VALIDATE_NEED + gpu08.GRACE
-    assert used <= 7500
+def test_the_whole_plan_fits_the_135_minute_cap():
+    assert mp.VALIDATE_NEED == 7 * mp.LAUNCH_S + 4 * mp.GSM8K_S == 4080
+    cap = gpu08.PLANS["pilot"].seconds(gpu08.PLANS["pilot"].hours)
+    used = (mp.CAPS["setup"] + mp.CAPS["default"] + mp.CAPS["fast"] + 2 * mp.OVERHEAD_S + mp.VALIDATE_NEED
+            + gpu08.GRACE)
+    assert cap == 8100 and used == 7905 <= cap
 
 
 def test_the_launch_loop_needs_exactly_what_validation_reserves():
@@ -187,12 +188,25 @@ def test_the_launch_loop_needs_exactly_what_validation_reserves():
     assert need == mp.VALIDATE_NEED
 
 
-def test_slack_is_one_pool_the_second_search_gets_what_the_first_left():
-    left = 7500 - gpu08.GRACE - 300  # setup took five minutes
-    t1 = mp.search_timeout("default", ["fast"], left)
-    assert t1 == left - mp.CAPS["fast"] - mp.VALIDATE_NEED > mp.CAPS["default"]
-    with pytest.raises(TimeoutError):  # had the first used the whole pool and more, the second cannot run
-        mp.search_timeout("fast", [], left - t1 - 1)
+def test_a_search_that_cannot_get_its_whole_stop_is_not_started():
+    left = 8100 - gpu08.GRACE - 600
+    with pytest.raises(TimeoutError):
+        mp.search_timeout("fast", [], mp.VALIDATE_NEED + mp.CAPS["fast"] + mp.OVERHEAD_S - 1)
+    assert mp.search_timeout("default", ["fast"], left) == mp.CAPS["default"] + mp.OVERHEAD_S
+
+
+def test_searches_spend_time_outside_their_budget_and_still_save_a_pick(tmp_path):
+    report = mp.run(_job(tmp_path))
+    for arm in ("default", "fast"):
+        row = report["searches"][arm]
+        assert row["wall_s"] > mp.CAPS[arm] and row["pick"]  # a stop at the budget alone would have lost it
+    assert report["status"] == "PASS"
+
+
+def test_a_search_that_overruns_its_stop_leaves_no_pick_and_is_inconclusive(tmp_path):
+    report = mp.run(_job(tmp_path, "overrun"))
+    fast = report["searches"]["fast"]
+    assert fast["timed_out"] and not fast["pick"] and report["status"] == "INCONCLUSIVE"
 
 
 def test_setup_that_overruns_its_ten_minutes_stops_before_any_search(tmp_path, monkeypatch):
@@ -205,7 +219,7 @@ def test_setup_that_overruns_its_ten_minutes_stops_before_any_search(tmp_path, m
         return real(self, hw)
 
     monkeypatch.setattr(mp.StandIn, "prepare", slow)
-    job = gpu08.Job("pilot", True, tmp_path, 7500, {}, None)
+    job = gpu08.Job("pilot", True, tmp_path, 8100, {}, None)
     tmp_path.mkdir(exist_ok=True)
     report = mp.run(job)
     assert report["status"] == "INCONCLUSIVE" and "searches" not in report
