@@ -141,8 +141,8 @@ top, so a cap does not guarantee the invoice: a $57 budget leaves about $3.29 (6
   within seconds of starting, and stops without doing anything. That refused restart still pays its container
   start-up, up to 600 s, about **$0.81** each time.
 - **Running the command again never pays twice:** before anything starts, `--execute` lists the running Modal apps
-  (`modal app list`, no cost) and refuses while a `rigtune-08-pilot` or `rigtune-08-moe` run is still going, or when
-  the list cannot be read. Any failure after the launch began prints how to stop a run that may have started.
+  (`modal app list`, no cost) and refuses while a run of the same kind is still going (`rigtune-08-pilot` for the
+  base pilot, `rigtune-08-moe` for the MoE block; one of each may run at once), or when the list cannot be read. Any failure after the launch began prints how to stop a run that may have started.
 
 ## What comes back
 

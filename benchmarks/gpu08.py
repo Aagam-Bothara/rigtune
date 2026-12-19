@@ -1,7 +1,7 @@
 """Local entry point and Modal supervisor for the paid 0.8 pilot (PLAN-0.8.md, "Paid pilot proposal").
 
-Two separately approved runs on one RTX PRO 6000 Blackwell Server Edition: the base pilot (modal_pilot08.py, 125
-minutes at most) and the MoE block (modal_moe08.py, 30 minutes at most). The pattern is benchmarks/gpu07.py's on
+Two separately approved runs on one RTX PRO 6000 Blackwell Server Edition: the base pilot (modal_pilot08.py, 135
+minutes at most) and the MoE block (modal_moe08.py, 47 minutes at most). The pattern is benchmarks/gpu07.py's on
 the 0.7 test branch: one budget, a single-use container that is never retried, an independent watchdog around the
 worker, scanned and scrubbed incremental checkpoints on the results volume, and the Hugging Face token only from the
 Modal secret. Dry runs import no Modal and use rigtune's own code against stand-in engines.
