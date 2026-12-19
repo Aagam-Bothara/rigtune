@@ -45,3 +45,28 @@ def test_the_check_is_on_the_record_and_replays_as_it_ran(tmp_path, hw_a100, spe
     assert v.ok, v.findings
     picked, _, _ = lg.rederive_pick(rebuilt)
     assert picked is not None and picked.config == live.config
+
+
+class _Ran:
+    def run(self, cfg, stage):
+        return winner()
+
+
+@pytest.mark.usefixtures("no_network")
+@pytest.mark.parametrize("error,raised", [(ValueError("bad sample"), False), (KeyboardInterrupt(), True)])
+def test_a_review_that_fails_leaves_the_trial_recorded_as_an_unjudged_rejection(tmp_path, hw_a100, spec, error,
+                                                                               raised):
+    def review(res):
+        raise error
+
+    book = Ledger.for_calibration(hw_a100, spec, get_workload("default"), "throughput", {}, base=tmp_path)
+    runner = LedgerRunner(_Ran(), book)
+    if raised:
+        with pytest.raises(type(error)):
+            runner.run(winner().config, "long-prefill", review=review)
+    else:
+        res = runner.run(winner().config, "long-prefill", review=review)
+        assert not res.ok and res.failure_kind == "prefill_rejected" and "could not be judged" in res.error
+    record, = [r for r in lg.read(book.path) if r["type"] == "trial"]
+    assert record["outcome"]["kind"] == "prefill_rejected"
+    assert "could not be judged" in record["trial"]["error"]

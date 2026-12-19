@@ -378,6 +378,17 @@ class Ledger:
         return rid is not None
 
 
+def _unjudged(res: TrialResult, exc: BaseException) -> TrialResult:
+    """A trial whose review could not finish, rejected as the long-prefill check rejects one it cannot judge (the
+    only review there is): a missing judgement is never a win."""
+    from rigtune.calibrate.search import LONG_PREFILL_REJECTED
+
+    if res.ok:
+        res.error = f"{LONG_PREFILL_REJECTED} could not be judged ({type(exc).__name__})"
+        res.failure_kind = "prefill_rejected"
+    return res
+
+
 class LedgerRunner:
     """A TrialRunner that records each trial in `ledger` as it ends. Everything else is the wrapped runner's own: the
     results are returned untouched, and a runner without a power sweep or an open-loop run still has none."""
@@ -402,7 +413,13 @@ class LedgerRunner:
         t0 = time.monotonic()
         res = self.inner.run(cfg, stage, **kwargs)
         if review is not None:  # a check the search makes of the trial (its long-prefill check) is on its record
-            res = review(res)
+            try:
+                res = review(res)
+            except BaseException as exc:  # a check that cannot finish rejects the trial, on its record first
+                self.ledger.trial(_unjudged(res, exc), time.monotonic() - t0)
+                if not isinstance(exc, Exception):  # an interrupt or a deadline goes on once the trial is kept
+                    raise
+                return res
         self.ledger.trial(res, time.monotonic() - t0)
         return res
 
