@@ -272,7 +272,9 @@ def _apps(monkeypatch, stdout, code=0):
     ('[{"App ID": "ap-1", "Description": "rigtune-08-pilot", "State": "ephemeral (detached)"}]', 0, ["ap-1"]),
     ('[{"App ID": "ap-1", "Description": "rigtune-08-pilot", "State": "stopped"}]', 0, []),
     ('[{"App ID": "ap-2", "Description": "rigtune-08-moe", "State": "ephemeral"}]', 0, []),
-    ("not json", 0, None), ("", 1, None)])
+    ("not json", 0, None), ("", 1, None), ("[]", 0, []),
+    # rows, but the name column was renamed: the check cannot tell, so it refuses
+    ('[{"App ID": "ap-1", "App Name": "rigtune-08-pilot", "State": "ephemeral"}]', 0, None)])
 def test_running_apps_reads_the_modal_app_list(monkeypatch, stdout, code, expected):
     _apps(monkeypatch, stdout, code)
     assert g.running_apps("rigtune-08-pilot") == expected

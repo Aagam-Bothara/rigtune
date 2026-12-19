@@ -388,13 +388,16 @@ def running_apps(name: str) -> Optional[list]:
         return None
     if not isinstance(rows, list):
         return None
-    found = []
+    found, labelled = [], 0
     for row in rows:
         row = {_norm(k): v for k, v in row.items()} if isinstance(row, dict) else {}
         label = row.get("description") or row.get("name")
+        labelled += label is not None
         state = str(row.get("state") or "").lower()
         if label == name and not state.startswith("stopp"):
             found.append(row.get("appid") or row.get("id") or "?")
+    if rows and not labelled:  # rows, but no column it knows as an app's name: a renamed column fails closed
+        return None
     return found
 
 
