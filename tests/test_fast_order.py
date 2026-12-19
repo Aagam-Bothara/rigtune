@@ -192,3 +192,28 @@ def test_the_proposer_gets_the_leaders_engine_and_model_block(monkeypatch, model
         assert all(b > 16 for b in seen)
     else:
         assert all(b == expected for b in seen)
+
+
+def test_a_long_prefill_trial_without_verified_load_is_never_judged_kept():
+    from rigtune.models import TrialTiming
+
+    class Unloaded(Trace):
+        def run(self, cfg, stage):
+            result = super().run(cfg, stage)
+            if stage == "long-prefill":
+                result.timing = TrialTiming()  # no level evidence: its load cannot be verified
+            return result
+
+    base = winner().config
+    rig = Unloaded(35, "usage")
+    judged = []
+    search = StagedSearch(
+        "throughput", rig,
+        workload=Workload(n_prompts=128, concurrencies=(64,), prefill_tokens=8192, decode_tokens=256),
+        fast=True, confirm_top=3, clock=lambda: rig.clock, budget_s=110,
+        variant_stages=[("spec", lambda cfg: [cfg.model_copy(update={"spec_decode": f"mtp:{n}"}) for n in [3, 2, 1]])],
+        fast_prefill=_long_prefill, fast_prefill_judge=lambda b, t, u: judged.append(t) or (True, "judged"))
+    search.run([base])
+    trial, = [r for r in search.results if r.stage == "long-prefill"]
+    assert not trial.ok and "sustained client load" in trial.error
+    assert judged == [] and not any("long-prefill check kept" in n for n in search.notes)

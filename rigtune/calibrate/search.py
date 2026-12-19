@@ -2273,6 +2273,9 @@ class StagedSearch:
         review = self._review if stage == "long-prefill" else None
         if review is None:
             return self.runner.run(cfg, stage)
+        if self.fast:  # the load check first, as the subprocess runner makes it: an unverified load is never judged
+            judge = review
+            review = lambda res: judge(_checked_load(res))  # noqa: E731
         if getattr(self.runner, "reviews", False):
             return self.runner.run(cfg, stage, review=review)
         return review(self.runner.run(cfg, stage))
