@@ -261,6 +261,7 @@ def test_a_card_that_stays_full_stops_the_run_inconclusive(tmp_path, monkeypatch
     monkeypatch.setattr(mp.StandIn, "reap", lambda self: {"killed": 1, "used_mib": 90000, "free": False})
     report = mp.run(_job(tmp_path))
     assert report["status"] == "INCONCLUSIVE" and "not free" in report["summary"]
+    assert report["reaps"] and report["reaps"][-1]["free"] is False and report["reaps"][-1]["used_mib"] == 90000
 
 
 def test_a_missing_reap_would_be_caught_by_the_stand_in(tmp_path, monkeypatch):

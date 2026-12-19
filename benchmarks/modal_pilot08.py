@@ -83,11 +83,10 @@ FREE_WAIT_S = 180
 def _freed(job, lab, after: str) -> None:
     """After every engine this run started: stop whatever is left of it and wait for the card to be free, or stop
     the run. A search stopped at its timeout leaves vLLM running in its own session, holding the GPU."""
-    record = lab.reap()
-    job_report = record | {"after": after}
+    record = lab.reap() | {"after": after}
+    job.reaps.append(record)  # a reap that failed is kept too: it is the evidence for the stop
     if not record.get("free"):
         raise Stuck(f"the GPU was not free after {after} ({record.get('used_mib')} MiB still in use)")
-    job.reaps.append(job_report)
 
 
 # ------------------------------------------------------------------------------------------------ the pass rules

@@ -111,6 +111,7 @@ def test_a_card_that_stays_full_stops_the_block_inconclusive(tmp_path, monkeypat
     monkeypatch.setattr(mm.StandIn, "reap", lambda self: {"killed": 0, "used_mib": 90000, "free": False})
     report = mm.run(_job(tmp_path))
     assert report["status"] == "INCONCLUSIVE" and "not free" in report["summary"]
+    assert report["reaps"] and report["reaps"][-1]["free"] is False and report["reaps"][-1]["used_mib"] == 90000
 
 
 def test_every_moe_trial_sends_the_same_whole_block_of_lines(tmp_path, monkeypatch):
