@@ -22,6 +22,7 @@ timing claim of the base pilot.
 from __future__ import annotations
 
 import random
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List
 
@@ -73,6 +74,7 @@ def _run(job, lab, report: Dict[str, Any]) -> None:
     rng = random.Random(lab.seed())
     report["stage"] = "setup"
     job.save(report)
+    setup_end = time.monotonic() + SETUP_S  # the block's arithmetic counts on it: tuning's 10 minutes come after it
     hw = lab.hardware()
     now = lab.hub_revision()  # in the container too: a moved revision stops the block before any trial
     if mp.moved(now):
@@ -80,6 +82,9 @@ def _run(job, lab, report: Dict[str, Any]) -> None:
     be, pm, locked = lab.prepare(hw)
     report["locked"] = locked.key()
     holdout = lab.lines(Path(job.out) / "prompts")
+    if time.monotonic() > setup_end:
+        report["reason"] = f"setup took longer than its {SETUP_S} s, which the trials and tuning are counted after"
+        raise TimeoutError
     trials: List[Dict[str, Any]] = report.setdefault("trials", [])
     skipped: List[str] = report.setdefault("skipped", [])
 

@@ -163,3 +163,18 @@ def test_a_hub_revision_that_moved_stops_the_block_before_any_trial(tmp_path, mo
     monkeypatch.setattr(mm.StandIn, "hub_revision", lambda self: "f" * 40)
     report = mm.run(_job(tmp_path))
     assert report["status"] == "INCONCLUSIVE" and not report["trials"] and "pinned" in report["summary"]
+
+
+def test_setup_past_its_allowance_stops_the_block_before_any_trial(tmp_path, monkeypatch):
+    clock = {"t": 0.0}
+    monkeypatch.setattr(mm.time, "monotonic", lambda: clock["t"])
+    real = mm.StandIn.prepare
+
+    def slow(self, hw):
+        clock["t"] += mm.SETUP_S + 1
+        return real(self, hw)
+
+    monkeypatch.setattr(mm.StandIn, "prepare", slow)
+    job = gpu08.Job("moe", True, tmp_path, 2820, {}, None)
+    report = mm.run(job)
+    assert report["status"] == "INCONCLUSIVE" and not report["trials"] and "setup took longer" in report["summary"]
