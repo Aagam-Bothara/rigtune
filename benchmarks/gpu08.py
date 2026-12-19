@@ -364,6 +364,34 @@ def launch(kind: str, hours: float, folder: str) -> dict:
                 "summary": f"running detached as {call.object_id}; results in {VOLUME}/runs/{folder}"}
 
 
+def _norm(key: str) -> str:
+    return re.sub(r"[^a-z]", "", key.lower())
+
+
+def running_apps(name: str) -> Optional[list]:
+    """The ids of Modal apps called `name` that have not stopped, from `modal app list --json` (no cost); None when
+    the list cannot be read, which refuses a launch as surely as a running app does."""
+    try:
+        out = subprocess.run(["modal", "app", "list", "--json"], capture_output=True, text=True, timeout=60)
+        rows = json.loads(out.stdout) if out.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    if not isinstance(rows, list):
+        return None
+    found = []
+    for row in rows:
+        row = {_norm(k): v for k, v in row.items()} if isinstance(row, dict) else {}
+        label = row.get("description") or row.get("name")
+        state = str(row.get("state") or "").lower()
+        if label == name and not state.startswith("stopp"):
+            found.append(row.get("appid") or row.get("id") or "?")
+    return found
+
+
+def _stop_hint(kind: str) -> str:
+    return f"If a GPU run started, stop it: modal app list, then modal app stop <the id of rigtune-08-{kind}>"
+
+
 def _dry(kind: str, run, seconds: float, fault: Optional[str]) -> dict:
     from unittest.mock import patch
 
@@ -404,13 +432,21 @@ def main(kind: str, run, argv=None) -> int:
             reason = _module(kind).precheck()  # on this machine, before anything paid
         except Exception as exc:
             reason = f"could not check the model's Hub revision ({type(exc).__name__})"
+        if not reason:  # a second run of this command must never pay for a second run
+            running = running_apps(f"rigtune-08-{kind}")
+            if running is None:
+                reason = "could not list the running Modal apps (is the modal CLI installed and logged in?)"
+            elif running:
+                reason = (f"rigtune-08-{kind} is already running ({', '.join(map(str, running))}): wait for it, or "
+                          f"stop it with modal app stop <id>")
         if reason:
             print(f"NOT STARTED  {reason}", flush=True)
             return 1
         try:
             report = launch(kind, args.hours, folder)
         except Exception:
-            report = _failure("Modal setup, execution or timeout failure, check the volume for progress", "FAIL")
+            report = _failure("Modal setup, execution or timeout failure, check the volume for progress. "
+                              + _stop_hint(kind), "FAIL")
     print(f"{report['status']}  {report['summary']}", flush=True)
     if report["status"] == "SUBMITTED":
         print(f"Pull when it ends: modal volume get {VOLUME} runs/{folder} .  To stop it early: modal app list, "

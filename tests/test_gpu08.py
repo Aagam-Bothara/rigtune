@@ -194,6 +194,7 @@ def test_the_fetch_and_the_start_up_allowance_are_in_the_worst_case():
 def test_a_moved_hub_revision_stops_before_anything_paid(monkeypatch, capsys):
     from benchmarks import modal_pilot08 as mp
 
+    monkeypatch.setattr(g, "running_apps", lambda name: [])
     monkeypatch.setattr(mp, "precheck", lambda: "the model's Hub revision moved")
     monkeypatch.setattr(g, "launch", lambda *a: pytest.fail("launched with a moved revision"))
     assert g.main("pilot", None, ["--execute"]) == 1
@@ -204,6 +205,7 @@ def test_a_submitted_run_exits_zero_and_says_how_to_pull_and_stop_it(monkeypatch
     from benchmarks import modal_pilot08 as mp
 
     monkeypatch.setattr(mp, "precheck", lambda: None)
+    monkeypatch.setattr(g, "running_apps", lambda name: [])
     monkeypatch.setattr(g, "launch", lambda *a: {"status": "SUBMITTED", "call": "fc-1", "summary": "detached"})
     assert g.main("pilot", None, ["--execute"]) == 0
     out = capsys.readouterr().out
@@ -260,3 +262,43 @@ def test_spawn_passes_the_cap_in_seconds_not_a_laptop_deadline(monkeypatch):
     monkeypatch.setitem(sys.modules, "modal", fake)
     g.launch("pilot", g.PLANS["pilot"].hours, "x")
     assert args == [("pilot", "x", g.PLANS["pilot"].seconds(g.PLANS["pilot"].hours))]
+
+
+def _apps(monkeypatch, stdout, code=0):
+    monkeypatch.setattr(g.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=code, stdout=stdout))
+
+
+@pytest.mark.parametrize("stdout,code,expected", [
+    ('[{"App ID": "ap-1", "Description": "rigtune-08-pilot", "State": "ephemeral (detached)"}]', 0, ["ap-1"]),
+    ('[{"App ID": "ap-1", "Description": "rigtune-08-pilot", "State": "stopped"}]', 0, []),
+    ('[{"App ID": "ap-2", "Description": "rigtune-08-moe", "State": "ephemeral"}]', 0, []),
+    ("not json", 0, None), ("", 1, None)])
+def test_running_apps_reads_the_modal_app_list(monkeypatch, stdout, code, expected):
+    _apps(monkeypatch, stdout, code)
+    assert g.running_apps("rigtune-08-pilot") == expected
+
+
+@pytest.mark.parametrize("running,needle", [(["ap-1"], "already running"), (None, "could not list")])
+def test_a_run_already_going_or_an_unreadable_app_list_starts_nothing(monkeypatch, capsys, running, needle):
+    from benchmarks import modal_pilot08 as mp
+
+    monkeypatch.setattr(mp, "precheck", lambda: None)
+    monkeypatch.setattr(g, "running_apps", lambda name: running)
+    monkeypatch.setattr(g, "launch", lambda *a: pytest.fail("launched while another run may be going"))
+    assert g.main("pilot", None, ["--execute"]) == 1
+    out = capsys.readouterr().out
+    assert "NOT STARTED" in out and needle in out
+
+
+def test_a_failure_after_the_launch_began_says_how_to_stop_the_run(monkeypatch, capsys):
+    from benchmarks import modal_pilot08 as mp
+
+    monkeypatch.setattr(mp, "precheck", lambda: None)
+    monkeypatch.setattr(g, "running_apps", lambda name: [])
+
+    def boom(*a):
+        raise RuntimeError("lost the connection after spawning")
+
+    monkeypatch.setattr(g, "launch", boom)
+    assert g.main("pilot", None, ["--execute"]) == 1
+    assert "modal app stop" in capsys.readouterr().out
