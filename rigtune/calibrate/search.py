@@ -2188,7 +2188,7 @@ class StagedSearch:
 
     def _replacement(self, original: TrialResult, winner: TrialResult, next_cfg: Config):
         """One already funded turn after a clear win. Use only the evidence prefix at this decision."""
-        from rigtune.calibrate.fast_proposal import propose
+        from rigtune.calibrate.fast_proposal import prefix_block_tokens, propose
 
         base = winner.config
         if (self._replaced or not winner.ok or not self.workload or next_cfg.key() in self._done
@@ -2226,7 +2226,9 @@ class StagedSearch:
                 options[name] = [c for c in generate(base) if legal(c)]
             except Exception as exc:
                 logger.debug("fast %s variants unavailable (%s)", name, type(exc).__name__)
-        return propose(winner, users, self.workload, options)
+        model = (self.models or {}).get(base.backend)
+        block = prefix_block_tokens(base, getattr(model, "arch", None))
+        return propose(winner, users, self.workload, options, block_tokens=block)
 
     def stage_variants(self, name: str, fn: Callable[[Config], List[Config]], backend: Optional[str] = None,
                        spec: Any = _ANY) -> None:

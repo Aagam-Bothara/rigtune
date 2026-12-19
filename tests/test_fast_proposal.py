@@ -166,3 +166,31 @@ def test_a_files_shared_system_prompt_counts_as_shared_input():
     assert choose(leader, tiny, **options)[0] != "prefix"
     neither = Workload(decode_tokens=2, concurrencies=(64,))
     assert choose(leader, neither, **options)[0] != "prefix"
+
+
+def test_the_shared_input_floor_is_one_kv_block_of_the_engine_and_model():
+    from rigtune.calibrate.fast_proposal import prefix_block_tokens
+    from tests.test_hybrid_memory import gemma4, qwen25, qwen35
+
+    plain = Config(backend="vllm", quant="bf16", ctx=4096, batch=64, gpu_memory_utilization=.9)
+    assert prefix_block_tokens(plain, qwen25().arch) == 16
+    assert prefix_block_tokens(plain, None) == 16  # unknown model: vLLM's default block
+    hybrid = prefix_block_tokens(plain, qwen35().arch)  # Gated DeltaNet layers raise the attention block
+    assert hybrid > 16 and hybrid % 16 == 0
+    assert prefix_block_tokens(plain, gemma4().arch) >= 16
+    mla = qwen25().arch.model_copy(update={"mla_head_dim": 576})
+    assert prefix_block_tokens(plain, mla) == 64
+    assert prefix_block_tokens(plain.model_copy(update={"backend": "sglang"}), qwen25().arch) == 1
+
+
+def test_a_shared_prompt_under_the_models_block_is_not_shared_input():
+    leader = winner(out=2, prompt=12500, prefix_cache=False)
+    variants = {"prefix": [leader.config.model_copy(update={"prefix_cache": True})],
+                "prefill": [leader.config.model_copy(update={"prefill_budget": 8192})]}
+    # ~100 tokens of system prompt: a whole block of plain attention, not of a 528-token hybrid block.
+    system = Workload(shared_system="x" * 400, decode_tokens=2, concurrencies=(64,))
+    assert propose(leader, 64, system, variants, block_tokens=16)[0] == "prefix"
+    assert propose(leader, 64, system, variants, block_tokens=528)[0] != "prefix"
+    synthetic = Workload(shared_prefix_tokens=100, decode_tokens=2, concurrencies=(64,))
+    assert propose(leader, 64, synthetic, variants, block_tokens=16)[0] == "prefix"
+    assert propose(leader, 64, synthetic, variants, block_tokens=528)[0] != "prefix"

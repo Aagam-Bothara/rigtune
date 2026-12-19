@@ -163,3 +163,32 @@ def test_the_notes_say_the_long_prefill_trial_took_the_slot_and_whether_it_won(k
 def test_no_slot_note_without_a_long_prefill_trial():
     _, notes = compare()
     assert not any("replacement slot" in n for n in notes)
+
+
+@pytest.mark.parametrize("model,expected", [("qwen25", 16), ("qwen35", "hybrid"), (None, 16)])
+def test_the_proposer_gets_the_leaders_engine_and_model_block(monkeypatch, model, expected):
+    from rigtune.calibrate import fast_proposal
+    from tests import test_hybrid_memory
+
+    seen = []
+    real = fast_proposal.propose
+
+    def spy(leader, users, workload, variants, block_tokens=None):
+        seen.append(block_tokens)
+        return real(leader, users, workload, variants, block_tokens=block_tokens)
+
+    monkeypatch.setattr(fast_proposal, "propose", spy)
+    base = winner().config
+    rig = Trace(35, "usage")
+    models = {"vllm": getattr(test_hybrid_memory, model)()} if model else {}
+    StagedSearch(
+        "throughput", rig, models=models,
+        workload=Workload(n_prompts=128, concurrencies=(64,), prefill_tokens=8192, decode_tokens=256),
+        fast=True, confirm_top=3, clock=lambda: rig.clock, budget_s=110,
+        variant_stages=[("spec", lambda cfg: [cfg.model_copy(update={"spec_decode": f"mtp:{n}"}) for n in [3, 2, 1]])],
+        prefill_variants=lambda cfg: [cfg.model_copy(update={"prefill_budget": 8192})]).run([base])
+    assert seen
+    if expected == "hybrid":
+        assert all(b > 16 for b in seen)
+    else:
+        assert all(b == expected for b in seen)
