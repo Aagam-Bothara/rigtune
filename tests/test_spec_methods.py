@@ -189,3 +189,34 @@ def test_vllm_looks_for_a_head_only_under_all_and_notes_an_unreachable_hub(monke
     monkeypatch.setattr(speculative, "find_eagle3_head", offline)
     plan = prepare_and_plan(hw_rtx4090, llama, ["vllm"], reg, speculative_all=True)
     assert plan.notes and "the Hub could not be asked" in plan.notes[0]
+
+
+@pytest.mark.parametrize("kind", ["draft", "eagle3", "dflash", "dspark"])
+def test_vllm_loads_the_second_model_at_the_commit_that_was_checked(kind):
+    """EAGLE-3's was left out, so a head updated after the check was the one that ran."""
+    assert speculative.vllm_config(f"{kind}:org/head:3", "c0mm1t")["revision"] == "c0mm1t"
+    assert "revision" not in speculative.vllm_config(f"{kind}:org/head:3")
+
+
+def test_a_head_found_by_search_keeps_the_commit_it_was_checked_at(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(speculative, "find_drafter", lambda *a, **kw: SimpleNamespace(repo="org/head", size_bytes=5, sha="b" * 40))
+    kept = {}
+    assert speculative.find_eagle3_head(None, None, engine="vllm", revisions=kept) == ("org/head", 5)
+    assert kept == {"org/head": "b" * 40} and speculative.find_eagle3_head(None, None, engine="vllm") == ("org/head", 5)
+
+
+@pytest.mark.parametrize("engine", ["vllm", "sglang"])
+def test_both_engines_record_the_heads_commit(engine, monkeypatch, hw_a100, prepared_vllm):
+    from types import SimpleNamespace
+
+    from rigtune.backends import registry, sglang
+
+    monkeypatch.setattr(speculative, "find_drafter", lambda *a, kind, **kw: SimpleNamespace(
+        repo="org/head", size_bytes=5, sha="b" * 40, config={}) if kind == "eagle3" else None)
+    monkeypatch.setattr(speculative, "vllm_supports_eagle3", lambda version=None: True)
+    monkeypatch.setattr(sglang, "feature", lambda name: {"eagle3"})
+    prepared = prepared_vllm.model_copy(deep=True, update={"backend": engine})
+    registry()[engine].find_second_models(prepared, hw_a100)
+    assert prepared.spec_repos["eagle3"] == "org/head" and prepared.spec_revisions["org/head"] == "b" * 40

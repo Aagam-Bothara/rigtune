@@ -288,6 +288,144 @@ def test_a_conversation_stays_on_its_replica_until_the_load_gap_outweighs_its_hi
         assert 0 < bal.inflight[1] - bal.inflight[0] <= ahead and sum(bal.inflight) == 12
 
 
+# --------------------------------------------------------------------------- sticky routing
+
+
+def _answered(bal, i, *turns, system=SYSTEM):
+    bal.directory.record(i, read_prompt(_chat(*turns, system=system), True))
+
+
+def test_sticky_keeps_a_returning_conversation_where_balanced_moves_it():
+    """Three more requests on its replica than on the other: balanced sends a 10k-token history away, sticky does not."""
+    history = "z" * 40_000
+    for routing, home in (("balanced", 1), ("sticky", 0)):
+        bal = Balancer(2, routing=routing)
+        _answered(bal, 0, history)
+        bal.inflight = [3, 0]
+        assert bal.choose(read_prompt(_chat(history, "a", "q"), True)) == home, routing
+
+
+def test_sticky_still_moves_a_conversation_past_its_bound_or_its_worth():
+    long, short = "z" * 80_000, "z" * 6_000  # worth about 20 and 1.5 requests in flight
+    for history, busy, home in ((long, 7, 0), (long, 8, 1), (short, 1, 0), (short, 3, 1)):
+        bal = Balancer(2, routing="sticky")
+        _answered(bal, 0, history)
+        bal.inflight = [busy, 0]
+        assert bal.choose(read_prompt(_chat(history, "a", "q"), True)) == home, (len(history), busy)
+    bal = Balancer(2, routing="sticky")
+    _answered(bal, 0, long)
+    bal.inflight = [30, 18]  # the bound grows with the load: 24 a replica, so 12 ahead is within it
+    assert bal.max_ahead([0, 1], returning=True) == 24 and bal.max_ahead([0, 1]) == 6
+    assert bal.choose(read_prompt(_chat(long, "a", "q"), True)) == 0
+
+
+def test_sticky_gives_new_conversations_no_more_room_than_balanced():
+    """A long system prompt one replica holds is not a conversation returning to it."""
+    system = "s" * 40_000
+    for routing in ("balanced", "sticky"):
+        bal = Balancer(4, routing=routing)
+        _answered(bal, 0, "first question " + "x" * 600, system=system)
+        for k in range(8):
+            bal.choose(read_prompt(_chat(f"question {k} " + "y" * 600, system=system), True))
+        assert max(bal.inflight) - min(bal.inflight) <= 2, (routing, bal.inflight)
+
+
+@pytest.mark.parametrize("question", ["{:05d}xxxxx", "{:05d}" + "x" * 1000, "the same question"])
+@pytest.mark.parametrize("shared", [40_000, BLOCK_CHARS * 512])
+def test_sticky_spreads_short_questions_after_one_replica_was_away(question, shared):
+    """Each question is a conversation of its own. Their prompts end inside the same block as the system prompt they
+    share, or past the blocks read, so by blocks each would look like the last one coming back."""
+    system = "s" * shared
+    bal = Balancer(2, routing="sticky")
+    bal.mark_down(1)
+    first = [read_prompt(_chat(question.format(k), system=system), True) for k in (1, 2, 3)]
+    for p in first:
+        assert bal.choose(p) == 0
+    bal.release(0)
+    bal.answered(0, first[2], bal.epoch(0))
+    bal.reached(1)
+    for k in range(10, 110):
+        p = read_prompt(_chat(question.format(k), system=system), True)
+        i = bal.choose(p)
+        bal.release(i)
+        bal.answered(i, p, bal.epoch(i))
+    assert bal.chosen == [3, 100]
+
+
+def test_sticky_gives_the_extra_room_to_one_request_per_answer():
+    """Two branches of one answered prompt: the first may use its replica's extra room, the second may not."""
+    history = "z" * 80_000
+    bal = Balancer(2, routing="sticky")
+    _answered(bal, 0, history)
+    bal.inflight = [3, 0]
+    assert [bal.choose(read_prompt(_chat(history, f"a{k}", "q"), True)) for k in range(2)] == [0, 1]
+
+
+def test_sticky_knows_a_conversation_longer_than_the_blocks_read():
+    history = ["u" * 100_000, "a" * 100_000, "v" * 100_000]
+    bal = Balancer(2, routing="sticky")
+    _answered(bal, 0, *history)
+    bal.inflight = [3, 0]
+    assert bal.choose(read_prompt(_chat(*history, "b", "next"), True)) == 0
+
+
+def test_only_messages_that_start_with_all_of_an_answered_prompts_go_on_from_it():
+    old = read_prompt(_chat("one", "two", "three"), True)
+    d = PrefixDirectory(1)
+    d.record(0, old)
+    go = lambda *turns, **kw: d.continued(read_prompt(_chat(*turns, **kw), True))[0]  # noqa: E731
+    assert len(old.ends) == 4 and go("one", "two", "three", "four") == go("one", "two", "three", "x", "y") == old.ends[-1]
+    for other in (("one", "two", "three"), ("one", "two"), ("one", "TWO", "three", "four"), ("one", "two", "three!", "x")):
+        assert go(*other) is None, other
+    assert go("one", "two", "three", "four", system="edited") is None
+    assert go("one", "two", "three", "four", tools=[{"type": "function"}]) is None
+    plain = read_prompt(_chat("one", "two", "three"))
+    assert plain.ends == () and (plain.blocks, plain.tokens) == (old.blocks, old.tokens)  # balanced reads as before
+    assert read_prompt(json.dumps({"model": "m", "prompt": "p" * 900}).encode(), True).ends == ()
+
+
+def test_sticky_forgets_with_the_replica_and_with_time():
+    now = [0.0]
+    d = PrefixDirectory(2, ttl_s=60, max_entries=10, clock=lambda: now[0])
+    old, prompt = read_prompt(_chat("z" * 4_000), True), read_prompt(_chat("z" * 4_000, "a", "q" * 600), True)
+    d.record(0, old)
+    assert d.continued(prompt) == [old.ends[-1], None] and d.continued(Prompt()) == [None, None]
+    now[0] = 61.0
+    assert d.continued(prompt) == [None, None]
+    d.record(0, old)
+    d.forget(0)
+    assert d.continued(prompt) == [None, None]
+    for k in range(30):
+        d.record(1, read_prompt(_chat(f"{k} " + "y" * 600), True))
+    assert len(d._ends[1]) == 10
+
+
+@pytest.mark.parametrize("replicas,users", [(2, 4), (4, 8), (4, 128)])
+def test_sticky_leaves_no_replica_idle_when_users_share_a_long_system_prompt(replicas, users):
+    system = "s" * 40_000
+    bal, rng = Balancer(replicas, routing="sticky"), random.Random(users)
+    _answered(bal, 0, "hello", system=system)
+    chats = [[f"user {u} " + "x" * 400] for u in range(users)]
+    live = []
+    for _ in range(200 * replicas):
+        idle = [u for u in range(users) if u not in [v for v, _ in live]]
+        if len(live) == users or (live and rng.random() < 0.5) or not idle:
+            u, i = live.pop(rng.randrange(len(live)))
+            bal.release(i)
+            bal.directory.record(i, read_prompt(_chat(*chats[u], system=system), True))
+            chats[u] = chats[u][-20:] if len(chats[u]) > 40 else chats[u] + ["a" * 300, "next " + "q" * 300]
+        else:
+            u = rng.choice(idle)
+            live.append((u, bal.choose(read_prompt(_chat(*chats[u], system=system), True))))
+    assert min(bal.chosen) >= 0.5 * sum(bal.chosen) / users, bal.chosen  # half of one user's requests, or more
+
+
+def test_routing_is_checked_and_reported():
+    assert Balancer(2).routing == Balancer(2).snapshot()["routing"] == "balanced"
+    with pytest.raises(ValueError, match="balanced, sticky"):
+        Balancer(2, routing="loose")
+
+
 def test_requests_without_a_prompt_alternate_like_before():
     bal = Balancer(3)
     picks = []
@@ -789,6 +927,44 @@ def test_the_hybrid_limit_shrinks_to_the_replicas_that_can_be_reached():
             assert client.post(url, content=_chat("fourth")).headers["x-rigtune-route"] == "spillover"
 
 
+@pytest.mark.parametrize("pools", [False, True])
+def test_the_server_stops_though_a_poll_swallowed_its_first_cancellation(monkeypatch, pools):
+    """The poll is cancelled inside a network call, where a cancellation that meets a timeout or a finished connection
+    can be lost. Cancelled once and waited for, the server then never stopped (seen in CI's container, 16 Dec 2026)."""
+    import asyncio
+    import threading
+
+    import httpx
+
+    from rigtune.serve.proxy import create_app
+
+    reading, swallowed = threading.Event(), []
+
+    async def get(self, url, **kw):
+        reading.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            if swallowed:
+                raise
+            swallowed.append(1)
+            raise httpx.ReadTimeout("cancelled at the same moment") from None
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    urls = ["http://127.0.0.1:9", "http://127.0.0.1:10"]
+    app = (create_app(urls[0], None, prefills=urls[0], decodes=urls[1], poll_s=0.05) if pools
+           else create_app(urls[0], None, replicas=urls, poll_s=0.05))
+
+    def serve():
+        with TestClient(app):
+            assert reading.wait(10)
+
+    run = threading.Thread(target=serve, daemon=True)
+    run.start()
+    run.join(20)
+    assert swallowed and not run.is_alive()
+
+
 def test_a_request_httpx_cannot_build_does_not_leak_a_slot():
     from rigtune.layout import create_lb_app
 
@@ -943,3 +1119,70 @@ def test_the_poll_survives_a_bad_reading_and_a_busy_engine_is_not_marked_gone(mo
                 time.sleep(0.02)
             assert calls["n"] >= 2 and reps[0]["engine"]["waiting"] == 1  # it read again after the failure
             assert not reps[1]["unreachable"] and reps[1]["engine"] is None  # busy: no reading, not gone
+
+
+def test_sticky_choose_is_atomic_and_unspends_on_failure():
+    import threading
+
+    bal = Balancer(2, routing="sticky")
+    sys_prompt = "s" * 24_000  # ~6,000 tokens: beats 3 x 1024 load penalty on warm replica 0
+    t1 = read_prompt(_chat("u1", system=sys_prompt), ends=True)
+    bal.answered(0, t1, bal.epoch(0))
+    for _ in range(3):
+        bal.inflight[0] += 1
+
+    # Two concurrent branches from Turn 1: single-spend must let at most one take warm replica 0.
+    t2a = read_prompt(_chat("u1", "a1", "u2a", system=sys_prompt), ends=True)
+    t2b = read_prompt(_chat("u1", "a1", "u2b", system=sys_prompt), ends=True)
+    barrier = threading.Barrier(2)
+    picks = []
+
+    def run(p):
+        barrier.wait()
+        picks.append(bal.choose(p))
+
+    threads = [threading.Thread(target=run, args=(p,)) for p in (t2a, t2b)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(5)
+    assert sorted(picks) == [0, 1]
+
+    # Failed Turn 2 on warm replica 0 restores the spent turn end so a retry goes back to replica 0.
+    bal2 = Balancer(2, routing="sticky")
+    bal2.answered(0, t1, bal2.epoch(0))
+    bal2.inflight[0] = 4
+    ep = bal2.epoch(0)
+    first = bal2.choose(t2a)
+    assert first == 0
+    bal2.release(0)
+    bal2.unspend(0, t2a, ep)
+    retry = bal2.choose(t2a)
+    assert retry == 0
+
+
+def test_sticky_long_prefix_responses_input_and_migration_cleanup():
+    # Past MAX_BLOCKS (131,072 chars), a returning conversation still prefers its warm replica at inflight=[1, 0].
+    bal = Balancer(2, routing="sticky")
+    sys_big = "s" * 131_072
+    a1 = read_prompt(_chat("a" * 20_000, system=sys_big), ends=True)
+    b1 = read_prompt(_chat("b" * 20_000, system=sys_big), ends=True)
+    bal.answered(0, a1, bal.epoch(0))
+    bal.answered(1, b1, bal.epoch(1))
+    bal.inflight[0] = 1
+    a2 = read_prompt(_chat("a" * 20_000, "r1", "next", system=sys_big), ends=True)
+    assert bal.choose(a2) == 0
+
+    # OpenAI Responses API `input: [...]` produces message ends.
+    resp_raw = json.dumps({"model": "m", "input": [{"role": "user", "content": "hi"}]}).encode()
+    assert len(read_prompt(resp_raw, ends=True).ends) == 1
+
+    # When a conversation migrates to replica 1, Turn 1's stale end is removed from replica 0.
+    bal3 = Balancer(3, routing="sticky")
+    t1 = read_prompt(_chat("u1", system="s" * 2000), ends=True)
+    t2 = read_prompt(_chat("u1", "a1", "u2", system="s" * 2000), ends=True)
+    t3 = read_prompt(_chat("u1", "a1", "u2", "a2", "u3", system="s" * 2000), ends=True)
+    bal3.answered(0, t1, bal3.epoch(0))
+    bal3.answered(1, t2, bal3.epoch(1))
+    cont = bal3.directory.continued(t3)
+    assert cont[0] is None and cont[1] is not None and cont[2] is None

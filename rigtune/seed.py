@@ -38,6 +38,7 @@ class Seed:
     fields: Dict[str, Any] = field(default_factory=dict)
     extra: Dict[str, Any] = field(default_factory=dict)
     notes: List[str] = field(default_factory=list)
+    fixed_args: Optional[Dict[str, Any]] = None  # validated engine settings for an explicit parallel command
 
 
 # Never kept, never echoed (the flag's name is noted, not its value).
@@ -60,7 +61,7 @@ OWNED = {
 }
 # Flags that change the GPUs used or the memory the plan sizes, which rigtune's plan would not see: refused.
 REFUSED = {
-    "vllm": ("pipeline-parallel-size", "data-parallel-size", "data-parallel-size-local", "data-parallel-rank",
+    "vllm": ("pipeline-parallel-size", "data-parallel-size-local", "data-parallel-rank",
              "kv-cache-memory-bytes", "cpu-offload-gb",
              "num-gpu-blocks-override", "swap-space"),
     "sglang": ("pp-size", "pipeline-parallel-size", "dp-size", "data-parallel-size", "max-total-tokens",
@@ -71,13 +72,16 @@ BARE = {
     "vllm": ("enable-prefix-caching", "no-enable-prefix-caching", "trust-remote-code", "enforce-eager",
              "enable-chunked-prefill", "no-enable-chunked-prefill", "disable-log-requests", "disable-log-stats",
              "enable-auto-tool-choice", "language-model-only", "disable-custom-all-reduce", "enable-ssl-refresh",
-             "enable-prompt-tokens-details", "async-scheduling", "no-async-scheduling", "enable-expert-parallel"),
+             "enable-prompt-tokens-details", "async-scheduling", "no-async-scheduling", "enable-expert-parallel",
+             "dcp-q-replicate", "no-dcp-q-replicate"),
     "sglang": ("disable-radix-cache", "trust-remote-code", "enable-torch-compile", "disable-cuda-graph",
                "disable-overlap-schedule", "enable-mixed-chunk", "enable-dp-attention", "enable-metrics",
-               "skip-server-warmup", "enable-cache-report", "enable-ssl-refresh", "enable-hierarchical-cache"),
+               "skip-server-warmup", "enable-cache-report", "enable-ssl-refresh", "enable-hierarchical-cache",
+               "dcp-replicate-q-proj", "no-dcp-replicate-q-proj"),
 }
-# Single-dash short forms, as the engines spell them (vLLM's -tp, -pp and -q).
-SHORT = {"vllm": {"-tp": "tensor-parallel-size", "-pp": "pipeline-parallel-size", "-q": "quantization"}, "sglang": {}}
+# Keep an explicit DCP size in extra, as for the long spelling. Automatic layouts must leave it alone.
+SHORT = {"vllm": {"-tp": "tensor-parallel-size", "-pp": "pipeline-parallel-size", "-q": "quantization",
+                  "-dcp": "decode-context-parallel-size", "-dp": "data-parallel-size"}, "sglang": {}}
 # Other names an engine takes for a flag rigtune reads, read as that flag.
 ALIAS = {"vllm": {}, "sglang": {"speculative-draft-model": "speculative-draft-model-path",
                                 "enable-hicache": "enable-hierarchical-cache"}}
@@ -111,11 +115,12 @@ class Unmodelled(ValueError):
 # The flags each reader below names (the engine-specific ones; the tables above hold the rest).
 READ = {
     "vllm": ("model", "max-model-len", "max-num-seqs", "gpu-memory-utilization", "max-num-batched-tokens",
-             "tensor-parallel-size", "speculative-config"),
+             "tensor-parallel-size", "data-parallel-size", "decode-context-parallel-size", "speculative-config"),
     "sglang": ("model-path", "model", "context-length", "max-running-requests", "mem-fraction-static",
                "chunked-prefill-size", "tp-size", "tp", "tensor-parallel-size", "speculative-algorithm",
                "speculative-draft-model-path", "speculative-num-steps", "speculative-num-draft-tokens",
-               "speculative-eagle-topk", "speculative-dspark-block-size"),
+               "speculative-eagle-topk", "speculative-dspark-block-size", "dcp-size",
+               "decode-context-parallel-size", "attn-dp-size", "attention-data-parallel-size"),
 }
 COMMON = ("revision", "quantization", "dtype", "kv-cache-dtype", "config")
 TLS = ("ssl-keyfile", "ssl-certfile", "ssl-ca-certs", "ssl-cert-reqs", "ssl-keyfile-password", "enable-ssl-refresh")
@@ -177,8 +182,9 @@ def _flags(engine: str, rest: List[str],
     while i < len(rest):
         start = i
         tok = rest[i]
-        if tok in SHORT[engine]:
-            tok = "--" + SHORT[engine][tok]
+        short, sep, arg = tok.partition("=")
+        if short in SHORT[engine]:
+            tok = "--" + SHORT[engine][short] + sep + arg
         if not tok.startswith("--"):
             raise ValueError(f"unexpected argument at position {i + 1} of the command's flags (not a --flag)")
         name, eq, value = tok[2:].partition("=")
@@ -520,7 +526,21 @@ def seed_config(seed: Seed, hw: Any, model: Any, precisions: List[str]) -> Tuple
         if seed.engine == "sglang":
             notes.append("seed: no --mem-fraction-static; rigtune launches 0.88, as its stock row does (SGLang picks "
                          "its own per GPU)")
-    if seed.extra:
+    if seed.fixed_args is not None:
+        # Context, precision and batch remain useful planning estimates. The engine resolves
+        # omissions itself. Do not turn these estimates into flags, even on profile replay.
+        f["fixed_parallel"] = True
+        f["extra"] = dict(seed.fixed_args)
+        if "gpu_memory_utilization" not in seed.fields:
+            f.pop("gpu_memory_utilization", None)
+        notes = ["seed: unstated settings are left to the engine. Context, batch and precision in the key "
+                 "are planning values where omitted."]
+        if seed.engine == "sglang":
+            from rigtune.parallel import sglang_dcp_warning
+
+            if warning := sglang_dcp_warning(seed.fixed_args, model.arch):
+                notes.append(warning)
+    elif seed.extra:
         f["extra"] = dict(seed.extra)
     return Config(backend=seed.engine, **f), notes
 
@@ -582,11 +602,48 @@ def parse_command(command: str) -> Seed:
         raise ValueError("the command is empty")
     engine, model, rest = _engine_and_model(tokens, notes)
     seed = Seed(engine=engine, model=model or "", notes=notes)
+    from rigtune.parallel import PARALLEL_SIZES, explicit_parallel_flags
+
     flags = _flags(engine, rest)
-    refused = list(dict.fromkeys(n for n, _ in flags if n in REFUSED[engine]))
+    # Validate before dropping defaults. Otherwise ordinary tuning would inherit an
+    # extra flag for every proposal, including a conflicting flag on a split trial.
+    # argparse stores the last occurrence, including when an alias resets it.
+    aliases = {"decode-context-parallel-size": "dcp-size", "data-parallel-size": "dp-size",
+               "attention-data-parallel-size": "attn-dp-size"}
+    last = {}
+    for i, (name, value) in enumerate(flags):
+        if name in PARALLEL_SIZES:
+            last[aliases.get(name, name)] = i if _int(name, value) != 1 else None
+    flags = [(n, v) for i, (n, v) in enumerate(flags)
+             if n not in PARALLEL_SIZES or last[aliases.get(n, n)] == i]
+    by_name = dict(flags)
+    if not explicit_parallel_flags(by_name):
+        flags = [(n, v) for n, v in flags if n != "enable-dp-attention"]
+    # SGLang's deprecated switch moves --dp-size into TP, leaving one replica. A
+    # separate --attn-dp-size can leave replicas active, so don't relax that case.
+    legacy = engine == "sglang" and "enable-dp-attention" in by_name and not (
+        "attn-dp-size" in by_name or "attention-data-parallel-size" in by_name)
+    allowed = ("dp-size", "data-parallel-size") if legacy else ()
+    refused = [n for n in by_name if n in REFUSED[engine] and n not in allowed]
     if refused:  # before any other reading: whatever else the command says, rigtune cannot plan its launch
         raise Unmodelled(refused)
+    fixed = explicit_parallel_flags(by_name)
+    if fixed:
+        for name in by_name:
+            if name in OWNED[engine] and name not in SERVER_FLAGS and name != "attention-backend":
+                raise ValueError(f"--{name} cannot be preserved for an explicit parallel seed. Use a recipe instead")
+        if "attention-backend" in by_name:
+            _pass_through(seed, "attention-backend", by_name["attention-backend"])
+            flags = [(n, v) for n, v in flags if n != "attention-backend"]
+    original_notes = list(notes)
     (_read_vllm if engine == "vllm" else _read_sglang)(seed, flags)
+    if engine == "vllm" and "data-parallel-size" in by_name:
+        # vLLM's TP is per group. Config.tp counts all GPUs for this one launch.
+        groups = _int("data-parallel-size", by_name["data-parallel-size"])
+        seed.fields["tp"] = seed.fields.get("tp", 1) * groups
+    for name in allowed:
+        if name in by_name and seed.fields.get("tp", 1) % _int(name, by_name[name]):
+            raise ValueError(f"--{name} must divide --tp-size with --enable-dp-attention")
     dtype = seed.fields.pop("dtype_given", None)
     if dtype is not None:
         if "quant" in seed.fields:
@@ -596,6 +653,26 @@ def parse_command(command: str) -> Seed:
             seed.fields["quant"] = dtype
     if not seed.model:
         raise ValueError("the command names no model")
+    if fixed:
+        # Reuse only validated settings. In particular never copy the raw argv (credentials,
+        # server address, TLS material or paths to a flags file) into a saved profile.
+        keep = {"dtype", "quantization", "max-model-len", "max-num-seqs", "gpu-memory-utilization",
+                "max-num-batched-tokens", "chunked-prefill-size", "context-length", "max-running-requests",
+                "mem-fraction-static", *SGLANG_SPEC_READ}
+        if "speculative-config" in by_name:
+            spec = _json_value("speculative-config", by_name["speculative-config"])
+            if set(spec) - {"method", "num_speculative_tokens", "model", "prompt_lookup_min", "prompt_lookup_max"}:
+                raise ValueError("use a recipe to keep custom speculative-config fields with a parallel seed")
+            keep.add("speculative-config")
+        seed.fixed_args = dict(seed.extra)
+        seed.notes = original_notes
+        for name, value in by_name.items():
+            if name in keep:
+                seed.fixed_args[name.replace("-", "_")] = json.dumps(value) if isinstance(value, dict) else value
+            elif name in SECRET[engine] or name in SERVER_FLAGS or is_tls(name):
+                seed.notes.append(f"--{name} is not kept in the engine command")
+            elif engine == "sglang" and name.startswith("speculative-"):
+                raise ValueError(f"use a recipe to keep --{name} with a parallel seed")
     if seed.extra:  # said once, not once per flag: a real command carries a dozen
         seed.notes.append(f"passed to {engine} unchanged, not tuned: {', '.join(passed_through(seed.extra))}")
     return seed

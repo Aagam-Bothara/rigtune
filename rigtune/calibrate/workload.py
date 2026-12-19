@@ -156,7 +156,8 @@ class Workload:
         if self.sessions:
             turns = (sum(s.turns for s in self.session_list) / len(self.session_list) if self.session_list
                      else float(self.turns_cap))
-            n = sessions_for(self.turn_budget(concurrency), turns, self.pool_at(concurrency))
+            # One per user at least: long sessions hold the level's turns in fewer, and then fewer users ever send.
+            n = max(concurrency, sessions_for(self.turn_budget(concurrency), turns, self.pool_at(concurrency)))
             if self.finish_sessions:
                 longest = max((s.turns for s in self.session_list), default=self.turns_cap)
                 n += filler_sessions(concurrency, self.pool_at(concurrency), longest, turns)
@@ -667,7 +668,9 @@ def _session_workload(p: Path, sessions: List[Session], t: Workload, session_poo
     budgets = [turn_budget(c, per_slot, pc, per_session) for c, pc in zip(t.concurrencies, pools)]
     longest_turns = max(s.turns for s in replayed)
     # finish mode's fillers, as level_requests counts them, so each level is dealt sessions enough for them too
-    want = max(sessions_for(b, mean_turns, pc)
+    if any(sessions_for(b, mean_turns, pc) < c for c, b, pc in zip(t.concurrencies, budgets, pools)):
+        name += "-full"  # before 0.7 such a level drew too few sessions for its users: its profiles are another load's
+    want = max(max(c, sessions_for(b, mean_turns, pc))
                + (filler_sessions(c, pc, longest_turns, mean_turns) if finish_sessions else 0)
                for c, b, pc in zip(t.concurrencies, budgets, pools))
     # Every level, and every level's close-call re-measure, gets sessions of its own (measure._level_workload).

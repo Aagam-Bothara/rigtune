@@ -21,6 +21,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import math
+import os
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -35,7 +36,10 @@ from rigtune.calibrate.objectives import (METRICS, Constraints, MixScore, Ranked
                                           ranked_level, resolve_goal, strict_refusal, variant_key)
 from rigtune.calibrate.workload import Workload, with_minimum_requests
 from rigtune.disagg import ProcessServer, _free_ports, nvidia_gpus
-from rigtune.models import Config, HardwareDescriptor, PreparedModel, Profile, TrialMetrics, TrialResult
+from rigtune.memlog import MeasuredMemory, parse_log
+from rigtune.models import (ArchInfo, Config, GPUInfo, HardwareDescriptor, MemoryEstimate, MemoryObservation,
+                            PreparedModel, Profile, TrialMetrics, TrialResult)
+from rigtune.quantized import is_stored
 from rigtune.serve.affinity import POLL_S
 from rigtune.serve.hybrid import SpilloverTarget
 from rigtune.serve.proxy import create_app
@@ -46,15 +50,21 @@ LAYOUTS = ("single", "replicas", "tp", "auto")
 
 
 def _strip(cfg: Config) -> Config:
-    # No KV-cache tier either: its host RAM was budgeted for one engine on one GPU (pipeline.tier_variants_fn)
+    # No KV-cache tier either: the single-GPU pick's was budgeted for one engine (pipeline.tier_variants_fn)
     return cfg.model_copy(update={"power_limit_w": None, "sm_clock_mhz": None, "tp": 1, "kv_tier": None})
 
 
 def _replica_cfg(cfg: Config) -> Config:
     """What each replica runs: the configuration stripped of what one GPU's budget set, at its own tp (1 for one
-    engine per GPU; more for replicas of tensor-parallel engines, with their memory fraction capped)."""
+    engine per GPU; more for replicas of tensor-parallel engines, with their memory fraction capped). A KV-cache tier
+    stays on one-GPU engines: it was sized for all of them (pipeline.tier_variants_fn), since calibrate_layout starts
+    the replicas from the single-GPU pick without its own. Each engine's is separate: vLLM names its file in /dev/shm
+    by a random engine id (0.33.0 v1/kv_offload/cpu/shared_offload_region.py line 128, config/kv_transfer.py line
+    112), and SGLang's pool is the process's own memory."""
+    if cfg.dcp > 1 or cfg.attn_dp > 1:
+        raise ValueError("DCP and attention DP are not supported in a replica group")
     tp = max(1, cfg.tp or 1)
-    out = _strip(cfg).model_copy(update={"tp": tp})
+    out = _strip(cfg).model_copy(update={"tp": tp, "kv_tier": cfg.kv_tier if tp == 1 else None})
     if tp > 1 and out.gpu_memory_utilization is not None:
         out = out.model_copy(update={"gpu_memory_utilization": min(out.gpu_memory_utilization,
                                                                    TP_MAX_GPU_MEMORY_UTILIZATION)})
@@ -76,7 +86,7 @@ def create_lb_app(upstreams: List[str], profile: Optional[Profile] = None,
                   status_fn: Optional[Callable[[], Dict[str, Any]]] = None,
                   request_timeout: Optional[float] = None, spillover: Optional[SpilloverTarget] = None,
                   max_local_in_flight: Optional[int] = None, gpu_hourly_usd: Optional[float] = None,
-                  poll_s: Optional[float] = POLL_S) -> FastAPI:
+                  poll_s: Optional[float] = POLL_S, routing: str = "balanced") -> FastAPI:
     """OpenAI-compatible front end over N identical engines: the single-engine proxy with `replicas`, which sends
     each request to the replica where it costs least (rigtune.serve.affinity.Balancer). With `spillover`, the
     requests past `max_local_in_flight` over all the replicas go to it, as for one engine."""
@@ -84,7 +94,7 @@ def create_lb_app(upstreams: List[str], profile: Optional[Profile] = None,
         raise ValueError("load balancer needs at least one upstream")
     return create_app(upstreams[0], profile=profile, status_fn=status_fn, request_timeout=request_timeout,
                       replicas=upstreams, spillover=spillover, max_local_in_flight=max_local_in_flight,
-                      gpu_hourly_usd=gpu_hourly_usd, poll_s=poll_s)
+                      gpu_hourly_usd=gpu_hourly_usd, poll_s=poll_s, routing=routing)
 
 
 # --------------------------------------------------------------------------- replicas
@@ -116,13 +126,20 @@ def launch_replicas(backend: BaseBackend, cfg: Config, model: PreparedModel, gpu
     groups = gpu_groups(gpus, cfg.tp)
     ports = _free_ports(len(groups))
     stamp = int(time.time())
-    procs = []
-    for group, port in zip(groups, ports):
-        spec = backend.replica_launch_spec(cfg, model, port, group)
-        log = log_dir / f"{stamp}_replica{'-'.join(map(str, group))}.log" if log_dir else None
-        procs.append(Process(spec, port, f"http://127.0.0.1:{port}{backend.health_path}", log_path=log).start())
-    rs = ReplicaSet(procs)
-    if not all(p.wait_ready(timeout=startup_timeout) for p in procs):
+    rs = ReplicaSet([])
+    procs = rs.processes
+    try:
+        for group, port in zip(groups, ports):
+            spec = backend.replica_launch_spec(cfg, model, port, group)
+            log = log_dir / f"{stamp}_replica{'-'.join(map(str, group))}.log" if log_dir else None
+            proc = Process(spec, port, f"http://127.0.0.1:{port}{backend.health_path}", log_path=log)
+            procs.append(proc)  # before it starts: an interrupt during the start must find it
+            proc.start()
+        ready = all(p.wait_ready(timeout=startup_timeout) for p in procs)
+    except BaseException:  # Ctrl+C included: the caller never gets the set, so nobody else could stop them
+        rs.stop()
+        raise
+    if not ready:
         err = "replicas failed to start: " + ", ".join(f"GPU {','.join(map(str, g))} rc={p.returncode()}"
                                                        for g, p in zip(groups, procs))
         tail = next((p.tail_log(10) for p in procs if p.tail_log(10)), "")
@@ -131,13 +148,33 @@ def launch_replicas(backend: BaseBackend, cfg: Config, model: PreparedModel, gpu
     return rs, None
 
 
+# One Python client cannot drive several engines: a replicas trial's load comes from this many processes per engine.
+GENERATORS_PER_REPLICA = 2
+
+
+def all_generators(workload: Workload, users: int, replicas: int) -> float:
+    """What to multiply a replicas trial's `working_set_tokens` and `working_set_sessions` by at a level of `users`, for
+    all the level's sessions. Its load generators each replay sessions of their own (calibrate/measure.py _drive_clients),
+    and the level records the largest working set any one of them saw and the sessions behind it: all the sessions live
+    over the most in one. The peaks of the processes need not fall together, so it can overstate."""
+    from rigtune.calibrate.measure import _apportion, _split_level
+
+    dealt = _split_level(list(range(workload.level_requests(users))), GENERATORS_PER_REPLICA * replicas, users,
+                         sessions=True)
+    pools = _apportion(workload.session_pool, [u for _, u in dealt])
+    live = [min(len(sessions), max(u, dataclasses.replace(workload, session_pool=pool).pool_at(u)))
+            for (sessions, u), pool in zip(dealt, pools)]
+    return sum(live) / max(live) if live else 1.0
+
+
 class LayoutTrialRunner:
     """Measure N replicas end to end through the load balancer."""
 
     def __init__(self, backend: BaseBackend, model: PreparedModel, hw: HardwareDescriptor, workload: Workload,
                  log_dir: Optional[Path] = None, startup_timeout: float = 900.0,
                  request_timeout: float = 180.0, answers: bool = False, gate: Optional[Any] = None,
-                 on_level: Optional[Callable[[int, list], None]] = None, remeasure: bool = True):
+                 on_level: Optional[Callable[[int, list], None]] = None, remeasure: bool = True,
+                 read_pools: bool = False):
         self.backend = backend
         self.model = model
         self.hw = hw
@@ -148,10 +185,25 @@ class LayoutTrialRunner:
         self.answers = answers  # record each level's AnswerStats (compare --verdict)
         self.gate = gate  # grades the replicas' answers through the balancer (compare --check-answers)
         self.on_level = on_level  # given each level's requests as measured (compare --verdict)
+        self.read_pools = read_pools  # record the GPU cache pool an engine logged (--kv-tier auto)
         # Levels the doctor may still measure again over the layout stage's trials; None (compare): never.
         self.redos: Optional[doctor.Redos] = doctor.Redos() if remeasure else None
         self.memory_floor = doctor.shared_floor()  # each GPU's lowest memory in use: a launch waits for it
         self.sleep: Callable[[float], None] = time.sleep
+
+    def _pool(self, rs: ReplicaSet) -> Optional[MemoryObservation]:
+        """The GPU cache pool of the engine that logged the smallest, over those whose log gives one; None when none
+        does. Without a prediction, so it is no observation of the memory planner's (memcal.observations_from_trials)."""
+        known: List[float] = []
+        for p in rs.processes:
+            try:
+                mb = parse_log(self.backend.name, p.tail_log(1_000_000)).kv_mb
+            except Exception as exc:  # a log that cannot be read costs the figure, never the trial
+                logger.warning("an engine's cache pool was not read from its log: %s", type(exc).__name__)
+                continue
+            if mb:
+                known.append(mb)
+        return MemoryObservation(measured=MeasuredMemory(kv_mb=min(known))) if known else None
 
     def run_replicas(self, cfg: Config, gpus: List[int], stage: str) -> TrialResult:
         """Replicas of `cfg` on `gpus`: one per GPU, or one per group of cfg.tp GPUs (TP x DP)."""
@@ -165,21 +217,26 @@ class LayoutTrialRunner:
                                replicas=len(groups))
         lb = None
         try:
+            memory = self._pool(rs) if self.read_pools else None  # now, before requests fill the logs
             lb = ProcessServer("lb", rs.urls, request_timeout=self.request_timeout,
                                log_path=(self.log_dir / f"{int(time.time())}_router.log") if self.log_dir else None
                                ).start()
             hooks = self.backend.workload_hooks(self.hw, self.model)
             if hooks.gpu_ids:
                 hooks = dataclasses.replace(hooks, gpu_ids=used)
-            # Two load-generator processes per replica: one Python client cannot drive several engines.
+            if cfg.kv_tier is not None:  # where its cached tokens came from, as on a one-engine tier trial
+                hooks = dataclasses.replace(hooks, tier_report=True,
+                                            tier_details_field=self.backend.tier_details_field())
             more: Dict[str, Any] = {"answers": True} if self.answers else {}  # unchanged unless asked
             if self.on_level is not None:
                 more["on_level"] = self.on_level
+            if stage == "layout" or self.workload.overload:  # compare: as its other rows, only under --overload
+                more["watch"] = rs.urls  # each engine's KV cache, which the balancer does not report
             m = run_trial(lb.url, hooks, self.workload, pid=None, request_timeout=self.request_timeout, redo=self.redos,
-                          clients=2 * len(groups), **more)
+                          clients=GENERATORS_PER_REPLICA * len(groups), **more)
             if self.gate is not None and m.ok:  # the replicas are up and warm: grade them here
                 self.gate.record(lb.url, hooks.model_name, cfg)
-            return TrialResult(config=cfg, stage=stage, metrics=m, replicas=len(groups),
+            return TrialResult(config=cfg, stage=stage, metrics=m, replicas=len(groups), memory=memory,
                                error=None if m.ok else m.failure_summary())
         except Exception as exc:
             logger.exception("replica trial crashed")
@@ -196,16 +253,17 @@ class ReplicaSupervisor:
 
     def __init__(self, backend: BaseBackend, cfg: Config, model: PreparedModel, gpus: List[int],
                  log_dir: Optional[Path] = None, startup_timeout: float = 900.0, health_interval: float = 5.0):
-        from rigtune.serve.supervisor import Supervisor
+        from rigtune.serve.supervisor import Supervisor, TierRoom
 
         cfg = _replica_cfg(cfg)
+        self.tier_room = TierRoom() if cfg.kv_tier is not None else None
         self.groups = gpu_groups(gpus, cfg.tp)
         self.gpus = [g for group in self.groups for g in group]
         self.supervisors = [
             Supervisor(backend, cfg, model,
                        log_path=(log_dir / f"serve-replica{'-'.join(map(str, group))}.log") if log_dir else None,
                        startup_timeout=startup_timeout, health_interval=health_interval,
-                       gpu_index=group[0] if len(group) == 1 else group)
+                       gpu_index=group[0] if len(group) == 1 else group, tier_room=self.tier_room)
             for group in self.groups
         ]
 
@@ -214,14 +272,24 @@ class ReplicaSupervisor:
         return [s.base_url for s in self.supervisors]
 
     def start(self) -> None:
-        started = []
+        one = self.supervisors[0]
+        if one.cfg.kv_tier is not None:  # every engine's tier together, before any engine takes its own
+            from rigtune.serve.supervisor import tier_warning
+
+            warning = tier_warning(one.backend, one.model, one.cfg, engines=len(self.supervisors))
+            if warning:
+                for s in self.supervisors:
+                    s.drop_tier(warning)
+            else:  # none has taken its own yet
+                self.tier_room.starting.update(self.supervisors)
         try:
             for s in self.supervisors:
                 s.start()
-                started.append(s)
-        except Exception:
-            for s in started:
+        except BaseException:  # Ctrl+C too: it mostly comes while an engine loads, inside that one's start()
+            for s in self.supervisors:  # the one that was starting has a process as well; the rest have none
                 s.stop()
+                if self.tier_room is not None:
+                    self.tier_room.settled(s)
             raise
 
     def healthy(self) -> bool:
@@ -243,6 +311,150 @@ class ReplicaSupervisor:
 # Memory fraction for tensor-parallel engines. NCCL's buffers and the sharded engine's extra graphs
 # live outside the planner's model: at 0.95, a 2-way engine ran out of memory on each of two A40s.
 TP_MAX_GPU_MEMORY_UTILIZATION = 0.90
+
+
+def _tp_devices(hw: HardwareDescriptor) -> List[GPUInfo]:
+    """Restore CUDA's requested order after hardware.visible_gpus filtered the probe in NVML order."""
+    gpus = nvidia_gpus(hw)
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible is None:
+        return gpus
+    ordered: List[GPUInfo] = []
+    for token in visible.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        matches = [g for g in gpus if str(g.index) == token or (g.uuid and g.uuid.startswith(token))]
+        if len(matches) != 1 or matches[0] in ordered:
+            return []  # an ambiguous UUID or repeated device cannot establish a fit
+        ordered.append(matches[0])
+    return ordered
+
+
+def _fp8_split_reason(a: ArchInfo, tp: int) -> Optional[str]:
+    """Check ordinary block FP8 shards without relying on backend-specific scale refinement or padding."""
+    if a.tp_fp8_block is None:
+        return None
+    if not a.tp_fp8_block:
+        return "unknown FP8 block shape"
+    block_n, block_k = a.tp_fp8_block
+    # Merged gate/up outputs and expert weights must align even on one GPU. Row-parallel
+    # input alignment applies only when split (vLLM fp8_utils.py:1318-1373, SGLang fp8.py:592-610,1584-1601).
+    for width in a.tp_intermediate_sizes:
+        shard = width // tp
+        if shard % block_n or (tp > 1 and shard % block_k):
+            return f"cannot verify FP8 gate/up and down projections with intermediate shard {shard}"
+
+    heads = a.num_attention_heads // tp
+    if a.mla_head_dim is not None:
+        if tp == 1:  # MLA's Q and KV expansion projections are separate, unsharded matrices here.
+            return None
+        nope, rope, value = a.tp_mla_dims
+        if not (nope and rope and value):
+            return "unknown FP8 MLA projection dimensions"
+        # deepseek_v2.py (vLLM:1031-1112, SGLang:2051-2162) shards the B and output projections.
+        if heads * (nope + rope) % block_n or heads * (nope + value) % block_n or heads * value % block_k:
+            return "cannot verify FP8 MLA Q, KV and output projection alignment"
+    else:
+        # A copied K or V head is still a full output partition of the merged QKV matrix.
+        for kv, dim in ((a.num_kv_heads, a.head_dim), (a.full_kv_heads, a.full_head_dim or a.head_dim)):
+            if kv is None:
+                continue
+            q, k = heads * dim, max(1, kv // tp) * dim
+            if q % block_n or k % block_n or (tp > 1 and q % block_k):
+                return "cannot verify FP8 QKV and output projection alignment"
+    return None
+
+
+def _tp_width_reason(model: PreparedModel, tp: int) -> Optional[str]:
+    """Return the first split we cannot establish before considering memory savings."""
+    a = model.arch
+    if a.num_attention_heads <= 0 or a.num_attention_heads % tp:
+        return "query heads do not split evenly"
+    if a.mla_head_dim is None:
+        for heads in (a.num_kv_heads, a.full_kv_heads):
+            if heads is not None and (heads <= 0 or (heads % tp and tp % heads)):
+                return "KV heads cannot split or replicate evenly"
+    if tp > 1 and any(n <= 0 or n % tp for n in a.tp_linear_heads):
+        return "linear attention key or value heads are missing or do not split evenly"
+    # SGLang deepseek_v2.py:714-718, deepseek.py:119-124 and qwen3_moe.py:243-250 check MoE TP.
+    if model.backend == "sglang" and a.routed_experts and tp > a.routed_experts:
+        return "more ranks than routed experts"
+    if any(width % tp for width in a.tp_intermediate_sizes):
+        return "an MLP or expert intermediate width does not split evenly"
+    return _fp8_split_reason(a, tp)
+
+
+def smallest_tp_plan(
+    hw: HardwareDescriptor,
+    model: PreparedModel,
+    grid: Sequence[Config],
+    backend: BaseBackend,
+) -> List[Tuple[Config, MemoryEstimate]]:
+    """Give an unseeded search its first fitting grid, at one width only. Never launch or widen a user command.
+
+    Use the engine's visible card order. Keep the estimate with least room to spare for each
+    survivor. A model that leaves a card idle can still be the smallest fitting split.
+    """
+    from rigtune.memory import mla_size_note, plan
+
+    gpus = _tp_devices(hw)
+    if not gpus or not backend.supports_tp or backend.name != model.backend:
+        return []
+    # Ordinary plans retain the legacy K/V approximation. Never use it to pick a GPU count.
+    if reason := mla_size_note(model):
+        logger.info("Skipping automatic TP for %s: %s", backend.name, reason)
+        return []
+    verified = []
+    for c in grid:
+        if reason := mla_size_note(model, c):
+            logger.info("Skipping automatic TP for %s: %s", c.key(), reason)
+        else:
+            verified.append(c)
+    if not verified:
+        return []
+    # Device defaults (e.g. prefill budget and sliding window pool) depend on the selected card.
+    # Workspace and margin overrides are calibrated against the complete machine's hardware hash.
+    machine = backend.memory_model(hw)
+    ranks = []
+    for tp in range(1, len(gpus) + 1):
+        reason = _tp_width_reason(model, tp)
+        if reason:
+            logger.info("Skipping %s TP%d: %s", backend.name, tp, reason)
+            continue
+        candidates: Dict[str, Config] = {}
+        for c in verified:
+            if c.tp != 1 or c.backend != backend.name or c.quant not in model.weights_bytes:
+                continue
+            cfg = c if tp == 1 else _replica_cfg(c.model_copy(update={"tp": tp}))
+            if not backend.known_failure(cfg) and not backend.config_refusal(cfg, model):
+                candidates.setdefault(cfg.key(), cfg)  # different fractions can meet at the TP cap
+
+        remaining = list(candidates.values())
+        limiting: Dict[str, MemoryEstimate] = {}
+        for i, gpu in enumerate(gpus[:tp]):
+            if not remaining:
+                break
+            if i == len(ranks):
+                rank = hw.model_copy(update={"gpus": [gpu]})
+                mm = backend.memory_model(rank)
+                if machine.calibrated:
+                    mm.runtime_workspace = machine.runtime_workspace
+                    mm.margin_fraction = machine.margin_fraction
+                    mm.calibrated = True
+                ranks.append((rank, mm, backend.supported_quants(rank), backend.kv_dtypes(rank)))
+            rank, mm, supported, kv = ranks[i]
+            remaining = [c for c in remaining if (is_stored(c.quant) or c.quant in supported)
+                         and (c.kv_dtype == "auto" or c.kv_dtype in kv)]
+            rows = plan(rank, model, remaining, mm)
+            remaining = [c for c, _ in rows]
+            for _, est in rows:
+                prior = limiting.get(est.config_key)
+                if prior is None or est.budget - est.total < prior.budget - prior.total:
+                    limiting[est.config_key] = est
+        if remaining:
+            return [(c, limiting[c.key()]) for c in remaining]
+    return []
 
 
 def tp_candidates(cfg: Config, n: int) -> List[Config]:
@@ -270,12 +482,27 @@ def tp_replica_candidates(cfg: Config, n: int) -> List[Config]:
     return out
 
 
-def _shape(r: TrialResult) -> str:
+def _wider(model: PreparedModel, start: int, n: int) -> Tuple[List[int], Optional[int]]:
+    """For a model that needs `start` GPUs: (the widths to run replicas of, the width to spread one engine over), on n
+    GPUs. Only widths the engines can split the model into, as the search for `start` judged them."""
+    legal = [tp for tp in range(start, n + 1) if tp == start or _tp_width_reason(model, tp) is None]
+    doubled = [tp for tp in legal if n // tp >= 2]
+    widest = legal[-1]
+    return doubled, widest if widest > start else None
+
+
+def _shape(r: Any) -> str:
     """How a trial is laid out, in words."""
     if r.replicas <= 1 and (r.config.tp or 1) <= 1:
         return "one GPU"
     if r.replicas > 1 and r.config.tp > 1:
         return f"{r.replicas} replicas of tp={r.config.tp}"
+    if r.config.attn_dp > 1:
+        from rigtune.parallel import attention_label
+
+        return attention_label(r.config)
+    if r.config.dcp > 1:
+        return f"tp={r.config.tp}, dcp={r.config.dcp}"
     return f"{r.replicas} replicas" if r.replicas > 1 else f"tp={r.config.tp}"
 
 
@@ -285,7 +512,7 @@ def _fallback(base: Profile, layout: str, reason: str) -> Profile:
     out = base.model_copy(deep=True)
     out.layout = "auto"
     out.options = {**base.options, "layout": "auto"}
-    out.notes = list(base.notes) + [f"--layout auto: {reason}; serving on one GPU"]
+    out.notes = list(base.notes) + [f"--layout auto: {reason}; serving on {_shape(base)}"]
     return out
 
 
@@ -317,6 +544,13 @@ class MixChoice:
     calibrated: MixScore
     rows: List[TrialResult]
     notes: List[str]
+
+
+def _mix_ties(fine: Sequence[MixScore], band: float) -> List[MixScore]:
+    """An automatic split must beat every feasible ordinary layout outside the noise band."""
+    tied = [s for s in fine if s.feasible and s.total >= fine[0].total * band]
+    ordinary = [s for s in tied if s.result.config.dcp == s.result.config.attn_dp == 1]
+    return ordinary or tied
 
 
 def _layout_pick(results: Sequence[TrialResult], objective: str, cons: Optional[Constraints],
@@ -357,9 +591,10 @@ def _layout_pick(results: Sequence[TrialResult], objective: str, cons: Optional[
         return first, [f"layout pick: no layout met the {objective} limits at every level of users measured "
                        f"({users}); the pick without weighing is served"]
     band = 1 - max((cons or Constraints()).noise_tolerance, 0.0)
-    if was.feasible and was.total >= fine[0].total * band:
+    tied = _mix_ties(fine, band)
+    if any(s is was for s in tied):
         return first, []
-    chosen, _ = pick([s.result for s in fine if s.total >= fine[0].total * band], objective, held, prefer=prefer)
+    chosen, _ = pick([s.result for s in tied], objective, held, prefer=prefer)
     top = next(s for s in fine if s.result is chosen)
     # A trial of `pool` measured at too few levels to be weighed (one GPU, whose search stops at its busiest level
     # within the limits) that measurably beats that best at a level it measured, within the limits there: the best
@@ -432,11 +667,8 @@ def choose_for_mix(profile: Profile, mix: Dict[int, float]) -> MixChoice:
                          f"({levels} users): " + "; ".join(f"{layout_label(s.result, rows)} missed them at "
                                                           f"{', '.join(map(str, s.missed))}" for s in scores[:3])
                          + (f"; some layout met them at {', '.join(map(str, within))} users" if within else ""))
-    served = top
-    # Calibration's pick stays unless the mix's best beats it by more than the noise band ties are judged within:
-    # a twin of it a shade ahead (another batch of the same shape, say) is no reason to serve something else.
-    if was.feasible and was.total >= top.total * (1 - max(cons.noise_tolerance, 0.0)):
-        served = was
+    tied = _mix_ties(scores, 1 - max(cons.noise_tolerance, 0.0))
+    served = was if any(s is was for s in tied) else tied[0]
     mix_text = ",".join(f"{n}={w:.2g}" for n, w in mix.items())
     note = (f"traffic mix {mix_text}: serving {layout_label(served.result, rows)}, {served.total:.0%} of the best "
             "at each level of the mix, weighted")
@@ -462,6 +694,11 @@ def repick_for_mix(profile: Profile, mix: Dict[int, float], launch_args: Callabl
         cons = recorded_constraints(profile.calibration_constraints)
         out.config = chosen.config
         out.replicas = chosen.replicas
+        # The original pick's cache checks did not cover the rest of the table.
+        from rigtune.cache import parallel_error
+
+        if why := parallel_error(out, out.hardware):
+            raise ValueError(why)
         out.launch_args = launch_args(chosen.config)
         out.served_concurrency = (capacity_level(chosen, profile.objective, cons)
                                   or ranked_level(chosen, choice.rows, profile.objective, cons))
@@ -477,7 +714,7 @@ def repick_for_mix(profile: Profile, mix: Dict[int, float], launch_args: Callabl
 
 # Settings that tell apart two trials of one shape (the batch tp_candidates doubles, or what tuning changed).
 _LABEL_FIELDS = (("batch", "batch"), ("kv_dtype", "KV"), ("prefill_budget", "token budget"), ("kernels", "kernels"),
-                 ("gpu_memory_utilization", "memory"), ("spec_decode", "drafting"))
+                 ("gpu_memory_utilization", "memory"), ("spec_decode", "drafting"), ("kv_tier", "KV-cache tier"))
 
 
 def layout_label(r: TrialResult, rows: Sequence[TrialResult]) -> str:
@@ -489,7 +726,8 @@ def layout_label(r: TrialResult, rows: Sequence[TrialResult]) -> str:
     for field, words in _LABEL_FIELDS:
         if len({repr(getattr(x.config, field)) for x in twins}) > 1:
             v = getattr(r.config, field)
-            parts.append(f"{words} " + ("default" if v is None else f"{v:.2f}" if isinstance(v, float) else str(v)))
+            unset = "none" if field == "kv_tier" else "default"
+            parts.append(f"{words} " + (unset if v is None else f"{v:.2f}" if isinstance(v, float) else str(v)))
     return ", ".join(parts)
 
 
@@ -566,9 +804,13 @@ def _level_notes(chosen: TrialResult, pool: Sequence[TrialResult], objective: st
 LAYOUT_TUNE_TRIALS = 4
 
 
-def _shape_of(r: TrialResult) -> Tuple[int, int]:
-    """(replicas, tensor-parallel size): what makes two trials the same layout."""
-    return (max(1, r.replicas), max(1, r.config.tp or 1))
+_Shape = Tuple[int, ...]
+
+
+def _shape_of(r: TrialResult) -> _Shape:
+    """Group only trials with the same replica count, GPU width and cache split."""
+    ordinary = (max(1, r.replicas), max(1, r.config.tp or 1))
+    return ordinary if r.config.dcp == r.config.attn_dp == 1 else ordinary + (r.config.dcp, r.config.attn_dp)
 
 
 def _tuning_steps(backend: BaseBackend) -> List[Tuple[str, Callable[[Config], Optional[Config]]]]:
@@ -646,11 +888,11 @@ def _beats(new: TrialResult, old: TrialResult, start: TrialResult, home: Optiona
 def _tune_layouts(results: List[TrialResult], ref: Optional[TrialResult], objective: str,
                   cons: Optional[Constraints], backend: BaseBackend, hw: HardwareDescriptor, model: PreparedModel,
                   run: Callable[[Config, int], TrialResult], trials: int,
-                  auto: bool) -> Tuple[List[str], Dict[Tuple[int, int], TrialResult]]:
+                  auto: bool) -> Tuple[List[str], Dict[_Shape, TrialResult]]:
     """Tune layouts for themselves, from each one's best trial, one setting at a time: the layout the pick would
     serve (else, when one GPU would be served, the best layout) judged as the pick is, and each other layout best
     at some level of users judged at those levels. `run(cfg, replicas)` measures and records one trial; at most
-    `trials` run in all, a setting for each layout in turn, the served one first. Returns what each did, for the
+    `trials` ordinary changes run in all. The optional split is separate. Returns what each did, for the
     notes, and the trial each layout's tuning ended at, which the pick then prefers in a tie as the tuning did
     (_pick_tuned)."""
     from types import SimpleNamespace
@@ -663,14 +905,14 @@ def _tune_layouts(results: List[TrialResult], ref: Optional[TrialResult], object
     pool = ([ref] if ref is not None else []) + ok
     served, _ = _layout_pick(pool if auto else ok, objective, cons)
     lead = served if served is not ref else _layout_pick(ok, objective, cons)[0]  # else the best layout
-    home: Dict[Tuple[int, int], Optional[List[int]]] = {_shape_of(lead): None}  # None: judged as the pick is
+    home: Dict[_Shape, Optional[List[int]]] = {_shape_of(lead): None}  # None: judged as the pick is
     for level, ranked in rank_by_level(pool, objective, cons).items():
         shape = _shape_of(ranked[0].result)
         if ranked[0].result is not ref and home.get(shape, []) is not None:
             home.setdefault(shape, []).append(level)
     order = list(home)  # the lead first, then the others in level order
     judged = pool if auto else ok  # what the pick chooses among, and so what sets its limits; grows with each trial
-    current: Dict[Tuple[int, int], TrialResult] = {}
+    current: Dict[_Shape, TrialResult] = {}
     for shape in order:
         mine = [r for r in ok if _shape_of(r) == shape]
         current[shape] = lead if shape == _shape_of(lead) else mine[0]
@@ -679,7 +921,7 @@ def _tune_layouts(results: List[TrialResult], ref: Optional[TrialResult], object
                 current[shape] = r
     start = dict(current)  # where each layout's tuning begins: no chain of ties may end measurably below it
     steps = {shape: _tuning_steps(backend) for shape in order}
-    tried: Dict[Tuple[int, int], List[str]] = {shape: [] for shape in order}
+    tried: Dict[_Shape, List[str]] = {shape: [] for shape in order}
     measured = {(_shape_of(r), r.config.key()) for r in results}
     fits = combination_fits(hw, {backend.name: backend}, SimpleNamespace(prepared={backend.name: model}))
     left = trials
@@ -705,7 +947,7 @@ def _tune_layouts(results: List[TrialResult], ref: Optional[TrialResult], object
         levels = home[shape]
         why = (f"best at {', '.join(str(c) for c in levels)} users, judged there" if levels is not None
                else "the layout the pick would serve, judged as the pick is" if served is not ref
-               else "the best layout, one GPU measuring best, judged as the pick is")
+               else f"the best layout, {_shape(ref)} measuring best, judged as the pick is")
         said = list(tried[shape])
         left_out = [w for w, change in steps[shape] if (c := change(current[shape].config)) is not None
                     and (shape, c.key()) not in measured and fits(c)]
@@ -718,13 +960,244 @@ def _tune_layouts(results: List[TrialResult], ref: Optional[TrialResult], object
 
 
 def _pick_tuned(results: Sequence[TrialResult], objective: str, cons: Optional[Constraints],
-                ends: Dict[Tuple[int, int], TrialResult]) -> Tuple[Optional[TrialResult], List[str]]:
+                ends: Dict[_Shape, TrialResult]) -> Tuple[Optional[TrialResult], List[str]]:
     """The layout pick (_layout_pick), where a tie within the winning layout goes to where its tuning ended: a tuning
     keeps a change only where it measurably helps, so the setting it kept is the one served when the two measure
     alike. (the trial; the pick's notes)"""
     first, said = _layout_pick(results, objective, cons)
     end = ends.get(_shape_of(first)) if first is not None else None
-    return _layout_pick(results, objective, cons, prefer=variant_key(end)) if end is not None else (first, said)
+    if end is not None:
+        first, said = _layout_pick(results, objective, cons, prefer=variant_key(end))
+    # Even a losing split sets the relative throughput floor for latency and efficiency.
+    # Otherwise keep a losing split from rescaling the ordinary layouts' per-level scores.
+    relative = objective in ("latency", "efficiency") and (cons is None or cons.tok_s_floor_abs is None)
+    if not relative and first is not None and first.config.dcp == first.config.attn_dp == 1:
+        ordinary = [r for r in results if r.config.dcp == r.config.attn_dp == 1]
+        if len(ordinary) < len(results):
+            return _pick_tuned(ordinary, objective, cons, ends)
+    return first, said
+
+
+def split_devices(hw: HardwareDescriptor, width: int) -> List[GPUInfo]:
+    """CUDA visibility can reorder the cards without changing the hardware hash. Check again on replay."""
+    devices = _tp_devices(hw)[:width]
+    return devices if len(devices) == width and all(g.cc >= (8, 0) for g in devices) else []
+
+
+def _split_fraction(hw: HardwareDescriptor, model: PreparedModel, cfg: Config) -> Config:
+    if cfg.backend != "sglang" or not model.arch.mla_head_dim:
+        return cfg
+    from rigtune.backends.sglang import early_pool_fraction
+
+    cap = cfg.gpu_memory_utilization if cfg.gpu_memory_utilization is not None else 1.0
+    for g in split_devices(hw, cfg.tp):
+        cap = min(cap, early_pool_fraction(cfg, g.vram_total_bytes, g.vram_free_bytes, hw.backend_version("sglang")))
+    return cfg.model_copy(update={"gpu_memory_utilization": cap})
+
+
+def apply_replay_fraction(profile: Profile, hw: Optional[HardwareDescriptor] = None) -> None:
+    """Cap the active launch after traffic selection. Historical rows keep their measured settings."""
+    cfg, model = profile.config, profile.prepared
+    if (cfg.backend != "sglang" or cfg.fixed_parallel or cfg.dcp == cfg.attn_dp == 1
+            or not model or not model.arch.mla_head_dim):
+        return
+    from rigtune.cache import parallel_error
+    from rigtune.hardware import probe
+
+    hw = hw or probe()
+    if why := parallel_error(profile, hw):
+        raise ValueError(why)
+    adjusted = _split_fraction(hw, model, cfg)
+    cap = adjusted.gpu_memory_utilization
+    if not cap or cap < .01:
+        raise ValueError("no space for the SGLang static pool after graph and activation reserves")
+    if cap == cfg.gpu_memory_utilization:
+        return
+    # Preserve the redacted command. Do not edit a config shared with a calibration row.
+    args = list(profile.launch_args)
+    flag = "--mem-fraction-static"
+    if flag in args:
+        i = args.index(flag) + 1
+        args[i:i + 1] = [f"{cap:.2f}"]
+    else:
+        args.extend([flag, f"{cap:.2f}"])
+    profile.config, profile.launch_args = adjusted, args
+    old = f"{cfg.gpu_memory_utilization:.2f}" if cfg.gpu_memory_utilization is not None else "engine default"
+    profile.notes = [*profile.notes, f"SGLang replay changed {flag} from {old} to {cap:.2f} "
+                     "to leave room for graphs and activations on every visible rank."]
+
+
+def _split_fit(hw: HardwareDescriptor, model: PreparedModel, backend: BaseBackend, cfg: Config) -> Optional[str]:
+    """A smaller KV pool alone does not prove every shard fits its actual GPU."""
+    from rigtune.memory import estimate
+    from rigtune.parallel import validate_parallel
+
+    try:
+        validate_parallel(cfg, model.arch)
+    except ValueError as exc:
+        return str(exc)
+    if reason := _tp_width_reason(model, cfg.tp):
+        return reason
+    if cfg.attn_dp > 1 and (reason := _tp_width_reason(model, cfg.tp // cfg.attn_dp)):
+        return reason
+    if why := backend.known_failure(cfg) or backend.config_refusal(cfg, model):
+        return str(why)
+    devices = split_devices(hw, cfg.tp)
+    if not devices:
+        return "requires a known group of Ampere or newer NVIDIA GPUs"
+    for g in devices:
+        rank = hw.model_copy(update={"gpus": [g]})
+        mm = backend.memory_model(rank)
+        precision = "fp8" if cfg.quant == "ckpt-fp8" else cfg.quant
+        if (precision == "fp8" and g.cc < (8, 9)) or precision not in backend.supported_quants(rank):
+            return f"cannot verify precision on GPU {g.index}"
+        sizing = estimate(rank, model, cfg, mm)
+        # SGLang 0.5.23 model_loader/loader.py:1010-1030 constructs 16-bit weights
+        # on device before converting them. Stored FP8 avoids this startup cost.
+        if (cfg.backend == "sglang" and cfg.quant == "fp8"
+                and 2 * sizing.weights + sizing.safety_margin > min(g.vram_total_bytes, g.vram_free_bytes)):
+            return f"cannot fit weights before FP8 conversion on GPU {g.index}"
+        if not sizing.feasible:
+            return f"cannot verify fit on GPU {g.index}"
+    return None
+
+
+def _dcp_trial(row: TrialResult, degrees: Sequence[int]) -> Tuple[Optional[Config], str]:
+    """Use evidence from a single successful level, never an average or a queue alone."""
+    levels = _levels(row)
+    if not any(m.cache_pressure for m in levels):
+        return None, "cache pressure unknown"
+    for m in sorted(levels, key=lambda level: level.concurrency, reverse=True):
+        p = m.cache_pressure
+        if p.get("preempted", 0) > 0:
+            why = "preemptions"
+        elif 0.90 <= p.get("cache_peak", 0) <= 1 and p.get("waiting_peak", 0) > 0:
+            why = "at least 90% KV use and waiting requests"
+        else:
+            continue
+        # Peaks do not measure how many more tokens were wanted. Start with the least communication.
+        return row.config.model_copy(update={"dcp": degrees[0]}), f"{why} at {m.concurrency} users"
+    return None, "no measured KV pressure with contention"
+
+
+def _split_trials(hw: HardwareDescriptor, model: PreparedModel, backend: BaseBackend, base: Profile,
+                  rows: Sequence[TrialResult], run: Optional[Callable[[Config, int], TrialResult]],
+                  objective: str, constraints: Constraints,
+                  tuned: Optional[Dict[_Shape, TrialResult]] = None) -> Tuple[List[str], bool]:
+    """One extra trial on a measured TP control. With run=None just check whether a split is viable."""
+    from rigtune.parallel import choices, control_error
+
+    singles = [r for r in rows if r.ok and r.replicas == 1 and r.config.tp > 1 and r.disagg is None]
+    reason = None
+    if not singles:
+        reason = "no successful single-engine TP measurement"
+    elif hw.backend_version(backend.name) != base.backend_version:
+        reason = "engine version changed"
+    elif base.config.kv_tier or base.disagg is not None:
+        reason = "KV tiers and disaggregation are excluded"
+    if reason:
+        return [f"DCP and attention DP skipped: {reason}"], False
+    best, _ = _layout_pick(singles, objective, constraints)
+    eligible = [r for r in singles if not control_error(r.config)]
+    # A large checkpoint can start at the widest TP, with no layout-stage
+    # controls at all. Its ordinary calibration still measured alternatives.
+    if not eligible and base.config.tp > 1 and best is not None:
+        eligible = [r for r in base.calibration_table
+                    if r.ok and r.replicas == 1 and not r.disagg and not r.metrics.open_loop
+                    and r.config.backend == backend.name and r.config.tp == best.config.tp
+                    and r.config.quant == best.config.quant and r.config.ctx == best.config.ctx
+                    and r.config.text_only == best.config.text_only and not control_error(r.config)
+                    and r.config.attn_dp == r.config.dcp == 1 and r.config.power_limit_w is None
+                    and r.config.sm_clock_mhz is None and r.stage != "layout"]
+    row, _ = _pick_tuned(eligible, objective, constraints, tuned or {}) if eligible else (None, [])
+    if row is None:
+        why = control_error(best.config) if best else None
+        return [f"DCP and attention DP skipped: {why or 'no usable TP control'}"], False
+    options = choices(backend.name, base.backend_version, model.arch, row.config.tp)
+    notes = []
+    if best and control_error(best.config):
+        notes.append(f"using the best eligible TP control {row.config.key()} for splits because "
+                     f"{control_error(best.config)}")
+    spent = False
+
+    def attempt(name: str, cfg: Config, why: str) -> None:
+        nonlocal spent
+        spent = True  # a failed launch also consumes the only split trial
+        if run is None:
+            return
+        before, after = row.config.gpu_memory_utilization, cfg.gpu_memory_utilization
+        if cfg.backend == "sglang" and after is not None and after != before:
+            if before is None:
+                why += f", set --mem-fraction-static to {after:.2f}"
+            else:
+                why += f", lowered --mem-fraction-static from {before:.2f} to {after:.2f}"
+        result = run(cfg, 1)
+        notes.append(f"{name} tried on {_shape(result)}: {why}" + ("" if result.ok else " (trial failed)"))
+
+    if not options.dcp:
+        notes.append("DCP skipped: " + options.reason_for("DCP"))
+    else:
+        proposed, why = _dcp_trial(row, options.dcp)
+        if proposed is not None:
+            proposed = _split_fraction(hw, model, proposed)
+        if proposed is None:
+            notes.append(f"DCP skipped: {why}")
+        elif problem := _split_fit(hw, model, backend, proposed):
+            notes.append(f"DCP skipped: {problem}")
+        else:
+            if proposed.backend == "sglang":
+                why += ", FlashInfer MLA, prefill graphs off, KV pool sized before graph capture"
+            attempt("DCP", proposed, why)
+
+    if spent:
+        notes.append("attention DP skipped: DCP used the single extra trial")
+    elif not options.attn_dp:
+        notes.append("attention DP skipped: " + options.reason_for("attention DP"))
+    elif model.arch.mla_head_dim and not model.arch.routed_experts:
+        notes.append("attention DP skipped: cannot verify routed experts from this profile or checkpoint. "
+                     "Recalibrate if the profile predates saved expert counts.")
+    else:
+        # Two active requests per group at the busiest successful level. Prefer using the
+        # copies already present. With no copies, try just one extra group. Fit before launch.
+        level = max(_levels(row), key=lambda m: min(m.concurrency, m.requests))
+        users = min(level.concurrency, level.requests)
+        heads = 1 if model.arch.mla_head_dim else model.arch.num_kv_heads
+        target = max(options.attn_dp[0], row.config.tp // heads)
+        reason = "too few concurrent requests to keep the groups busy"
+        for a in reversed(options.attn_dp):
+            if a > target or users < 2 * a:
+                continue
+            candidate = _split_fraction(hw, model, row.config.model_copy(update={"attn_dp": a}))
+            if problem := _split_fit(hw, model, backend, candidate):
+                reason = problem
+                if "fit" in problem:
+                    from rigtune.memory import routed_bytes
+
+                    if not routed_bytes(model, candidate):
+                        reason += " (unknown expert sizes, conservative estimate at attention width)"
+                continue
+            attempt("attention DP", candidate, f"MoE at the {level.concurrency}-user setting "
+                    f"({level.requests} requests)")
+            break
+        else:
+            notes.append(f"attention DP skipped: {reason}")
+    return notes, spent
+
+
+def _replica_tier(chosen: TrialResult, objective: str, cons: Constraints, backend: BaseBackend,
+                  hw: HardwareDescriptor, model: PreparedModel, workload: Workload) -> Tuple[Optional[Config], str]:
+    """--kv-tier auto under a layout: (the trial that would be served with a KV-cache tier on each engine, or None
+    where none is worth a trial, a note saying why). The engines offer none with tensor parallelism."""
+    from types import SimpleNamespace
+
+    from rigtune.pipeline import tier_variants_fn
+
+    if chosen.replicas <= 1 or chosen.config.tp > 1:
+        return None, (f"no KV-cache tier tried: {_shape(chosen)} would be served, and under --layout a tier is tried "
+                      "on replicas of one-GPU engines only")
+    variants, note = tier_variants_fn(hw, {backend.name: backend}, SimpleNamespace(prepared={backend.name: model}),
+                                      objective, cons, workload)(chosen)
+    return (variants[0] if variants else None), note or ""
 
 
 def calibrate_layout(
@@ -740,15 +1213,26 @@ def calibrate_layout(
     tp_runner: Optional[Any] = None,
     log_dir: Optional[Path] = None,
     tune_trials: int = LAYOUT_TUNE_TRIALS,
+    kv_tier: str = "off",
 ) -> Profile:
     """Measure multi-GPU layouts around the single-GPU winner, tune the best of them for themselves (up to
-    `tune_trials` more trials), and decide."""
+    `tune_trials` ordinary changes and at most one extra split). With `kv_tier` "auto", replicas that would be served
+    get one more trial, with a host-RAM KV-cache tier on each engine, where their own trial says it can help
+    (_replica_tier); it is served if the pick then chooses it. Layout "tp" never tries one."""
     from rigtune.calibrate.search import SubprocessTrialRunner
     from rigtune.calibrate.workload import get_workload
     from rigtune.memory import estimate
 
     if layout not in ("replicas", "tp", "auto"):
         raise ValueError("calibrate_layout needs layout 'replicas', 'tp' or 'auto'")
+    from rigtune.parallel import explicit_parallel
+
+    if explicit_parallel(base.config):
+        out = base.model_copy(deep=True)
+        out.layout, out.options = layout, {**base.options, "layout": layout}
+        if layout != "replicas" and len(nvidia_gpus(hw)) >= 2:
+            out.notes.append("DCP and attention DP skipped: keeping the explicitly requested parallel layout")
+        return out
     # The single-GPU search's --min-requests holds for the layouts' measurements too.
     workload = with_minimum_requests(workload or get_workload(base.workload),
                                      int(base.options["samples"]) if "samples" in base.options else None)
@@ -756,7 +1240,8 @@ def calibrate_layout(
                                              tpot_ceiling_ms=workload.tpot_ceiling_ms)
     gpus = [g.index for g in nvidia_gpus(hw)]
     if len(gpus) < 2:
-        return _fallback(base, layout, f"multi-GPU layouts need two NVIDIA GPUs; {len(gpus)} visible")
+        why = f"multi-GPU layouts need two NVIDIA GPUs; {len(gpus)} visible"
+        return _fallback(base, layout, why)
     backend = reg[base.backend]
     model = base.prepared_all.get(base.backend) or base.prepared
     if model is None:
@@ -769,6 +1254,15 @@ def calibrate_layout(
         raise RuntimeError("final accuracy certification is not supported for multi-GPU layouts; use --layout single")
     if int(base.options.get("rounds", "1")) != 1:
         raise RuntimeError("repeated confirmation rounds are supported for --layout single only")
+
+    # A model one GPU cannot hold was searched on the fewest that can (pipeline._plan_grid): nothing here is measured
+    # on fewer. A pick split for another reason (a seed command's own tp) is treated as it always was.
+    start = base.config.tp
+    if start > 1 and estimate(hw, model, base.config.model_copy(update={"tp": 1}), backend.memory_model(hw)).feasible:
+        start = 1
+    if start > 1 and layout == "replicas":
+        return _fallback(base, layout, f"the model needs {start} GPUs, and replicas run one engine on each")
+    doubled, widest = _wider(model, start, len(gpus)) if start > 1 else ([], len(gpus))
 
     results: List[TrialResult] = []
     t0 = time.monotonic()
@@ -783,25 +1277,32 @@ def calibrate_layout(
         if progress:
             progress("layout", res.config, res)
 
-    replica_runner = replica_runner or LayoutTrialRunner(backend, model, hw, workload, log_dir=log_dir)
+    if layout == "tp":
+        kv_tier = "off"
+    replica_runner = replica_runner or LayoutTrialRunner(backend, model, hw, workload, log_dir=log_dir,
+                                                         **({"read_pools": True} if kv_tier != "off" else {}))
     tp_runner = tp_runner or SubprocessTrialRunner(backends={backend.name: backend}, models={backend.name: model},
                                                    hw=hw, workload=workload, log_dir=log_dir)
     if layout in ("replicas", "auto"):
-        if progress:
-            progress("layout", base.config, None)
-        # One engine per GPU, whatever tp the single-GPU pick carries (a seed command can set one).
-        _record(replica_runner.run_replicas(base.config.model_copy(update={"tp": 1}), gpus, "layout"))
+        if start == 1:
+            if progress:
+                progress("layout", base.config, None)
+            # One engine per GPU, whatever tp the single-GPU pick carries (a seed command can set one).
+            # Without that pick's KV-cache tier: it was budgeted for one engine.
+            _record(replica_runner.run_replicas(base.config.model_copy(update={"tp": 1, "kv_tier": None}), gpus,
+                                                "layout"))
         if layout == "auto" and backend.supports_tp:  # replicas of tensor-parallel engines (TP x DP), 4+ GPUs
             mm = backend.memory_model(hw)
-            for cfg in tp_replica_candidates(base.config, len(gpus)):
+            for cfg in (tp_replica_candidates(base.config, len(gpus)) if start == 1
+                        else [c for tp in doubled for c in tp_candidates(base.config, tp)]):
                 if not estimate(hw, model, cfg, mm).feasible:
                     continue
                 if progress:
                     progress("layout", cfg, None)
                 _record(replica_runner.run_replicas(cfg, gpus[:len(gpus) // cfg.tp * cfg.tp], "layout"))
-    if layout in ("tp", "auto") and backend.supports_tp:
+    if layout in ("tp", "auto") and backend.supports_tp and widest is not None:
         mm = backend.memory_model(hw)
-        for cfg in tp_candidates(base.config, len(gpus)):
+        for cfg in tp_candidates(base.config, widest):
             if not estimate(hw, model, cfg, mm).feasible:
                 continue
             if progress:
@@ -818,21 +1319,58 @@ def calibrate_layout(
         return results[-1]
 
     ref = _single_reference(base)
-    tuning, tuned = _tune_layouts(results, ref, objective, constraints, backend, hw, model, _run_tuned,
-                                  tune_trials, auto=layout == "auto")
-    elapsed = time.monotonic() - t0
+    against = layout == "auto" or start > 1
+
+    def splits(run=None, ends=None):
+        if layout == "replicas" or not backend.supports_tp:
+            return [], False
+        if tune_trials <= 0:
+            return ["DCP and attention DP skipped: layout tuning disabled"], False
+        # Newly measured ordinary controls can open a split or remove its pressure signal.
+        controls = results + ([ref] if ref is not None and start > 1 else [])
+        return _split_trials(hw, model, backend, base, controls, run, objective, constraints, ends)
+
+    tuning, tuned = _tune_layouts(list(results), ref, objective, constraints, backend, hw, model, _run_tuned,
+                                  tune_trials, auto=against)
+    split_notes, _ = splits(_run_tuned, tuned)
+    tier_note.extend(split_notes)
+    if start > 1 and not results:  # it takes every GPU here, and no other split of them holds it
+        out = base.model_copy(deep=True)
+        out.layout, out.options = layout, {**base.options, "layout": layout}
+        out.notes = list(base.notes) + tier_note + [f"no other arrangement of these {len(gpus)} GPUs holds the model: "
+                                                    f"serving on {_shape(base)}"]
+        return out
 
     ok = [r for r in results if r.ok]
     if not ok:
         errors = "; ".join(sorted({(r.error or "failed").splitlines()[0] for r in results})) or "nothing to try"
-        return _fallback(base, layout, f"every multi-GPU trial failed ({errors})")
-    best, said = _pick_tuned(ok, objective, constraints, tuned)
-    chosen = best
-    pool = ok
-    if ref is not None:
+        out = _fallback(base, "auto" if start > 1 else layout, f"every multi-GPU trial failed ({errors})")
+        out.notes.extend(split_notes)
+        return out
+
+    def _decide() -> Tuple[Optional[TrialResult], Optional[TrialResult], Optional[TrialResult], List[str]]:
+        """Over every trial so far: (the best layout, the best with one GPU beside them, the trial served, why)."""
+        best, said = _pick_tuned(ok, objective, constraints, tuned)
+        if ref is None:
+            return best, None, best, said
         winner, said_auto = _pick_tuned([ref] + ok, objective, constraints, tuned)
-        if layout == "auto":
-            chosen, pool, said = winner, [ref] + ok, said_auto
+        return (best, winner, winner, said_auto) if against else (best, winner, best, said)
+
+    best, winner, chosen, said = _decide()
+    if kv_tier != "off" and chosen is not None:
+        tiered, note = _replica_tier(chosen, objective, constraints, backend, hw, model, workload)
+        if tiered is not None:
+            res = _run_tuned(tiered, chosen.replicas)
+            if res.ok:
+                ok.append(res)
+                best, winner, chosen, said = _decide()
+                note += ("; it measured better and is served" if chosen is res else
+                         "; it did not win (a tier must measure better by more than the noise), so none is served")
+            else:
+                note += f"; it failed ({(res.error or 'failed').splitlines()[0]}), so none is served"
+        tier_note.append(note)
+    elapsed = time.monotonic() - t0
+    pool = [ref] + ok if ref is not None and against else ok
     notes: List[str] = list(tuning) + said
     refusal = strict_refusal(chosen, pool, objective, constraints, "layout")
     if refusal:  # under auto a single GPU that meets them is served instead; a requested layout is not swapped
@@ -840,13 +1378,16 @@ def calibrate_layout(
     if ref is not None:
         gain = (best.metrics.tok_s - ref.metrics.tok_s) / ref.metrics.tok_s * 100 if ref.metrics.tok_s else 0.0
         shape = _shape(best)
-        verdict = "one GPU wins" if winner is ref else f"{shape} wins"
-        notes.append(f"best multi-GPU layout {shape}: {best.metrics.tok_s:.0f} tok/s ({gain:+.1f}% vs one GPU "
+        verdict = f"{_shape(ref)} wins" if winner is ref else f"{shape} wins"
+        notes.append(f"best {'other' if start > 1 else 'multi-GPU'} layout {shape}: {best.metrics.tok_s:.0f} tok/s "
+                     f"({gain:+.1f}% vs {_shape(ref)} "
                      f"{ref.metrics.tok_s:.0f}); {verdict} under {objective}")
 
     out = base.model_copy(deep=True)
     out.layout = layout
     out.options = {**base.options, "layout": layout}
+    if any(r.config.dcp > 1 or r.config.attn_dp > 1 for r in results):
+        out.split_vram_bytes = [g.vram_total_bytes for g in _tp_devices(hw)]
     out.calibration_table = list(base.calibration_table) + results
     out.calibration_trials = base.calibration_trials + len(results)
     out.calibration_seconds = base.calibration_seconds + elapsed
@@ -861,7 +1402,7 @@ def calibrate_layout(
         out.served_concurrency = capacity_level(chosen, objective, constraints) or ranked_level(chosen, pool,
                                                                                                objective, constraints)
     else:
-        notes.append("auto: serving on one GPU, which measured better")
+        notes.append(f"auto: serving on {_shape(base)}, which measured better")
     end = tuned.get(_shape_of(chosen)) if chosen is not None and chosen is not ref else None
     if end is not None and end is not chosen:  # a layout tuned at its own levels, which then won as the pick judges
         notes.append(f"layout served: {layout_label(chosen, ok)}, the best of its layout's trials as the pick judges "

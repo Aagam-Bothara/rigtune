@@ -9,13 +9,14 @@ from __future__ import annotations
 import dataclasses
 import logging
 import math
+import os
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple
 
 from rigtune.hfconfig import kv_element_bytes
-from rigtune.models import ArchInfo, Config, GiB, HardwareDescriptor, MemoryEstimate, MiB, PreparedModel
+from rigtune.models import ArchInfo, Config, GiB, HardwareDescriptor, MemoryEstimate, MiB, PreparedModel, flag_name
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +76,46 @@ def kv_heads_held(heads: int, tp: int) -> int:
     return -(-max(heads, 1) // tp) * tp
 
 
+def mla_size_note(model: PreparedModel, cfg: Optional[Config] = None) -> Optional[str]:
+    """Warn when a plan relies on the ordinary-attention approximation."""
+    if reason := _unknown_mla(model, cfg):
+        return (f"{reason}. The size is an estimate from ordinary attention and may be far from the actual "
+                "cache size.")
+    return None
+
+
+def cache_arch(model: PreparedModel, cfg: Config) -> ArchInfo:
+    """Use the pre-MLA geometry for this estimate only, retaining the original metadata for warnings and TP."""
+    if _unknown_mla(model, cfg):
+        return model.arch.model_copy(update={"mla_head_dim": None, "mla_unknown": None})
+    return model.arch
+
+
+def _unknown_mla(model: PreparedModel, cfg: Optional[Config]) -> Optional[str]:
+    arch = model.arch
+    if arch.mla_unknown:
+        return f"{arch.architecture} MLA cache has unknown size ({arch.mla_unknown})"
+    if arch.mla_head_dim is None:
+        return None
+    if model.backend not in ("vllm", "sglang"):
+        return f"MLA cache has unknown size on {model.backend}"
+    if model.backend == "vllm" and os.getenv("VLLM_MLA_DISABLE", "0") != "0":
+        return "MLA cache has unknown size with VLLM_MLA_DISABLE set"
+    if cfg is not None:
+        if model.backend == "vllm":
+            # render_extra drops False and None, but layer number 0 is a real value. argparse
+            # accepts unique prefixes after --kv-cache-dtype (vLLM engine/arg_utils.py:1397,1416).
+            for key, value in cfg.extra.items():
+                name = flag_name(key)
+                if (value is not None and value is not False and len(name) > len("kv_cache_dtype")
+                        and "kv_cache_dtype_skip_layers".startswith(name)):
+                    return "MLA cache has unknown size with mixed per-layer KV dtypes"
+        dtype = cfg.kv_dtype if cfg.kv_dtype != "auto" else arch.torch_dtype
+        if dtype.lower() not in ("bf16", "bfloat16", "fp16", "float16", "half", "fp8", "fp8_e4m3", "fp8_e5m2"):
+            return f"MLA cache has unknown size for KV dtype {dtype}"
+    return None
+
+
 def kv_cache_bytes(model: PreparedModel, cfg: Config, kv_tokens: int,
                    hybrid: Optional[HybridKV] = None) -> int:
     """KV cache (plus recurrent state) for `kv_tokens` tokens resident across cfg.batch sequences.
@@ -87,7 +128,7 @@ def kv_cache_bytes(model: PreparedModel, cfg: Config, kv_tokens: int,
       recurrent state x hybrid.state_slots (fixed per sequence, so the paged-KV fraction does not apply)
     and never less than hybrid.min_bytes.
     """
-    arch = model.arch
+    arch = cache_arch(model, cfg)
     kv_dtype = cfg.kv_dtype if cfg.kv_dtype != "auto" else arch.torch_dtype
     elem = kv_element_bytes(kv_dtype)
     if hybrid is None or not arch.is_hybrid:
@@ -171,6 +212,16 @@ class MemoryModel:
         return self.hybrid_fn(cfg, arch)
 
 
+def routed_bytes(model: PreparedModel, cfg: Config) -> int:
+    """Known routed weights only. Scales, shared experts and all other bytes stay at attention width."""
+    a = model.arch
+    size = {"bf16": 2, "fp16": 2, "fp8": 1, "ckpt-fp8": 1}.get(cfg.quant, 0)
+    if not a.routed_width or a.routed_width % cfg.tp or (cfg.quant == "ckpt-fp8" and not a.native_fp8):
+        return 0
+    routed = a.routed_params * size
+    return routed if 0 < routed <= model.weights_for(cfg.quant) else 0
+
+
 def estimate(
     hw: HardwareDescriptor,
     model: PreparedModel,
@@ -178,17 +229,41 @@ def estimate(
     mm: MemoryModel,
     available: Optional[int] = None,
 ) -> MemoryEstimate:
+    # Choose before TP replication and draft accounting. Both depend on the target's cache layout.
+    arch = cache_arch(model, cfg)
+    if arch is not model.arch:
+        model = model.model_copy(update={"arch": arch})
     weights = model.weights_for(cfg.quant)
     if mm.extra_weights_fn is not None:
         weights += int(mm.extra_weights_fn(cfg, model))
-    if cfg.tp > 1:  # the KV heads as the engine's GPUs hold them, copies included (kv_heads_held);
+    mla = model.arch.mla_head_dim is not None
+    width = cfg.tp
+    if cfg.attn_dp > 1 or (cfg.tp > 1 and cfg.extra):
+        from rigtune.parallel import attention_groups
+
+        # Experts use the full width. Leave a request's entire history with its attention group.
+        width //= attention_groups(cfg)
+        if width < cfg.tp:
+            routed = routed_bytes(model, cfg)
+            weights = (weights - routed) // width + routed // cfg.tp
+            if routed and cfg.backend == "sglang":
+                # 0.5.23 fused_moe_triton/layer.py:427-428,513-525. Allow for FlashInfer TRTLLM
+                # rounding each local shard to 128. Padding is absent from the checkpoint.
+                shard = arch.routed_width // cfg.tp
+                weights += (routed // arch.routed_width) * (-shard % 128)
+    if width > 1 and not mla:  # the KV heads as held across the attention group, copies included
         # before a drafter's layers are counted in the target's, which hold heads of their own
         arch = model.arch
-        held = {"num_kv_heads": kv_heads_held(arch.num_kv_heads, cfg.tp)}
+        held = {"num_kv_heads": kv_heads_held(arch.num_kv_heads, width)}
         if arch.full_kv_heads:
-            held["full_kv_heads"] = kv_heads_held(arch.full_kv_heads, cfg.tp)
+            held["full_kv_heads"] = kv_heads_held(arch.full_kv_heads, width)
         model = model.model_copy(update={"arch": arch.model_copy(update=held)})
     extra_layers = int(mm.extra_layers_fn(cfg, model)) if mm.extra_layers_fn is not None else 0
+    if mla and cfg.spec_decode:
+        from rigtune.speculative import own_head
+
+        if own_head(cfg.spec_decode):
+            extra_layers += model.arch.mtp_layers
     if extra_layers > 0:  # planned as the target's own full-attention layers, which the engine's groups pad alike
         arch = model.arch
         grown = arch.model_copy(update={
@@ -196,7 +271,14 @@ def estimate(
             "full_attention_layers": (arch.full_attention_layers + extra_layers
                                       if arch.full_attention_layers is not None else None)})
         model = model.model_copy(update={"arch": grown})
-    kv = kv_cache_bytes(model, cfg, mm.kv_tokens_fn(cfg), mm.hybrid_for(cfg, model.arch))
+    tokens = mm.kv_tokens_fn(cfg)
+    if cfg.dcp > 1:
+        # Uniform full attention only. One local page covers D logical pages across the group.
+        # Allow larger page alignment for MLA. This is a planning estimate, not measured capacity.
+        page = 64 if mla else 16
+        streams = max(1, cfg.batch)
+        tokens = -(-tokens // (streams * page * cfg.dcp)) * streams * page
+    kv = kv_cache_bytes(model, cfg, tokens, mm.hybrid_for(cfg, model.arch))
 
     # Partial GPU offload (llama.cpp): only the offloaded fraction lands on the device.
     if mm.device == "gpu" and cfg.n_gpu_layers is not None:
@@ -206,9 +288,11 @@ def estimate(
 
     # Tensor parallel: weights and KV are sharded across GPUs (the KV as its heads are held, above, so a head copied
     # to several GPUs counts on each), and recurrent state evenly; workspace and margin stay per GPU.
-    if cfg.tp > 1:
-        weights //= cfg.tp
-        kv //= cfg.tp
+    if width > 1:
+        if width == cfg.tp:
+            weights //= width
+        if not mla:  # Each TP rank already holds the entire compressed row.
+            kv //= width
 
     if available is None:
         available = hw.gpu.vram_free_bytes if (mm.device == "gpu" and hw.gpu) else hw.cpu.ram_free_bytes
@@ -230,6 +314,12 @@ def estimate(
     reserve_fits = True
     if cfg.gpu_memory_utilization is not None and hw.gpu is not None and mm.device == "gpu":
         reserve_fits = cfg.gpu_memory_utilization * hw.gpu.vram_total_bytes <= available
+        if mla and cfg.backend == "sglang" and (cfg.dcp > 1 or cfg.attn_dp > 1):
+            # These automatic layouts leave graphs and activations OUTSIDE the static
+            # pool. Test both limits without charging those graphs against it again.
+            static = int(cfg.gpu_memory_utilization * min(available, hw.gpu.vram_total_bytes))
+            budget = min(int(BUDGET_FRACTION * available), static + workspace + margin)
+            reserve_fits = static > 0
 
     return MemoryEstimate(
         config_key=cfg.key(),
@@ -243,14 +333,20 @@ def estimate(
     )
 
 
-def layout_note(model: PreparedModel, mm: MemoryModel) -> Optional[str]:
-    """Why this plan sizes a hybrid-looking model's KV as if every layer kept a full cache; None when it does not.
+def layout_note(model: PreparedModel, mm: MemoryModel, configs: Sequence[Config] = ()) -> Optional[str]:
+    """Explain a fallback to ordinary attention for MLA, or to a full cache for a hybrid model.
 
     Three cases: the config's layer layout was not recognised (ArchInfo.layout_note); this backend has no hybrid
     rules read from its engine's source (MemoryModel.hybrid_fn); or the engine itself keeps every layer full for
     this architecture (MemoryModel.full_kv_fn: SGLang for Gemma 2 and 3). Dense models get None.
     """
     arch = model.arch
+    if reason := mla_size_note(model):
+        return reason
+    if arch.mla_head_dim is not None:
+        reasons = dict.fromkeys(n for c in configs if (n := mla_size_note(model, c)))
+        if reasons:
+            return " ".join(reasons)
     if arch.layout_note:
         return (f"{arch.architecture}: {arch.layout_note}; KV is planned as if every layer kept a full cache, "
                 "which overstates it for sliding-window layers and leaves out any recurrent state")
@@ -347,7 +443,7 @@ def plan(
     mm: MemoryModel,
 ) -> List[Tuple[Config, MemoryEstimate]]:
     """Return (config, estimate) pairs that fit. Also checks host RAM for CPU-offloaded layers."""
-    note = layout_note(model, mm)
+    note = layout_note(model, mm, configs)
     if note:
         logger.info("%s: %s", model.backend, note)
     kept: List[Tuple[Config, MemoryEstimate]] = []

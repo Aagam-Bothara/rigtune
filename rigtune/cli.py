@@ -11,6 +11,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
@@ -105,14 +106,23 @@ def _print_profile(p: Profile) -> None:
         each = "one per GPU" if p.config.tp <= 1 else f"each a tensor-parallel engine on {p.config.tp} GPUs"
         console.print(f"[bold]layout[/]:  {p.replicas} replicas, {each}, behind a load balancer")
     elif p.config.tp > 1:
-        console.print(f"[bold]layout[/]:  tensor parallel across {p.config.tp} GPUs")
+        from rigtune.parallel import attention_groups, attention_label
+
+        if attention_groups(p.config) > 1:
+            console.print(f"[bold]layout[/]:  {attention_label(p.config)} ({p.config.tp} GPUs total)")
+        else:
+            split = f", DCP {p.config.dcp}" if p.config.dcp > 1 else ""
+            console.print(f"[bold]layout[/]:  tensor parallel across {p.config.tp} GPUs{split}")
     if p.options:
         console.print(f"[bold]options[/]: {', '.join(f'{k}={v}' for k, v in sorted(p.options.items()))}")
     _print_field("launch", " ".join(p.launch_args))
     if p.launch_env:
         _print_field("env", " ".join(f"{k}={v}" for k, v in p.launch_env.items()))
     from rigtune.explain import explain as explain_lines
+    from rigtune.memory import mla_size_note
 
+    if p.prepared and (note := mla_size_note(p.prepared, p.config)):
+        console.print(f"note: {note}", style="yellow", markup=False)
     told = explain_lines(p)  # a seeded profile: what became of the command, said once, after the other notes
     for n in p.notes:  # notes quote commands and engine output: printed as text, never read as markup
         if not (told and n.startswith(("seed", "the seed ", "rule "))):
@@ -168,10 +178,13 @@ def _calibrating(view, fn, *args, **kwargs):
     """Run a calibration, and turn an eval-set problem found during it (an item too long for every feasible
     context, which needs the plan to see) into a one-line error instead of a traceback under the live view."""
     from rigtune.evalset import EvalSetError
-    from rigtune.pipeline import OptionRefused
+    from rigtune.pipeline import OptionRefused, ParallelTrialFailed
 
     try:
         return fn(*args, **kwargs)
+    except ParallelTrialFailed:
+        view.stop()
+        raise
     except EvalSetError as exc:
         view.stop()
         err.print(f"[red]--eval-set: {exc}[/]")
@@ -234,18 +247,30 @@ def _check_portable(profile: Profile, own_trusting: bool = False) -> None:
         raise typer.Exit(2)
 
 
-def _find_profile(which: str) -> Profile:
-    """A path to a profile JSON, or part of a cached profile's model id."""
+def _profiles_named(which: str) -> List[tuple]:
+    """(path, profile) of every calibrated profile in the cache whose model id holds `which`. One `rigtune pull` saved
+    is somebody else's set-up with two measurements behind it: it is used only where its file is given."""
     from rigtune import cache as profile_cache
 
+    matches = [(path, pr) for path, pr in profile_cache.list_profiles() if which.lower() in pr.model_id.lower()]
+    calibrated = [(path, pr) for path, pr in matches if profile_cache.pulled_from(pr) is None]
+    if matches and not calibrated:
+        path, pr = matches[0]
+        err.print(f"the only cached profile matching {which} was not calibrated here: {profile_cache.pulled_from(pr)}. "
+                  f"To use it all the same, give its file: {path}", style="red", markup=False, soft_wrap=True)
+        raise typer.Exit(2)
+    if not calibrated:
+        err.print(f"no cached profile matching {which}", style="red", markup=False)
+        raise typer.Exit(2)
+    return calibrated
+
+
+def _find_profile(which: str) -> Profile:
+    """A path to a profile JSON, or part of a calibrated cached profile's model id."""
     path = Path(which)
     if path.is_file():
         return Profile.model_validate_json(path.read_text(encoding="utf-8"))
-    matches = [pr for _, pr in profile_cache.list_profiles() if which.lower() in pr.model_id.lower()]
-    if not matches:
-        err.print(f"[red]no cached profile matching {which}[/]")
-        raise typer.Exit(2)
-    return matches[0]
+    return _profiles_named(which)[0][1]
 
 
 def _print_tradeoffs(profile: Profile, objective: str, cons) -> None:
@@ -394,6 +419,15 @@ def _for_traffic_mix(profile: Profile, mix: Dict[int, float]) -> Profile:
     return out
 
 
+def _prepare_replay(profile: Profile, hw=None) -> None:
+    from rigtune.layout import apply_replay_fraction
+
+    try:
+        apply_replay_fraction(profile, hw)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from None
+
+
 def _power_controller(profile: Profile):
     """A controller for serving/comparing a profile that carries a power setting, else None."""
     if profile.config.power_limit_w is None and profile.config.sm_clock_mhz is None:
@@ -522,6 +556,15 @@ def _percentile(value: int) -> int:
     if value not in (50, 95):
         raise typer.BadParameter("expected 95 (the default) or 50 (the median)")
     return value
+
+
+def _routing(value: str) -> str:
+    from rigtune.serve.affinity import ROUTINGS
+
+    v = value.strip().lower()
+    if v not in ROUTINGS:
+        raise typer.BadParameter(f"{value!r} is not one of {', '.join(ROUTINGS)}")
+    return v
 
 
 def _kv_tier(value: str) -> str:
@@ -666,7 +709,9 @@ KV_TIER_OPT = typer.Option(
     "off", "--kv-tier", callback=_kv_tier,
     help="Session files: auto tries a host-RAM KV-cache tier (vLLM's offloading connector, SGLang's "
          "hierarchical cache), and a disk tier under rigtune's cache dir when host RAM cannot hold the "
-         "working set, only when the leader's working set outgrows the GPU pool. Exercised by tests only; "
+         "working set, only when the leader's working set outgrows the GPU pool. With --layout replicas or "
+         "auto: one trial with a host-RAM tier on each replica, where RAM holds every live conversation. "
+         "Exercised by tests only; "
          "has not run on hardware. off (default): no tier is ever tried.")
 SEED_OPT = typer.Option(
     None, "--seed",
@@ -1097,8 +1142,11 @@ def plan(
                               drafts=drafts, draft=draft, hub=hub)
     from rigtune.memory import layout_note
 
-    # A hybrid-attention model whose KV fell back to the every-layer-full estimate (rigtune/memory.py).
-    notes = {name: n for name, p in result.prepared.items() if (n := layout_note(p, reg[name].memory_model(hw)))}
+    notes = {}
+    for name, p in result.prepared.items():
+        configs = [c for c, _ in result.feasible.get(name, [])]
+        if note := layout_note(p, reg[name].memory_model(hw), configs):
+            notes[name] = note
     if as_json:
         out = {
             name: [{"config": c.model_dump(), "estimate": e.model_dump()} for c, e in cfgs]
@@ -1116,6 +1164,9 @@ def plan(
             console.print(f"[red]{name}: {result.errors[name]}[/]")
             continue
         cfgs = result.feasible.get(name, [])
+        if name in result.needs_gpus:
+            console.print(f"{name}: the model does not fit on one GPU here; split over {result.needs_gpus[name]} it "
+                          "does (--layout auto when calibrating or serving)")
         t = Table(title=f"{name}: {len(cfgs)}/{result.considered.get(name, 0)} feasible")
         for col in ("config", "weights GiB", "kv GiB", "workspace GiB", "margin GiB", "total GiB", "budget GiB"):
             t.add_column(col, justify="right" if col != "config" else "left", overflow="fold",
@@ -1126,6 +1177,97 @@ def plan(
         console.print(t)
         if name in notes:
             console.print(f"note: {notes[name]}", style="yellow", markup=False)
+
+
+@app.command()
+def tune_agents(
+    model: str = typer.Argument(...),
+    profile: Path = typer.Option(..., "--profile", exists=True, dir_okay=False, help="Saved single-engine profile"),
+    workload_file: Path = typer.Option(..., "--workload-file", exists=True, dir_okay=False,
+                                      help="Recorded tasks in session JSONL, at least 20"),
+    within: float = typer.Option(..., "--within", help="Seconds for a whole task, met by at least 95% of starts"),
+    max_agents: int = typer.Option(32, "--max-agents", min=1, help="Most concurrent agents to try"),
+    budget: float = typer.Option(600, "--budget", help="Seconds after engine readiness for warm-up and trials"),
+    max_tokens: int = typer.Option(512, "--max-tokens", min=1, help="Output cap for steps without their own limit"),
+) -> None:
+    """Measure how many concurrent agents finish tasks on time and print the matching serve command."""
+    import asyncio
+
+    from rigtune.agent_engine import agent_engine, extra_flags
+    from rigtune.agent_replay import replay
+    from rigtune.agent_tuner import levels, search
+    from rigtune.calibrate.datasets import read_sessions
+    from rigtune.serve.limits import measured_in_flight
+
+    for name, value in (("within", within), ("budget", budget)):
+        if not math.isfinite(value) or value <= 0:
+            raise typer.BadParameter(f"{name} must be finite and above zero", param_hint="--" + name)
+    try:
+        sessions = read_sessions(workload_file, force=True)
+        top, count = next(levels(len(sessions), max_agents))
+        trials = 4 if top > 1 else 2
+        estimate = trials * math.ceil(count / top) * within
+        console.print(f"Search budget after readiness is {budget:g} s, including warm-up.")
+        console.print(f"First load at {top} agents with confirmation ({trials} trials of {count} tasks) "
+                      f"would take about {estimate:g} s if every task took {within:g} s. "
+                      "Warm-up, filler drain, extra settings and other loads take additional time.")
+        # Give startup its own allowance, matching the serve supervisor.
+        with agent_engine(model, profile, time.monotonic() + 900) as (url, pick_profile):
+            deadline = time.monotonic() + budget
+            served = pick_profile.prepared.spec.hf_id
+            if kept := extra_flags(pick_profile):
+                console.print("Kept profile flags " + ", ".join(kept), markup=False)
+
+            async def measure(tasks, users, limits):
+                return await replay(url, served, tasks, users, limits, deadline=deadline, max_tokens=max_tokens)
+
+            measured = measured_in_flight(pick_profile)
+            result = asyncio.run(search(sessions, max_agents, within, deadline, measure, measured=measured))
+    except TimeoutError:
+        err.print("Engine startup timed out. Check the engine log and model files.")
+        raise typer.Exit(1) from None
+    except (OSError, ValueError) as exc:
+        err.print(str(exc), markup=False)
+        raise typer.Exit(2) from None
+
+    console.print(f"Goal: at least 95% of started tasks finish within {within} seconds. "
+                  "Agents keep working until all judged tasks finish.")
+    for row in result.runs:
+        policy = f"priority, {row.slots} slots" if row.slots else "defaults"
+        verdict = "pass" if row.passed else "incomplete" if not row.complete else "miss"
+        if row.filler_error:
+            verdict = f"invalid load, filler failed with {row.filler_error}"
+        console.print(f"{row.users} agents, {policy}, {row.stage}: {row.on_time}/{row.started} on time ({verdict})")
+        if row.misses:
+            console.print("  " + ", ".join(f"{cause}={n}" for cause, n in row.misses.items()), soft_wrap=True)
+    if any(r.stage == "repeat" for r in result.runs):
+        console.print("Repeat rows reuse search tasks because too few unused sessions remain.")
+    if result.timed_out:
+        console.print("Search budget exhausted. Only completed comparisons can qualify.")
+    if result.default is not None:
+        console.print(f"Defaults passed up to {result.default} concurrent agents among the tested loads.")
+    else:
+        console.print("No passing default load verified.")
+    pick = result.chosen
+    if pick is None:
+        console.print("No recommendation. No tested setting cleared both runs and the comparison with defaults.")
+        raise typer.Exit(1)
+    if pick.users == top:
+        advice = []
+        if top == max_agents:
+            advice.append("raise --max-agents")
+        if top == len(sessions):
+            advice.append("supply more sessions")
+        console.print("More agents may work. To test higher loads, " + " and ".join(advice) + ".")
+    if result.next_load is not None:
+        high = result.next_load
+        console.print(f"Tested loads in agents: {pick.users} passed, {high} {result.rejected[high]}.")
+    check = "confirmed on holdout tasks" if pick.stage == "holdout" else "repeat only, unconfirmed on fresh tasks"
+    console.print(f"Recommended for {pick.users} concurrent agents ({check}).")
+    command = ["rigtune", "serve", model, "--profile", str(profile.resolve())]
+    if pick.slots:
+        command += ["--max-in-flight", str(pick.slots), "--queue", str(pick.users), "--queue-order", "priority"]
+    console.print(shlex.join(command), markup=False, soft_wrap=True)
 
 
 @app.command()
@@ -1225,9 +1367,13 @@ def bench(
         check_goal_measurable(objective, cons, opts, hw, layout, phases)
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from None
+    layout_tier = "off"
     if layout != "single" and opts.kv_tier != "off":  # as pipeline._resolve_layout does
-        err.print(f"[yellow]--kv-tier {opts.kv_tier} is not tried under --layout {layout}: a KV-cache tier's "
-                  "host RAM is budgeted for one engine on one GPU[/]")
+        if layout == "tp":
+            err.print(f"[yellow]--kv-tier {opts.kv_tier} is not tried under --layout {layout}: a KV-cache tier's "
+                      "host RAM is budgeted for one engine on one GPU[/]")
+        else:
+            layout_tier = opts.kv_tier  # calibrate_layout tries one on replicas
         opts.kv_tier = "off"
     result = prepare_and_plan(hw, spec, candidates, reg, materialize=True, workload=wl, quants=opts.search_quants(),
                               speculative_all=opts.speculative_all, drafts=opts.drafts, draft=opts.draft, hub=opts.hub)
@@ -1246,7 +1392,12 @@ def bench(
         from rigtune.layout import calibrate_layout
 
         profile = calibrate_layout(hw, objective, profile, reg, layout, workload=wl, constraints=cons,
-                                   progress=view.progress)
+                                   progress=view.progress, kv_tier=layout_tier,
+                                   log_dir=profile_cache.logs_dir() / spec.safe_id if layout_tier != "off" else None)
+        if layout_tier != "off":
+            from rigtune.pipeline import record_layout_tier
+
+            record_layout_tier(profile, layout_tier, layout)
     view.stop()
     console.print(_trial_table(profile.calibration_table, winner=_winner_key(profile)))
     _print_profile(profile)
@@ -1536,6 +1687,7 @@ def compare(
                  confirm_rounds=confirm_rounds, min_requests=min_requests, drafts=drafts, draft=draft, hub=hub,
                  kernel=kernel), layout=layout)
     view.stop()
+    _prepare_replay(profile, hw)
     _print_profile(profile)
     # Compare the checked target commit, including stock rows prepared on another backend.
     if profile.prepared is not None and profile.prepared.spec.revision:
@@ -1804,7 +1956,8 @@ def profiles(
     import datetime as dt
 
     for path, p in rows:
-        t.add_row(p.hardware_hash, p.model_id, p.objective, p.workload, f"{p.backend} {p.backend_version or ''}",
+        kind = " (pulled)" if profile_cache.pulled_from(p) else ""
+        t.add_row(p.hardware_hash, p.model_id, p.objective + kind, p.workload, f"{p.backend} {p.backend_version or ''}",
                   p.config.key(), str(len(p.calibration_table)),
                   dt.datetime.fromtimestamp(p.created_at).strftime("%Y-%m-%d %H:%M"))
     console.print(t)
@@ -1821,15 +1974,10 @@ def explain(
     from rigtune.explain import explain as explain_lines
     from rigtune.explain import explain_layout
 
-    from rigtune import cache as profile_cache
-
     if Path(which).is_file():
         found = [(Path(which), _find_profile(which))]
     else:  # a model may have several cached profiles: one calibrated from a command, then one with layouts
-        found = [(path, pr) for path, pr in profile_cache.list_profiles() if which.lower() in pr.model_id.lower()]
-        if not found:
-            err.print(f"no cached profile matching {which}", style="red", markup=False)
-            raise typer.Exit(2)
+        found = _profiles_named(which)
     mix = _traffic_mix(traffic_mix)
     told = [(path, pr, explain_lines(pr), explain_layout(pr, mix)) for path, pr in found]
     path, p, lines, layouts = next((t for t in told if t[2]), None) or next((t for t in told if t[3]), told[0])
@@ -1841,7 +1989,9 @@ def explain(
                    + (f" --traffic-mix {shlex.quote(traffic_mix)}" if traffic_mix else "")]
     elif not layouts and mix is not None:  # say why nothing is weighed, as serve does
         layouts = [f"traffic mix {traffic_mix}: this profile measured no layout (--layout) to weigh over it"]
-    doctors = [n for n in p.notes if n.startswith(("doctor: ", "doctor ("))]  # what the machine did to its measurements
+    # what the machine did to its measurements; for a pulled profile, where it came from and what it was beside
+    doctors = [n for n in p.notes if n.startswith(("doctor: ", "doctor (", "pulled from ",
+                                                   "measured on this machine "))]
     if not lines and not layouts and not doctors:
         err.print("[yellow]that profile was not calibrated from a command (rigtune vllm serve ..., or --seed), "
                   "measured no multi-GPU layout (--layout), and the doctor found nothing[/]")
@@ -1978,6 +2128,11 @@ def serve(
         0.5, "--background-share",
         help="With --max-in-flight and --queue-order priority: the share of its slots that requests marked "
              "X-Rigtune-Priority: background may hold at once"),
+    routing: str = typer.Option(
+        "balanced", "--routing", callback=_routing,
+        help="Replicas only. `balanced`: no engine gets far ahead of the others. `sticky`: keep a conversation on the "
+             "engine that holds its history through more extra load, for long conversations with waits between "
+             "requests, such as coding agents (simulated, not yet measured on a GPU)"),
     idle_timeout: Optional[float] = typer.Option(None, "--idle-timeout",
                                                  help="Close a stream that sends nothing for this many seconds, "
                                                       "with an SSE error event. Off by default"),
@@ -2127,6 +2282,7 @@ def serve(
         profile = _for_traffic_mix(profile, mix)
         if profile_file is not None:  # what this machine must hold is the layout served, not calibration's pick
             _check_portable(profile, own_trusting)
+    _prepare_replay(profile)
     _print_profile(profile)
     if profile.prepared is None:
         err.print("[red]profile has no prepared model; run `rigtune recalibrate`[/]")
@@ -2154,6 +2310,9 @@ def serve(
                      if spillover_target.omit_fields else "")
                   + (f"; spilled requests set {', '.join(n for n, _ in spillover_target.set_fields)}"
                      if spillover_target.set_fields else "") + "[/]")
+    if routing != "balanced" and (profile.disagg is not None or profile.replicas <= 1):
+        err.print(f"[yellow]--routing {routing} changes nothing here: it chooses between replicas, and this profile "
+                  "serves " + ("disaggregated engines" if profile.disagg is not None else "one engine") + "[/]")
     if profile.disagg is not None:
         from rigtune.disagg import DisaggSupervisor, create_pd_app
 
@@ -2176,7 +2335,7 @@ def serve(
                   f"{sup.groups if profile.config.tp > 1 else sup.gpus} ...[/]")
         sup.start()
         app_ = create_lb_app(sup.urls, profile=profile, status_fn=sup.status, spillover=spillover_target,
-                             max_local_in_flight=max_local, gpu_hourly_usd=local_gpus_hourly_usd)
+                             max_local_in_flight=max_local, gpu_hourly_usd=local_gpus_hourly_usd, routing=routing)
         upstream = ", ".join(sup.urls)
     else:
         sup = Supervisor(be, profile.config, profile.prepared,
@@ -2284,8 +2443,12 @@ def bundle_export(
     to one file, with a manifest of what it is for and every file's sha256. Compiled caches can hold this machine's
     paths: a bundle is meant for machines you control."""
     from rigtune import bundle as bd
+    from rigtune import cache
 
     profile = _find_profile(which)
+    if source := cache.pulled_from(profile):
+        err.print(f"this pick is somebody else's published set-up, {source}; the bundle carries it as it is",
+                  style="yellow", markup=False, soft_wrap=True)
     try:
         manifest = bd.export(profile, out)
     except (bd.BundleError, OSError) as exc:
@@ -2333,6 +2496,374 @@ def bundle_import(
 
 
 # --------------------------------------------------------------------------- trial ledger
+
+recipes_app = typer.Typer(help="Your own server commands measured on your own jobs: which one wins which.",
+                          no_args_is_help=True)
+app.add_typer(recipes_app, name="recipes")
+
+
+@recipes_app.callback()
+def _recipes() -> None:
+    """Your own server commands measured on your own jobs: which one wins which."""
+
+
+@recipes_app.command("run")
+def recipes_run(
+    file: Path = typer.Argument(..., help="The recipes file: a JSON object of \"jobs\" and \"recipes\""),
+    model: Optional[str] = typer.Argument(None, help="Hugging Face model id, for commands that say MODEL"),
+    repeats: int = typer.Option(3, "--repeats", min=1, help="Runs of every job on each setup, interleaved"),
+    check_answers: Optional[str] = typer.Option(
+        None, "--check-answers", help="Also grade every setup's answers on gsm8k or a labelled JSONL file; one whose "
+                                      "answers may be worse than the first setup's cannot win a job"),
+    check_items: int = typer.Option(300, "--check-items", min=0, help="With --check-answers: the first N questions "
+                                                                      "(0 = all)"),
+    max_accuracy_loss: float = MAX_LOSS_OPT,
+    improve: Optional[str] = typer.Option(
+        None, "--improve", help="A job: then tune the setup that won it at its busiest load, starting from its command, "
+                                "and measure rigtune's version beside the others"),
+    improve_budget: str = typer.Option("30m", "--improve-budget", callback=_duration,
+                                       help="With --improve: stop tuning after about this long (10m, 1h)"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Results file (default recipe-results/FILE-TIME.json)"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Check the file and say what would run, and start nothing"),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Start each setup once, run every job on it, and print which setup wins which job."""
+    _setup_logging(verbose)
+    from rich.markup import escape
+
+    from rigtune import recipes as rc
+
+    try:
+        jobs, setups = rc.read_file(file, model)
+        runs = rc.plan_runs(jobs, repeats, improve)
+    except rc.RecipeError as exc:
+        err.print(f"[red]{escape(str(exc))}[/]", soft_wrap=True)
+        raise typer.Exit(2) from None
+    answers = None
+    if check_answers:
+        from rigtune.bench.answers import RowGrader
+        from rigtune.evalset import EvalSetError, load_eval_set
+
+        try:
+            asked = load_eval_set(check_answers, check_items)
+        except EvalSetError as exc:
+            raise typer.BadParameter(str(exc), param_hint="--check-answers") from None
+        from rigtune.calibrate.paired import certifies
+
+        if not certifies(0, 0, len(asked.items), max_accuracy_loss / 100):  # every setup but the first would be barred
+            raise typer.BadParameter(f"{len(asked.items)} questions cannot show a loss under {max_accuracy_loss:g} "
+                                     "points even for identical answers: ask more, or allow a larger loss",
+                                     param_hint="--check-items")
+        answers = rc.Answers(RowGrader(items=asked.items, set_name=asked.name, sha256=asked.sha256),
+                             max_accuracy_loss / 100)
+        console.print(f"  answers: {len(asked.items)} questions of {escape(asked.name)} on each setup, against "
+                      f"{escape(setups[0].name)}; more than {max_accuracy_loss:g} points worse cannot be ruled out: no win")
+    console.print(f"{len(setups)} setups, each started once for {len(runs) * repeats} runs ({repeats} of every job "
+                  "and load)")
+    for s in setups:
+        console.print(f"  {escape(s.name)}: {escape(s.shown)}", soft_wrap=True)
+    for r in runs:
+        console.print(f"  {escape(r.job.name)} at {r.users} users: {r.workloads[0].n_prompts} "
+                      f"{'conversations' if r.workloads[0].sessions else 'requests'} a run, for "
+                      f"{_RECIPE_GOAL[r.job.goal]}")
+    tuning = next((r for r in runs if r.tune is not None), None)
+    if tuning is not None:
+        console.print(f"  then the winner of {escape(tuning.job.name)} at {tuning.users} users is tuned, for at most "
+                      f"{improve_budget / 60:g} min, "  # type: ignore[operator]
+                      + ("on prompts of its own" if tuning.tune_apart else
+                         "on the prompts it is measured on: the file has too few for both"))
+    for line in rc.warnings_for(setups, runs):
+        err.print(f"[yellow]{escape(line)}[/]", soft_wrap=True)
+    path = out or Path("recipe-results") / f"{file.stem}-{time.strftime('%Y%m%d-%H%M%S')}.json"
+
+    def taken() -> None:  # it may be the recipes file, a job's prompts, or another run's results
+        err.print(f"[red]{escape(str(path))} already exists, and results are never written over a file; "
+                  "choose another --out[/]", soft_wrap=True)
+        raise typer.Exit(2)
+
+    if path.exists():
+        taken()
+    if dry_run:
+        return
+    from rigtune import cache as profile_cache
+    from rigtune.hardware import probe as _probe
+
+    hw = _probe()
+    try:
+        for line in rc.freeze(runs, rc.counter_for(setups[0])):
+            err.print(f"[yellow]{escape(line)}[/]", soft_wrap=True)
+    except rc.RecipeError as exc:
+        err.print(f"[red]{escape(str(exc))}[/]", soft_wrap=True)
+        raise typer.Exit(2) from None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cells: list = []
+    improved: dict = {}
+
+    def text() -> str:
+        return json.dumps(rc.record(cells, setups, runs, repeats, hw, answers, improved), indent=1)
+
+    try:
+        with open(path, "x", encoding="utf-8") as fh:  # this run's from here on, before an hour is spent on it
+            fh.write(text())
+    except FileExistsError:
+        taken()
+
+    def save(so_far) -> None:
+        cells[:] = so_far
+        part = path.with_name(path.name + ".part")
+        try:  # whole or not at all: a full disk or Ctrl+C leaves the results of the setups before
+            part.write_text(text(), encoding="utf-8")
+            os.replace(part, path)
+        finally:
+            part.unlink(missing_ok=True)
+
+    def measure(some, keep) -> None:
+        rc.measure(some, runs, [g.index for g in hw.gpus if g.vendor == "nvidia"],
+                   log_dir=profile_cache.logs_dir() / "recipes", say=lambda line: console.print(escape(line)),
+                   save=lambda so_far: save([*keep, *so_far]), answers=answers)
+
+    stopped = False
+    try:
+        measure(setups, [])
+        if tuning is not None:
+            _print_recipes(cells, jobs, repeats, answers)
+            mine = _improve_recipe(rc, tuning, setups, cells, answers, hw, improve_budget)
+            if mine is not None:
+                improved.update(recipe=mine[0].name, improved_from=mine[1], job=tuning.job.name, users=tuning.users,
+                                tuned_on="its own prompts" if tuning.tune_apart else "the prompts it is measured on")
+                setups.append(mine[0])
+                measure([mine[0]], list(cells))
+    except KeyboardInterrupt:
+        stopped = True
+        if cells:
+            save(list(cells))  # it may have come while they were being saved
+        console.print("interrupted; what was measured before that:")
+    if cells:
+        if tuning is None or improved or stopped:  # else it is above, and nothing was added to it
+            _print_recipes(cells, jobs, repeats, answers)
+        if improved:
+            mine = setups[-1]
+            console.print(f"{escape(mine.name)} is {escape(improved['improved_from'])} as tuned for "
+                          f"{escape(tuning.job.name)}: {escape(mine.shown)}", soft_wrap=True)
+        console.print(f"results: {path}", soft_wrap=True)
+    if stopped:
+        raise typer.Exit(130)
+    if all(c.error for c in cells):
+        raise typer.Exit(1)
+
+
+def _improve_recipe(rc, tuning, setups, cells, answers, hw, budget_s):
+    """(rigtune's version of the setup that won the job, that setup's name), or None, saying why."""
+    from rich.markup import escape
+
+    from rigtune.goals import GoalError
+
+    job = tuning.job
+    won = next((v.best for v in rc.judge(cells, [job], answers.barred() if answers is not None else None)
+                if v.users == tuning.users), None)
+    if won is None:
+        console.print(f"nothing to improve: no setup won {escape(job.name)} at {tuning.users} users")
+        return None
+    base = next(s for s in setups if s.name == won)
+    name = "rigtune" if all(s.name != "rigtune" for s in setups) else "rigtune-tuned"
+    console.print(f"tuning {escape(won)} for {escape(job.name)} at {tuning.users} users")
+    try:
+        mine = rc.improve(base, tuning, hw, name, budget_s, progress=_progress)
+    except KeyboardInterrupt:
+        raise
+    except (rc.RecipeError, GoalError, RuntimeError, ValueError) as exc:  # the table above stands without it
+        err.print(f"[yellow]{escape(rc._scrub(str(exc), base))}[/]", soft_wrap=True)
+        return None
+    if mine is None:
+        console.print(f"rigtune found nothing better than {escape(won)} for {escape(job.name)}")
+        return None
+    return mine, won
+
+
+_RECIPE_GOAL = {"tok_s": "the most tokens per second", "tpot_ms": "the fastest stream",
+                "ttft_p95_ms": "the quickest first token (p95)", "ttft_p50_ms": "the quickest first token (median)",
+                "request_latency_ms": "the quickest whole answer"}
+
+
+def _print_recipes(cells, jobs, repeats: int, answers=None) -> None:
+    """The table of setups against jobs, then the answer in words."""
+    from rich.markup import escape
+
+    from rigtune import recipes as rc
+
+    verdicts = rc.judge(cells, jobs, answers.barred() if answers is not None else None)
+    at = {(c.setup, c.job, c.users): c for c in cells}
+    t = Table(title=f"Median of {repeats} runs; cache and waiting are the highest of them" if repeats > 1
+              else "One run each")
+    for col in ("job", "users", "setup", "tok/s", "stream tok/s", "first token p50 ms", "p95 ms", "cache peak",
+                "waiting peak", "result"):
+        t.add_column(col, justify="left" if col in ("job", "setup", "result") else "right", overflow="fold")
+    for v in verdicts:
+        row = [c for c in cells if (c.job, c.users) == (v.job, v.users)]
+        for i, c in enumerate(row):
+            def read(metric: str) -> Optional[float]:
+                return None if c.error else c.read(metric)
+
+            tpot, cache, waited = read("tpot_ms"), c.pressure("cache_peak"), c.pressure("waiting_peak")
+            said = ("[bold green]best[/]" if c.setup == v.best else "tie" if c.setup in v.ties
+                    else f"[red]{escape(v.why_not[c.setup])}[/]" if c.setup in v.why_not
+                    else f"{rc.behind(c, at[v.best, v.job, v.users], v.metric):.0%} behind")
+            failed, sent = c.lost
+            if failed and not c.error:
+                said += f", {failed} of {sent} requests failed"
+            if any(m.client_bound for m in c.runs) and not c.error:
+                said += ", held back by rigtune's own load generator"
+            t.add_row(escape(v.job) if i == 0 else "", str(v.users) if i == 0 else "", escape(c.setup),
+                      _fmt(read("tok_s"), 0), _fmt(1000 / tpot if tpot else None, 1), _fmt(read("ttft_p50_ms"), 0),
+                      _fmt(read("ttft_p95_ms"), 0), f"{cache:.0%}" if cache is not None else "",
+                      str(int(waited)) if waited is not None else "", said, end_section=i == len(row) - 1)
+    console.print(t)
+    for v in verdicts:
+        where = escape(f"{v.job} at {v.users} users")
+        if v.best is None:
+            console.print(f"{where}: no setup finished within the job's limits")
+        else:
+            tied = escape(f", tied with {', '.join(v.ties)}") if v.ties else ""
+            console.print(f"{where}: [bold]{escape(v.best)}[/] gives {_RECIPE_GOAL[v.metric]}{tied}")
+    if answers is not None:
+        for name in answers.order:
+            score, (holds, said) = answers.score(name), answers.check(name)
+            right = f"{score[0]} of {score[1]} right, " if score else ""
+            console.print(f"answers of {escape(name)}: {right}{escape(said)}"
+                          + ("" if holds else " [red](cannot win)[/]"), soft_wrap=True)
+    for line in rc.saturation(cells, jobs):
+        console.print(escape(line))
+    for line in rc.repeating(cells):
+        console.print(f"[yellow]{escape(line)}[/]")
+    single = rc.one_for_all(cells, verdicts)
+    if single is not None and len({c.setup for c in cells}) > 1:
+        name, worst, where = single
+        console.print(f"one setup for everything: [bold]{escape(name)}[/], " + (
+            f"at worst {worst:.0%} behind the best ({escape(where)})" if worst >= 0.005 else "the best at every job"))
+    if repeats == 1 and len({c.setup for c in cells}) > 1:
+        console.print("one run each says nothing of the noise between runs; --repeats 3 does")
+
+
+# --------------------------------------------------------------------------- set-ups shared on the Hugging Face Hub
+
+# search and push are rigtune.hub.cli's own commands, given every argument as typed (--help too). They are loaded when
+# run: importing the hub here would add a second to every other command.
+_HUB_ARGS = {"allow_extra_args": True, "ignore_unknown_options": True, "allow_interspersed_args": False}
+
+
+@app.command(context_settings=_HUB_ARGS, add_help_option=False)
+def search(ctx: typer.Context) -> None:
+    """Search the Hugging Face Hub for measured rigtune picks."""
+    from rigtune.hub.cli import hub_app
+
+    hub_app(["search", *ctx.args], prog_name="rigtune")
+
+
+@app.command(context_settings=_HUB_ARGS, add_help_option=False)
+def push(ctx: typer.Context) -> None:
+    """Share a local measured profile on the Hugging Face Hub, after showing every byte and asking."""
+    from rigtune.hub.cli import hub_app
+
+    hub_app(["push", *ctx.args], prog_name="rigtune")
+
+
+@app.command()
+def pull(
+    ref: str = typer.Argument(..., help="Model id (owner/model) for the best match to this machine, or a pick "
+                                        "(owner/repo:tag or owner/repo@commit)"),
+    against: Optional[str] = typer.Option(
+        None, "--against",
+        help="The command you serve with now, such as \"vllm serve MODEL --max-model-len 32768\": the pick is measured "
+             "beside it. Without it, beside the engine's stock set-up"),
+    check_only: bool = typer.Option(False, "--check-only",
+                                    help="Say whether the pick could run here, and start nothing"),
+    repeats: int = typer.Option(2, "--repeats", min=2, help="Runs of each, interleaved"),
+    workload: str = WORKLOAD_OPT,
+    workload_file: Optional[Path] = WORKLOAD_FILE_OPT,
+    sessions: bool = SESSIONS_OPT,
+    session_pool: Optional[int] = SESSION_POOL_OPT,
+    session_turns: Optional[int] = SESSION_TURNS_OPT,
+    history: Optional[str] = HISTORY_OPT,
+    session_system: Optional[Path] = SESSION_SYSTEM_OPT,
+    max_prompt_tokens: Optional[int] = MAX_PROMPT_OPT,
+    objective: Optional[str] = typer.Option(None, "--objective", callback=_objective, help=OBJECTIVE_HELP),
+    optimise: Optional[str] = OPTIMISE_OPT,
+    limit: Optional[List[str]] = LIMIT_OPT,
+    ttft_ceiling: Optional[float] = TTFT_OPT,
+    ttft_percentile: int = TTFT_PCT_OPT,
+    tpot_ceiling: Optional[float] = TPOT_OPT,
+    allow_third_party_draft: bool = typer.Option(
+        False, "--allow-third-party-draft",
+        help="Accept a pick whose speculative draft model comes from an unknown third-party publisher"),
+    output: Optional[Path] = typer.Option(None, "--output", "-o",
+                                          help="Also save the published entry as it was pulled"),
+) -> None:
+    """Measure a set-up somebody published beside your own command, and keep it only if it wins here.
+
+    Nothing is served and nothing is uploaded. Exit status 1 when the pick is refused or not recommended."""
+    from rich.text import Text
+
+    from rigtune import hardware
+    from rigtune import pulled as pl
+    from rigtune.hub import cli as hub_cli
+    from rigtune.hub import ops
+    from rigtune.hub.entry import HubError
+    from rigtune.pipeline import SearchOptions, check_goal_measurable
+
+    def say(line: str, style: str = "") -> None:  # an entry's words are text, never markup, and never wrapped
+        console.print(Text(line, style=style), soft_wrap=True)
+
+    def fail(why: str) -> None:
+        err.print(Text(why, style="red"), soft_wrap=True)
+        raise typer.Exit(1)
+
+    wl = _workload(workload, workload_file, sessions, session_pool, session_turns, history, session_system,
+                   max_prompt_tokens)
+    objective, cons, _, _ = _goal(objective, optimise, limit, ttft_ceiling, ttft_percentile, None, tpot_ceiling, wl,
+                                  None, False)
+    if why := pl.goal_problem(objective, cons):
+        raise typer.BadParameter(why, param_hint="--objective/--optimise")
+    if against and (why := pl.against_problem(against)):
+        raise typer.BadParameter(why, param_hint="--against")
+    hw = hardware.probe()
+    try:
+        check_goal_measurable(objective, cons, SearchOptions(), hw)
+        found = ops.pull(ref, hw, hub_cli._default_hub(), allow_third_party_draft=allow_third_party_draft)
+        for line in pl.facts(found):
+            say(line)
+        if output is not None:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(found.raw_bytes)
+            say(f"saved:    {output}")
+        ready = pl.check(found, hw, wl, objective, against)
+        for note in ready.notes:
+            say(f"your command: {note}", "dim")
+        if check_only:
+            say("The pick passed every check a launch here would make. Nothing was started; leave out --check-only to "
+                "measure it.")
+            return
+        say(f"measuring the pick beside {ready.rival_name} on workload {wl.name}: {pl.estimate_line(ready, repeats)}")
+        pl.download(ready)
+        started = time.monotonic()
+
+        def progress(label: str, row) -> None:
+            if row is None:
+                err.print(Text(f"measuring {'the pick' if label == 'rigtune' else ready.rival_name} ...", style="dim"))
+
+        result = pl.measure(ready, cons, repeats, progress)
+        won, said = pl.outcome(ready, result, repeats)
+    except pl.PullRefused as exc:
+        fail(f"not measured here: {exc}")
+    except (HubError, ValueError) as exc:
+        fail(f"error: {exc}")
+    for line in said:
+        say(line)
+    if not won:
+        raise typer.Exit(1)
+    path = pl.save(ready, result, cons, repeats, time.monotonic() - started)
+    say(f"saved {path}; nothing is served until you run")
+    say(f"  {pl.serve_command(ready.profile, path)}")
+
 
 ledger_app = typer.Typer(help="The trial ledger: every calibration trial, kept under rigtune's home.",
                          no_args_is_help=True)
@@ -2547,12 +3078,13 @@ def drop_in_argv(argv: Sequence[str], environ=os.environ, said: Optional[List[st
     named = _option_names(opts)
     as_is = bool(named & {"--as-is", "--skip-calibration"})
     budget = [] if named & {"--budget", "--as-is", "--skip-calibration"} else ["--budget", DROP_IN_BUDGET]
-    held = [] if as_is else _drop_in_keep(named)
+    fixed = seed.fixed_args is not None
+    held = [] if as_is or fixed else _drop_in_keep(named)
     fastest = not as_is and not named & set(DROP_IN_GOAL) and not any("ttft" in v.lower() for v in _limits(opts))
     promise = fastest and not named & set(DROP_IN_NO_PROMISE)
     # Every speculation method, the checkpoint's own MTP head and the Hub's drafters included: the largest measured
     # gains (Qwen3.5's MTP head, a DSpark drafter for Qwen3-8B) are among them, not in --speculative on's list.
-    every_spec = not as_is and "--speculative" not in named
+    every_spec = not as_is and not fixed and "--speculative" not in named
     if said is not None and not {"--help", "-h"} & set(opts):  # help for rigtune's options: nothing starts
         said += _drop_in_start_lines(engine, seed, opts, as_is=as_is, held=held, fastest=promise,
                                      every_spec=every_spec)
@@ -2590,6 +3122,9 @@ def _drop_in_start_lines(engine: str, seed, opts: List[str], as_is: bool, held: 
     lines += [f"  {note}" for note in seed.notes]
     if as_is:
         return lines + ["  --as-is: your command is served as it is; nothing is measured or changed"]
+    if seed.fixed_args is not None:
+        return lines + ["  explicit parallel command, one trial on a cache miss, no changes to the layout",
+                        "  --as-is skips measurement"]
     given = next((o.split("=", 1)[1] if "=" in o else (opts[i + 1] if i + 1 < len(opts) else "")
                   for i, o in enumerate(opts) if o.split("=", 1)[0] == "--budget"), DROP_IN_BUDGET)
     if not given or given.startswith("-"):  # --budget left without its value: serve's own error says so
@@ -2695,7 +3230,16 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         raise SystemExit(2)
     for line in said:
         err.print(line, markup=False, highlight=False, soft_wrap=True)
-    app(args=dropped if dropped is not None else args, prog_name="rigtune")
+    from rigtune.pipeline import ParallelTrialFailed
+
+    try:
+        app(args=dropped if dropped is not None else args, prog_name="rigtune")
+    except ParallelTrialFailed:
+        if dropped is None:
+            raise
+        # Reuse the sanitized command and rigtune's server, including any required API key.
+        err.print("Parallel measurement failed. Serving your command uncalibrated.")
+        app(args=[*dropped, "--as-is"], prog_name="rigtune")
 
 
 if __name__ == "__main__":

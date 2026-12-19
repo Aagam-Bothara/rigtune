@@ -387,6 +387,9 @@ def vllm_drafter_layers(cfg: Config, model: PreparedModel) -> int:
         elements = sum(n // heads * kv_heads_held(heads, cfg.tp) for heads, n in by_heads.items())
     arch = model.arch
     per_layer = 2 * (arch.full_kv_heads or arch.num_kv_heads) * (arch.full_head_dim or arch.head_dim)
+    if arch.mla_head_dim is not None:
+        # elements counts the draft across ranks. Every rank holds a complete target row.
+        per_layer = arch.mla_head_dim * cfg.tp
     return _cdiv(elements, per_layer) if elements and per_layer else 0
 
 
@@ -1279,6 +1282,11 @@ class VllmBackend(BaseBackend):
         runs through the same EAGLE proposer (config/speculative.py SpeculativeConfig.use_eagle covers "mtp"). That is
         by analogy and unproven: no MTP trial has run with this cache; spec_notes says so in the profile, and the GPU
         validation in docs/benchmarks.md runs the pair once by hand."""
+        if cfg.dcp > 1 or cfg.attn_dp > 1:
+            from rigtune.parallel import config_error
+
+            if why := config_error(cfg):
+                return why
         spec = cfg.spec_decode or ""
         if spec.startswith("eagle3:") and cfg.kv_dtype == AMPERE_FP8_KV:
             return "EAGLE3 with the fp8 KV cache through FlashInfer (the draft model failed so on an A40)"
@@ -1311,7 +1319,7 @@ class VllmBackend(BaseBackend):
             try:
                 found = speculative.find_eagle3_head(prepared.spec, prepared.arch, engine=self.name,
                                                          hub_off=prepared.hub_off, release=self.release(hw),
-                                                         notes=notes)
+                                                         notes=notes, revisions=prepared.spec_revisions)
             except Exception as exc:
                 found, unreachable = None, True
                 notes.append(f"vllm: no EAGLE3 head tried, the Hub could not be asked ({exc})")
@@ -1409,6 +1417,11 @@ class VllmBackend(BaseBackend):
 
     def launch_spec(self, cfg: Config, model: PreparedModel, port: int,
                     gpus: Optional[Sequence[int]] = None) -> LaunchSpec:
+        from rigtune.parallel import attention_groups, validate_parallel
+
+        if cfg.dcp > 1 or cfg.attn_dp > 1:
+            validate_parallel(cfg, model.arch)
+        groups = attention_groups(cfg)
         refusal = self.config_refusal(cfg, model)
         if refusal:
             raise ValueError(refusal)
@@ -1418,24 +1431,25 @@ class VllmBackend(BaseBackend):
             "--served-model-name", model.spec.hf_id,
             "--host", "127.0.0.1",
             "--port", str(port),
-            "--max-model-len", str(cfg.ctx),
-            "--max-num-seqs", str(cfg.batch),
         ]
-        if cfg.gpu_memory_utilization is not None:
-            args += ["--gpu-memory-utilization", f"{cfg.gpu_memory_utilization:.2f}"]
-        if cfg.prefill_budget is not None:
-            args += ["--max-num-batched-tokens", str(cfg.prefill_budget)]
-        if cfg.quant == "fp8":
-            args += ["--quantization", "fp8"]
-        elif cfg.quant in ("bf16", "fp16"):
-            args += ["--dtype", "bfloat16" if cfg.quant == "bf16" else "float16"]
+        fixed = cfg.fixed_parallel
+        if not fixed:
+            args += ["--max-model-len", str(cfg.ctx), "--max-num-seqs", str(cfg.batch)]
+            if cfg.gpu_memory_utilization is not None:
+                args += ["--gpu-memory-utilization", f"{cfg.gpu_memory_utilization:.2f}"]
+            if cfg.prefill_budget is not None:
+                args += ["--max-num-batched-tokens", str(cfg.prefill_budget)]
+            if cfg.quant == "fp8":
+                args += ["--quantization", "fp8"]
+            elif cfg.quant in ("bf16", "fp16"):
+                args += ["--dtype", "bfloat16" if cfg.quant == "bf16" else "float16"]
         # awq / gptq / w8a8, and a checkpoint served as stored (ckpt-*): the checkpoint's quantization_config selects
         # the kernel and its own dtype the activations; no flag needed.
         if cfg.kv_dtype != "auto":
             args += ["--kv-cache-dtype", cfg.kv_dtype]
         if cfg.prefix_cache is not None:
             args += ["--enable-prefix-caching" if cfg.prefix_cache else "--no-enable-prefix-caching"]
-        if cfg.spec_decode:
+        if cfg.spec_decode and not fixed:
             revision = model.spec.revision if cfg.quant not in PREQUANTIZED else None  # read by an MTP head only
             kind, second, _ = speculative.parse(cfg.spec_decode)
             if second:
@@ -1446,8 +1460,15 @@ class VllmBackend(BaseBackend):
                 payload["model"] = model.spec_paths[second]
             args += ["--speculative-config", json.dumps(payload)]
         if cfg.tp > 1:
-            args += ["--tensor-parallel-size", str(cfg.tp)]
+            # vLLM takes the width per attention group. GPU selection and PCIe checks below use the total.
+            args += ["--tensor-parallel-size", str(cfg.tp // groups)]
+        if cfg.attn_dp > 1:
+            # Keep one HTTP worker like the baseline. Explicit seed flags are rendered by render_extra instead.
+            args += ["--data-parallel-size", str(groups), "--api-server-count", "1"]
+        if cfg.dcp > 1:  # DCP stripes the KV cache within the same TP ranks.
+            args += ["--decode-context-parallel-size", str(cfg.dcp)]
         if model.spec.revision and cfg.quant not in PREQUANTIZED:
+            # The tokenizer follows it: 0.33.0 config/model.py lines 609-610 give an unset tokenizer_revision this one.
             args += ["--revision", model.spec.revision]
         if remote_code_allowed(cfg, model):
             args += ["--trust-remote-code"]
@@ -1459,10 +1480,12 @@ class VllmBackend(BaseBackend):
         args += kernel_args
         # Some cache types need a particular attention backend (KV_ATTENTION); extra["attention_backend"]
         # forces one, so an ablation can keep the backend while removing the quantized cache.
-        attention = kernel_attention or cfg.extra.get("attention_backend") or KV_ATTENTION.get(cfg.kv_dtype)
+        attention = kernel_attention or cfg.extra.get("attention_backend")
+        if not fixed and not attention:
+            attention = KV_ATTENTION.get(cfg.kv_dtype)
         if attention:
             env["VLLM_ATTENTION_BACKEND"] = str(attention)  # vLLM 0.11
-            if feature("attention_backend"):
+            if fixed or feature("attention_backend"):
                 args += ["--attention-backend", str(attention)]
         # PCIe-only GPUs: peer-to-peer can hang at start-up inside containers. Measured on a pair of
         # A40s: NCCL's P2P path hangs at init, and with only that disabled the engine's custom
@@ -1535,6 +1558,8 @@ class VllmBackend(BaseBackend):
 
     def disagg_launch_spec(self, cfg: Config, model: PreparedModel, port: int, role: str,
                            kv_transfer_config: dict, gpu_index: int, side_channel_port: int) -> LaunchSpec:
+        if cfg.dcp > 1 or cfg.attn_dp > 1:
+            raise ValueError("DCP and attention DP are not offered with split prefill and decode")
         # One --kv-transfer-config per engine: the phases' connector, never a KV-cache tier besides it.
         spec = self.launch_spec(cfg.model_copy(update={"kv_tier": None}), model, port)
         spec.args += ["--kv-transfer-config", json.dumps(kv_transfer_config)]
@@ -1549,6 +1574,7 @@ class VllmBackend(BaseBackend):
             health_path="/health",
             model_name=model.spec.hf_id,  # --served-model-name
             tokenizer_id=model.spec.hf_id,
+            tokenizer_revision=model.spec.revision,
             gpu_ids=[hw.gpu.index] if hw.gpu else [],
             metrics_path="/metrics",  # vllm:prefix_cache_queries and vllm:prefix_cache_hits, on by default
             trust_remote_code=model.spec.trust_remote_code,

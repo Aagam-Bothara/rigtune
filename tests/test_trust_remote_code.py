@@ -3,6 +3,7 @@ the engine launches and AutoTokenizer for the repository they named only; never 
 carried by a cached profile to a run that did not ask for it, and never served from a shared profile."""
 from __future__ import annotations
 
+import pytest
 from typer.testing import CliRunner
 
 from rigtune import cache, cli
@@ -10,7 +11,7 @@ from rigtune.backends import get_backend
 from rigtune.backends.base import remote_code_allowed, render_extra
 from rigtune.bench.references import BareStock
 from rigtune.calibrate.tokens import TokenCounter
-from rigtune.models import Config, is_flags_file_flag, is_trust_remote_code_flag
+from rigtune.models import Config, ModelSpec, is_flags_file_flag, is_trust_remote_code_flag
 
 CFG = Config(backend="vllm", quant="bf16", ctx=4096, batch=32, gpu_memory_utilization=0.90)
 
@@ -254,3 +255,34 @@ def test_every_command_that_launches_or_plans_offers_the_flag():
         result = runner.invoke(cli.app, [command, "--help"], env={"COLUMNS": "200"})
         assert result.exit_code == 0, result.output
         assert "--trust-remote-code" in result.output, command
+
+
+def test_a_tokenizer_at_one_commit_is_not_taken_for_another(monkeypatch):
+    from rigtune.calibrate.tokens import TokenCounter
+
+    loaded = []
+    monkeypatch.setattr(TokenCounter, "_cache", {})
+    monkeypatch.setattr(TokenCounter, "_load", classmethod(
+        lambda cls, hf_id, token, **kw: loaded.append(kw) or cls(len, name=str(kw.get("revision")))))
+    names = [TokenCounter.for_model("org/m", revision=r).name for r in ("a", "b", None, "a")]
+    assert names == ["a", "b", "None", "a"] and len(loaded) == 3
+    assert loaded[2] == {"trust_remote_code": False}  # the call is as it was without one
+
+
+@pytest.mark.parametrize("engine", ["vllm", "sglang", "vllm-cpu"])
+def test_a_pinned_model_is_counted_with_the_tokenizer_of_its_own_commit(engine, hw_a100, prepared_vllm, monkeypatch):
+    from rigtune.calibrate.measure import run_trial
+    from rigtune.calibrate.workload import get_workload
+
+    asked = []
+
+    def stop_there(cls, hf_id, **kw):
+        asked.append(kw)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(TokenCounter, "for_model", classmethod(stop_there))
+    for revision in ("a" * 40, None):
+        pm = prepared_vllm.model_copy(update={"spec": ModelSpec(hf_id="org/m", revision=revision)})
+        with pytest.raises(KeyboardInterrupt):
+            run_trial("http://127.0.0.1:9", get_backend(engine).workload_hooks(hw_a100, pm), get_workload("default"))
+    assert asked == [{"trust_remote_code": False, "revision": "a" * 40}, {"trust_remote_code": False}]

@@ -276,31 +276,32 @@ def record_block_drafters(prepared: PreparedModel, engine: str, kinds: Iterable[
             continue
         if cand is None:
             continue
-        tokens = drafter_tokens(cand.config, kind)
-        if tokens is None:
+        read = drafter_facts(cand.config, kind)
+        if read is None:
             notes.append(f"{engine}: {kind} drafter {cand.repo} not tried: its config states no block size, so the "
                          "number of tokens it drafts is unknown")
             continue
         prepared.spec_repos[kind] = cand.repo
         if cand.size_bytes:
             prepared.spec_bytes[cand.repo] = int(cand.size_bytes)
-        prepared.spec_facts[cand.repo] = {"k": tokens[0], "lookahead": tokens[1],
-                                          "kv_elements": drafter_kv_elements(cand.config),
-                                          "kv_by_heads": drafter_kv_by_heads(cand.config),
-                                          "needs_v2": drafter_needs_v2(cand.config)}
+        prepared.spec_facts[cand.repo] = read
         if cand.sha:  # launched at the commit whose config was checked
             prepared.spec_revisions[cand.repo] = cand.sha
-        notes.append(f"{engine}: {kind} drafter {cand.repo} found by a Hub search, drafting {tokens[0]} tokens a step "
+        notes.append(f"{engine}: {kind} drafter {cand.repo} found by a Hub search, drafting {read['k']} tokens a step "
                      "(its block size); it has not been run by rigtune before")
     return notes
 
 
 def find_eagle3_head(spec: ModelSpec, target: ArchInfo, *, engine: str, hub: Any = None,
                      hub_off: Optional[bool] = None, release: Optional[str] = None,
-                     notes: Optional[List[str]] = None) -> Optional[Tuple[str, Optional[int]]]:
-    """(repo, size in bytes or None) of the best EAGLE3 head (find_drafter), or None."""
+                     notes: Optional[List[str]] = None,
+                     revisions: Optional[Dict[str, str]] = None) -> Optional[Tuple[str, Optional[int]]]:
+    """(repo, size in bytes or None) of the best EAGLE3 head (find_drafter), or None. `revisions` (a PreparedModel's
+    spec_revisions) is given the commit whose config was checked, so that is the one launched."""
     best = find_drafter(spec, target, engine=engine, kind="eagle3", hub=hub, hub_off=hub_off, release=release,
                         notes=notes)
+    if best is not None and best.sha and revisions is not None:
+        revisions[best.repo] = best.sha
     return (best.repo, best.size_bytes) if best is not None else None
 
 
@@ -606,6 +607,16 @@ def drafter_tokens(config: Dict[str, Any], kind: str) -> Optional[Tuple[int, int
     return block - 1, block
 
 
+def drafter_facts(config: Dict[str, Any], kind: str) -> Optional[Dict[str, Any]]:
+    """What the backends plan and launch a DFlash or DSpark drafter by (PreparedModel.spec_facts), from its config.json;
+    None when it states no block size."""
+    tokens = drafter_tokens(config, kind)
+    if tokens is None:
+        return None
+    return {"k": tokens[0], "lookahead": tokens[1], "kv_elements": drafter_kv_elements(config),
+            "kv_by_heads": drafter_kv_by_heads(config), "needs_v2": drafter_needs_v2(config)}
+
+
 def drafter_kv_elements(config: Dict[str, Any]) -> Optional[int]:
     """KV elements a drafter holds per token across its attention layers (drafter_kv_by_heads, summed); None when its
     config does not say."""
@@ -647,6 +658,32 @@ def drafter_kv_by_heads(config: Dict[str, Any]) -> Optional[Dict[int, int]]:
             out[heads_] = out.get(heads_, 0) + 2 * heads_ * dim
         return out
     return {kv_heads: 2 * kv_heads * head_dim * layers}
+
+
+# Second models of these types hold an ordinary K and V per token on every layer, and where their config leaves the head
+# size out it is hidden size / heads (the first three; transformers gives qwen3 a default of its own).
+PLAIN_TYPES = ("llama", "qwen2", "mistral", "qwen3")
+
+
+def plain_kv_elements(config: Optional[Dict[str, Any]]) -> Tuple[Optional[int], str]:
+    """(KV elements a second model holds per token, "") where its config.json settles it: one of PLAIN_TYPES with every
+    layer full attention. Else (None, why): a size that is only likely is not enough to budget host RAM by."""
+    from rigtune.heads import is_speculators
+
+    if not isinstance(config, dict):
+        return None, "its config could not be read"
+    layer = config.get("transformer_layer_config") if is_speculators(config) else config
+    layer = layer if isinstance(layer, dict) else {}
+    types = layer.get("layer_types") or []
+    if (layer.get("model_type") not in PLAIN_TYPES or layer.get("kv_lora_rank")
+            or any(t != "full_attention" for t in types)):
+        return None, "its layers are not all full attention of a kind rigtune knows"
+    head_dim = layer.get("head_dim")
+    if (not layer.get("num_key_value_heads") or layer.get("v_head_dim") not in (None, head_dim)
+            or (not head_dim and layer["model_type"] not in PLAIN_TYPES[:3])):
+        return None, "its config does not say how wide its attention heads are"
+    elements = drafter_kv_elements(config)
+    return elements, "" if elements else "its config does not say how wide its attention heads are"
 
 
 # DFlash drafters vLLM v0.33.0 runs on Model Runner V2 only (config/vllm.py _is_dflash_candidate_draft, lines
@@ -735,7 +772,10 @@ def vllm_config(spec: str, revision: Optional[str] = None, head_quant: Optional[
             out["revision"] = revision
         return out
     if kind == "eagle3":  # vLLM 0.29 reads the head's architecture from its config
-        return {"method": "eagle3", "model": model_id, "num_speculative_tokens": k}
+        out = {"method": "eagle3", "model": model_id, "num_speculative_tokens": k}
+        if revision:  # the commit that was checked, not whatever the default branch holds now
+            out["revision"] = revision
+        return out
     if kind in BLOCK_DRAFTERS:  # the method is named, never left to vLLM's guess from the repository's name
         out = {"method": kind, "num_speculative_tokens": k}
         if model_id is not None:  # else the checkpoint's own: vLLM takes the target as the draft's model

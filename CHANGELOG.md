@@ -1,5 +1,58 @@
 # Changelog
 
+## Unreleased
+
+- **`rigtune search`, `rigtune pull` and `rigtune push`: set-ups shared on the Hugging Face Hub.** `pull` takes a
+  published set-up and measures it on your machine beside the command you serve with now (`--against`, or the engine's
+  stock set-up). It is recommended only if it meets your limits and is faster by more than the noise, per GPU too where it
+  uses more of them, or if your set-up does not run here or misses the limits; then it is saved as a profile, never over
+  or in place of a calibrated one, with the command that serves it. Before anything starts, the model and any
+  draft are pinned to the published commits, and a set-up this machine cannot run is refused with the reason
+  (`--check-only` stops there). Nothing is served or uploaded, and no setting of a published file becomes a flag, a
+  path or remote code. Not yet run on a GPU or against the real Hub.
+- **A model pinned to a commit is measured with that commit's tokenizer:** the load generator read it from the
+  repository's main branch.
+- **`--kv-tier auto` works with several engines:** with `--layout replicas` or `auto`, rigtune can give each engine a RAM
+  cache for conversations its GPU has no room for. It tries one, once, only when the live conversations outgrow the GPU
+  caches and the RAM can hold all of them for every engine together; otherwise a note says why, and how much RAM it would
+  take. It is served only if it measures better, and the total is checked again before serving, and an engine that restarts, with one engine too, checks its own. Until now every
+  multi-GPU layout went without. Not yet run on a GPU.
+- **A garbled size in an engine's log no longer costs the trial:** it is treated as not logged, and no total is made
+  without it.
+- **SGLang's RAM cache with a draft model is budgeted at the draft's own size:** SGLang keeps a second cache in RAM for
+  the draft's keys and values, and rigtune counted it as large as the model's. A draft with more attention heads takes
+  several times that, and the engine then refuses to start. Where the draft's size cannot be read for certain, no RAM
+  cache is tried, and the note says why.
+- **`rigtune recipes run FILE MODEL`: which of your setups wins which of your jobs.** One JSON file holds the jobs
+  (prompts, users, a goal) and the server commands you already use. Each command is started once, as written, and runs
+  every job at every load; the table shows the winner of each job, ties within the noise between runs, where more users
+  stopped adding throughput, and the one setup closest to the best everywhere. What every setup is sent is fixed
+  before the first one starts, and secrets in a command are hidden wherever rigtune shows or saves it. `--check-answers gsm8k`
+  also grades every setup's answers, and one that may be worse than the first setup cannot win.
+  `--improve JOB` tunes the setup that won a job and measures rigtune's version beside the others. `--dry-run` checks the
+  file and starts nothing. Not yet run on a GPU.
+- **`rigtune serve --routing sticky` keeps long conversations where their history is:** with several engines, a
+  conversation that comes back stays on its engine through more extra load before it is moved and read again. Meant
+  for agents that wait on tools. Simulated only, so it is off by default.
+- **Models too big for one GPU can be calibrated:** with `--layout auto` (or `tp`), a model no single GPU holds is
+  searched on the fewest GPUs that do, then compared with the other ways to split it; it was refused before any of them
+  was tried. Without `--layout`, the refusal and `rigtune plan` say how many GPUs it needs. Not yet run on a GPU.
+- **DeepSeek's compressed attention is sized as the engines store it:** for DeepSeek V2, V3 and R1 and Kimi K2 the plan
+  counted full keys and values, about 25 times too much for V3, and refused setups that fit. Each GPU holds the whole
+  compressed cache under tensor parallelism, and that is counted too. Other models of the kind are planned as before,
+  with a warning that the size may be far off.
+- **A level of long conversations reaches the users it says:** a session file replayed at more than about 12 turns a
+  conversation (`--session-turns`; the default is 8) drew too few conversations for its users, so a level of 16 users
+  on 40-turn conversations had 5 busy. It now draws at least one per user. Calibrations at the default are unchanged, unless a file chains long runs of
+  requests (`"chain": true`), which had the same fault. An affected workload has a new name, so a profile calibrated
+  on the lighter load is calibrated again instead of served.
+- **An answer that breaks off counts as a failed request:** an engine that fails after its first token says so inside
+  a reply that began as a success, and rigtune counted what had arrived as an answer, a quick one.
+- **`rigtune serve` stops when asked with several engines:** it cancelled its poll of their queues once and waited,
+  and a cancellation that arrives inside a network call can be lost, so now and then the server never stopped.
+- **The EAGLE-3 head that was checked is the one loaded:** the search dropped the head's commit, and vLLM's launch left
+  it out when it had one, so a head updated since the check was loaded instead.
+
 ## 0.6.1 (2026-12-15)
 
 Long and overloaded jobs are measured as they are. rigtune says what it leaves out of a long workload file, and

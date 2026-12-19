@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import time
-from typing import Any, ClassVar, Dict, List, Literal, Optional, Tuple
+from typing import Any, ClassVar, Dict, List, Literal, Mapping, Optional, Tuple
 
 from pydantic import AliasChoices, BaseModel, Field, field_validator, model_serializer
 
@@ -193,12 +193,49 @@ class ArchInfo(BaseModel):
     checkpoint_quant: Optional[str] = Field(default=None, exclude=True)
     stored_as: Optional[str] = Field(default=None, exclude=True)
 
+    # A native MLA cache holds one latent and a rotary key per layer per rank. Keep unknown layouts
+    # distinct from ordinary attention so they never inherit the dense K + V formula.
+    mla_head_dim: Optional[int] = None
+    mla_unknown: Optional[str] = None
+    native_fp8: Optional[bool] = None  # verified native FP8 weights without a KV override, kept for replay
+
+    # A cached single-GPU result can later become the control for attention DP.
+    # Keep the routed weights and their shard checks together.
+    routed_experts: Optional[int] = None
+    routed_params: int = 0
+    routed_width: int = 0
+    tp_intermediate_sizes: Tuple[int, ...] = ()
+    tp_linear_heads: Tuple[int, ...] = ()
+    # None means no block quantization. An empty tuple means the declared shape is invalid.
+    tp_fp8_block: Optional[Tuple[int, ...]] = None
+    tp_mla_dims: Tuple[int, int, int] = (0, 0, 0)  # non-rotary QK, rotary QK, V
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_mla(self, handler) -> Dict[str, Any]:
+        """Keep old profiles byte-identical and preserve the geometry when a prepared model is reloaded."""
+        data = handler(self)
+        for field in ("routed_experts", "routed_params", "routed_width"):
+            if not data.get(field):
+                data.pop(field, None)
+        for field in ("tp_intermediate_sizes", "tp_linear_heads", "tp_fp8_block", "tp_mla_dims"):
+            if (not (self.routed_experts or self.routed_params)
+                    or getattr(self, field) == type(self).model_fields[field].default):
+                data.pop(field, None)
+        for field in ("mla_head_dim", "mla_unknown", "native_fp8"):
+            if data.get(field) is None:
+                data.pop(field, None)
+        return data
+
     @property
     def multimodal_arch(self) -> bool:
         """A model with an image, video or audio encoder beside its language model."""
         return self.has_mm_config or self.architecture.endswith("ForConditionalGeneration")
 
     def kv_bytes_per_token(self, kv_dtype_bytes: int) -> int:
+        if self.mla_head_dim is not None:
+            return self.num_layers * self.mla_head_dim * kv_dtype_bytes
+        if self.mla_unknown:
+            raise ValueError(f"MLA cache has unknown size ({self.mla_unknown})")
         # 2 (K and V) x layers x kv_heads x head_dim x bytes.  For MHA models
         # kv_heads*head_dim == hidden_size, which matches the spec formula; for GQA
         # models this is the correct (smaller) number.  It counts every layer as full
@@ -293,15 +330,19 @@ class Config(BaseModel):
     # speculative decoding: "ngram|ngram_gpu|suffix|mtp:<k>" | "draft|eagle3:<hf_id>:<k>"
     spec_decode: Optional[str] = None
     spec_head_quant: Optional[str] = None
-    tp: int = 1  # tensor-parallel degree across GPUs
+    tp: int = 1  # GPUs per engine, including ranks that split the KV cache
+    dcp: int = Field(default=1, ge=1)  # decode context parallelism within this width
+    attn_dp: int = Field(default=1, ge=1)  # attention data parallel groups within this width
     # A KV-cache tier below the GPU pool (vLLM's offloading connector, SGLang's hierarchical cache):
     # "host:<GiB>" of host RAM, or "host:<GiB>+disk:<GiB>" with a directory under rigtune's own cache dir
-    # behind it. None = GPU only, as in every profile before tiers. Only --kv-tier auto tries one.
+    # behind it. None = GPU only, as in every profile before tiers. Only --kv-tier auto tries one. On a pick of
+    # several replicas it is each engine's own, host RAM only: the machine gives it as many times over.
     kv_tier: Optional[str] = None
     # Engine kernel and compiler settings (rigtune.kernels), e.g. "attn=TRITON_ATTN,cg=FULL": kept in one spelling,
     # sorted by key, so one setting has one config key. None launches the engine with its own choices, as before.
     kernels: Optional[str] = None
     extra: Dict[str, Any] = Field(default_factory=dict)
+    fixed_parallel: bool = False  # extra includes the complete validated seed, even omitted engine defaults
     # Serve a multimodal model's language model alone (vLLM --language-model-only): set only by the retry after the
     # engine's multimodal profiling failed at start-up. Such an engine accepts no image, video or audio input.
     text_only: bool = False
@@ -312,6 +353,17 @@ class Config(BaseModel):
     # Energy tuning, applied through NVML while the backend runs rather than as launch flags.
     power_limit_w: Optional[int] = None  # board power cap
     sm_clock_mhz: Optional[int] = None  # upper bound of the locked SM clock range
+
+    def model_copy(self, *, update: Optional[Mapping[str, Any]] = None, deep: bool = False) -> Config:
+        """A split chosen for one width need not fit another. Keep only an explicitly supplied new split."""
+        if update and update.get("tp", self.tp) != self.tp:
+            update = {"dcp": 1, "attn_dp": 1, **update}
+        return super().model_copy(update=update, deep=deep)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "tp" and value != self.tp:
+            self.dcp = self.attn_dp = 1
+        super().__setattr__(name, value)
 
     def key(self) -> str:
         parts = [self.backend, self.quant, f"ctx{self.ctx}", f"b{self.batch}"]
@@ -331,6 +383,10 @@ class Config(BaseModel):
             parts.append(f"sd={self.spec_decode}")  # no brackets: rich reads [..] as console markup
         if self.tp > 1:
             parts.append(f"tp{self.tp}")
+        if self.dcp > 1:
+            parts.append(f"dcp{self.dcp}")
+        if self.attn_dp > 1:
+            parts.append(f"attn_dp{self.attn_dp}")
         if self.kv_tier is not None:
             parts.append("tier=" + self.kv_tier.replace(":", ""))  # host16, host16+disk40
         for k in sorted(self.extra):
@@ -348,6 +404,13 @@ class Config(BaseModel):
             parts.append(f"kern={self.kernels}")
         return "/".join(parts)
 
+    @field_validator("fixed_parallel")
+    @classmethod
+    def _require_command(cls, value, info):
+        if value and not info.data.get("extra"):
+            raise ValueError("a fixed parallel command requires engine flags")
+        return value
+
     @field_validator("kernels")
     @classmethod
     def _one_spelling(cls, value: Optional[str]) -> Optional[str]:
@@ -358,6 +421,12 @@ class Config(BaseModel):
     @model_serializer(mode="wrap")
     def _omit_unset_head_quant(self, handler) -> Dict[str, Any]:
         data = handler(self)
+        if not self.fixed_parallel:
+            data.pop("fixed_parallel", None)
+        if self.dcp == 1:
+            data.pop("dcp", None)
+        if self.attn_dp == 1:
+            data.pop("attn_dp", None)
         if self.spec_head_quant is None:
             data.pop("spec_head_quant", None)
         if self.kernels is None:  # written only when set, so every profile from before it is saved as it was
@@ -432,6 +501,11 @@ class AnswerStats(BaseModel):
     repeated_4gram_share: Optional[float] = None
     looping_answers: int = 0
     judged_for_repetition: int = 0
+
+    @property
+    def mostly_loops(self) -> bool:
+        """Whether at least half the answers judged are loops, as a model gives to prompts of made-up words."""
+        return self.judged_for_repetition > 0 and 2 * self.looping_answers >= self.judged_for_repetition
 
 
 class SpecAcceptance(BaseModel):
@@ -539,13 +613,19 @@ class TrialMetrics(BaseModel):
     reuse_distance: Optional[float] = None  # median requests dispatched between two steps of one session (P - 1)
     idle_gap: Optional[float] = None  # median of those dispatched after its previous step finished (P - c)
     working_set_tokens: Optional[int] = None  # peak of the live sessions' last prompts and answers, in tokens
+    # The sessions that peak is made of (effective_pool is a mean over the level). Left out of the file when unset, as
+    # on every trial without sessions and every profile written before it.
+    working_set_sessions: Optional[int] = None
     ttft_by_turn_ms: Dict[str, float] = Field(default_factory=dict)  # median time to first token, by step number
     # The engine's prompt counts for the steps served (p50/p90/max/mean), and steps reached per session (mean/max):
     # what a session profile records for the drift watch, from the level its winning trial was scored at.
     prompt_tokens_seen: Dict[str, int] = Field(default_factory=dict)
     turns_seen: Dict[str, float] = Field(default_factory=dict)
-    # --overload only (calibrate/pressure.py): `cache_peak` (0-1), `waiting_peak` (requests waiting at once) and
-    # `preempted`, each when the engine reported it. Kept per concurrency level.
+    # Multi-GPU layout trials, and any trial under --overload (calibrate/pressure.py): `cache_peak` (0-1),
+    # `waiting_peak` (requests waiting at once) and `preempted`, each when the engine reported it. For replicas, the
+    # fullest engine's cache and the other two summed over the engines; a key is absent, never 0, when any engine's
+    # part of it is unknown, and all are when the requests ended before a reading. Kept per concurrency level
+    # (by_concurrency).
     cache_pressure: Dict[str, float] = Field(default_factory=dict)
     # Trials with a KV-cache tier only (calibrate/measure.py _tier_stats); empty or None on every other trial.
     # Cached prompt tokens by where they came from: SGLang's own split per reply ("device", "host",
@@ -621,7 +701,7 @@ class TrialMetrics(BaseModel):
         data = handler(self)
         for name in ("answers", "spec_acceptance", "hw_slowdown_share", "sw_thermal_share", "host",
                      "client_lag_p99_ms", "client_lag_max_ms", "client_busy_share", "remeasured",
-                     "task_p50_s", "task_p95_s", "tasks_done", "tasks_unfinished"):
+                     "task_p50_s", "task_p95_s", "tasks_done", "tasks_unfinished", "working_set_sessions"):
             if data.get(name) is None:
                 data.pop(name, None)
         if not data.get("client_bound"):
@@ -857,6 +937,8 @@ class Profile(BaseModel):
     # --layout: the key of the single-GPU pick its layouts were measured against (layout.calibrate_layout), so
     # `rigtune explain` can set it beside them. Left out of the file when unset, as calibration_id is.
     layout_reference: Optional[str] = None
+    # NVML order can differ from the ranks CUDA actually used for a split.
+    split_vram_bytes: Optional[List[int]] = None
     # `rigtune serve --traffic-mix`: the weights by level the served layout was re-picked for (layout.repick_for_mix),
     # on the profile being served only; a calibrated profile is written with the busiest level's pick, without one.
     traffic_mix: Optional[Dict[str, float]] = None
@@ -864,7 +946,7 @@ class Profile(BaseModel):
     @model_serializer(mode="wrap")
     def _omit_unset_fields(self, handler) -> Dict[str, Any]:
         data = handler(self)
-        for name in ("calibration_id", "layout_reference", "traffic_mix"):
+        for name in ("calibration_id", "layout_reference", "traffic_mix", "split_vram_bytes"):
             if data.get(name) is None:
                 data.pop(name, None)
         return data

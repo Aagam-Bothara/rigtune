@@ -219,7 +219,7 @@ def test_both_depths_offered_on_sglang_with_room_for_the_draft(tmp_path, tmp_hom
         assert "mtp:3" not in specs(be.spec_variants(small, with_head("sglang", shared_bytes=None), hw_rtx4090,
                                                      True))
     # Whether this SGLang loads the head is decided when it is recorded (tests/test_sglang_own_head.py).
-    assert SglangBackend().tier_host_need(scfg(spec_decode="mtp:3"), 1000) == 2000  # the draft's host pool
+    assert SglangBackend().tier_host_need(scfg(spec_decode="mtp:3"), with_head("sglang"), 1000) == 1125  # 1 of 8
 
 
 def test_vllm_does_not_pair_it_with_the_fp8_cache_through_flashinfer_and_says_so(tmp_path, tmp_home):

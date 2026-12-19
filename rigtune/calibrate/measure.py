@@ -21,14 +21,14 @@ import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import httpx
 
 from rigtune.backends.base import LlmtraceHooks
 from rigtune.calibrate import doctor
 from rigtune.calibrate.datasets import CHARS_PER_TOKEN, Session, Step
-from rigtune.calibrate.pressure import CacheWatch
+from rigtune.calibrate.pressure import CacheWatch, LayoutWatch
 from rigtune.calibrate.tokens import TokenCounter, worst_source
 from rigtune.calibrate.workload import TURN_OVERHEAD, Workload
 from rigtune.models import AnswerStats, HostPressure, Remeasured, TrialMetrics
@@ -509,6 +509,7 @@ class RequestOutcome:
     distance: Optional[int] = None  # requests dispatched between this session's previous step and this one
     idle_gap: Optional[int] = None  # of those, the ones dispatched after its previous step had finished
     working_set: int = 0  # tokens the live sessions' last prompts and answers held when it was dispatched
+    holding: int = 0  # the live sessions those were: one whose first answer has not come holds none yet
     tag: str = ""  # Step.tag
     chained: bool = False  # sent the moment the step before it finished (Step.chain), ahead of the queue
     primer: bool = False  # a window's primer (Step.primer): it loads the GPU like any request, but is not measured
@@ -517,7 +518,7 @@ class RequestOutcome:
     filler: bool = False
     lcp: Optional[float] = None  # an explicit step's Step.lcp and Step.new, from the file
     new: Optional[float] = None
-    started_s: Optional[float] = None  # perf_counter when it was sent (session replay): for a chain's latency
+    started_s: Optional[float] = None  # perf_counter when it was sent: for a chain's latency, and the load reached
     live: int = 0  # sessions live when it was dispatched
     request_chars: int = 0  # length of the request's messages, rendered for comparison
     reusable_chars: int = 0  # how much of that is a prefix of what the engine saw before (see _SessionScheduler)
@@ -572,15 +573,22 @@ async def _one_request(
     cached_tokens: Optional[int] = None
     by_source: Dict[str, int] = {}
     finish: Optional[str] = None
+
+    def failed(why: str) -> RequestOutcome:  # it held its place in the load until now
+        return RequestOutcome(ok=False, error=why, duration_s=time.perf_counter() - t0, started_s=t0)
+
     try:
         async with client.stream("POST", url, json=body, timeout=timeout) as resp:
             if resp.status_code != 200:
                 text = (await resp.aread()).decode(errors="replace")[:300]
-                return RequestOutcome(ok=False, error=f"HTTP {resp.status_code}: {text}")
+                return failed(f"HTTP {resp.status_code}: {text}")
             async for line in resp.aiter_lines():
                 obj = _parse_sse_line(line)
                 if obj is None:
                     continue
+                if obj.get("error"):  # an engine that fails after its first token says so here, under HTTP 200
+                    why = obj["error"]
+                    return failed(f"stream error: {why.get('message') if isinstance(why, dict) else why}"[:300])
                 choices = obj.get("choices") or []
                 if choices:
                     ch = choices[0]
@@ -603,10 +611,10 @@ async def _one_request(
                         cached_tokens = details["cached_tokens"]
                 by_source = _cached_by_source(obj) or by_source
     except (httpx.HTTPError, asyncio.TimeoutError) as exc:
-        return RequestOutcome(ok=False, error=f"{type(exc).__name__}: {exc}")
+        return failed(f"{type(exc).__name__}: {exc}")
     end = time.perf_counter()
     if first is None:
-        return RequestOutcome(ok=False, error="no tokens produced")
+        return failed("no tokens produced")
     # Exact count: server usage > model tokenizer > chunk count (approximate).
     if usage_tokens:
         tokens, source = usage_tokens, "usage"
@@ -619,7 +627,7 @@ async def _one_request(
     return RequestOutcome(ok=True, ttft_s=first - t0, duration_s=end - t0, tokens=tokens, token_source=source,
                           prompt_tokens=prompt_tokens, cached_tokens=cached_tokens,
                           cached_by_source=by_source, text="".join(pieces) if keep_text else "",
-                          finish_reason=finish)
+                          finish_reason=finish, started_s=t0)
 
 
 REPEAT_GRAM = 4  # words per n-gram when measuring how much an answer repeats itself
@@ -924,6 +932,7 @@ class _SessionScheduler:
         self.in_flight = 0
         self.dispatched = 0
         self.working_set = 0  # tokens the live sessions' last prompts and answers make up
+        self.holding = 0  # how many sessions make it up
         self.open_counted = 0  # counted sessions not yet ended
         self.skipped: List[RequestOutcome] = []
         self._admit()
@@ -959,6 +968,7 @@ class _SessionScheduler:
     def _retire(self, state: _LiveSession) -> None:
         self.live -= 1
         self.working_set -= state.footprint
+        self.holding -= state.footprint > 0
         if state.counted:
             self._count_open(-1)
         self._admit()
@@ -987,7 +997,8 @@ class _SessionScheduler:
                                   distance=None if state.last_seq is None else self.dispatched - state.last_seq - 1,
                                   idle_gap=None if state.done_at is None else self.dispatched - state.done_at,
                                   live=self.live, request_chars=len(rendered), reusable_chars=reusable,
-                                  working_set=self.working_set, tag=step.tag, chained=state.chained,
+                                  working_set=self.working_set, holding=self.holding, tag=step.tag,
+                                  chained=state.chained,
                                   primer=step.primer, lcp=step.lcp, new=step.new, filler=not state.counted)
             self.dispatched += 1
             self.in_flight += 1
@@ -1007,6 +1018,7 @@ class _SessionScheduler:
         state.advance(messages, out, self.history, self.counter)
         footprint = (out.prompt_tokens or 0) + out.tokens
         self.working_set += footprint - state.footprint
+        self.holding += (footprint > 0) - (state.footprint > 0)
         state.footprint, state.done_at = footprint, self.dispatched
         if state.chained:
             self.ready.insert(0, state)
@@ -1114,7 +1126,8 @@ async def _drive_sessions(base_url: str, hooks: LlmtraceHooks, workload: Workloa
                 state, messages, meta = pending.pop(fut)
                 out = fut.result()
                 for name in ("session", "turn", "seq", "distance", "idle_gap", "live", "request_chars",
-                             "reusable_chars", "working_set", "tag", "chained", "primer", "lcp", "new", "filler"):
+                             "reusable_chars", "working_set", "holding", "tag", "chained", "primer", "lcp", "new",
+                             "filler"):
                     setattr(out, name, getattr(meta, name))
                 sched.done(state, messages, out)
                 out.text = ""  # the history keeps the answer; the outcome need not
@@ -1213,7 +1226,8 @@ def _session_stats(outcomes: List[RequestOutcome], wall_s: float) -> Dict[str, A
     sent = [o for o in sent if not o.primer] or sent  # the rest describes measured requests, not windows' primers
     if sent and wall_s > 0:
         out["effective_pool"] = round(statistics.fmean(o.live for o in sent), 1)
-        out["working_set_tokens"] = max(o.working_set for o in sent)
+        peak = max(sent, key=lambda o: (o.working_set, o.holding))
+        out["working_set_tokens"], out["working_set_sessions"] = peak.working_set, peak.holding or None
     for name in ("distance", "idle_gap"):
         values = [getattr(o, name) for o in sent if getattr(o, name) is not None]
         if values:
@@ -1461,8 +1475,8 @@ _TIER_FIELDS = ("cached_by_source", "ttft_returning_ms", "ttft_returning_p95_ms"
 _REUSE_FIELDS = ("prompt_tokens_total", "cached_tokens_total", "prefix_reuse", "prefix_reuse_first",
                  "prefix_reuse_later", "reuse_expected", "reuse_expected_first", "reuse_expected_later",
                  "reuse_source", "sessions", "sessions_cut", "sessions_truncated", "mean_in_flight", "effective_pool",
-                 "reuse_distance", "idle_gap", "working_set_tokens", "ttft_by_turn_ms", "prompt_tokens_seen",
-                 "turns_seen")
+                 "reuse_distance", "idle_gap", "working_set_tokens", "working_set_sessions", "ttft_by_turn_ms",
+                 "prompt_tokens_seen", "turns_seen")
 _REUSE_FIELDS += ("refill_behind_edit", "reuse_by_kind", "chain_latency_ms")  # explicit requests (agent traces)
 
 
@@ -1672,11 +1686,18 @@ class _Level:
     outcomes: List[RequestOutcome]
 
 
+def _request_window(outcomes: List[RequestOutcome]) -> Optional[Tuple[float, float]]:
+    """When a run's requests were under way, from the first sent to the last answered, whichever process sent them
+    (perf_counter is one clock for a machine's processes). None when no request says."""
+    sent = [(o.started_s, o.started_s + o.duration_s) for o in outcomes if o.started_s is not None]
+    return (min(s for s, _ in sent), max(e for _, e in sent)) if sent else None
+
+
 def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: int, c: int, counter: TokenCounter,
                    clients: int, request_timeout: float, answers: bool,
                    close_call: Optional[Callable[[TrialMetrics], bool]], tail: Callable[[TrialMetrics], bool],
                    idle_tail_s: float, sleep: Callable[[float], None], pid: Optional[int],
-                   prompt_tokens: int) -> _Level:
+                   prompt_tokens: int, engines: Sequence[str] = ()) -> _Level:
     """Measure concurrency level `c` on prompt set k (its close call on k + the workload's number of levels)."""
     level = _level_workload(workload, k, counter)
     n = level.level_requests(c)
@@ -1710,12 +1731,17 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
     counters = _prefix_counters(base_url, hooks) if workload.sessions else None  # outside the measured window
     windows: List[Any] = []  # one telemetry window per run of requests, each opened as its requests go out
     closed: List[Any] = []
-    watch = CacheWatch(base_url, hooks.metrics_path, hooks.headers) if workload.overload else None
+    watch: Union[CacheWatch, LayoutWatch, None] = None
+    if engines:
+        watch = LayoutWatch(engines, hooks.metrics_path, hooks.headers)
+    elif workload.overload:
+        watch = CacheWatch(base_url, hooks.metrics_path, hooks.headers)
     if watch is not None:
         watch.start()
     try:
         outcomes, wall = drive(level)
         own = outcomes  # the level's own prompts, the same for every configuration
+        ran = [_request_window(own)]
         if close_call is not None and close_call(_metrics_from(outcomes, wall, c, hooks.tier_report)):
             # Too close to the ceiling to call from these requests: as many again, on prompts of their own.
             _close(windows, closed)  # preparing them, and any client processes starting: not the level's
@@ -1723,6 +1749,7 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
             if n < len(extra.prompts):
                 extra = extra.head(n)
             more, more_wall = drive(extra)
+            ran.append(_request_window(more))
             outcomes, wall, resampled = outcomes + more, wall + more_wall, True
         host_after = doctor.read_host()  # the level's requests, not the idle tail after them
         if windows and tail(_metrics_from(outcomes, wall, c, hooks.tier_report)):
@@ -1743,7 +1770,7 @@ def _measure_level(base_url: str, hooks: LlmtraceHooks, workload: Workload, k: i
             watch.stop()
     m = _metrics_from(outcomes, wall, c, hooks.tier_report)
     if watch is not None:
-        m.cache_pressure = watch.summary()
+        m.cache_pressure = watch.summary([w for w in ran if w is not None]) if all(ran) else {}
     if answers:
         m.answers = answer_stats(own)
     if counters is not None:
@@ -1862,6 +1889,7 @@ def run_trial(
     answers: bool = False,
     on_level: Optional[Callable[[int, List[RequestOutcome]], None]] = None,
     redo: Optional[doctor.Redos] = None,
+    watch: Sequence[str] = (),
 ) -> TrialMetrics:
     """Run the workload at each concurrency level and fold into one TrialMetrics.
 
@@ -1887,6 +1915,9 @@ def run_trial(
     (doctor.settle); the healthier run is kept and the level records both (TrialMetrics.remeasured). Before `enough`
     or the summary reads the level, so both judge the run kept. None: never measured again.
 
+    `watch` names the engines whose KV cache use each closed-loop level records (TrialMetrics.cache_pressure): for a
+    multi-GPU layout, every engine itself, not the balancer at `base_url`. None named: `base_url`, under --overload.
+
     `idle_tail_s` > 0 keeps the last measured level's telemetry window open that long after its last request,
     and records the card's idle power and the wind-down to it (IdleSummary) on the trial. The level's own
     numbers come from the part of the window before the tail, so they are what they would be without it.
@@ -1902,7 +1933,8 @@ def run_trial(
     if workload.overload:  # a request waits for a cache holding 1/overload of the plan's, so it may take as much longer
         request_timeout *= workload.overload
     if counter is None:
-        counter = TokenCounter.for_model(hooks.tokenizer_id, trust_remote_code=hooks.trust_remote_code)
+        pin = {"revision": hooks.tokenizer_revision} if hooks.tokenizer_revision else {}
+        counter = TokenCounter.for_model(hooks.tokenizer_id, trust_remote_code=hooks.trust_remote_code, **pin)
     workload.ensure_prompts()
     if not workload.fitted:
         workload.fit_prompts(counter)
@@ -1946,7 +1978,7 @@ def run_trial(
         levels.sort(key=lambda kc: -kc[1])
     def measure(k: int, c: int, tail: Callable[[TrialMetrics], bool]) -> _Level:
         return _measure_level(base_url, hooks, workload, k, c, counter, clients, request_timeout, answers, close_call,
-                              tail, idle_tail_s, sleep, pid, prompt_tokens)
+                              tail, idle_tail_s, sleep, pid, prompt_tokens, watch)
 
     rounds = len(workload.concurrencies)  # a level's prompts: k, its close call's k + rounds; again: + 2 rounds
     for i, (k, c) in enumerate(levels):

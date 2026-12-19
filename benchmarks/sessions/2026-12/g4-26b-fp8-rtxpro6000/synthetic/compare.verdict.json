@@ -1,0 +1,217 @@
+{
+ "results": "455de18ff87b2a29__RedHatAI__gemma-4-26B-A4B-it-FP8-dynamic__long-concurrent__balanced.json",
+ "model_id": "RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic",
+ "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+ "workload": "long-concurrent",
+ "calibrated_on": null,
+ "objective": "balanced",
+ "ttft_ceiling_ms": 20000.0,
+ "tpot_ceiling_ms": 150.0,
+ "thresholds": {
+  "stock": 0.2,
+  "tuner": 0.1,
+  "expert": 0.1,
+  "loss_margin": 0.0
+ },
+ "rigtune": {
+  "config_key": "vllm/ckpt-fp8/ctx32768/b256/gmu0.95/kvfp8/sd=ngram_gpu:4",
+  "median_tok_s": 1202.7384223685287,
+  "scored_concurrency": 64,
+  "counted_runs": 2,
+  "runs_tok_s": [
+   1203.6584263977238,
+   1202.7384223685287
+  ],
+  "range_tok_s": [
+   1202.7384223685287,
+   1203.6584263977238
+  ],
+  "met_limits": true,
+  "answers": {
+   "answers": 256,
+   "mean_tokens": 256.0,
+   "finish_reasons": {
+    "length": 256
+   },
+   "repeated_4gram_share": 0.9564273075592482,
+   "looping_answers": 248,
+   "judged_for_repetition": 248
+  },
+  "workload_answers": "same",
+  "graded": null
+ },
+ "rows": [
+  {
+   "label": "vllm-default",
+   "kind": "stock",
+   "config_key": "vllm/ckpt-fp8/ctx262144/b256/gmu0.90",
+   "threshold": 0.2,
+   "outcome": "provisional",
+   "reason": "would be ahead on speed, answers unchecked, not a win: +66.5%, worst paired round +66.4%, both at least +20%, ranges apart; but rigtune met the limits in 2 runs, this row met the limits in 2 runs, fewer than 3; rigtune's answers were not graded",
+   "median_tok_s": 722.16588101282,
+   "runs_tok_s": [
+    722.16588101282,
+    722.6109871195179
+   ],
+   "range_tok_s": [
+    722.16588101282,
+    722.6109871195179
+   ],
+   "gain": 0.6654600473255776,
+   "worst_paired_gain": 0.664434175244002,
+   "overlap": false,
+   "counted_runs": 2,
+   "lean": "ahead on speed, answers unchecked",
+   "answers": {
+    "answers": 256,
+    "mean_tokens": 256.0,
+    "finish_reasons": {
+     "length": 256
+    },
+    "repeated_4gram_share": 0.9399266878509365,
+    "looping_answers": 250,
+    "judged_for_repetition": 254
+   },
+   "workload_answers": "same",
+   "graded": null
+  },
+  {
+   "label": "vllm-bare",
+   "kind": "stock",
+   "config_key": "engine defaults",
+   "threshold": 0.2,
+   "outcome": "provisional",
+   "reason": "would be ahead on speed, answers unchecked, not a win: +66.6%, worst paired round +66.6%, both at least +20%, ranges apart; but rigtune met the limits in 2 runs, this row met the limits in 2 runs, fewer than 3; rigtune's answers were not graded",
+   "median_tok_s": 721.9857861156556,
+   "runs_tok_s": [
+    722.3537119491057,
+    721.9857861156556
+   ],
+   "range_tok_s": [
+    721.9857861156556,
+    722.3537119491057
+   ],
+   "gain": 0.6658754860526588,
+   "worst_paired_gain": 0.6658754860526588,
+   "overlap": false,
+   "counted_runs": 2,
+   "lean": "ahead on speed, answers unchecked",
+   "answers": {
+    "answers": 256,
+    "mean_tokens": 256.0,
+    "finish_reasons": {
+     "length": 256
+    },
+    "repeated_4gram_share": 0.94004460648244,
+    "looping_answers": 250,
+    "judged_for_repetition": 254
+   },
+   "workload_answers": "same",
+   "graded": null
+  }
+ ],
+ "overall": {
+  "outcome": "provisional",
+  "text": "2 provisional: too few runs met the limits to call a win or a loss",
+  "wins": 0,
+  "ahead_answers_unchecked": 0,
+  "ties": 0,
+  "behind": 0,
+  "behind_beyond_spread": 0,
+  "losses": 0,
+  "provisional": 2,
+  "not_applicable": 0,
+  "row_ahead_on_worse_answers": 0,
+  "row_answers_worse": 0,
+  "ahead_on_worse_answers": 0,
+  "rigtune_answers_worse": 0
+ },
+ "notes": [
+  "answers were not graded (compare --check-answers), so no row is a win: rigtune ahead of a row is ahead on speed, answers unchecked",
+  "every row was measured 2 times, interleaved; tok/s is the median run's, and the spread is (max - min) / median"
+ ],
+ "provenance": {
+  "rigtune_version": "0.6.1",
+  "rigtune_commit": null,
+  "os": "Linux 4.19.0-gvisor",
+  "python": "3.12.3",
+  "gpus": [
+   {
+    "name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+    "driver_version": "620.70.10",
+    "cuda_version": "13.5",
+    "vram_total_bytes": 102641958912
+   }
+  ],
+  "engines": {
+   "vllm": {
+    "version": "0.33.0",
+    "libs": {
+     "flashinfer": "0.7.2.post1",
+     "tokenizers": "0.23.3",
+     "torch": "2.14.0+cu130",
+     "transformers": "5.20.2"
+    }
+   }
+  },
+  "files": {},
+  "launch_args_port": "launch_args show port 0; each run's engine got a free port in its place",
+  "model": {
+   "hf_id": "RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic",
+   "revision": null,
+   "snapshot": "24225d6fc3613bb4367d1b48953d2c35722c9135"
+  },
+  "workload": {
+   "name": "long-concurrent",
+   "source": "synthetic",
+   "seed": 0,
+   "temperature": 0.0,
+   "natural_stop": false,
+   "prompts": "rigtune.calibrate.datasets rebuilds them from `synthetic` with seed 0 at the commit above: synthetic prompts are generated, a named dataset is downloaded from the Hugging Face Hub and sampled"
+  },
+  "command": [
+   "rigtune",
+   "compare",
+   "RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic",
+   "--workload",
+   "long-concurrent",
+   "--speculative",
+   "all",
+   "--budget",
+   "55m",
+   "--bare-stock",
+   "--repeats",
+   "2",
+   "--verdict",
+   "--out",
+   "results"
+  ],
+  "options": {
+   "objective": "balanced",
+   "workload": "long-concurrent",
+   "measured_on": "long-concurrent",
+   "levels": null,
+   "repeats": 2,
+   "include": [],
+   "backend": null,
+   "ttft_ceiling_ms": 20000.0,
+   "ttft_percentile": 95,
+   "tpot_ceiling_ms": 150.0,
+   "expert": false,
+   "bare_stock": true,
+   "rows": [],
+   "endpoints": [],
+   "check_answers": null,
+   "check_items": null,
+   "max_accuracy_loss_points": null,
+   "verdict_thresholds": {
+    "stock": 0.2,
+    "tuner": 0.1,
+    "expert": 0.1,
+    "loss_margin": 0.0
+   }
+  },
+  "engine_logs": "RedHatAI__gemma-4-26B-A4B-it-FP8-dynamic/compare-long-concurrent, under rigtune's logs folder (rigtune.cache.logs_dir())"
+ },
+ "results_sha256": "396338e553649e03970cebcfdaf3527ab5eabe79e2dabd39a1c68ab1925b982b"
+}

@@ -43,6 +43,7 @@ class LlmtraceHooks:
     stream_usage: bool = True  # backend reports usage in the final stream chunk when asked
     model_name: Optional[str] = None  # value to put in the "model" field of requests
     tokenizer_id: Optional[str] = None  # HF id whose tokenizer counts tokens when usage is absent
+    tokenizer_revision: Optional[str] = None  # the model's pinned revision, so its tokenizer is the one counted with
     gpu_ids: List[int] = field(default_factory=list)  # NVML indices llmtrace should sample
     process_memory: bool = False  # sample RSS of the backend process (CPU backends)
     # Prometheus endpoint with prefix-cache counters (vLLM), read around each level of a session file whose replies
@@ -69,6 +70,7 @@ class LaunchSpec:
     # environment nor `env` already sets the variable, and never recorded. Profiles, verdicts and the golden launch
     # commands carry `env` alone, so no local path reaches them and a setting here changes no configuration.
     runtime_env: Dict[str, str] = field(default_factory=dict)
+    shown: Optional[str] = None  # the command as a log may print it, when its arguments hold a secret (recipes.py)
 
 
 class Process:
@@ -110,7 +112,7 @@ class Process:
             stdout = self._log_fh
         else:
             stdout = subprocess.DEVNULL
-        logger.info("launch: %s", " ".join(self.spec.args))
+        logger.info("launch: %s", self.spec.shown if self.spec.shown is not None else " ".join(self.spec.args))
         kwargs = {}
         if sys.platform != "win32":
             kwargs["start_new_session"] = True  # own process group so we can kill children
@@ -155,6 +157,24 @@ class Process:
                     pass
                 time.sleep(poll)
         logger.error("backend not ready after %.0fs; see %s", timeout, self.log_path)
+        return False
+
+    def gone(self) -> bool:
+        """Whether nothing of this launch is left: the server, and every process still in its group (an engine's
+        workers, which hold its memory and are signalled with it in stop(), not waited for). Only then is all its
+        memory the kernel's again. True for one never started."""
+        if self._proc is None:
+            return True
+        if self.alive():
+            return False
+        if sys.platform == "win32":
+            return True
+        try:
+            os.killpg(self._proc.pid, 0)  # own session: group id == server pid
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
         return False
 
     def stop(self, grace: float = 15.0) -> None:
@@ -576,8 +596,15 @@ class BaseBackend:
         """Host RAM the tier must leave free: the planner's reserve, or more where the engine checks it."""
         return HOST_TIER_RESERVE
 
-    def tier_host_need(self, cfg: Config, host_bytes: int) -> int:
-        """Host RAM a tier of `host_bytes` takes with `cfg`: more than that where the engine adds pools."""
+    def tier_check(self, cfg: Config, model: PreparedModel, host_bytes: int) -> Tuple[Optional[str], int]:
+        """(tier_refusal, tier_host_need where there is none), from one look at the model: an engine whose answers
+        both come from a file it must read (SGLang: a second model's config) reads it once."""
+        reason = self.tier_refusal(cfg, model)
+        return (reason, 0) if reason else (None, self.tier_host_need(cfg, model, host_bytes))
+
+    def tier_host_need(self, cfg: Config, model: PreparedModel, host_bytes: int) -> int:
+        """Host RAM a tier of `host_bytes` takes with `cfg`: more than that where the engine adds pools. Asked only
+        where tier_refusal has nothing against it."""
         return host_bytes
 
     def tier_details_field(self) -> Optional[str]:
@@ -604,15 +631,19 @@ class BaseBackend:
 
     def replica_launch_spec(self, cfg: Config, model: PreparedModel, port: int,
                             gpu_index: Union[int, Sequence[int]]) -> LaunchSpec:
-        """One full engine pinned to one GPU, or to a group of cfg.tp GPUs, for the replicas layout. Without a
-        KV-cache tier: its host RAM was budgeted for one engine, and every replica would take it again. A group's
-        tensor-parallel engine judges peer-to-peer by NVLink between the group's own GPUs (launch_spec's `gpus`)."""
+        """One full engine pinned to one GPU, or to a group of cfg.tp GPUs, for the replicas layout. A KV-cache tier
+        is this engine's own, as large as cfg.kv_tier says (the caller budgets them all together: layout.py), and a
+        tensor-parallel engine gets none, as everywhere (tier_refusal). A group's tensor-parallel engine judges
+        peer-to-peer by NVLink between the group's own GPUs (launch_spec's `gpus`)."""
+        if cfg.dcp > 1 or cfg.attn_dp > 1:
+            raise ValueError("DCP and attention DP are not supported in a replica group")
         group = [gpu_index] if isinstance(gpu_index, int) else list(gpu_index)
-        tier_free = cfg.model_copy(update={"kv_tier": None})
+        if len(group) > 1:
+            cfg = cfg.model_copy(update={"kv_tier": None})
         if len(group) > 1 and self.supports_tp:
-            spec = self.launch_spec(tier_free, model, port, gpus=group)  # type: ignore[call-arg]
+            spec = self.launch_spec(cfg, model, port, gpus=group)  # type: ignore[call-arg]
         else:
-            spec = self.launch_spec(tier_free, model, port)
+            spec = self.launch_spec(cfg, model, port)
         spec.env = {**spec.env, "CUDA_VISIBLE_DEVICES": ",".join(str(g) for g in group)}
         return spec
 

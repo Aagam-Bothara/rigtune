@@ -529,6 +529,12 @@ def score(result: ComparisonResult, thresholds: Optional[Thresholds] = None, res
             notes.append(f"{row.label}'s counted runs were scored at different levels ({listed} users): each "
                          "run counts at the busiest level at which it met the limits")
     notes += binding_notes(result)
+    looped = [s for s in _level_stats(rig, level) if s.mostly_loops] if level else []
+    if looped:
+        loops, judged = sum(s.looping_answers for s in looped), sum(s.judged_for_repetition for s in looped)
+        notes.append(f"{loops} of {judged} of rigtune's answers only repeat themselves, whether or not the stock row's "
+                     "do too: prompts of made-up words do this, and it makes drafting from earlier text (n-gram, "
+                     "suffix) look faster than it is. Compare on real prompts (--workload-file)")
     if not any(answers_of(row, level) for row in result.rows):
         notes.append("no answer statistics were recorded at rigtune's scored level (compare --verdict "
                      "records them): answer length, finish reasons and repetition are unknown, so no row is "

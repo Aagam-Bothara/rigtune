@@ -209,6 +209,7 @@ class Situation:
 
 def situation(model: PreparedModel, cfg: Config, prefill_tokens: int, decode_tokens: int) -> Situation:
     from rigtune.hfconfig import dtype_bytes
+    from rigtune.memory import cache_arch
 
     weights = model.weights_for(cfg.quant)
     frac = 1.0
@@ -217,7 +218,7 @@ def situation(model: PreparedModel, cfg: Config, prefill_tokens: int, decode_tok
     kv_dtype = cfg.kv_dtype if cfg.kv_dtype != "auto" else model.arch.torch_dtype
     return Situation(
         params_count=model.arch.num_params or 0,
-        kv_bytes_per_token=model.arch.kv_bytes_per_token(dtype_bytes(kv_dtype)),
+        kv_bytes_per_token=cache_arch(model, cfg).kv_bytes_per_token(dtype_bytes(kv_dtype)),
         device_weights_bytes=int(weights * frac),
         host_weights_bytes=int(weights * (1 - frac)),
         prefill_tokens=prefill_tokens,

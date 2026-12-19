@@ -150,9 +150,47 @@ def load(hw: HardwareDescriptor, model: ModelSpec, objective: str, workload: str
     return profile
 
 
+def parallel_error(profile: Profile, hw: HardwareDescriptor) -> Optional[str]:
+    """Check the active layout, including a different row selected for a traffic mix."""
+    from rigtune.parallel import VERSIONS, validate_parallel
+
+    cfg = profile.config
+    if cfg.dcp == cfg.attn_dp == 1:
+        return None
+    from rigtune.layout import split_devices
+
+    label = "DCP" if cfg.dcp > 1 else "attention DP"
+    devices = split_devices(hw, cfg.tp)
+    if not devices:
+        return f"{label} needs {cfg.tp} visible Ampere or newer NVIDIA GPUs"
+    if cfg.quant in ("fp8", "ckpt-fp8") and any(g.cc < (8, 9) for g in devices):
+        return f"{label} with FP8 needs compute capability 8.9 or newer on every selected GPU"
+    recorded = profile.split_vram_bytes
+    if recorded is None:
+        # An old profile has only the probe's order. Require capacity for any
+        # possible original group, including the largest cards in the probe.
+        recorded = sorted((g.vram_total_bytes for g in profile.hardware.gpus if g.vendor == "nvidia"), reverse=True)
+    before = sorted(_vram_step(size) for size in recorded[:cfg.tp])
+    now = sorted(_vram_step(g.vram_total_bytes) for g in devices)
+    if len(before) != cfg.tp or not before[0] or any(n < b for n, b in zip(now, before)):
+        return f"{label} needs at least the GPU memory of the calibrated group. Check CUDA_VISIBLE_DEVICES."
+    if (profile.backend not in VERSIONS or hw.backend_version(profile.backend) != VERSIONS[profile.backend]
+            or cfg.backend != profile.backend or profile.backend_version != VERSIONS[profile.backend]):
+        return f"{label} requires a verified engine version"
+    if profile.replicas != 1 or profile.disagg or not profile.prepared:
+        return f"{label} requires one prepared engine"
+    try:
+        validate_parallel(cfg, profile.prepared.arch)
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
 def invalid_reason(profile: Profile, hw: HardwareDescriptor) -> Optional[str]:
     if profile.hardware_hash != hardware_hash(hw):
         return "hardware changed"
+    if why := parallel_error(profile, hw):
+        return why
     current = hw.backend_version(profile.backend)
     if profile.backend_version != current:
         return f"{profile.backend} version changed ({profile.backend_version} -> {current})"
@@ -168,9 +206,14 @@ def invalid_reason(profile: Profile, hw: HardwareDescriptor) -> Optional[str]:
     return None
 
 
+def _vram_step(size: int) -> int:
+    """Compare capacities at the same resolution as hardware_hash, including reordered GPUs."""
+    return size // (256 * 1024 * 1024)
+
+
 def _gpu_shape(g) -> Tuple[str, str, Optional[Tuple[int, int]], int]:
     """What hardware_hash keys a GPU by: vendor, name, compute capability, and VRAM in 256 MiB steps."""
-    return g.vendor, g.name, g.compute_capability, g.vram_total_bytes // (256 * 1024 * 1024)
+    return g.vendor, g.name, g.compute_capability, _vram_step(g.vram_total_bytes)
 
 
 def _gpu_text(g) -> str:
@@ -221,6 +264,8 @@ def portable_problems(profile: Profile, hw: HardwareDescriptor,
     changed, _ = library_changes(profile, hw)
     if changed:
         refuse.append(f"{profile.backend}'s libraries differ ({', '.join(changed)})")
+    if why := parallel_error(profile, hw):
+        refuse.append(why)
     cfg, prepared = profile.config, profile.prepared
     host = []
     if cfg.kv_tier is not None:
@@ -362,3 +407,11 @@ def iter_profiles() -> Iterator[Tuple[Path, Profile]]:
 
 def list_profiles() -> List[Tuple[Path, Profile]]:
     return list(iter_profiles())
+
+
+def pulled_from(profile: Profile) -> Optional[str]:
+    """Where a profile `rigtune pull` saved came from, as its own note says it; None for one calibrated here. It holds
+    somebody else's settings and two measurements, not a search, so it never stands in for a calibrated one."""
+    if "pulled" not in profile.options:
+        return None
+    return next((n for n in profile.notes if n.startswith("pulled from ")), "pulled from the Hugging Face Hub")

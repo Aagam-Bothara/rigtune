@@ -169,7 +169,7 @@ def test_n_gram_lookup_left_to_vllm_is_noted_since_rigtune_launches_its_own():
 
 
 def test_settings_the_plan_cannot_see_are_refused_and_a_stage_s_own_are_not_kept():
-    for flag in ("-pp 2", "--data-parallel-size 2", "--cpu-offload-gb 8", "--kv-cache-memory-bytes 1000"):
+    for flag in ("-pp 2", "--data-parallel-size-local 2", "--cpu-offload-gb 8", "--kv-cache-memory-bytes 1000"):
         with pytest.raises(ValueError, match="does not model"):
             parse_command(f"vllm serve m {flag}")
     with pytest.raises(ValueError, match="does not model"):

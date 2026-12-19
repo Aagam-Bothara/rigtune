@@ -22,11 +22,11 @@ from rigtune.backends.base import (
     render_extra,
 )
 from rigtune.backends.vllm import FALLBACK_ARCHS, PAGED_KV_FRACTION
-from rigtune.hfconfig import dtype_bytes, load_arch
+from rigtune.hfconfig import dtype_bytes, kv_element_bytes, load_arch
 from rigtune.memory import HOST_TIER_RESERVE, MIN_SAFETY_MARGIN, HybridKV, MemoryModel, estimate
 from rigtune.models import ArchInfo, Config, GiB, HardwareDescriptor, ModelSpec, PreparedModel
 from rigtune.hardware import engine_gpu_indices, nvlink_between, nvlink_on_any_gpu, sglang_python
-from rigtune.quantized import INT4_METHODS, as_stored, hf_weight_options, stored_quant
+from rigtune.quantized import INT4_METHODS, INT8_METHODS, as_stored, hf_weight_options, is_stored, stored_quant
 
 logger = logging.getLogger(__name__)
 
@@ -651,6 +651,118 @@ def sglang_tier_launch(cfg: Config, port: int) -> Tuple[List[str], dict]:
     return args, env
 
 
+def checkpoint_config(repo: str, revision: Optional[str], hub_off: bool,
+                      path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """config.json of a checkpoint a launch names, at the commit it names: from its own folder (`path`, or `repo` when
+    that is one) or the Hub's local cache (where calibration's launch, or an earlier serve, left it), else from the Hub
+    unless that is off. None when it cannot be read."""
+    from rigtune import hfconfig
+
+    spec = ModelSpec(hf_id=path or repo, revision=revision)
+    try:
+        kept = hfconfig.snapshot_dir(spec)
+        if kept is None and path is None and hub_off and not Path(repo).is_dir():
+            return None
+        return hfconfig.fetch_config(ModelSpec(hf_id=str(kept)) if kept is not None else spec)
+    except Exception as exc:
+        logger.debug("no config for a checkpoint: %s", type(exc).__name__)
+        return None
+
+
+def second_model_config(repo: str, model: PreparedModel) -> Optional[Dict[str, Any]]:
+    """config.json of the second model a launch names (checkpoint_config), or None when it cannot be read."""
+    path = model.spec_paths.get(repo)
+    if path is None and repo.startswith("local/"):  # a private folder's alias, not attached here
+        return None
+    return checkpoint_config(repo, model.spec_revisions.get(repo), model.hub_off, path)
+
+
+def declares_fp8_kv(config: Optional[Dict[str, Any]]) -> Optional[bool]:
+    """Whether SGLang 0.5.23 gives a checkpoint with this config.json an fp8 KV cache under --kv-cache-dtype auto, or
+    None where rigtune cannot tell. It does where the quantization config it loaded says kv_cache_quant_algo "FP8"
+    (srt/mem_cache/kv_cache_dtype.py lines 47-58), which it takes from the first of the config's own
+    quantization_config, its text model's and compression_config (model_loader/checkpoint_quantization.py 53-72):
+
+    - compressed-tensors: where kv_cache_scheme is a static, symmetric, per-tensor 8-bit float one
+      (layers/quantization/compressed_tensors/compressed_tensors.py 142-151, 1276-1285);
+    - fp8: where kv_cache_quant_algo says so (layers/quantization/fp8.py 366-368).
+
+    Other methods (ModelOpt's, which also read hf_quant_config.json; MiniMax's; Inkling's) are not read here."""
+    if not isinstance(config, dict):
+        return None
+    text = config.get("text_config")
+    q = next((s for s in (config.get("quantization_config"), text.get("quantization_config") if isinstance(text, dict)
+                          else None, config.get("compression_config")) if s is not None), None)
+    if not isinstance(q, dict):
+        return None
+    method = str(q.get("quant_method") or "").lower().replace("_", "-")
+    if method == "compressed-tensors":
+        scheme = q.get("kv_cache_scheme")
+        if scheme is None:
+            return False
+        if not isinstance(scheme, dict):
+            return None
+        return bool(scheme.get("type") == "float" and scheme.get("num_bits") == 8 and scheme.get("strategy") == "tensor"
+                    and scheme.get("symmetric", True) and not scheme.get("dynamic", False))
+    if method == "fp8":
+        algo = q.get("kv_cache_quant_algo")
+        return isinstance(algo, str) and algo.upper() == "FP8"
+    return None
+
+
+def sglang_auto_kv_bytes(cfg: Config, model: PreparedModel) -> int:
+    """Bytes an element of the target's KV cache takes under --kv-cache-dtype auto: 1 where the checkpoint that is
+    launched makes SGLang take fp8 (declares_fp8_kv), or may; else its weights' own 2. None can for plain weights
+    (bf16, fp16: no quantization config is loaded), for fp8 made at launch (the config built for it has the field
+    unset: model_loader/weight_utils.py line 373) or for AWQ and GPTQ (their configs have no such field:
+    layers/quantization/awq/awq.py, gptq/gptq.py). A W8A8 repository and a checkpoint served as stored say in their
+    own config.json; where that cannot be read or is not understood, the smaller element is counted, since it holds
+    more tokens."""
+    if cfg.quant not in INT8_METHODS and not is_stored(cfg.quant):
+        return 2
+    repo = model.hf_paths.get(cfg.quant) or model.hf_path or model.spec.hf_id  # as launch_spec names it
+    fp8 = declares_fp8_kv(checkpoint_config(repo, model.spec.revision, model.hub_off))
+    return 2 if fp8 is False else 1
+
+
+def sglang_draft_share(cfg: Config, model: PreparedModel) -> Tuple[float, Optional[str]]:
+    """What speculation adds to a host tier in SGLang, as a share of --hicache-size, and why that is not known when it
+    is not. Read at 0.5.23 (srt/):
+
+    - An EAGLE3 head, a draft model, a DFlash or a DSpark drafter gets a host pool of its own beside --hicache-size
+      (speculative/base_spec_worker.py lines 336-341), with as many tokens as the target's full-attention pool
+      (mem_cache/hybrid_cache/hybrid_pool_assembler.py 1637-1649), each as wide as the second model's own K and V
+      (mem_cache/pool_host/mha.py 290-296). The target's tokens are --hicache-size over the target's row
+      (pool_host/base.py 220-225), fewer where part of it goes to sliding or recurrent pools (_split_hicache_size):
+      so this is exact on a dense target and an upper bound on a hybrid one.
+    - Its KV type is --kv-cache-dtype, or under "auto" its own weights' type, at most 2 bytes; a block drafter on the
+      fa4 backend keeps its own whatever the flag (mem_cache/kv_cache_dtype.py 96-115), so it is counted at 2.
+    - The checkpoint's own MTP head is packed into the target's pools, inside --hicache-size (base_spec_worker.py
+      39-55, 303-329). Counted all the same, at its layers over the target's: a release that gave it a pool of its own
+      would take that.
+    - A Gemma 4 assistant reads the target's cache and has none (lines 177-185)."""
+    kind, repo, _ = speculative.parse(cfg.spec_decode) if cfg.spec_decode else (None, None, 0)
+    if kind is None or kind in speculative.LOOKUP or kind == "assist":
+        return 0.0, None
+    arch = model.arch
+    if arch.layout_note or arch.mla_unknown:
+        return 0.0, "this model's own cache per token is not known"
+    if kind == "mtp":
+        if not arch.mtp_layers:
+            return 0.0, "the number of layers of the checkpoint's MTP head is not known"
+        return arch.mtp_layers / (arch.full_attention_layers or arch.num_layers), None
+    elements, why = (speculative.plain_kv_elements(second_model_config(repo, model)) if repo is not None
+                     else (None, "it is the checkpoint's own drafter"))
+    if not elements:
+        return 0.0, f"its size per token is not known: {why}"
+    auto = cfg.kv_dtype == "auto"
+    # Narrower elements are more tokens in the tier, and so in the second model's pool.
+    target = sglang_auto_kv_bytes(cfg, model) if auto else kv_element_bytes(cfg.kv_dtype)
+    draft = 2 if auto or kind in speculative.BLOCK_DRAFTERS else kv_element_bytes(cfg.kv_dtype)
+    row = arch.full_kv_bytes_per_token(target) if arch.is_hybrid else arch.kv_bytes_per_token(target)
+    return (elements * draft / row, None) if row else (0.0, "this model's own cache per token is not known")
+
+
 def head_context_env(args: List[str], ctx: int, target_ctx: int) -> Dict[str, str]:
     """The environment that lets a head launched by `args` run at the target's context `ctx` (LONGER_CONTEXT_VAR),
     read from the launch arguments, so a comparison row that names the head in its own flags gets it too. Empty
@@ -664,8 +776,14 @@ def head_context_env(args: List[str], ctx: int, target_ctx: int) -> Dict[str, st
 
 
 def sglang_graph_bytes(cfg: Config, vram_bytes: int, version: Optional[str]) -> int:
-    """CUDA-graph memory `cfg` adds by raising SGLang's decode cap (kernels.sglang_graph_extra_bytes); 0 for every
-    config without that setting, before anything else is looked at."""
+    """Extra graph reserve for attention DP or a raised decode cap. Automatic layouts exclude kernel overrides."""
+    if cfg.attn_dp > 1:
+        # SGLang 0.5.23 arg_groups/memory_hook.py:89-188,370-378. Use the full engine width and request cap
+        # before scheduler division. Use the largest default cap if the card or release is unknown.
+        cap = kernels.sglang_default_decode_cap(vram_bytes / (1024 * 1024), cfg.batch, cfg.tp, version)
+        if cap is None:
+            cap = min(512, cfg.batch)
+        return int(cap * cfg.attn_dp * (4.5 if cap > 300 else 3) * 1024 * 1024)
     if cfg.kernels is None:
         return 0
     # A draft, an EAGLE3 head, an assistant or the checkpoint's own MTP head: each runs a second worker that
@@ -673,6 +791,24 @@ def sglang_graph_bytes(cfg: Config, vram_bytes: int, version: Optional[str]) -> 
     second = bool(cfg.spec_decode) and speculative.parse(cfg.spec_decode)[0] not in speculative.LOOKUP
     return kernels.sglang_graph_extra_bytes(kernels.parse(cfg.kernels), vram_bytes / (1024 * 1024), cfg.batch,
                                             cfg.tp, version, second_model=second)
+
+
+def early_pool_fraction(cfg: Config, total: int, free: int, version: Optional[str]) -> float:
+    """MLA/DCP size KV before capture. Mirror 0.5.23 memory_hook.py:281-328,357-399,
+    including the unsplit prefill chunk. The pool takes a fraction of pre-load free
+    memory (kv_cache_configurator.py:2990-3007), and the CLI renders two decimals.
+    """
+    available = min(total, free)
+    if available <= 0:
+        return 0.0
+    cap = kernels.sglang_default_decode_cap(total / 2**20, cfg.batch, cfg.tp, version) or min(cfg.batch, 512)
+    chunk = cfg.prefill_budget or sglang_default_chunk(total, version)
+    mib = 512 + 1.5 * max(2048, chunk) + 128 * cfg.tp + 2 * cap
+    if cfg.dcp == 1:  # prefill graphs possible for MLA without DCP
+        mib += 1536
+    outside = max(10 * GiB if total > 60 * GiB else 0,
+                  int(mib * 2**20) + sglang_graph_bytes(cfg, total, version))
+    return max(0, (available - outside) * 100 // available) / 100
 
 
 class SglangBackend(BaseBackend):
@@ -737,7 +873,7 @@ class SglangBackend(BaseBackend):
             try:
                 found = speculative.find_eagle3_head(prepared.spec, prepared.arch, engine=self.name,
                                                          hub_off=prepared.hub_off, release=self.release(hw),
-                                                         notes=notes)
+                                                         notes=notes, revisions=prepared.spec_revisions)
             except Exception as exc:
                 found = None
                 notes.append(f"sglang: no EAGLE3 head tried, the Hub could not be asked ({exc})")
@@ -877,7 +1013,21 @@ class SglangBackend(BaseBackend):
         return kernels.sglang_same_as_default(kernels.parse(cfg.kernels), vram_mib, cfg.batch, cfg.tp,
                                               self.version(hw))
 
+    def known_failure(self, cfg: Config) -> Optional[str]:
+        if cfg.dcp > 1 or cfg.attn_dp > 1:
+            from rigtune.parallel import config_error
+
+            return config_error(cfg)
+        return None
+
     def config_refusal(self, cfg: Config, model: PreparedModel) -> Optional[str]:
+        if cfg.dcp > 1 or cfg.attn_dp > 1:
+            from rigtune.parallel import validate_parallel
+
+            try:
+                validate_parallel(cfg, model.arch)
+            except ValueError as exc:
+                return str(exc)
         if cfg.kernels is not None:  # each setting must be one the parser of the SGLang that will run reported
             return kernels.sglang_unconfirmed(kernels.parse(cfg.kernels), _engine_facts())
         return None
@@ -894,24 +1044,30 @@ class SglangBackend(BaseBackend):
             "--served-model-name", model.spec.hf_id,
             "--host", "127.0.0.1",
             "--port", str(port),
-            "--context-length", str(cfg.ctx),
-            "--max-running-requests", str(cfg.batch),
         ]
-        if cfg.gpu_memory_utilization is not None:
-            args += ["--mem-fraction-static", f"{cfg.gpu_memory_utilization:.2f}"]
-        if cfg.prefill_budget is not None:
-            args += ["--chunked-prefill-size", str(cfg.prefill_budget)]
-        if cfg.quant == "fp8":
-            args += ["--quantization", "fp8"]
-        elif cfg.quant in ("bf16", "fp16"):
-            args += ["--dtype", "bfloat16" if cfg.quant == "bf16" else "float16"]
+        fixed = cfg.fixed_parallel
+        if port and cfg.extra:  # a hung engine will never return the profile notes
+            from rigtune.parallel import sglang_dcp_warning
+
+            if warning := sglang_dcp_warning(cfg.extra, model.arch):
+                logger.warning(warning)
+        if not fixed:
+            args += ["--context-length", str(cfg.ctx), "--max-running-requests", str(cfg.batch)]
+            if cfg.gpu_memory_utilization is not None:
+                args += ["--mem-fraction-static", f"{cfg.gpu_memory_utilization:.2f}"]
+            if cfg.prefill_budget is not None:
+                args += ["--chunked-prefill-size", str(cfg.prefill_budget)]
+            if cfg.quant == "fp8":
+                args += ["--quantization", "fp8"]
+            elif cfg.quant in ("bf16", "fp16"):
+                args += ["--dtype", "bfloat16" if cfg.quant == "bf16" else "float16"]
         # awq / gptq, and a checkpoint served as stored (ckpt-*): its quantization_config selects the kernel.
         if cfg.kv_dtype != "auto":
             args += ["--kv-cache-dtype", cfg.kv_dtype]
         if cfg.prefix_cache is False:
             args += ["--disable-radix-cache"]
         revision = model.spec.revision if cfg.quant not in INT4_METHODS else None
-        if cfg.spec_decode:  # the path and revision are read by an MTP head only: the target's own
+        if cfg.spec_decode and not fixed:  # the path and revision are read by an MTP head only: the target's own
             kind, second, _ = speculative.parse(cfg.spec_decode)
             # A second model (a draft, an EAGLE3 head, an assistant) is loaded as its checkpoint stores it, as vLLM
             # loads one (config/speculative.py line 1425 at v0.33.0: the draft's quantization is the speculative
@@ -927,7 +1083,16 @@ class SglangBackend(BaseBackend):
                 draft_quantization="unquant" if kind in speculative.SECOND_MODEL else None)
         if cfg.tp > 1:
             args += ["--tp-size", str(cfg.tp)]
+        if cfg.dcp > 1:
+            # MLA only. 0.5.23 layers/dcp/comm.py:337-367 pads all ranks before gathering.
+            args += ["--dcp-size", str(cfg.dcp), "--attention-backend", "flashinfer"]
+        if cfg.attn_dp > 1:
+            # SGLang splits the totals itself (0.5.23 arg_groups/parallel_hook.py:326-335 and
+            # mem_cache/kv_cache_configurator.py:3126-3132). FFN TP still spans all cfg.tp GPUs.
+            args += ["--attn-dp-size", str(cfg.attn_dp), "--load-balance-method", "total_requests"]
         if revision:
+            # The tokenizer follows it, and has no flag of its own: 0.5.23 loads it with revision=get_model().revision
+            # (managers/tokenizer_manager.py lines 642-648, scheduler.py 910-916, detokenizer_manager.py 142-148).
             args += ["--revision", revision]
         if remote_code_allowed(cfg, model):
             args += ["--trust-remote-code"]
@@ -960,7 +1125,7 @@ class SglangBackend(BaseBackend):
 
     # ---- KV-cache tier
 
-    def tier_refusal(self, cfg: Config, model: PreparedModel) -> Optional[str]:
+    def _tier_flags_refusal(self, cfg: Config) -> Optional[str]:
         features, origin = feature_answer("hicache")
         if "hicache" not in features:
             return f"the SGLang that would run has no --enable-hierarchical-cache with --hicache-size {origin}"
@@ -969,6 +1134,27 @@ class SglangBackend(BaseBackend):
         if cfg.tp > 1:
             return "not offered with tensor parallelism (--hicache-size is per rank; never run)"
         return None
+
+    @staticmethod
+    def _second_pool_refusal(cfg: Config, unknown: str) -> str:
+        second = speculative.parse(cfg.spec_decode)[1] or "the checkpoint's own head"
+        return f"SGLang gives {second} a host pool of its own beside the tier, and {unknown}"
+
+    def tier_refusal(self, cfg: Config, model: PreparedModel) -> Optional[str]:
+        reason = self._tier_flags_refusal(cfg)
+        if reason:
+            return reason
+        _, unknown = sglang_draft_share(cfg, model)
+        return self._second_pool_refusal(cfg, unknown) if unknown else None
+
+    def tier_check(self, cfg: Config, model: PreparedModel, host_bytes: int) -> Tuple[Optional[str], int]:
+        reason = self._tier_flags_refusal(cfg)
+        if reason:
+            return reason, 0
+        share, unknown = sglang_draft_share(cfg, model)  # reads the second model's config, and the target's: once
+        if unknown:
+            return self._second_pool_refusal(cfg, unknown), 0
+        return None, host_bytes + math.ceil(host_bytes * share)
 
     def tier_disk_refusal(self) -> Optional[str]:
         features = feature("hicache")
@@ -984,13 +1170,13 @@ class SglangBackend(BaseBackend):
     def tier_details_field(self) -> Optional[str]:
         return TIER_DETAILS_FIELD if feature("tier_details") else None
 
-    def tier_host_need(self, cfg: Config, host_bytes: int) -> int:
-        """With an EAGLE3 head, a draft model or the checkpoint's own MTP head SGLang adds a host pool for the draft's
-        cache, as many tokens as the target's (hybrid_cache/hybrid_pool_assembler.build_full_draft_pools, outside
-        --hicache-size). Its size per token is the second model's, which the planner does not know, so it is
-        counted as the target's (for an MTP head, one layer, that overstates it)."""
-        kind = speculative.parse(cfg.spec_decode)[0] if cfg.spec_decode else None
-        return 2 * host_bytes if kind in ("eagle3", "draft", "mtp", *speculative.BLOCK_DRAFTERS) else host_bytes
+    def tier_host_need(self, cfg: Config, model: PreparedModel, host_bytes: int) -> int:
+        """The tier and the host pool SGLang adds for a second model (sglang_draft_share). ValueError where that one's
+        size is not known: tier_refusal then refuses the tier."""
+        share, unknown = sglang_draft_share(cfg, model)
+        if unknown:
+            raise ValueError(f"{cfg.spec_decode}: {unknown}")
+        return host_bytes + math.ceil(host_bytes * share)
 
     # A start-up out-of-memory failure with a second model steps down from the lowered fraction, this far at most
     # (the search's own floor, 0.85, sits above it on a 24 GB card).
@@ -1136,6 +1322,7 @@ class SglangBackend(BaseBackend):
             health_path="/health",
             model_name=model.spec.hf_id,  # --served-model-name
             tokenizer_id=model.spec.hf_id,
+            tokenizer_revision=model.spec.revision,
             gpu_ids=[hw.gpu.index] if hw.gpu else [],
             trust_remote_code=model.spec.trust_remote_code,
         )

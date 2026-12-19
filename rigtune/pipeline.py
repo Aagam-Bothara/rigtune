@@ -22,7 +22,9 @@ from rigtune.calibrate.objectives import (
     capacity_level,
     close_call_level,
     parse_goal,
+    pick,
     resolve_goal,
+    strict_refusal,
 )
 from rigtune.calibrate.pressure import NOTE as PRESSURE_NOTE, allow_overload, pressure_note
 from rigtune.calibrate.search import ProgressFn, StagedSearch, SubprocessTrialRunner, TrialRunner
@@ -42,6 +44,7 @@ from rigtune.models import (
     Profile,
     TrialResult,
 )
+from rigtune.parallel import explicit_parallel, explicit_parallel_flags
 from rigtune.quantized import PREQUANTIZED, STORED, is_stored
 from rigtune.selector import select_backends
 
@@ -75,6 +78,11 @@ class PlanResult:
     considered: Dict[str, int] = field(default_factory=dict)
     errors: Dict[str, str] = field(default_factory=dict)
     notes: List[str] = field(default_factory=list)  # for the profile, such as a Hub lookup that failed
+    # An engine of which nothing fits on one GPU: the fewest GPUs, as tensor-parallel width, that hold the model. Its
+    # configurations in `feasible` are planned at that width under a layout that may use them (`sharded`); otherwise
+    # it has none, and this is what to say (`needs_gpus`).
+    sharded: Dict[str, int] = field(default_factory=dict)
+    needs_gpus: Dict[str, int] = field(default_factory=dict)
 
     @property
     def all_feasible(self) -> List[Config]:
@@ -305,6 +313,23 @@ def _usable(cached: Optional[Profile], opts: SearchOptions, force_backend: Optio
     pick made for the old one. A profile that recorded no constraints (written before they were) is recalibrated."""
     if cached is None or (force_backend is not None and cached.backend != force_backend):
         return False
+    if opts.seed:
+        # Older searches could carry the command's flags onto other widths or even choose
+        # another engine. Keep the cache name, but only replay the actual command.
+        from rigtune.seed import RECIPE, parse_command
+
+        if opts.seed != RECIPE:
+            try:
+                seed = parse_command(opts.seed)
+            except ValueError:
+                return False
+            if explicit_parallel_flags(seed.extra):
+                rows = cached.calibration_table
+                if (cached.replicas != 1 or cached.disagg is not None or len(rows) != 1
+                        or rows[0].stage != "seed" or rows[0].config != cached.config
+                        or not cached.config.fixed_parallel
+                        or cached.config.tp != seed.fields.get("tp", 1) or cached.config.extra != seed.fixed_args):
+                    return False
     if opts.drafts == "verified" or opts.draft:
         from rigtune.pairing import restore_local_paths
         models = list(cached.prepared_all.values()) + ([cached.prepared] if cached.prepared else [])
@@ -426,32 +451,39 @@ def spec_stage_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: "Pl
     return fn
 
 
+def setting_refusal(hw: HardwareDescriptor, be: BaseBackend, pm: PreparedModel, c: Config) -> Optional[str]:
+    """Why `c` leaves no room for what the engine allocates beside its pool, or for a whole batch; None when it does."""
+    # SGLang 0.5.19 captures prefill CUDA graphs up to its prefill budget, outside its memory fraction: on an
+    # RTX 4090 (24 GB) every trial with a budget of 8192 or 16384 ran out of memory at start-up, at 93% and
+    # at 88% reserved, in four calibrations.
+    if (c.backend == "sglang" and hw.gpu is not None and hw.gpu.vram_total_bytes < 32 * GiB
+            and (c.prefill_budget or 0) >= 8192):
+        return (f"SGLang runs out of memory at start-up with a prefill budget of {c.prefill_budget} on a GPU under "
+                "32 GiB")
+    # SGLang: a draft or EAGLE3 head needs its weights' room outside the reservation, a DFlash or DSpark drafter its
+    # logits buffer at this batch (SglangBackend.spec_fraction); a second model of unknown size gets a limit of 0,
+    # so it is never combined in.
+    cap = getattr(be, "spec_fraction", None)
+    limit = cap(c.spec_decode, pm, hw, c.batch) if cap is not None and c.spec_decode else None
+    if limit is not None and (c.gpu_memory_utilization or 0) > limit + 1e-9:
+        return f"it reserves {c.gpu_memory_utilization:.0%} of the GPU, which leaves no room for its draft model"
+    if c.prefill_budget is not None and c.prefill_budget < c.batch and not c.backend.startswith("llamacpp"):
+        return f"its prefill budget of {c.prefill_budget} is under its batch of {c.batch}"
+    return None
+
+
 def combination_fits(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: "PlanResult"):
     """Whether a combined config can run: it must fit in memory, and on vLLM and SGLang the prefill
     budget must cover the batch (each stage keeps that true on its own; a combination may not)."""
     from rigtune.memory import estimate
 
-    small_gpu = hw.gpu is not None and hw.gpu.vram_total_bytes < 32 * 2**30
-
     def fn(c: Config) -> bool:
-        # SGLang 0.5.19 captures prefill CUDA graphs up to its prefill budget, outside its memory fraction: on an
-        # RTX 4090 (24 GB) every trial with a budget of 8192 or 16384 ran out of memory at start-up, at 93% and
-        # at 88% reserved, in four calibrations.
-        if c.backend == "sglang" and small_gpu and (c.prefill_budget or 0) >= 8192:
-            return False
         pm = plan.prepared.get(c.backend)
         if pm is None or reg[c.backend].known_failure(c) or reg[c.backend].config_refusal(c, pm):
             return False
         if c.kv_tier is not None and tier_refusal(hw, reg[c.backend], pm, c) is not None:
             return False  # a combination may carry a tier to a config its engine or the host cannot give one
-        # SGLang: a draft or EAGLE3 head needs its weights' room outside the reservation, a DFlash or DSpark drafter its
-        # logits buffer at this batch (SglangBackend.spec_fraction); a second model of unknown size gets a limit of 0,
-        # so it is never combined in.
-        cap = getattr(reg[c.backend], "spec_fraction", None)
-        limit = cap(c.spec_decode, pm, hw, c.batch) if cap is not None and c.spec_decode else None
-        if limit is not None and (c.gpu_memory_utilization or 0) > limit + 1e-9:
-            return False
-        if c.prefill_budget is not None and c.prefill_budget < c.batch and not c.backend.startswith("llamacpp"):
+        if setting_refusal(hw, reg[c.backend], pm, c) is not None:
             return False
         try:
             return estimate(hw, pm, c, reg[c.backend].memory_model(hw)).feasible
@@ -465,6 +497,7 @@ def combination_fits(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: 
 
 # The gate and the sizing, from the design reviewed for this stage (docs/decisions.md). Starting points, not
 # measurements: the GPU validation in docs/benchmarks.md is what would confirm or move them.
+TIER_NOTES = ("KV-cache tier tried", "no KV-cache tier tried")  # how tier_variants_fn's notes start
 TIER_WORKING_SET_GATE = 0.8  # try a tier once the working set is over 0.8x the GPU pool
 TIER_HEADROOM = 1.25  # a tier sized at 1.25x the working set
 TIER_OVER_POOL = 1.2  # and offered only above 1.2x the GPU pool: offloading is immediate, so a smaller tier
@@ -473,45 +506,66 @@ TIER_OVER_POOL = 1.2  # and offered only above 1.2x the GPU pool: offloading is 
 # 0.8x the pool, 1.25x the working set is under 1.0x the pool, never the 1.2x a tier needs.
 
 
-def _host_room(hw: HardwareDescriptor, be: BaseBackend) -> Tuple[int, str]:
-    """Host bytes a tier may take on `be`, and what binds: the planner's budget with the engine's reserve
-    ("host RAM"), or the engine's own cap where that is lower (vLLM: "/dev/shm")."""
+def _host_room(hw: HardwareDescriptor, be: BaseBackend, engines: int = 1) -> Tuple[int, str]:
+    """Host bytes the tiers of `engines` engines may take together on `be`, and what binds: the planner's budget with
+    the reserve ("host RAM"), or the engine's own cap where that is lower (vLLM: "/dev/shm", one for the machine).
+    The reserve is left once per engine: it covers the engine's own host memory, and SGLang checks its 10 GiB against
+    what its siblings' pools and processes left free (0.5.23 srt/mem_cache/pool_host/base.py lines 104-107)."""
     from rigtune.memory import host_tier_budget
 
-    room = host_tier_budget(hw, be.tier_host_reserve())
+    room = host_tier_budget(hw, be.tier_host_reserve() * engines)
     cap = be.tier_host_cap()
     if cap is not None and cap < room:
         return cap, "/dev/shm, where vLLM keeps its CPU tier,"
     return room, "host RAM"
 
 
-def tier_refusal(hw: HardwareDescriptor, be: BaseBackend, pm: PreparedModel, c: Config) -> Optional[str]:
+def tier_refusal(hw: HardwareDescriptor, be: BaseBackend, pm: PreparedModel, c: Config,
+                 engines: int = 1) -> Optional[str]:
     """Why `c`, which carries a KV-cache tier, cannot run here, or None when it can: the engine's own rules,
-    the host RAM it would take, and for a disk tier the engine's file tier, the directory rule and disk."""
+    the host RAM it would take, and for a disk tier the engine's file tier, the directory rule and disk. With
+    `engines` above 1 (the replicas layout) each of them gets a tier of that size, and all are budgeted together."""
+    reason, need = tier_fixed_refusal(be, pm, c, replicas=engines > 1)
+    return reason or tier_room_refusal(hw, be, c, need, engines)
+
+
+def tier_fixed_refusal(be: BaseBackend, pm: PreparedModel, c: Config,
+                       replicas: bool = False) -> Tuple[Optional[str], int]:
+    """The part of tier_refusal that what is free on the host does not change, and so no wait either: (why `c`'s tier
+    cannot run, the host RAM one engine's tier takes where it can). It may read a model's config, from the Hub too."""
+    from rigtune import kvtier
+
+    host_gib, disk_gib = c.tier_gib
+    reason, need = be.tier_check(c, pm, host_gib * GiB)
+    if not reason and replicas and disk_gib:
+        reason = "replicas get a tier in host RAM only"
+    if not reason and disk_gib:
+        reason = be.tier_disk_refusal() or kvtier.refusal(kvtier.tier_root())
+    return reason, (0 if reason else need)
+
+
+def tier_room_refusal(hw: HardwareDescriptor, be: BaseBackend, c: Config, need: int,
+                      engines: int = 1) -> Optional[str]:
+    """The part of tier_refusal that depends on the host as it is now: its kind of memory, the host RAM and /dev/shm
+    free for `engines` tiers of `need` bytes each, and the disk free for a disk tier."""
     from rigtune import kvtier
     from rigtune.memory import disk_tier_budget
 
-    reason = be.tier_refusal(c, pm)
-    if reason:
-        return reason
     host_gib, disk_gib = c.tier_gib
     if host_gib and hw.gpu is not None and hw.gpu.unified_memory:
         # The GPU's KV cache is already in system memory: a host tier would take from the same pool it relieves.
         return (f"{hw.gpu.name} has no memory of its own (it shares the system's), so a CPU tier would take from "
                 "the memory the GPU's KV cache is already in")
-    need = be.tier_host_need(c, host_gib * GiB)
-    room, binding = _host_room(hw, be)
+    need = need * engines
+    room, binding = _host_room(hw, be, engines)
     if need > room:
+        if engines > 1:
+            return (f"the tiers of {engines} engines take {need / GiB:.0f} GiB of host RAM together and "
+                    f"{room / GiB:.0f} GiB of {binding} is free")
         return (f"the tier takes {need / GiB:.0f} GiB of host RAM and {room / GiB:.0f} GiB of {binding} is "
                 "free")
     if disk_gib:
-        reason = be.tier_disk_refusal()
-        if reason:
-            return reason
         root = kvtier.tier_root()
-        reason = kvtier.refusal(root)
-        if reason:
-            return reason
         if disk_gib * GiB > disk_tier_budget(root):
             return f"{disk_gib} GiB of disk is not free under {root}"
     return None
@@ -617,7 +671,12 @@ def tier_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: 
     as session replay finds it) is one prefix in the cache, not one per session, so the working set counts it
     once. Sizing: one host point S = min(1.25 W, the host budget), offered only when S >= 1.2 G, and one
     host + disk point (disk 1.25 W) only when the host budget cannot hold W and the engine bounds its disk
-    tier."""
+    tier.
+
+    A leader of the replicas layout (TrialResult.replicas above 1) gets a tier on every engine, sized alike: W and G
+    are then one engine's, W holding the shared system prompt and an even share of the conversations, and the host
+    budget is for all the engines together. One host point that holds all of W, or none: in simulation a tier short
+    of the live conversations gained nothing, as the least recently used one is the next one back. No disk point."""
     import math
 
     from rigtune import kvtier
@@ -640,7 +699,9 @@ def tier_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: 
         be, pm = reg[c.backend], plan.prepared.get(c.backend)
         if c.kv_tier is not None or pm is None:
             return [], None
-        lead = f"no KV-cache tier tried on {c.backend}"
+        engines = max(1, leader.replicas)
+        where = c.backend if engines == 1 else f"{engines} {c.backend} replicas"
+        lead = f"no KV-cache tier tried on {where}"
         reason = be.tier_refusal(c, pm)
         if reason:
             return [], f"{lead}: {reason}"
@@ -648,22 +709,39 @@ def tier_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: 
         if not m.working_set_tokens:
             return [], f"{lead}: its trial recorded no working set"
         mm = be.memory_model(hw)
-        sessions = math.ceil(m.effective_pool or m.concurrency or 1)
+        # The sessions behind that peak; a trial recorded before they were counted has the level's mean.
+        held, live = float(m.working_set_tokens), m.working_set_sessions or m.effective_pool or m.concurrency or 1
+        if engines > 1:  # recorded by one load generator, of its own sessions
+            from rigtune.layout import all_generators
+
+            share = all_generators(workload, m.concurrency, engines)
+            held, live = held * share, live * share
+        sessions = math.ceil(live)
         once = shared_tokens(pm)
-        tokens = max(once, m.working_set_tokens - (sessions - 1) * once)
+        tokens = max(once, int(held) - (sessions - 1) * once)
+        if engines > 1:  # the fullest engine's, as evenly as whole conversations can be shared out
+            most = math.ceil(sessions / engines)
+            tokens, sessions = once + math.ceil((tokens - once) * most / sessions), most
         w = working_set_bytes(pm, c, tokens, sessions, mm)
         g, source = gpu_pool_bytes(leader, hw, pm, mm)
         if g <= 0:
             return [], f"{lead}: the GPU pool's size is not known"
-        seen = (f"working set {tokens:,} tokens ({w / GiB:.1f} GiB, {sessions} sessions"
-                + (f", a {once:,}-token shared prefix counted once" if once else "")
-                + f") is {w / g:.2f}x the GPU pool ({g / GiB:.1f} GiB, {source})"
+        each, counted, the = (("", "counted once", "the") if engines == 1 else
+                              (" on each engine", "held by each", "its"))
+        seen = (f"working set {tokens:,} tokens{each} ({w / GiB:.1f} GiB, {sessions} sessions"
+                + (f", a {once:,}-token shared prefix {counted}" if once else "")
+                + f") is {w / g:.2f}x {the} GPU pool ({g / GiB:.1f} GiB, {source})"
                 + (f", reuse {m.prefix_reuse:.2f} of {m.reuse_expected:.2f} expected"
                    if m.reuse_expected is not None and m.prefix_reuse is not None else ""))
         if w <= TIER_WORKING_SET_GATE * g:
             return [], f"{lead}: {seen}"
-        room, binding = _host_room(hw, be)
-        per_byte = be.tier_host_need(c, GiB) / GiB  # SGLang adds a second model's host pool
+        room, binding = _host_room(hw, be, engines)
+        per_byte = be.tier_host_need(c, pm, GiB) * engines / GiB  # SGLang adds a second model's host pool
+        least = math.ceil(max(w, TIER_OVER_POOL * g) / GiB)  # replicas: all of the working set, in whole GiB
+        if engines > 1 and TIER_HEADROOM * w >= TIER_OVER_POOL * g and least * GiB * per_byte > room:
+            return [], (f"{lead}: {seen}; holding all of it on {engines} engines takes {least * per_byte:.0f} GiB of "
+                        f"host RAM and {room / GiB:.0f} GiB of {binding} is free for it, and a tier that holds only "
+                        "part of it gained nothing in simulation")
         host = min(TIER_HEADROOM * w, room / per_byte)
         if host < TIER_OVER_POOL * g:
             short = (f"{TIER_HEADROOM}x the working set ({TIER_HEADROOM * w / GiB:.1f} GiB)"
@@ -672,6 +750,10 @@ def tier_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: 
             return [], (f"{lead}: {seen}; {short} is under {TIER_OVER_POOL}x the GPU pool, and a tier that "
                         "small only mirrors the pool")
         host_gib = int(host // GiB)
+        if engines > 1:
+            host_gib = max(host_gib, least)
+            return [c.model_copy(update={"kv_tier": format_kv_tier(host_gib)})], (
+                f"KV-cache tier tried on {where} (host:{host_gib} on each, {host_gib * per_byte:.0f} GiB in all): {seen}")
         if host_gib < 1:  # tiers are sized in whole GiB
             return [], f"{lead}: {seen}; a tier of {host / GiB:.2f} GiB is under the 1 GiB step tiers come in"
         out = [c.model_copy(update={"kv_tier": format_kv_tier(host_gib)})]
@@ -983,6 +1065,26 @@ def _candidates(backend: BaseBackend, hw: HardwareDescriptor, model: PreparedMod
     return [c.model_copy(update={"ctx": min(c.ctx, need)}) for c in grid]
 
 
+def _plan_grid(result: "PlanResult", name: str, backend: BaseBackend, model: PreparedModel, grid: List[Config],
+               layout: str) -> List[Tuple[Config, MemoryEstimate]]:
+    """What of the grid fits on one GPU; where nothing does and the layout may use several, what fits split over the
+    fewest of them (layout.smallest_tp_plan)."""
+    kept = memory_plan(result.hw, model, grid, backend.memory_model(result.hw))
+    if kept or sum(g.vendor == "nvidia" for g in result.hw.gpus) < 2:
+        return kept
+    from rigtune.layout import smallest_tp_plan
+
+    # One GPU, by its count, is the first of CUDA_VISIBLE_DEVICES' order; every later estimate reads the first NVML has.
+    rows = [(c, e) for c, e in smallest_tp_plan(result.hw, model, grid, backend) if c.tp > 1]
+    if not rows:
+        return []
+    if layout not in ("auto", "tp"):
+        result.needs_gpus[name] = rows[0][0].tp
+        return []
+    result.sharded[name] = rows[0][0].tp
+    return rows
+
+
 SMALLEST_BATCH = 16  # the fewest requests at once vLLM's and SGLang's grids plan for
 
 
@@ -1010,8 +1112,10 @@ def prepare_and_plan(
     drafts: str = "table",
     draft: Optional[str] = None,
     hub: str = "on",
+    layout: str = "single",
 ) -> PlanResult:
-    """Prepare each candidate backend's model, enumerate its grid, keep what fits the workload.
+    """Prepare each candidate backend's model, enumerate its grid, keep what fits the workload. Under `layout` "auto"
+    or "tp", a model that fits on no single GPU is planned split over the fewest that hold it.
 
     `quants` restricts weight precisions (the --quant option); None allows everything supported. With
     `speculative_all` (--speculative all), each backend also looks up its second models on the Hub; nothing is
@@ -1049,7 +1153,10 @@ def prepare_and_plan(
                     f"model max context {prepared.arch.max_position_embeddings} < workload minimum {min_ctx}"
                 )
             grid = _small_batches(hw, prepared, grid, backend.memory_model(hw), workload)
-            kept = memory_plan(hw, prepared, grid, backend.memory_model(hw))
+            kept = _plan_grid(result, name, backend, prepared, grid, layout)
+            if name in result.sharded:
+                result.notes.append(f"{name}: {spec.hf_id} does not fit on one GPU, so the search runs on tp="
+                                    f"{result.sharded[name]}, the fewest GPUs that hold it")
             if prepared.drafts_mode == "verified" and kept:
                 from rigtune.pairing import immutable_revision, is_local
                 if is_local(spec.hf_id) or immutable_revision(spec.revision):
@@ -1067,7 +1174,7 @@ def prepare_and_plan(
                 survivors = sorted({c.quant for c, _ in kept})  # not `quants`: that filter applies to every backend
                 backend.materialize(prepared, survivors)
                 # Re-plan with true file sizes (GGUF sizes are estimates until downloaded).
-                result.feasible[name] = memory_plan(hw, prepared, grid, backend.memory_model(hw))
+                result.feasible[name] = _plan_grid(result, name, backend, prepared, grid, layout)
         except Exception as exc:
             logger.exception("%s: prepare/plan failed", name)
             result.errors[name] = str(exc)
@@ -1341,8 +1448,13 @@ def calibrate(
         constraints = dataclasses.replace(constraints, arrival_rate=opts.arrival_rate)
         workload = dataclasses.replace(workload, arrival_rate_rps=opts.arrival_rate)
     seed_cfg, seed_notes = seed_for(hw, spec, plan, reg, opts.seed, opts)
+    fixed = seed_cfg is not None and explicit_parallel(seed_cfg)
+    if fixed:
+        if opts.eval_set or opts.confirm_rounds != 1:
+            raise OptionRefused("an explicit parallel command runs once. Leave out --eval-set and --confirm-rounds")
+        seed_notes.append("seed: measured the explicit parallel command once, without tuning alternatives")
     keeps: Optional[Callable[[Config], bool]] = None
-    if seed_cfg is not None and opts.keep:
+    if not fixed and seed_cfg is not None and opts.keep:
         plan, held = keeping_seed(hw, plan, reg, seed_cfg, opts.keep, workload)
         seed_notes += held
         keeps = seed_keeper(seed_cfg, opts.keep)
@@ -1360,7 +1472,7 @@ def calibrate(
 
         return held
 
-    if seed_cfg is not None and seed_cfg.extra:
+    if not fixed and seed_cfg is not None and seed_cfg.extra:
         plan, carried = with_seed_flags(hw, plan, reg, seed_cfg)
         seed_notes += carried
     feasible = plan.all_feasible
@@ -1371,7 +1483,9 @@ def calibrate(
                            f"--keep {','.join(opts.keep)} holds of it; leave out --keep (or that part of it) or "
                            "--eval-set")
     if not feasible and not opts.seed:  # a seed is the user's own command: measured whatever the plan says
-        raise RuntimeError("memory planner left no feasible configuration; try a smaller model or quant")
+        raise RuntimeError("memory planner left no feasible configuration; " + (
+            "the model does not fit on one GPU here. Add --layout auto to split it over "
+            f"{min(plan.needs_gpus.values())} or more" if plan.needs_gpus else "try a smaller model or quant"))
     if not opts.prefix_cache:
         feasible = [c.model_copy(update={"prefix_cache": False}) for c in feasible]
     stages = []
@@ -1386,7 +1500,7 @@ def calibrate(
     controller, points, power_notes = None, [], []
     if power_points is not None:  # injected (tests, or a caller that already probed the GPU)
         controller, points = power_controller, list(power_points)
-    elif power_mode != "off":
+    elif power_mode != "off" and not fixed:
         controller, points, power_notes = setup_power(hw, power_mode, power_controller)
     from rigtune import kvtier
 
@@ -1450,7 +1564,7 @@ def calibrate(
     from rigtune.predict import Predictor
     from rigtune.spec_length import refine as refine_lengths
 
-    proposals, proposal_notes = seed_proposals_for(hw, plan, reg, seed_cfg, workload, opts)
+    proposals, proposal_notes = seed_proposals_for(hw, plan, reg, None if fixed else seed_cfg, workload, opts)
     seed_notes += proposal_notes
     if keeps is not None:
         held_back = [p[0] for p in proposals if not keeps(p[1])]
@@ -1468,7 +1582,7 @@ def calibrate(
                           feasible_fn=fits if keeps is None else (lambda c: fits(c) and keeps(c)),
                           quality=probe, gate=gate,
                           explore_space=([c for c in search_space(hw, plan, reg, workload, opts)
-                                          if keeps is None or keeps(c)] if opts.explore else []),
+                                          if keeps is None or keeps(c)] if opts.explore and not fixed else []),
                           spec_first=True, spec_beam=3 if opts.speculative_all else 2, rate_check=opts.rate_check,
                           decide_after_spec=opts.speculative_all,
                           retry_floor=retry_floor_fn(hw, reg, plan) if opts.speculative_all else None,
@@ -1482,12 +1596,27 @@ def calibrate(
                           on_skip=ledger.trial if ledger is not None else None)
     t0 = time.monotonic()
     try:
-        winner, notes = search.run(feasible)
+        if fixed and seed_cfg is not None:
+            # Even a single-candidate search can retry a startup failure with different flags.
+            if progress:
+                progress("seed", seed_cfg, None)
+            trial = runner.run(seed_cfg, "seed")
+            search.results.append(trial)
+            if progress:
+                progress("seed", seed_cfg, trial)
+            winner, notes = pick(search.results, objective, constraints)
+            if winner is None and trial.error:
+                notes.append(trial.error.splitlines()[0])
+            if refusal := strict_refusal(winner, search.results, objective, constraints):
+                raise RuntimeError(refusal)
+        else:
+            winner, notes = search.run(feasible)
     finally:
         if controller is not None and getattr(controller, "applied", None) is not None:
             controller.restore()  # type: ignore[attr-defined]
     if winner is None:
-        raise RuntimeError("calibration failed: " + "; ".join(notes))
+        error = ParallelTrialFailed if fixed and not constraints.strict else RuntimeError
+        raise error("calibration failed: " + "; ".join(notes))
     elapsed = time.monotonic() - t0
     notes = (power_notes + version_notes + list(plan.notes) + tier_notes + client_notes + gate_notes + seed_notes
              + notes + spec_notes)
@@ -1496,7 +1625,7 @@ def calibrate(
         notes.append(TEXT_ONLY_NOTE)
     trials =sum(1 for r in search.results if not r.metrics.open_loop)  # the rate check is a check, not a trial
     notes += doctor.findings([r.metrics for r in search.results])
-    if pressed := pressure_note(winner.metrics):
+    if workload.overload and (pressed := pressure_note(winner.metrics)):
         notes.append(pressed)
     notes.append(f"calibration took {elapsed:.0f}s over {trials} trials")
     notes.append(f"workload: {workload.describe()}")
@@ -1562,6 +1691,10 @@ def distributed_arrangement(hw: HardwareDescriptor, layout: str = "single", phas
     if phases != "unified" and (phases != "auto" or two):
         return f"--phases {phases}"
     return None
+
+
+class ParallelTrialFailed(RuntimeError):
+    """The one measurement of an explicit parallel command produced no usable result."""
 
 
 class OptionRefused(ValueError):
@@ -1648,11 +1781,13 @@ def resolve_profile(
     kv_connector: str = "nixl",
     options: Optional[SearchOptions] = None,
     layout: str = "single",
+    plan_layout: str = "single",
 ) -> Profile:
     """Cached profile if valid, else run the full pipeline and cache the result.
 
     `phases` other than "unified" resolves the unified profile first, then measures disaggregated
-    prefill/decode pairs built around it (see rigtune.disagg).
+    prefill/decode pairs built around it (see rigtune.disagg). `plan_layout` is the layout this single engine is
+    measured for (_resolve_layout): it may then be split over several GPUs, when one cannot hold the model.
     """
     say = on_stage or (lambda s: None)
     workload = workload or get_workload("default")
@@ -1692,7 +1827,7 @@ def resolve_profile(
     say("prepare + plan")
     plan = prepare_and_plan(hw, spec, candidates, reg, materialize=not skip_calibration, workload=workload,
                             quants=opts.search_quants(), speculative_all=opts.speculative_all,
-                            drafts=opts.drafts, draft=opts.draft, hub=opts.hub)
+                            drafts=opts.drafts, draft=opts.draft, hub=opts.hub, layout=plan_layout)
     if skip_calibration and opts.seed:
         say("seed as given")
         return seed_profile(hw, spec, plan, reg, objective, opts, workload=workload)
@@ -1702,7 +1837,8 @@ def resolve_profile(
     say("calibrate")
     profile = calibrate(hw, spec, objective, plan, reg, workload=workload, constraints=constraints, progress=progress,
                         power_mode=power_mode, options=opts)
-    profile_cache.save(profile, requested)
+    if plan.sharded.get(profile.backend, 1) == 1:  # a split engine answers for the layout that asked, not for one GPU
+        profile_cache.save(profile, requested)
     return profile
 
 
@@ -1734,6 +1870,9 @@ def _resolve_phased(spec: ModelSpec, objective: str, force_backend: Optional[str
                            recalibrate=recalibrate, workload=workload, constraints=constraints, progress=progress,
                            hw=hw, on_stage=on_stage, power_mode=power_mode if phases == "auto" else "off",
                            options=options)
+    if explicit_parallel(base.config):
+        note = "kept the explicit parallel command unified without splitting prefill and decode"
+        return base.model_copy(update={"notes": [*base.notes, note]})
     _, reg = select(hw, spec, force=base.backend, workload=workload,
                     report_reuse=bool(options is not None and options.report_reuse))
     say("disaggregate")
@@ -1749,6 +1888,15 @@ def _drop_pressure_note(profile: Profile, base: Profile) -> None:
     """Leave out what --overload noted of `base`, one engine's cache, when the profile serves another arrangement."""
     if (profile.config.key(), profile.replicas, profile.disagg) != (base.config.key(), base.replicas, base.disagg):
         profile.notes = [n for n in profile.notes if not n.startswith(PRESSURE_NOTE)]
+
+
+def record_layout_tier(profile: Profile, kv_tier: str, layout: str) -> None:
+    """Leave --kv-tier on a --layout profile: the option, so it is cached where it is looked up, and why no tier was
+    tried where the layout stage did not get to say (--layout tp, or no layout measured)."""
+    profile.options = {**profile.options, "tier": kv_tier}
+    if not any(n.startswith(TIER_NOTES) for n in profile.notes):
+        profile.notes.append(f"--kv-tier {kv_tier} was not tried under --layout {layout}: a KV-cache "
+                             "tier's host RAM is budgeted for one engine on one GPU")
 
 
 def _resolve_layout(spec: ModelSpec, objective: str, force_backend: Optional[str], recalibrate: bool,
@@ -1769,21 +1917,21 @@ def _resolve_layout(spec: ModelSpec, objective: str, force_backend: Optional[str
         raise RuntimeError(f"--layout {layout} is not possible here: multi-GPU layouts need two NVIDIA GPUs; "
                            f"{len(gpus)} visible")
     single = options
-    if options.kv_tier != "off":  # a tier is budgeted for one engine on one GPU: no tier stage under a layout
+    if options.kv_tier != "off":  # one sized for one engine on one GPU is no use here: calibrate_layout tries its own
         import dataclasses
 
         single = dataclasses.replace(options, kv_tier="off")
     base = resolve_profile(spec, objective, force_backend=force_backend, recalibrate=recalibrate, workload=workload,
                            constraints=constraints, progress=progress, hw=hw, on_stage=on_stage,
-                           power_mode=power_mode, options=single)
+                           power_mode=power_mode, options=single,
+                           plan_layout="single" if options.seed else layout)  # a command is measured as it is given
     _, reg = select(hw, spec, force=base.backend, workload=workload, report_reuse=options.report_reuse)
     say("layout")
     profile = calibrate_layout(hw, objective, base, reg, layout, workload=workload, constraints=constraints,
-                               progress=progress, log_dir=profile_cache.logs_dir() / spec.safe_id)
+                               progress=progress, log_dir=profile_cache.logs_dir() / spec.safe_id,
+                               kv_tier=options.kv_tier)
     _drop_pressure_note(profile, base)
     if single is not options:
-        profile.options = {**profile.options, "tier": options.kv_tier}  # cached where it is looked up
-        profile.notes.append(f"--kv-tier {options.kv_tier} was not tried under --layout {layout}: a KV-cache "
-                             "tier's host RAM is budgeted for one engine on one GPU")
+        record_layout_tier(profile, options.kv_tier, layout)
     profile_cache.save(profile, spec)
     return profile
