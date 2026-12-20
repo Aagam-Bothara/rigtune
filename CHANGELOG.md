@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 (2026-12-20)
 
 - **`--optimise req_s` and `--limit "req_s>=N"`: score short answers by requests per second.** Completed requests per
   second over a level's whole measured window, failed requests counting in the time but not as completions, for
