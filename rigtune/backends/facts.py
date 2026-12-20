@@ -65,6 +65,7 @@ class EngineFacts(BaseModel):
     arch_sets: Optional[Dict[str, List[str]]] = None  # SGLang: architecture sets its memory rules test
     features: Optional[Dict[str, bool]] = None  # vLLM: the KV offloading tier's parts
     libs: Dict[str, str] = Field(default_factory=dict)
+    loaders: Dict[str, str] = Field(default_factory=dict)  # optional weight-loader packages in the engine's Python
     errors: Dict[str, str] = Field(default_factory=dict)  # key -> why it has no answer
     probed_at: Optional[str] = None
     seconds: Optional[float] = None
@@ -162,6 +163,12 @@ def parse(engine: str, stdout: str, why_missing: str) -> EngineFacts:
             errors[key] = f"an empty answer, taken as none: {', '.join(lacking)}"
             continue
         data[key] = answers[key] if key == "version" else _scrub(answers[key])
+    if "loaders" in answers and isinstance(answers["loaders"], dict):
+        try:
+            EngineFacts.model_validate({"engine": engine, "loaders": answers["loaders"]})
+            data["loaders"] = _scrub(answers["loaders"])
+        except Exception:
+            pass
     return EngineFacts.model_validate({**data, "errors": _scrub(errors)})
 
 

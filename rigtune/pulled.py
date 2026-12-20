@@ -29,7 +29,7 @@ from rigtune.bench.rows import ExtraRow
 from rigtune.calibrate.objectives import CUSTOM, Constraints, capacity_level, parse_goal, resolve_goal
 from rigtune.calibrate.workload import Workload
 from rigtune.disagg import nvidia_gpus
-from rigtune.hub.entry import _safe_error_text, config_of, pins_of
+from rigtune.hub.entry import _safe_error_text, config_of, pins_of, table_line
 from rigtune.hub.ops import Pulled
 from rigtune.memory import MemoryModel
 from rigtune.models import Config, GiB, HardwareDescriptor, ModelSpec, PreparedModel, Profile, TrialResult
@@ -61,6 +61,7 @@ class Ready:
     rival: Optional[Config] = None  # the user's command; None: the engine's stock set-up
     notes: List[str] = field(default_factory=list)  # what of the user's command rigtune does not keep
     files: Dict[str, List[str]] = field(default_factory=dict)  # what of each pinned repository is downloaded
+    tables: Optional[Tuple[Dict[str, Dict[str, Dict[str, int]]], Dict[str, str]]] = None  # its MoE table set, checked
 
     @property
     def rival_label(self) -> str:
@@ -89,6 +90,8 @@ def facts(pulled: Pulled) -> List[str]:
         out += [f"           - {ref}: {why}" for ref, why in pulled.skipped]
     out.append(f"config:   {cfg.key()}" + (f" x{replicas}" if replicas > 1 else ""))
     out.append("pins:     " + ", ".join(f"{repo}@{sha}" for repo, sha in sorted(pins.items())))
+    if (line := table_line(e)) is not None:
+        out.append(line)
     m, delta = e.metrics, ""
     if m.baseline_tok_s:
         delta = f" vs {m.baseline_tok_s:.1f} baseline ({(m.tok_s / m.baseline_tok_s - 1) * 100:+.0f}%)"
@@ -149,10 +152,38 @@ def check(pulled: Pulled, hw: HardwareDescriptor, workload: Workload, objective:
     if not be.supports(hw, spec):
         raise PullRefused(f"{_engine(name)} here does not run {spec.hf_id} by itself, and a pull never turns on a "
                           "model repository's own code")
+    tables = _checked_tables(pulled, cfg, hw)
     prepared = {name: _prepare(be, spec, hw, cfg.quant)}
     pm = prepared[name]
     if cfg.spec_decode:
         _pin_draft(pm, cfg, pins)
+    if tables is not None:
+        if why := _table_shape_problem(tables[0], pm, cfg):
+            raise PullRefused(f"its MoE kernel table is not for this model: {why}")
+    if tables is None:
+        return _checked(pulled, hw, workload, objective, against, cfg, replicas, pins, spec, reg, be, prepared, None)
+    from rigtune import moe_tables
+
+    with moe_tables.pending(*tables):  # checked as a launch here would read it; stored only once the pull measures
+        return _checked(pulled, hw, workload, objective, against, cfg, replicas, pins, spec, reg, be, prepared,
+                        tables)
+
+
+def store_tables(ready: Ready) -> None:
+    """Store the MoE table set a pulled pick stages, for its launches here: once the pull goes on to measure it, and
+    never removed afterwards. A set is small and named by its content, so a later pull of the same set, or one running
+    at the same time, finds the same record."""
+    if ready.tables is not None:
+        from rigtune import moe_tables
+
+        moe_tables.save(*ready.tables)
+
+
+def _checked(pulled: Pulled, hw: HardwareDescriptor, workload: Workload, objective: str, against: Optional[str],
+             cfg: Config, replicas: int, pins: Dict[str, str], spec: ModelSpec, reg: Dict[str, BaseBackend],
+             be: BaseBackend, prepared: Dict[str, PreparedModel], tables) -> Ready:
+    """check's refusals a launch here would meet, after its pick and model are prepared."""
+    pm = prepared[cfg.backend]
     if why := refusal(hw, be, pm, cfg, replicas, workload):
         raise PullRefused(why)
     try:
@@ -168,7 +199,8 @@ def check(pulled: Pulled, hw: HardwareDescriptor, workload: Workload, objective:
     refuse, _ = cache.portable_problems(profile, hw)  # what `rigtune serve --profile` will ask of it
     if refuse:
         raise PullRefused("; ".join(refuse))
-    ready = Ready(pulled=pulled, hw=hw, workload=workload, reg=reg, prepared=prepared, profile=profile)
+    ready = Ready(pulled=pulled, hw=hw, workload=workload, reg=reg, prepared=prepared, profile=profile,
+                  tables=tables)
     if against:
         ready.rival, ready.notes = _rival(ready, spec, against)
         profile.prepared_all = dict(prepared)
@@ -179,6 +211,46 @@ def check(pulled: Pulled, hw: HardwareDescriptor, workload: Workload, objective:
 # What an engine reads of a repository beside its weights. Everything else stays on the Hub: code, pickled weights,
 # copies for other frameworks, and folders, which hold such copies (an engine fetches one its index names).
 READ_WITH_WEIGHTS = (".json", ".jinja", ".txt", ".model", ".model.v3", ".tiktoken", ".bpe")
+
+
+def _checked_tables(pulled: Pulled, cfg: Config, hw: HardwareDescriptor
+                    ) -> Optional[Tuple[Dict[str, Dict[str, Dict[str, int]]], Dict[str, str]]]:
+    """The MoE table set a schema-2 pick carries, checked against this machine (rigtune.moe_tables.check_transport:
+    each table for this card, a shipped table the listed sibling card's and rebuilt from this machine's own vLLM, the
+    whole set matching its digest), as (tables, sources); None for a pick that stages none. Refused (PullRefused),
+    never dropped, when it cannot be used here; nothing is stored then."""
+    from rigtune import kernels, moe_tables
+
+    staged = kernels.parse(cfg.kernels).get("moecfg") if cfg.kernels else None
+    if staged is None:
+        return None
+    record = pulled.entry.moe_tables
+    if record is None or record.get("set") != staged:
+        raise PullRefused(f"it stages MoE kernel table set {staged} without carrying it")
+    if hw.gpu is None:
+        raise PullRefused("its MoE kernel table is for a GPU, and this machine has none")
+    try:
+        return moe_tables.check_transport(record, moe_tables.vllm_device_name(hw.gpu.name))
+    except ValueError as exc:
+        raise PullRefused(f"its MoE kernel table cannot be used here: {exc}") from None
+
+
+def _table_shape_problem(tables: Dict[str, Dict[str, Dict[str, int]]], pm: PreparedModel, cfg: Config
+                         ) -> Optional[str]:
+    """Why the tables' MoE shape (experts, and each expert's width on one of the tensor-parallel ranks) is not the
+    model's as this machine reads its config, or None; a dimension the config does not state is not judged."""
+    from rigtune import moe_tables
+
+    experts, width = pm.arch.routed_experts, pm.arch.routed_width
+    for name in tables:
+        parsed = moe_tables.parse_name(name)
+        if parsed is None:
+            return f"{name} is not a table name"
+        if experts and parsed.experts != experts:
+            return f"{name} is for {parsed.experts} experts, and the model has {experts}"
+        if width and parsed.width != width // max(1, cfg.tp):
+            return f"{name} is for experts {parsed.width} wide, and the model's are {width // max(1, cfg.tp)} here"
+    return None
 
 
 def _wanted_files(repo: str, sha: str, engines: List[str]) -> List[str]:
@@ -380,6 +452,7 @@ def measure(ready: Ready, constraints: Constraints, repeats: int,
     """The pick beside its rival through `rigtune compare`: the same prompts, the runs interleaved, every run kept."""
     from rigtune.layout import apply_replay_fraction
 
+    store_tables(ready)  # the pick launches with its MoE table staged from this machine's store
     # As serving the saved pick will: an SGLang split's memory fraction fitted to this machine's free memory now.
     apply_replay_fraction(ready.profile, ready.hw)
     label = ready.rival_label

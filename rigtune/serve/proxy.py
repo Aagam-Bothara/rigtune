@@ -102,8 +102,12 @@ def _pd_urls(value: Any) -> List[str]:
     return [got.rstrip("/")] if isinstance(got, str) else [u.rstrip("/") for u in got]
 
 
-# Chat content parts that carry an image, audio or video (OpenAI's, and vLLM's own extensions).
-MEDIA_PARTS = frozenset({"image_url", "input_image", "image", "input_audio", "audio_url", "video_url", "video"})
+# OpenAI, Anthropic and vLLM media parts, including the keys used without an explicit type.
+MEDIA_PARTS = frozenset({
+    "image", "input_image", "image_url", "image_pil", "image_embeds", "image_data", "computer_screenshot",
+    "audio", "input_audio", "audio_url", "audio_embeds", "audio_data",
+    "video", "input_video", "video_url", "video_embeds", "video_data",
+})
 
 
 def normalize_v1_path(path: str) -> Optional[str]:
@@ -120,28 +124,63 @@ def normalize_v1_path(path: str) -> Optional[str]:
     return "/".join(parts)
 
 
-def media_refusal(profile: Optional[Profile], method: str, path: str, raw: bytes) -> Optional[JSONResponse]:
-    """HTTP 400 for a chat request with image, audio or video content when the profile is served text-only
-    (Config.text_only: vLLM --language-model-only), rather than let the engine fail it obscurely; else None."""
-    norm = normalize_v1_path(path)
-    if profile is None or not profile.config.text_only or method != "POST" or norm != "chat/completions":
+def _request_media(body: Any) -> Optional[str]:
+    """Inspect input parts, leaving text, tool arguments, schemas and metadata opaque."""
+    if not isinstance(body, dict):
         return None
-    try:
-        body = json.loads(raw)
-    except (ValueError, UnicodeDecodeError):
-        return None
-    messages = body.get("messages") if isinstance(body, dict) else None
-    for m in messages if isinstance(messages, list) else []:
-        content = m.get("content") if isinstance(m, dict) else None
-        for part in content if isinstance(content, list) else []:
-            kind = part.get("type") if isinstance(part, dict) else None
-            if kind in MEDIA_PARTS:
-                msg = (f"{profile.model_id} is served text-only (vLLM --language-model-only, since its multimodal "
-                       f"start-up failed): it accepts no image, audio or video input, and this request has a "
-                       f"{kind!r} part")
-                return JSONResponse({"error": {"message": msg, "type": "invalid_request_error",
-                                               "code": "text_only"}}, status_code=400)
+    modalities = body.get("modalities")
+    if isinstance(modalities, list):
+        for kind in modalities:
+            if kind in ("image", "audio", "video"):
+                return kind
+
+    # Responses and embeddings use input, Anthropic and chat use messages.
+    # Only the root's input is a prompt. A tool_use block's input is arbitrary JSON.
+    pending = [body, body.get("input"), body.get("inputs"), body.get("prompt"),
+               body.get("system"), body.get("documents"), body.get("query"), body.get("data_1"), body.get("data_2")]
+    while pending:
+        part = pending.pop()
+        if isinstance(part, list):  # batches, conversations, content parts
+            pending.extend(part)
+        elif isinstance(part, dict):
+            kind = part.get("type")
+            if isinstance(kind, str) and kind in MEDIA_PARTS:
+                return kind
+            # vLLM renderers/chat_utils/chat_message.py:253-312 also accepts
+            # untyped direct fields, including null data with a cached UUID.
+            for key, value in part.items():
+                if key in MEDIA_PARTS and (value is not None or part.get("uuid") is not None):
+                    return key
+                if key in ("content", "messages", "output", "multi_modal_data", "multi_modal_uuids", "file"):
+                    pending.append(value)
+                if key in ("file_data", "file_url") and isinstance(value, str):
+                    for media in ("audio", "image", "video"):
+                        if value.lstrip()[:12].lower().startswith(f"data:{media}/"):
+                            return media
     return None
+
+
+def media_refusal(profile: Optional[Profile], method: str, path: str, raw: bytes) -> Optional[JSONResponse]:
+    """Reject media before a text-only request can reach a replica or spill to another service."""
+    if profile is None or not profile.config.text_only or method != "POST":
+        return None
+    endpoint = (normalize_v1_path(path) or "").partition("/")[0]
+    if endpoint in ("audio", "images", "videos"):  # includes multipart audio uploads
+        kind: Optional[str] = endpoint
+    else:
+        try:
+            kind = _request_media(json.loads(raw))
+        except RecursionError:
+            return JSONResponse({"error": {"message": "request body is too deeply nested",
+                                           "type": "invalid_request_error"}}, status_code=400)
+        except ValueError:
+            return None  # malformed JSON belongs to the engine's request validation
+    if kind is None:
+        return None
+    msg = (f"{profile.model_id} is served text-only and accepts no image, audio or video requests "
+           f"({kind!r}).")
+    return JSONResponse({"error": {"message": msg, "type": "invalid_request_error",
+                                   "code": "text_only"}}, status_code=400)
 
 
 class _StreamUsageSink:

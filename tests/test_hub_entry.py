@@ -556,6 +556,8 @@ def test_config_model_fields_every_field_is_carried_or_refused():
         "extra",
         "power_limit_w",
         "sm_clock_mhz",
+        "long_prefill_token_threshold",
+        "long_prefill_token_threshold_adaptive",
     }
     assert carried.isdisjoint(refused)
     assert set(Config.model_fields) == carried | refused
@@ -570,10 +572,13 @@ def test_config_model_fields_every_field_is_carried_or_refused():
         ("extra", {"foo": "bar"}),
         ("power_limit_w", 250),
         ("sm_clock_mhz", 1410),
+        ("long_prefill_token_threshold", 512),
+        ("long_prefill_token_threshold_adaptive", True),
     ):
         p = _profile(cfg_updates={"power_limit_w": None, "sm_clock_mhz": None, field_name: bad_val})
-        with pytest.raises(HubError):
+        with pytest.raises(HubError) as refused:
             pack(p)
+        assert "schema 1" not in str(refused.value)  # schema 2 exists: a refusal names no single schema
 
     # Verify every carried field round-trips faithfully through pack -> to_json -> parse -> config_of.
     # Test 1: vLLM / GPU-rich config carrying almost all carried fields.

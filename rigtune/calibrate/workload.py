@@ -32,7 +32,7 @@ import re
 import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from rigtune.calibrate.datasets import (CHARS_PER_TOKEN, DEFAULT_TURNS_CAP, EXPLICIT_WINDOW, FILE_PREFIX, Session,
                                         window)
@@ -142,6 +142,23 @@ class Workload:
     # measured too, and each level's cache use is recorded (calibrate/pressure.py). The load itself is unchanged.
     overload: Optional[float] = None
     longest_prompt: Optional[int] = None
+    # A flat --workload-file every line of which starts with this system message (datasets.common_system): a shared
+    # prefix the warm-up primes and whose hits each level reads, as a synthetic shared prefix's. The prompts sent are
+    # the file's, as before. Never written to a profile: it is the file's own text (the ledger's fingerprint holds
+    # its hash, and only when set, so every other workload's fingerprint is as before). None for any other workload.
+    shared_system: Optional[str] = None
+    # The context a --workload-file request needs with its own answer cap: the largest, over requests whose line or
+    # request caps its answer, of that request's own prompt plus that cap, when it is more than prefill_tokens +
+    # decode_tokens (min_ctx). decode_tokens stays the cap of a request without one. None otherwise, so every other
+    # workload plans, and is fingerprinted, as before.
+    answer_room: Optional[int] = None
+    # Which line or request answer_room is for, and its cap: what a refusal names when the model cannot hold it.
+    answer_room_from: Optional[str] = None
+    answer_room_cap: Optional[int] = None
+    # What a labelled session request sends to switch its chat template's thinking off (measure._thinking_off), as
+    # answer grading does: a model that thinks by default would otherwise spend its few tokens thinking. Set by the
+    # trial, for a session file with labels, only when the template has the switch.
+    label_template_kwargs: Optional[Dict[str, Any]] = None
 
     def __post_init__(self) -> None:
         if self.shared_prefix_tokens and not self.prefix_text:
@@ -174,6 +191,28 @@ class Workload:
     def head(self, n: int) -> "Workload":
         """A copy sending only the first n prompts, or for a session file drawing on only the first n sessions."""
         return replace(self, prompts=self.prompts[:n], n_prompts=n, session_list=self.session_list[:n])
+
+    def cap_for(self, prompt: str) -> int:
+        """The answer cap a prompt is sent with: its --workload-file line's own (datasets.Prompt), else decode_tokens."""
+        return getattr(prompt, "max_tokens", None) or self.decode_tokens
+
+    def _carried(self, name: str) -> List[Any]:
+        """What the prompts carry of their lines (datasets.Prompt: "max_tokens", "labels" or "deadline_ms"), in order;
+        [] when none carries it, as for every workload whose file gives none."""
+        values = [getattr(p, name, None) for p in self.prompts]
+        return values if any(v is not None for v in values) else []
+
+    @property
+    def prompt_caps(self) -> List[Optional[int]]:
+        return self._carried("max_tokens")
+
+    @property
+    def prompt_labels(self) -> List[Optional[Tuple[str, ...]]]:
+        return self._carried("labels")
+
+    @property
+    def prompt_deadlines_ms(self) -> List[Optional[float]]:
+        return self._carried("deadline_ms")
 
     def turn_budget(self, concurrency: int) -> int:
         """Turns a level of a session file sends: it stops issuing new ones once they are spent (see turn_budget)."""
@@ -211,7 +250,7 @@ class Workload:
     @property
     def min_ctx(self) -> int:
         """Smallest per-request context a config must offer to run this workload."""
-        return self.prefill_tokens + self.decode_tokens + CTX_HEADROOM
+        return max(self.prefill_tokens + self.decode_tokens, self.answer_room or 0) + CTX_HEADROOM
 
     def _words(self, i: int, n_words: int) -> List[str]:
         rng = random.Random(self.seed * 100_003 + i)
@@ -283,7 +322,7 @@ class Workload:
                 # than that (most English). With a tokenizer at hand, only its count cuts them.
                 whole = datasets.sample(self.source, self.n_prompts, self.sample_offset, sys.maxsize)
                 starts = [longest_start(text, self.prefill_tokens, counter) for text in whole]
-                self.prompts, fitted_real = [], [s for s, _ in starts]
+                self.prompts, fitted_real = [], [datasets.carrying(s, text) for (s, _), text in zip(starts, whole)]
                 cut = any(len(s) < len(text) for s, text in zip(fitted_real, whole))
                 self.longest_prompt = max([n for _, n in starts if n is not None], default=self.longest_prompt)
             for i, prompt in enumerate(self.prompts):
@@ -459,6 +498,14 @@ _PRESETS: Dict[str, Workload] = {
                             tpot_ceiling_ms=50.0),
     "rag-shared": Workload(name="rag-shared", prefill_tokens=6144, shared_prefix_tokens=5632, decode_tokens=64,
                            ttft_ceiling_ms=1500.0),
+    # A classifier or scorer: one long system prompt (instructions and worked examples) on every request, a distinct
+    # input each, and a label of a token or two back. Prefill and the prefix cache decide it; with one step after the
+    # first token a per-token ceiling would judge nothing, so there is none. Score it by --optimise req_s: tok/s
+    # counts two tokens a request here, whatever the model would answer. The 5,000 ms first-token ceiling is a
+    # starting guess, not a measurement: a caller's own wait is the limit to pass (--limit "ttft_p95_ms<=N").
+    "classify-shared": Workload(name="classify-shared", n_prompts=256, prefill_tokens=12544, shared_prefix_tokens=10240,
+                                decode_tokens=2, concurrencies=(8, 32, 64), ttft_ceiling_ms=5000.0,
+                                tpot_ceiling_ms=None, requests_per_slot=4),
     # Real text, for strategies that depend on content. Prompt and answer lengths are the data's and
     # the model's own; the figures here are caps.
     "sharegpt": Workload(name="sharegpt", source="sharegpt", natural_stop=True, n_prompts=64, prefill_tokens=1024,
@@ -519,8 +566,12 @@ def workload_from_file(path, template: Optional[Workload] = None, session_pool: 
     if ignored:
         logger.info("%s: %d lines have a \"session\" key beside a prompt rather than messages; it is ignored, as "
                     "before", p.name, ignored)
-    prompts = datasets.read_prompt_file(p)
+    items = datasets.read_prompt_items(p)
+    prompts = [line.text for line in items]
     digest = hashlib.sha256(p.read_bytes()).hexdigest()[:8]
+    # 0.7 ignored a line's "max_tokens", "labels" and "deadline_ms": a file that uses any is named apart, so a profile
+    # 0.7 cached for it is never served.
+    new_keys = any(getattr(line, k) is not None for line in items for k in datasets.NEW_KEYS)
     stem = re.sub(r"[^A-Za-z0-9_.-]+", "-", p.stem)[:40] or "prompts"
     t = template or get_workload("default")
     per_slot = t.requests_per_slot or 4
@@ -547,11 +598,22 @@ def workload_from_file(path, template: Optional[Workload] = None, session_pool: 
         else:
             left_out.append(line + " and are cut there, keeping their start; --max-prompt-tokens N sends longer ones")
             logger.warning("%s: %s", p.name, left_out[0])
-    return replace(t, name=f"file-{stem}-{digest}" + (f"-p{max_prompt_tokens}" if max_prompt_tokens else ""),
+    decode = max(t.decode_tokens, 512)
+    # A capped line needs its own prompt (at most the room planned for prompts) and its own cap; never the longest
+    # prompt of another line plus this line's cap.
+    needs = [(min(cap, len(line.text) // CHARS_PER_TOKEN + 1) + line.max_tokens, line.where, line.max_tokens)
+             for line in items if line.max_tokens is not None]
+    need, need_from, need_cap = max(needs, key=lambda x: x[0], default=(0, None, None))
+    roomy = need > cap + max(t.decode_tokens, 512)
+    return replace(t, name=f"file-{stem}-{digest}" + (f"-p{max_prompt_tokens}" if max_prompt_tokens else "")
+                   + (datasets.FORMAT_SUFFIX if new_keys else ""),
+                   shared_system=datasets.common_system(p) or None,
                    source=FILE_PREFIX + str(p), natural_stop=True, n_prompts=per_level, prefill_tokens=cap,
                    left_out=left_out, max_prompt_tokens=max_prompt_tokens,
                    longest_prompt=longest if max_prompt_tokens else None,
-                   decode_tokens=max(t.decode_tokens, 512), shared_prefix_tokens=0, prefix_text="", prefix_fixed=False,
+                   decode_tokens=decode, answer_room=need if roomy else None,
+                   answer_room_from=need_from if roomy else None, answer_room_cap=need_cap if roomy else None,
+                   shared_prefix_tokens=0, prefix_text="", prefix_fixed=False,
                    prompts=[], fitted=False, requests_per_slot=per_slot, sample_offset=0)
 
 
@@ -624,6 +686,11 @@ def _session_workload(p: Path, sessions: List[Session], t: Workload, session_poo
     name = (f"file-{stem}-{digest}-sessions" + ("-explicit" if explicit else "") + (f"-t{cap}" if cut else "")
             + (f"-pool{pool}" if pool else "") + ("-recorded" if hist == "recorded" else "")
             + (f"-p{max_prompt_tokens}" if max_prompt_tokens else ""))
+    from rigtune.calibrate import datasets
+
+    steps = [st for s in sessions for st in s.steps]
+    if any(st.labels is not None or st.deadline_ms is not None for st in steps):  # keys 0.7 ignored on a request
+        name += datasets.FORMAT_SUFFIX
     decode = max(t.decode_tokens, 512)
 
     # An explicit file may say how many characters its text runs per token (a generated one does: about 6, so sizing
@@ -688,6 +755,12 @@ def _session_workload(p: Path, sessions: List[Session], t: Workload, session_poo
                        "the prefix cache can make later levels look faster", p.name)
     sizes = [longest(s) for s in capped]
     prefill = max_prompt_tokens or min(MAX_FILE_PREFILL, -(-max(sizes) // 256) * 256)
+    # An explicit request with its own cap needs its own prompt (at most the room planned) plus that cap: the largest
+    # over requests, never the longest prompt of one plus the cap of another.
+    needs = [(min(prefill, sum(tokens(c) + TURN_OVERHEAD for _, c in st.messages)) + st.max_tokens,
+              f"{p.name}, session {s.id!r}, request {k}", st.max_tokens)
+             for s in sessions for k, st in enumerate(s.steps, 1) if st.explicit and st.max_tokens]
+    need, need_from, need_cap = max(needs, key=lambda x: x[0], default=(0, None, None))
     left_out = []
     over = sum(n > prefill for n in sizes)
     if over:
@@ -702,6 +775,9 @@ def _session_workload(p: Path, sessions: List[Session], t: Workload, session_poo
         logger.warning("%s: %s", p.name, line)
     return replace(t, name=name, source=FILE_PREFIX + str(p), natural_stop=True, n_prompts=per_level,
                    prefill_tokens=prefill, decode_tokens=decode, left_out=left_out,
+                   answer_room=need if need > prefill + decode else None,
+                   answer_room_from=need_from if need > prefill + decode else None,
+                   answer_room_cap=need_cap if need > prefill + decode else None,
                    shared_prefix_tokens=0, prefix_text="", prefix_fixed=False, prompts=[], fitted=False,
                    requests_per_slot=0, sample_offset=0, sessions=True, force_sessions=forced, turns_cap=cap,
                    history=hist, session_pool=pool, turns_per_slot=per_slot, session_system=system,

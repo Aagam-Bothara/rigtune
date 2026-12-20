@@ -121,7 +121,8 @@ class CacheWatch:
         self._thread: Optional[threading.Thread] = None
         self._client: Optional[httpx.Client] = None
 
-    def start(self) -> None:
+    def start(self) -> bool:
+        """Return whether the periodic sampler actually started."""
         # Loading the certificates takes longer (over a second on a busy machine) than all of a level's readings.
         self._client = httpx.Client(timeout=5.0, headers=self.headers, verify=self.base.startswith("https:"))
         if not self._balancer():
@@ -129,13 +130,15 @@ class CacheWatch:
         if any(r.figures for r in self._readings):
             self._thread = threading.Thread(target=self._poll, name="rigtune-cache-watch", daemon=True)
             self._thread.start()
+            return True
+        return False
 
     def stop(self) -> None:
         """End the level's readings (once: a second call does nothing)."""
         if self._stop.is_set():
             return
         self._stop.set()
-        if self._thread is not None:
+        if self._thread is not None and self._thread.ident is not None:
             self._thread.join()  # at most one request's timeout
             self._take()  # the count of requests pushed out, up to the level's last
         if self._client is not None:
@@ -168,6 +171,50 @@ class CacheWatch:
             out["preempted"] = int(sum(counts[-1].values()) - sum(counts[0].values()))
         return out
 
+    def paired(self, windows: Sequence[Window]) -> Dict[str, float]:
+        """Count complete single-engine polls with both high KV occupancy and queued work.
+
+        The two peaks in summary() can come from different times. Use its completeness and
+        counter-reset checks, then compare unrounded values from the same poll. A missing series,
+        an ambiguous rank or a broken counter makes the evidence unknown rather than zero.
+        """
+        summary = self.summary(windows)
+        if "cache_peak" not in summary or "waiting_peak" not in summary:
+            return {}
+        if "preempted" not in summary and any("preempted" in r.figures for r in self._readings):
+            return {}
+
+        samples = high = 0
+        peaks = {}
+        for r in self._readings:
+            if not any(start <= r.sent and r.answered <= end for start, end in windows):
+                continue
+            # vLLM keys include the metric name before {model_name,engine}. SGLang keys are rank indices.
+            series = r.figures
+            if any(len(values) != 1 for values in series.values()):
+                return {}
+            labels = {key.partition("{")[2] if key.startswith("vllm:") else key
+                      for values in series.values() for key in values}
+            if len(labels) != 1:
+                return {}
+            cache = next(iter(series["cache_peak"].values()))
+            waiting = next(iter(series["waiting_peak"].values()))
+            if not 0 <= cache <= 1 or waiting < 0 or int(waiting) != waiting:
+                return {}
+            # Keep the other gauge at each peak, using the earliest poll on ties.
+            if not samples or cache > peaks["peak_cache"]:
+                peaks.update(peak_cache=cache, waiting_at_peak_cache=int(waiting))
+            if not samples or waiting > peaks["peak_waiting"]:
+                peaks.update(peak_waiting=int(waiting), cache_at_peak_waiting=cache)
+            samples += 1
+            if cache >= 0.9 and waiting > 0:
+                high += 1
+
+        result = {"samples": samples, "high_and_waiting": high, **peaks}
+        if "preempted" in summary:
+            result["preempted"] = int(summary["preempted"])
+        return result
+
     def _balancer(self) -> bool:
         try:
             return self._client.get(self.base + "/rigtune/cluster").status_code == 200
@@ -196,7 +243,12 @@ class CacheWatch:
         if resp.status_code != 200:
             return {}
         lines = (_SAMPLE.match(x) for x in resp.text.splitlines() if x.startswith(tuple(_VLLM)))
-        return _figures((_VLLM[m[1]], m[1] + (m[2] or ""), m[3]) for m in lines if m is not None and m[1] in _VLLM)
+        samples = [(m[1], m[2] or "", m[3]) for m in lines if m is not None and m[1] in _VLLM]
+        # Some releases expose the old gauge too. Resolve aliases before validating values,
+        # and only for identical labels so a second engine can never disappear.
+        current = {label for name, label, _ in samples if name == "vllm:kv_cache_usage_perc"}
+        return _figures((_VLLM[name], name + label, value) for name, label, value in samples
+                        if name != "vllm:gpu_cache_usage_perc" or label not in current)
 
     def _read_sglang(self) -> Figures:
         resp = self._client.get(self.base + "/v1/loads", params={"include": "core"})
@@ -262,6 +314,18 @@ def _all_set(events: Sequence[threading.Event]) -> bool:
 
 
 NOTE = "overload: "  # how a profile's note on its cache starts
+
+
+def polling_note(levels: Iterable[Dict[str, Any]]) -> Optional[str]:
+    """Only describe observed starts. Older ledgers and untimed levels carry no marker."""
+    states = {level["cache_polling"] for level in levels if "cache_polling" in level}
+    if not states:
+        return None
+    if True not in states:
+        return "doctor: cache polling was unavailable during timed levels"
+    if False in states:
+        return "doctor: cache polling was on for some timed levels and unavailable for others"
+    return "doctor: cache polling was on during timed levels"
 
 
 def pressure_note(metrics: Any) -> Optional[str]:

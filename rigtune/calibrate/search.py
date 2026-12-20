@@ -26,6 +26,7 @@ import dataclasses
 import itertools
 import logging
 import math
+import os
 import random
 import re
 import time
@@ -36,8 +37,19 @@ from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Set,
 from rigtune import kvtier
 from rigtune.backends.base import BaseBackend, free_port
 from rigtune.calibrate import doctor
+from rigtune.calibrate.fast_budget import Costs
 from rigtune.calibrate.measure import MIN_OPEN_LOOP_RATE, run_trial, spec_counters
 from rigtune.calibrate.objectives import Constraints, pick, rank, resolve_goal, strict_refusal, variant_key
+from rigtune.calibrate.prefill_limit import (  # noqa: F401 - re-exported for fast proposer (Part C)
+    PrefillComparison,
+    PrefillGroupReport,
+    PrefillGroupStats,
+    PrefillLimitProposal,
+    PrefillObservation,
+    compare_prefill_trial,
+    propose_long_prefill_trial,
+    summarize_prefill_groups,
+)
 from rigtune.calibrate.rate import compose
 from rigtune.calibrate.workload import Workload
 from rigtune.memlog import (
@@ -57,6 +69,7 @@ from rigtune.models import (
     PreparedModel,
     SpecAcceptance,
     StartupCost,
+    TrialTiming,
     TrialMetrics,
     TrialResult,
 )
@@ -144,7 +157,7 @@ STARTUP_CAUSES = (MM_PROFILING_FAILED, LOAD_FAILED, SUFFIX_FAILED, ARCTIC_PLUGIN
 FAILURE_KINDS = ("oom_startup", "mm_profiling", "load_failure", "suffix_unusable", "arctic_plugin", "startup_other",
                  "power_unavailable", "request_failures", "crashed", "skipped_budget", "skipped_blocked",
                  "draft_refused", "draft_unavailable", "kernel_refused", "quant_refused", "drafter_refused",
-                 "env_killed")
+                 "env_killed", "startup_experiment", "prefill_rejected")
 # The start of an env_killed trial's error. Its text names no cause the search acts on (no "out of memory", no "failed
 # to start"), so no rule that blames a configuration for its failure can read it as one.
 ENV_KILLED = "killed by the machine"
@@ -152,7 +165,11 @@ ENV_SETTLE_S = 10.0  # what a launch the machine killed waits before it runs aga
 _CAUSE_KINDS = {MM_PROFILING_FAILED: "mm_profiling", LOAD_FAILED: "load_failure", SUFFIX_FAILED: "suffix_unusable",
                 ARCTIC_PLUGIN_FAILED: "arctic_plugin", SUFFIX_TRIAL_ERROR: "startup_other",
                 QUANT_REFUSED: "quant_refused"}
+_START_FAILURES = {*_CAUSE_KINDS.values(), "oom_startup", "draft_refused", "draft_unavailable",
+                   "kernel_refused", "drafter_refused"}
 BUDGET_SKIPPED = "skipped: calibration budget reached"
+LONG_PREFILL_REJECTED = "long-prefill check:"  # the start of a long-prefill trial's error when its check rejects it
+_LONG_PREFILL_FIELDS = {"long_prefill_token_threshold", "long_prefill_token_threshold_adaptive"}
 KERNEL_REFUSED = "the engine refused a kernel setting"
 
 # How an engine says it will not start with a kernel setting. Whole phrases, read in vLLM v0.29.0 / v0.33.0:
@@ -166,6 +183,30 @@ KERNEL_REFUSED = "the engine refused a kernel setting"
 _BACKEND_INVALID = re.compile(r"Selected backend \S+ is not valid for this configuration\. Reason: [^\n]{0,300}")
 _CG_UNSUPPORTED = re.compile(r"CUDAGraphMode\.[A-Z_]+ is not supported with [^\n]{0,300}")
 _ARG_ERROR = re.compile(r"error: argument (--[a-z0-9-]+)(?:/\S+)?: [^\n]{0,300}")
+
+
+def moe_table_unloaded(cfg: Config, result: TrialResult) -> TrialResult:
+    """`result`, failed as a refused kernel setting when its config stages an MoE table set (kernels `moecfg`) that
+    the engine's log does not say it loaded from the staged folder: it then ran vLLM's default kernel config, and its
+    numbers are not the table's. Any other result is returned as it is."""
+    if not result.ok or not cfg.kernels or result.startup is None:
+        return result
+    from rigtune import kernels, moe_tables
+
+    dig = kernels.parse(cfg.kernels).get("moecfg")
+    if dig is None:
+        return result
+    try:
+        record = moe_tables.load(dig)
+    except ValueError:
+        record = None
+    files = list(record["files"]) if record else []
+    if moe_tables.loaded(dig, files, result.startup.moe_loaded):
+        return result
+    return result.model_copy(update={
+        "error": f"{KERNEL_REFUSED} (vLLM did not log loading MoE table set {dig} from its staged folder, so the "
+                 "trial ran its default kernel config and is not credited to the table)",
+        "failure_kind": "kernel_refused"})
 
 
 def kernel_startup_refusal(cfg: Config, log: str) -> Optional[str]:
@@ -377,6 +418,26 @@ def startup_cause(error: Optional[str]) -> Tuple[Optional[str], str]:
     return None, ""
 
 
+def _startup_diagnostics(backend: str, log: str, timing: TrialTiming,
+                         parsed: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """Part J's passive diagnostics of a timed trial's start-up, read from its engine log, with time to ready and to
+    the first useful answer from the trial's own clock (launch start to health, and to the first successful
+    request's end). A log the parser cannot read costs the diagnostics, never the trial."""
+    from rigtune.backends import startup_diag
+
+    def since_launch(end: Optional[float]) -> Optional[float]:
+        start = timing.launch_start_s
+        return round(end - start, 3) if start is not None and end is not None and end >= start else None
+
+    try:
+        return startup_diag.parse_startup_diagnostics(
+            backend, log, startup_s=since_launch(timing.health_end_s),
+            first_answer_s=since_launch(timing.first_request_end_s), parsed=parsed).to_portable_dict()
+    except Exception as exc:
+        logger.debug("start-up diagnostics not read: %s", type(exc).__name__)
+        return None
+
+
 def failure_kind(res: TrialResult) -> Optional[str]:
     """Why `res` failed (FAILURE_KINDS), or None when it succeeded: its failure_kind where the runner set one, else,
     for a result recorded without one (a profile written before it existed, another runner), what its error says."""
@@ -385,6 +446,10 @@ def failure_kind(res: TrialResult) -> Optional[str]:
     if res.ok:
         return None
     error = res.error or ""
+    if error.startswith("startup experiment failed:"):
+        return "startup_experiment"
+    if error.startswith(LONG_PREFILL_REJECTED):
+        return "prefill_rejected"
     if error.startswith(ENV_KILLED):
         return "env_killed"
     if error.startswith("out of memory at start-up"):
@@ -596,6 +661,17 @@ def _point_workload(workload: Workload, i: int, points: int) -> Workload:
                                sample_offset=workload.sample_offset + i * slices * n)
 
 
+def _checked_load(result: TrialResult) -> TrialResult:
+    """Validate every level that may be scored, before a fast attempt enters the ledger or ranking."""
+    if result.ok:
+        t = result.timing
+        levels = result.metrics.by_concurrency.values() or [result.metrics]
+        if not t or any(not m.concurrency or t.valid_load(m.concurrency) is not True for m in levels):
+            result.error = "fast search could not verify sustained client load at every measured level"
+            result.failure_kind = "request_failures"
+    return result
+
+
 class SubprocessTrialRunner:
     """Launch the backend for one config, measure, tear down."""
 
@@ -641,6 +717,10 @@ class SubprocessTrialRunner:
         self.redos: Optional[doctor.Redos] = doctor.Redos() if remeasure else None
         self.memory_floor = doctor.shared_floor()  # each GPU's lowest memory in use: a launch waits for it (doctor.py)
         self.sleep: Callable[[float], None] = time.sleep
+        self.deadline: Optional[float] = None
+        self.require_load = False
+        self._experiment_failed = False
+        self._warmed: set = set()  # successful controls for an offline lookup experiment
         self._drafters_started: set = set()  # (engine, spec kind, repo) of drafters that started in this calibration
 
     @staticmethod
@@ -708,16 +788,70 @@ class SubprocessTrialRunner:
     def run(self, cfg: Config, stage: str, arrival_rate: Optional[float] = None) -> TrialResult:
         from rigtune.pairing import redact_trial
         self._stamps = None
-        result = self._run(cfg, stage, arrival_rate)
+        timing = None
+        trial = None
+        if not self._experiment_failed and os.getenv("RIGTUNE_STARTUP_TRIAL") and arrival_rate is None:
+            from rigtune.backends import startup_policy
+            trial = startup_policy.requested(cfg, self.models[cfg.backend], self.hw)
+        if ((self.require_load or trial or os.getenv("RIGTUNE_TRIAL_TIMING") == "1") and cfg.tp == 1
+                and cfg.backend in ("vllm", "sglang", "llamacpp-cuda")
+                and stage != "layout" and not stage.startswith("compare:")):
+            timing = TrialTiming(poll_cache=cfg.backend in ("vllm", "sglang"))
+        if self.deadline is None:
+            result = self._run(cfg, stage, arrival_rate, timing, trial if timing else None)
+        else:
+            from rigtune.calibrate.deadline import TrialExpired, trial_deadline
+            try:
+                with trial_deadline(self.deadline):
+                    result = self._run(cfg, stage, arrival_rate, timing, trial if timing else None)
+            except TrialExpired:
+                if timing is not None:
+                    timing.exception_s = timing.elapsed()
+                result = TrialResult(config=cfg, stage=stage, metrics=TrialMetrics(),
+                                     launched=timing is not None and timing.healthy is True,
+                                     error="fast trial deadline expired or cleanup was unverified",
+                                     failure_kind="crashed")
+        result.timing = timing
+        if timing is not None and trial == "offline" and result.ok:
+            self._warmed.add((cfg.backend, cfg.quant, id(self.models[cfg.backend])))
+        if timing is not None and timing.startup_trial:
+            from rigtune.models import StartupExperiment
+
+            name = timing.startup_trial
+            status = "measured" if result.ok else "failed"
+            # vLLM utils/system_utils.py:156 can force spawn after the environment was set.
+            if name == "fork" and self._stamps and "Overriding VLLM_WORKER_MULTIPROC_METHOD" in self._stamps[2]:
+                timing.startup_trial = None
+                status = "overridden"
+            if name == "drain" and not (timing.group_exited and timing.released):
+                status = "unverified"
+            if result.failure_kind in _START_FAILURES:
+                # A treated launch cannot establish an OOM, precision or kernel refusal.
+                result.error = f"startup experiment failed: {name}"
+                result.failure_kind = "startup_experiment"
+            elif status == "failed" and not timing.healthy:
+                # Host kills and deadlines say nothing about the experiment. Keep the
+                # original error and the normal retry policy for the next attempt.
+                status = "unverified"
+            result.startup_experiment = StartupExperiment(name=name, status=status)
+            if status in ("failed", "overridden") or (name == "drain" and status == "unverified"):
+                self._experiment_failed = True
         if self._stamps is not None:  # an engine process was started for this trial, ready or not
             started, ready, log, stopped = self._stamps
+            phases = parse_startup(cfg.backend, log)  # read once: the start-up record and part J's diagnostics
             result.startup = StartupCost(
                 seconds=round(ready - started, 3) if started is not None and ready is not None else None,
-                stop_s=stopped, **parse_startup(cfg.backend, log))
+                stop_s=stopped, **phases)
+            if timing is not None and log:
+                timing.startup_diagnostics = _startup_diagnostics(cfg.backend, log, timing, phases)
+            result = moe_table_unloaded(cfg, result)
         model = self.models[cfg.backend]
+        if self.require_load:
+            _checked_load(result)
         return redact_trial(result, getattr(model, "spec_paths", {}))
 
-    def _run(self, cfg: Config, stage: str, arrival_rate: Optional[float] = None) -> TrialResult:
+    def _run(self, cfg: Config, stage: str, arrival_rate: Optional[float] = None,
+             timing: Optional[TrialTiming] = None, trial: Optional[str] = None) -> TrialResult:
         backend = self.backends[cfg.backend]
         model = self.models[cfg.backend]
         port = free_port()
@@ -733,7 +867,15 @@ class SubprocessTrialRunner:
             hooks = dataclasses.replace(hooks, tier_report=True,
                                         tier_details_field=backend.tier_details_field())
         observation = MemoryObservation(predicted=self._predict(cfg, backend, model))
-        waited = self.memory_floor.wait(hooks.gpu_ids, self.sleep)  # the last engine's processes gone first
+        release_floor: Dict[int, float] = {}
+        if timing is not None:
+            timing.memory_start_s = timing.elapsed()
+        if timing is not None and hooks.gpu_ids:
+            waited = self.memory_floor.wait(hooks.gpu_ids, self.sleep, release_floor=release_floor)
+        else:
+            waited = self.memory_floor.wait(hooks.gpu_ids, self.sleep)
+        if timing is not None:
+            timing.memory_end_s = timing.elapsed()
         if waited:
             logger.info("waited %.0f s for the GPUs' memory to come back down before launching %s", waited, cfg.key())
         baseline_mb = device_used_mb(hooks.gpu_ids)
@@ -744,8 +886,21 @@ class SubprocessTrialRunner:
                 kvtier.clear(port)  # starts empty: files another engine left are hits this one never earned
                 if cfg.tier_gib[1]:
                     kvtier.prepare(port)  # a 0700 directory of its own; a full disk fails the trial (OSError)
-            proc = backend.launch(cfg, model, port, log_path=log_path)
-            if not proc.wait_ready(timeout=self.startup_timeout):
+            if timing is not None:
+                timing.launch_start_s = timing.elapsed()
+            prepare = {}
+            if trial and trial != "drain":
+                from rigtune.backends import startup_policy
+                warm = (cfg.backend, cfg.quant, id(model)) in self._warmed
+                prepare["prepare"] = lambda spec: startup_policy.prepare(spec, trial, timing, cfg, model, backend, warm)
+            proc = backend.launch(cfg, model, port, log_path=log_path, **prepare)
+            if timing is not None:
+                timing.launch_end_s = timing.elapsed()
+            ready = proc.wait_ready(timeout=self.startup_timeout)
+            if timing is not None:
+                timing.health_end_s = timing.elapsed()
+                timing.healthy = ready
+            if not ready:
                 tail, log = proc.tail_log(20), proc.tail_log(400)
                 observation.measured = parse_log(cfg.backend, log)
                 kills = 0 if doctor.holds_host_memory(cfg) else doctor.oom_kills_between(host_before, doctor.read_host())
@@ -807,28 +962,42 @@ class SubprocessTrialRunner:
                 size = getattr(proc, "log_size", None)  # a stand-in process may keep no log
                 spec_window = (spec_counters(f"http://127.0.0.1:{port}", hooks) if cfg.backend == "vllm" else None,
                                size() if size else 0)
+            if timing is not None:
+                timing.measure_start_s = timing.elapsed()
             metrics = run_trial(
                 f"http://127.0.0.1:{port}", hooks, self.workload, pid=proc.pid,
+                **({"timing": timing} if timing is not None else {}),
                 request_timeout=self.request_timeout, enough=self.enough, close_call=self.close_call,
                 idle_tail_s=self.idle_tail_s, arrival_rate=arrival_rate, answers=self.answers, redo=self.redos,
+                first_start=True,  # this trial launched the engine above
                 **({"on_level": self.on_level} if self.on_level is not None else {}),
                 # one engine over several GPUs: a layout's, or a search's whose model no single GPU holds (compare's
                 # rows, "compare:...", are measured alike, so none is read unless all are, under --overload)
                 **({"watch": [f"http://127.0.0.1:{port}"]}
                    if stage == "layout" or (cfg.tp > 1 and not stage.startswith("compare")) else {}),
             )
+            if timing is not None:
+                timing.measure_end_s = timing.elapsed()
             if spec_window is not None and metrics.ok:
                 metrics.spec_acceptance = _acceptance(cfg.backend, spec_window, port, hooks, proc)
             if self.quality is not None and metrics.ok and arrival_rate is None:
                 # The engine is up and warm: answer the quality prompts here rather than launch it again later.
+                if timing is not None:
+                    timing.quality_start_s = timing.elapsed()
                 self.quality.record(f"http://127.0.0.1:{port}", cfg.backend, cfg.quant)
+                if timing is not None:
+                    timing.quality_end_s = timing.elapsed()
             observation.measured = merge(
                 parse_log(cfg.backend, proc.tail_log(400)), metrics.peak_mem_mb, baseline_mb,
                 metrics.telemetry_source,
             )
             if self.gate is not None and metrics.ok:
                 # Same warm engine, after the log is read: grading traffic would push its memory lines out of the tail.
+                if timing is not None:
+                    timing.gate_start_s = timing.elapsed()
                 self.gate.record(f"http://127.0.0.1:{port}", hooks.model_name, cfg)
+                if timing is not None:
+                    timing.gate_end_s = timing.elapsed()
             err = None
             if not metrics.ok:
                 err = metrics.failure_summary()
@@ -837,6 +1006,8 @@ class SubprocessTrialRunner:
             return TrialResult(config=cfg, stage=stage, metrics=metrics, error=err, memory=observation,
                                failure_kind="request_failures" if err else None)
         except Exception as exc:
+            if timing is not None:
+                timing.exception_s = timing.elapsed()
             if getattr(model, "spec_paths", {}):
                 from rigtune.pairing import redact_paths
                 logger.error("trial %s crashed: %s", cfg.key(), redact_paths(str(exc), model.spec_paths))
@@ -847,9 +1018,19 @@ class SubprocessTrialRunner:
         finally:
             self._restore_power()
             if proc is not None:
+                if timing is not None:
+                    timing.stop_start_s = timing.elapsed()
                 t_stop = time.monotonic()
-                proc.stop()  # first, and whatever follows: nothing here may leave an engine holding the GPU
+                if trial == "drain" and release_floor and timing.healthy and timing.measure_end_s is not None:
+                    from rigtune.backends import startup_policy
+                    timing.group_exited = startup_policy.stop_drained(proc, hooks)
+                    if timing.group_exited is not None:
+                        timing.startup_trial = "drain"
+                else:
+                    proc.stop()
                 stopped = round(time.monotonic() - t_stop, 3)
+                if timing is not None:
+                    timing.stop_end_s = timing.elapsed()
                 log = ""
                 if cfg.backend in STARTUP_LOGS:  # the engines whose start-up lines are known
                     try:  # its file outlives the process; a log that cannot be read costs the record, not the trial
@@ -859,6 +1040,10 @@ class SubprocessTrialRunner:
                 self._stamps = (getattr(proc, "started_at", None), getattr(proc, "ready_at", None), log, stopped)
             if cfg.kv_tier is not None:
                 kvtier.clear(port)  # its files are the served prompts' KV cache: never kept (SECURITY.md)
+            if proc is not None and timing is not None and release_floor:
+                timing.release_start_s = timing.elapsed()
+                timing.released = doctor.wait_for_release(release_floor, self.sleep, self.memory_floor)
+                timing.release_end_s = timing.elapsed()
 
     def sweep(
         self,
@@ -912,7 +1097,8 @@ class SubprocessTrialRunner:
                     try:
                         metrics = run_trial(f"http://127.0.0.1:{port}", hooks,
                                             _point_workload(self.workload, i, len(settings)), pid=proc.pid,
-                                            request_timeout=self.request_timeout, idle_tail_s=self.idle_tail_s)
+                                            request_timeout=self.request_timeout, idle_tail_s=self.idle_tail_s,
+                                            first_start=i == 0)  # later points reuse the warm engine
                         # No measuring again inside a sweep: a level's fresh prompts are the next point's.
                         err = None if metrics.ok else metrics.failure_summary()
                         res = TrialResult(config=cfg, stage=stage, metrics=metrics, error=err,
@@ -1112,6 +1298,7 @@ class StagedSearch:
     _done: Dict[str, TrialResult] = field(default_factory=dict)
     _started: Optional[float] = None
     _confirming: bool = False  # the confirm stage has begun: the budget it held back is its own
+    fast_interrupted: bool = False  # no further grading or confirmation launches after a failed check
     _trial_seconds: List[float] = field(default_factory=list)
     _skipped: List[str] = field(default_factory=list)
     _budget_skipped_keys: set = field(default_factory=set)
@@ -1144,6 +1331,17 @@ class StagedSearch:
     # (engine, precision) whose quantization the engine refused on this GPU (quant_refused) in a trial without a
     # second model: its check is the method's and the card's, so every other config of the precision would fail too.
     _quant_blocked: set = field(default_factory=set)
+    fast: bool = False
+    fast_prefill: Optional[Callable[[TrialResult, int], Optional[Config]]] = None
+    # Part H's own check of the long-prefill trial against the leader it was proposed on, at the same users
+    # (calibrate/prefill_limit.compare_prefill_trial): (keep, why). A rejected trial is kept out of the pick.
+    fast_prefill_judge: Optional[Callable[[TrialResult, TrialResult, int], Tuple[bool, str]]] = None
+    # The long-prefill trial's check while it runs: applied inside the runner (ledger.LedgerRunner.run), so the trial's
+    # ledger record carries the rejection and a rebuilt table agrees with the live one.
+    _review: Optional[Callable[[TrialResult], TrialResult]] = field(default=None, init=False)
+    _replaced: Optional[str] = field(default=None, init=False)
+    _grid: Sequence[Config] = field(default=(), init=False)
+    _costs: Costs = field(default_factory=Costs, init=False)
     block_failed_pairs: bool = False  # verified mode only: table mode launches what it always launched
 
     # ---- predictor helpers
@@ -1227,6 +1425,51 @@ class StagedSearch:
             return cfg.model_copy(update={"text_only": True})
         return cfg
 
+    def _fast_room(self, cfg: Config, stage: str) -> bool:
+        """Protect all required controls. A budget is a ceiling, never a reason to fill spare time."""
+        from rigtune.calibrate.deadline import CLEANUP_S
+
+        optional = stage not in ("quant", "seed", "confirm")
+        if optional and self._costs.optional >= 3:
+            return False
+        if self.budget_s is None:
+            return True
+        end = self._started + self.budget_s
+        inner = getattr(self.runner, "inner", self.runner)
+        if isinstance(inner, SubprocessTrialRunner):
+            inner.deadline = end
+        remaining = end - self.clock() - CLEANUP_S
+        if remaining <= 0:
+            return False
+        if stage in ("quant", "seed"):
+            return True  # required controls are bounded by the actual deadline
+        cost = self._costs.estimate(cfg)
+        if not cost:
+            return False
+        if not optional:
+            return remaining >= cost + self._costs.grading
+        leader, _ = pick(self._eligible(self.results), self.objective, self.constraints, self._prefer())
+        if not leader:
+            return False
+        controls = {leader.config.key(): leader.config}
+        seed = self._seed_result()
+        if seed and seed.ok:
+            controls[seed.config.key()] = seed.config
+        # A loss leaves the previous incumbent in the comparison. It can cost much more than
+        # rechecking the new candidate, especially when the two use different weight formats.
+        promoted = [cost] + [self._costs.estimate(c) for c in controls.values()]
+        unchanged = [self._costs.estimate(c) for c in self._fast_finalists()]
+        if not all(promoted + unchanged):
+            return False
+
+        def reserve(checks):
+            return (sum(checks) + self._costs.grading * len(checks)) * max(1, self.confirm_rounds)
+
+        reserved = max(reserve(promoted), reserve(unchanged))
+        if isinstance(inner, SubprocessTrialRunner):
+            inner.deadline = end - reserved
+        return remaining >= cost + reserved
+
     def _over_budget(self) -> bool:
         """Whether a typical trial started now would end past the budget. The first always runs.
 
@@ -1243,6 +1486,17 @@ class StagedSearch:
         typical = sum(self._trial_seconds) / len(self._trial_seconds)
         held = 0.0 if self._confirming or self.confirm_top <= 0 else typical * max(1, self.confirm_rounds)
         return self.clock() + typical + held > self._started + self.budget_s
+
+    def time_left(self, trials: int = 1) -> Optional[float]:
+        """Seconds of the budget left for work other than trials, after `trials` typical trials still to run and the
+        pick's held-back re-measurement (as _over_budget counts them); None without a budget."""
+        if self.budget_s is None:
+            return None
+        if self._started is None:
+            self._started = self.clock()
+        typical = sum(self._trial_seconds) / len(self._trial_seconds) if self._trial_seconds else 0.0
+        held = 0.0 if self._confirming or self.confirm_top <= 0 else typical * max(1, self.confirm_rounds)
+        return self._started + self.budget_s - self.clock() - typical * trials - held
 
     def _skip(self, res: TrialResult) -> TrialResult:
         """A trial the search did not launch, passed to on_skip."""
@@ -1262,7 +1516,8 @@ class StagedSearch:
         if key in self._done:
             return self._done[key]
         # The seed is the user's own command, the floor the pick is held to: the budget never skips it.
-        if stage != "seed" and self._over_budget():
+        skip = not self._fast_room(cfg, stage) if self.fast else stage != "seed" and self._over_budget()
+        if skip:
             res = TrialResult(config=cfg, stage=stage, metrics=TrialMetrics(), launched=False,
                               error=BUDGET_SKIPPED, failure_kind="skipped_budget")
             if key not in self._budget_skipped_keys:
@@ -1309,11 +1564,16 @@ class StagedSearch:
         if self._started is None:
             self._started = t0
         graded = self._grading_seconds()
-        res = self._once_more(cfg, stage, self.runner.run(cfg, stage))
+        res = self._once_more(cfg, stage, self._call(cfg, stage))
         # Grading runs inside a trial but only once per precision, so --budget's typical trial leaves it out.
         self._trial_seconds.append(self.clock() - t0 - (self._grading_seconds() - graded))
+        if self.fast:
+            _checked_load(res)
+            self._costs.observe(cfg, self._trial_seconds[-1], res.ok, self._grading_seconds() - graded)
+            if stage not in ("seed", "quant"):
+                self._costs.optional += 1
         self._done[key] = res
-        if failure_kind(res) == "env_killed":  # the machine's, twice: on record, and nothing is learned from it
+        if failure_kind(res) in ("env_killed", "startup_experiment"):  # neither failure indicts the settings
             self.results.append(res)
             if self.progress:
                 self.progress(stage, cfg, res)
@@ -1926,6 +2186,50 @@ class StagedSearch:
             self._spec_tried.add(backend)
         return True
 
+    def _replacement(self, original: TrialResult, winner: TrialResult, next_cfg: Config):
+        """One already funded turn after a clear win. Use only the evidence prefix at this decision."""
+        from rigtune.calibrate.fast_proposal import prefix_block_tokens, propose
+
+        base = winner.config
+        if (self._replaced or not winner.ok or not self.workload or next_cfg.key() in self._done
+                or self._leader() is not winner or not self._costs.estimate(base, warm_only=True)
+                or not self._fast_room(next_cfg, "variant")):
+            return None
+        pair = rank([original, winner], self.objective, self.constraints)
+        if len(pair) != 2 or not all(x.feasible for x in pair) or pair[0].result is not winner:
+            return None
+        best, other = pair
+        users = best.metrics.concurrency
+        if (not users or users != other.metrics.concurrency
+                or other.score - best.score <= abs(best.score) * max(0., self.constraints.noise_tolerance)):
+            return None
+
+        def legal(c: Config) -> bool:
+            return (c.key() not in self._done and c.key() != next_cfg.key()
+                    and (self.feasible_fn is None or self.feasible_fn(c)))
+
+        # H owns mixed-trace eligibility. No extension can change the total prefill or memory budget.
+        if self.fast_prefill and base.backend == "vllm" and not winner.metrics.failed:
+            trial = self.fast_prefill(winner, users)
+            if (trial is not None and legal(trial) and trial != base
+                    and trial.model_dump(exclude=_LONG_PREFILL_FIELDS)
+                    == base.model_dump(exclude=_LONG_PREFILL_FIELDS)):
+                return "long-prefill", trial, "competing uncached prompt lengths"
+
+        stages = list(self.variant_stages)
+        if self.prefill_variants:
+            stages.append(("prefill", self.prefill_variants))
+        batches = {c.batch for c in self._grid if c.backend == base.backend and c.quant == base.quant}
+        options = {"batch": [c for n in sorted(batches) if legal(c := base.model_copy(update={"batch": n}))]}
+        for name, generate in stages:
+            try:
+                options[name] = [c for c in generate(base) if legal(c)]
+            except Exception as exc:
+                logger.debug("fast %s variants unavailable (%s)", name, type(exc).__name__)
+        model = (self.models or {}).get(base.backend)
+        block = prefix_block_tokens(base, getattr(model, "arch", None))
+        return propose(winner, users, self.workload, options, block_tokens=block)
+
     def stage_variants(self, name: str, fn: Callable[[Config], List[Config]], backend: Optional[str] = None,
                        spec: Any = _ANY) -> None:
         """Measure the leader's variants along one dimension (one engine's leader when `backend` is given, and
@@ -1940,10 +2244,59 @@ class StagedSearch:
             return
         ran = []
         for v in variants:
+            if self.fast and self._replaced == v.key():
+                continue
+            if self.fast and ran:
+                offer = self._replacement(leader, ran[-1], v)
+                if offer:
+                    stage, candidate, reason = offer
+                    if stage == "long-prefill" and self.fast_prefill_judge is not None:
+                        baseline = ran[-1]
+                        self._review = lambda res: self._judge_long_prefill(baseline, res)
+                    try:
+                        result = self._run(candidate, stage)
+                    finally:
+                        self._review = None
+                    if result.failure_kind not in ("skipped_blocked", "skipped_budget"):
+                        self._replaced = v.key()
+                        self._variant_log.append((stage, ran[-1].config, candidate))
+                        self.notes.append(f"fast search replaced a {name} trial with {stage} on the leader ({reason})")
+                        continue
             ran.append(self._run(v, name))
             self._variant_log.append((name, leader.config, v))
         if name == "spec" and self.spec_refine is not None:
             self._refine_lengths(leader, ran)
+
+    def _call(self, cfg: Config, stage: str) -> TrialResult:
+        """The runner's trial, checked by the long-prefill review before anything records it: through the ledger's
+        runner, which writes the record after the review; any other runner's result is reviewed as it returns."""
+        review = self._review if stage == "long-prefill" else None
+        if review is None:
+            return self.runner.run(cfg, stage)
+        if self.fast:  # the load check first, as the subprocess runner makes it: an unverified load is never judged
+            judge = review
+            review = lambda res: judge(_checked_load(res))  # noqa: E731
+        if getattr(self.runner, "reviews", False) is True:  # declared, not answered by a catch-all __getattr__
+            return self.runner.run(cfg, stage, review=review)
+        return review(self.runner.run(cfg, stage))
+
+    def _judge_long_prefill(self, baseline: TrialResult, trial: TrialResult) -> TrialResult:
+        """Part H's check of a long-prefill trial against the leader it was proposed on: a trial it rejects (more
+        errors, starved long prompts, a missed limit, less work done) is kept out of the pick, and either way the
+        note says why."""
+        assert self.fast_prefill_judge is not None
+        if not trial.ok:  # a trial that failed on its own keeps its own cause
+            return trial
+        users = baseline.metrics.concurrency or 0
+        try:
+            keep, why = self.fast_prefill_judge(baseline, trial, users)
+        except Exception as exc:  # a check that cannot judge keeps the trial out: a missing measurement is no win
+            keep, why = False, f"could not be judged ({type(exc).__name__})"
+        if not keep:
+            trial.error = f"{LONG_PREFILL_REJECTED} {why}"
+            trial.failure_kind = "prefill_rejected"
+        self.notes.append(f"long-prefill check {'kept' if keep else 'rejected'} the trial at {users} users: {why}")
+        return trial
 
     def _note_once(self, note: str) -> None:
         if note not in self.notes:  # a budgeted calibration runs the speculation stage twice
@@ -2031,7 +2384,7 @@ class StagedSearch:
     def _once_more(self, cfg: Config, stage: str, res: TrialResult) -> TrialResult:
         """A launch the machine killed (env_killed), run once more after ENV_SETTLE_S, unless the budget is spent;
         the first stays on record, as a failed launch does. Whatever the second gives is the result."""
-        if failure_kind(res) != "env_killed" or self._over_budget():
+        if self.fast or failure_kind(res) != "env_killed" or self._over_budget():
             return res
         self.notes.append(f"{cfg.key()}: the kernel killed a process for memory while the engine started; run again")
         self.results.append(res)
@@ -2043,7 +2396,10 @@ class StagedSearch:
 
     def _remeasure(self, cfg: Config) -> Optional[TrialResult]:
         """A fresh trial of a config already measured, bypassing the cache; None once the budget is spent."""
-        if self._over_budget():
+        if self.fast_interrupted:
+            return None
+        skip = not self._fast_room(cfg, "confirm") if self.fast else self._over_budget()
+        if skip:
             self._skipped.append(f"confirm {cfg.key()}")
             self._budget_skip(cfg, "confirm")
             return None
@@ -2051,11 +2407,64 @@ class StagedSearch:
             self.progress("confirm", cfg, None)
         t0, graded = self.clock(), self._grading_seconds()
         res = self._once_more(cfg, "confirm", self.runner.run(cfg, "confirm"))
+        if self.fast:
+            _checked_load(res)
         self._trial_seconds.append(self.clock() - t0 - (self._grading_seconds() - graded))
+        if self.fast:
+            self._costs.observe(cfg, self._trial_seconds[-1], res.ok, self._grading_seconds() - graded)
         self.results.append(res)
         if self.progress:
             self.progress("confirm", cfg, res)
         return res
+
+    def _fast_finalists(self) -> List[Config]:
+        """Replay incumbent changes. A seed, displaced incumbent and challenger can all be distinct."""
+        contenders = []
+        previous = current = None
+        for r in self._eligible(self.results):
+            if not r.ok:
+                continue
+            contenders.append(r)
+            best, _ = pick(contenders, self.objective, self.constraints, self._prefer())
+            if best and (current is None or best.config.key() != current.key()):
+                previous, current = current, best.config
+        seed = self._seed_result()
+        finalists = [seed.config] if seed and seed.ok else []
+        for cfg in (previous, current):
+            if cfg and cfg not in finalists:
+                finalists.append(cfg)
+        return finalists
+
+    def _fresh_only(self, finalists: Sequence[Config]) -> List[TrialResult]:
+        """A missing control bars promotion. Only complete, fresh rounds can stand as a fallback."""
+        self._confirming = True
+        rounds = max(1, self.confirm_rounds)
+        runs = {cfg.key(): [] for cfg in finalists}
+        renew = getattr(self.runner, "renew_allowance", None)
+        for _ in range(rounds):
+            for cfg in finalists:
+                if renew is not None:
+                    renew()
+                if self.gate is not None:
+                    self.gate.final_target = cfg.base_key()
+                result = self._remeasure(cfg)
+                if result is None or not result.ok:
+                    self.fast_interrupted = True
+                    break
+                runs[cfg.key()].append(result)
+            else:
+                continue
+            break
+        if self.gate is not None:
+            self.gate.final_target = None
+        reps = []
+        for cfg in finalists:
+            order = rank(runs[cfg.key()], self.objective, self.constraints)
+            if len(order) != rounds:
+                self.notes.append(f"fast verification incomplete for {cfg.key()} ({len(order)}/{rounds} successful)")
+                break
+            reps.append(order[rounds // 2].result)
+        return reps
 
     def stage_confirm(self) -> Optional[List[TrialResult]]:
         """Stage 5: re-measure the best few configurations and choose among the fresh runs only.
@@ -2166,7 +2575,7 @@ class StagedSearch:
         attempts, expanded, first = 0, False, None
         while True:
             ordered = rank(list(pending.values()), self.objective, self.constraints)
-            if not expanded and (not ordered or not ordered[0].feasible):
+            if not self.fast and not expanded and (not ordered or not ordered[0].feasible):
                 expanded = True
                 for k, r in best_per_key(self._eligible(self.results), dropped | set(pending)).items():
                     pending[k] = r
@@ -2319,13 +2728,63 @@ class StagedSearch:
 
     # ---- entry
 
+    def _can_anchor(self, feasible: Sequence[Config]) -> bool:
+        """Only a single fixed precision with no other reference duty may start at the user's command."""
+        seed = self.seed
+        if (not self.fast or seed is None or not feasible or self.quality is not None or self.gate is not None
+                or seed.backend not in ("vllm", "sglang") or seed.tp != 1 or seed.fixed_parallel or seed.extra
+                or seed.kv_dtype != "auto" or seed.spec_decode or seed.kv_tier or seed.kernels
+                or any((c.backend, c.quant, c.tp) != (seed.backend, seed.quant, 1) for c in feasible)):
+            return False
+        tuned = {"batch", "gpu_memory_utilization", "prefill_budget", "prefix_cache"}
+        return seed.model_dump(exclude=tuned) == _baseline(feasible).model_dump(exclude=tuned)
+
     def run(self, feasible: Sequence[Config]) -> Tuple[Optional[TrialResult], List[str]]:
+        if not self.fast:
+            return self._search(feasible)
+        winner, notes = self._fast_run(feasible)
+        slot = self._long_prefill_slot(winner)
+        # Before the pick's closing "winner scored at ..." line, which ends what the search says about it.
+        at = next((i for i, n in enumerate(notes) if n.startswith("winner scored at")), len(notes))
+        return winner, notes[:at] + slot + notes[at:]
+
+    def _long_prefill_slot(self, winner: Optional[TrialResult]) -> List[str]:
+        """Say that a long-prefill trial took the fast search's one replacement slot (a trial it was run in place of
+        was not), and whether it won the pick; nothing when none ran."""
+        if not any(r.stage == "long-prefill" for r in self.results):
+            return []
+        won = winner is not None and winner.config.long_prefill_token_threshold is not None
+        return [f"the long-prefill trial took the fast search's one replacement slot, in place of a similar trial; "
+                f"{'it won the pick' if won else 'it did not win the pick'}"]
+
+    def _fast_run(self, feasible: Sequence[Config]) -> Tuple[Optional[TrialResult], List[str]]:
+        self._started = self.clock()
+        self._grid = feasible
+        inner = getattr(self.runner, "inner", self.runner)
+        if not isinstance(inner, SubprocessTrialRunner):
+            return self._search(feasible)
+        from rigtune.calibrate.deadline import deadline_supported
+        if self.budget_s is not None and not deadline_supported():
+            return None, ["capped --fast needs the Linux main thread and a free alarm for worker cleanup"]
+        before = inner.require_load, inner.deadline
+        try:
+            inner.require_load = True
+            return self._search(feasible)
+        finally:
+            inner.require_load, inner.deadline = before
+
+    def _search(self, feasible: Sequence[Config]) -> Tuple[Optional[TrialResult], List[str]]:
         if not feasible and self.seed is None:
             return None, ["memory planner left no feasible configuration"]
-        kept = self.stage_quant(feasible) if feasible else []
+        first = self._run(self.seed, "seed") if self._can_anchor(feasible) else None
+        anchored = (first is not None and first.ok and first.config == self.seed
+                    and any(x.feasible for x in rank([first], self.objective, self.constraints)))
+        if anchored:
+            self.notes.append("fast search used the measured seed as the single precision anchor")
+        kept = self.stage_quant(feasible) if feasible and not anchored else []
         # The seed runs after stage 1, whose own trials the accuracy gate grades and decides on: a seed graded there
         # would stand in for its precision's baseline. It is graded, like any pick, in the final-quality stage.
-        seeded = self._run(self.seed, "seed") if self.seed is not None else None
+        seeded = first or (self._run(self.seed, "seed") if self.seed is not None else None)
         self._seed_trial = seeded  # a start-up retry's result, or a grid trial's when the grid held the same settings
         if seeded is not None and seeded.ok:
             for rule, cfg, _ in self.seed_proposals:
@@ -2349,8 +2808,15 @@ class StagedSearch:
             for base in self._contenders("the precision stage"):
                 for name, fn in pre_stages:
                     self.stage_variants(name, fn, backend=base.backend)
-        chosen = self.stage_memory(feasible, kept)
-        self.stage_batch(feasible, chosen)
+        if anchored:
+            # Regenerate around the measured command. Do not quietly reinsert the grid's memory baseline.
+            base = first.config
+            chosen = {(base.backend, base.quant): base}
+            batches = [base.model_copy(update={"batch": n}) for n in sorted({c.batch for c in feasible})]
+            self.stage_batch([c for c in batches if self.feasible_fn is None or self.feasible_fn(c)], chosen)
+        else:
+            chosen = self.stage_memory(feasible, kept)
+            self.stage_batch(feasible, chosen)
         engines = list(dict.fromkeys(b for b, _ in chosen))
         speculated = self.stage_spec_each(engines)
         contenders = self._contenders("the speculation stage" if speculated else "the batch stage")
@@ -2372,7 +2838,11 @@ class StagedSearch:
                 self._tune(base)
         self.stage_explore()
         pool = self._eligible(self.results)
-        if self.confirm_top > 0:
+        if self.fast:
+            pool = self._fresh_only(self._fast_finalists())
+            if not pool:
+                return None, self.notes + ["fast search has no verified choice"]
+        elif self.confirm_top > 0:
             pool = self.stage_confirm() or pool  # the choice is made on the fresh runs alone
         if self.power_points:
             leader, _ = pick(pool, self.objective, self.constraints, self._prefer())
@@ -2420,7 +2890,10 @@ class StagedSearch:
                 self.notes.append(f"{engine}: {n} configuration{'s' if n != 1 else ''} with the MTP head setting "
                                   f"{setting} ({quant} weights, {kv} KV cache, tp {tp}) skipped after it failed to "
                                   "start (noted above)")
-        if self._skipped:
+        if self.fast and self._skipped:
+            self.notes.append(f"fast search skipped {len(self._skipped)} proposals to respect the launch limit "
+                              "or leave time for verification")
+        elif self._skipped:
             shown = "; ".join(self._skipped[:5]) + (f"; and {len(self._skipped) - 5} more" if len(self._skipped) > 5 else "")
             self.notes.append(f"calibration budget of {self.budget_s:.0f}s reached after {len(self.results)} trials; "
                               f"skipped {len(self._skipped)}: {shown}")

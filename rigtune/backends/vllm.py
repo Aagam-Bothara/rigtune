@@ -450,6 +450,32 @@ def _vllm_version() -> Tuple[int, int]:
         return (0, 0)
 
 
+def moe_tables_env(cfg: Config) -> Optional[Tuple[str, str]]:
+    """(VLLM_TUNED_CONFIG_FOLDER, the staged folder) for a config that stages an MoE table set, or None."""
+    from rigtune import moe_tables
+
+    return moe_tables.shown_env(cfg.kernels)
+
+
+def moe_table_refusal(settings: Dict[str, str]) -> Optional[str]:
+    """Why a staged MoE table set (kernels `moecfg`) cannot be measured here, or None."""
+    from rigtune import moe_tables
+
+    dig = settings.get("moecfg")
+    if dig is None:
+        return None
+    if os.environ.get(moe_tables.ENV):
+        # The caller's environment wins over a launch's runtime_env (base.Process.start): vLLM would read the user's
+        # folder, not the staged one, and the trial would measure something other than its config.
+        return f"{moe_tables.ENV} is set in this environment, and vLLM would read that folder, not the staged table"
+    try:
+        if moe_tables.load(dig) is None:
+            return f"MoE table set {dig} is not stored on this machine ({moe_tables.store_dir()})"
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
 def kernel_cache_env() -> Dict[str, str]:
     """Every cache a vLLM launch writes, in rigtune's kernel cache, or nothing when RIGTUNE_KERNEL_CACHE turns it off.
 
@@ -679,6 +705,28 @@ def _language_model_only_flag() -> bool:
         return False
 
 
+@functools.lru_cache(maxsize=1)
+def _long_prefill_threshold_flag() -> bool:
+    """Whether the vLLM that will run takes --long-prefill-token-threshold (vllm/engine/arg_utils.py)."""
+    root = _vllm_package()
+    try:
+        return (root is not None
+                and "long_prefill_token_threshold" in (root / "engine" / "arg_utils.py").read_text("utf-8"))
+    except OSError:
+        return False
+
+
+@functools.lru_cache(maxsize=1)
+def _long_prefill_threshold_adaptive_flag() -> bool:
+    """Whether the vLLM that will run takes --long-prefill-token-threshold-adaptive (vllm/engine/arg_utils.py)."""
+    root = _vllm_package()
+    try:
+        return (root is not None
+                and "long_prefill_token_threshold_adaptive" in (root / "engine" / "arg_utils.py").read_text("utf-8"))
+    except OSError:
+        return False
+
+
 # What the vLLM that will run offers for a KV-cache tier, read from its source (importing vLLM costs seconds).
 # The rules below were read in v0.29.0 and have not run on hardware.
 #   "cpu": distributed/kv_transfer/kv_connector/v1/offloading_connector.py has OffloadingConnector, and
@@ -761,18 +809,66 @@ FEATURE_CHECKS: Dict[str, Tuple[Callable[[Any], Any], Callable[[], Any]]] = {
     "prompt_tokens_details": (lambda f: f.has_flag("--enable-prompt-tokens-details"),
                               lambda: _prompt_tokens_details_flag()),
     "language_model_only": (lambda f: f.has_flag("--language-model-only"), lambda: _language_model_only_flag()),
+    "long_prefill_threshold": (lambda f: f.has_flag("--long-prefill-token-threshold"),
+                               lambda: _long_prefill_threshold_flag()),
+    "long_prefill_threshold_adaptive": (lambda f: f.has_flag("--long-prefill-token-threshold-adaptive"),
+                                        lambda: _long_prefill_threshold_adaptive_flag()),
     "offload": (lambda f: offload_features_from(f.features), lambda: _offload_features()),
 }
+
+
+def _active_seqs_flag() -> bool:
+    """vLLM 0.33.0 engine/arg_utils.py:1760-1763. Look for registration, not a config field."""
+    root = _vllm_package()
+    if root is None:
+        return False
+    try:
+        source = (root / "engine" / "arg_utils.py").read_text("utf-8")
+    except (OSError, UnicodeError):
+        return False
+    return bool(re.search(r'^\s*scheduler_group\.add_argument\(\s*"--max-num-active-seqs"\s*,', source, re.M))
 
 
 def feature_answer(name: str) -> Tuple[Any, str]:
     """(a feature check's answer, where it came from): the engine probe's (FEATURE_CHECKS), else the source's. The
     second part is for a refusal's text: "(read from its source)" as before the probe, or what the probe asked."""
-    probed, from_source = FEATURE_CHECKS[name]
+    if name == "max_num_active_seqs":  # optional experiment, outside the automatic search's checks
+        probed, from_source = (lambda f: f.has_flag("--max-num-active-seqs")), _active_seqs_flag
+    else:
+        probed, from_source = FEATURE_CHECKS[name]
     answer = probe_answer(probed)
     if answer is None:
         return from_source(), "(read from its source)"
     return answer, "(asked in its own Python)"
+
+
+def active_seqs_refusal(cfg: Config, *, experiment: bool = True) -> Optional[str]:
+    """Check a vLLM admission cap without changing runner capacity or a user's explicit settings."""
+    flag = "--max-num-active-seqs"
+    if cfg.backend != "vllm" or (experiment and (cfg.tp != 1 or cfg.fixed_parallel)):
+        return f"the {flag} experiment requires single-GPU vLLM"
+    # vLLM 0.33.0 config/vllm.py:2378-2396 can silently lower the requested cap for these drafters.
+    if experiment and (cfg.spec_decode or "").partition(":")[0] in speculative.BLOCK_DRAFTERS:
+        return f"DFlash or DSpark can override {flag}"
+    supported, origin = feature_answer("max_num_active_seqs")
+    if not supported:
+        return f"could not verify {flag} in the installed vLLM {origin}"
+    if "max_num_active_seqs" not in cfg.extra:
+        return None  # checking support before proposing a cap
+    value = cfg.extra["max_num_active_seqs"]
+    # vLLM's optional_type accepts an explicit reset (engine/arg_utils.py:173-179).
+    if not experiment and value in ("", "None"):
+        return None
+    # For a fixed seed, seed_config fills an omitted batch from
+    # vllm_default_max_num_seqs(hw) without adding a flag to the user's command.
+    limit = cfg.extra.get("max_num_seqs", cfg.batch) if cfg.fixed_parallel else cfg.batch
+    try:
+        count = int(str(value))
+        if count < 1 or (limit is not None and count > int(str(limit))):
+            return f"{flag} must be at least 1 and no greater than --max-num-seqs"
+    except ValueError:
+        return f"{flag} and --max-num-seqs require whole numbers"
+    return None
 
 
 def feature(name: str) -> Any:
@@ -986,8 +1082,11 @@ class VllmBackend(BaseBackend):
         wanted = as_stored(quants or self.precisions(hw), arch, model.hf_id)
         weights, paths = hf_weight_options(model, arch.num_params or 0, wanted,
                                            lambda p: 1 if p == "fp8" else dtype_bytes(p), arch.checkpoint_bytes)
-        return PreparedModel(spec=model, backend=self.name, arch=arch, hf_path=model.hf_id, hf_paths=paths,
-                             weights_bytes=weights)
+        from rigtune.engram import account_engram
+
+        pm = PreparedModel(spec=model, backend=self.name, arch=arch, hf_path=model.hf_id, hf_paths=paths,
+                           weights_bytes=weights)
+        return account_engram(pm, hw)
 
     # ---- optional search dimensions
 
@@ -1224,6 +1323,9 @@ class VllmBackend(BaseBackend):
         return speculative.MTP_KEY in model.spec_repos and cfg.quant not in PREQUANTIZED
 
     def config_refusal(self, cfg: Config, model: PreparedModel) -> Optional[str]:
+        if "max_num_active_seqs" in cfg.extra:
+            if reason := active_seqs_refusal(cfg, experiment=False):
+                return reason
         if model.arch.architecture.startswith("Inkling2") and not inkling2_rule_applies(cfg, model.arch):
             return ("Inkling 2's cache on vLLM main is planned only as it was measured: one GPU with a bf16 KV cache "
                     "(its conv states do not shrink with tensor parallelism, and a quantized cache changes its pages)")
@@ -1252,10 +1354,34 @@ class VllmBackend(BaseBackend):
                 return (f"max_num_batched_tokens {cfg.prefill_budget} would let vLLM run only "
                         f"{cfg.prefill_budget // lookahead} of batch {cfg.batch} with this drafter "
                         f"({lookahead} tokens a request a step)")
+        if cfg.fixed_parallel and (
+            cfg.long_prefill_token_threshold is not None or cfg.long_prefill_token_threshold_adaptive
+        ):
+            return "long_prefill_token_threshold cannot be applied on a fixed-parallel seed command"
+        if cfg.long_prefill_token_threshold_adaptive and cfg.long_prefill_token_threshold is None:
+            return "long_prefill_token_threshold_adaptive requires a positive long_prefill_token_threshold"
+        if cfg.long_prefill_token_threshold is not None:
+            if cfg.long_prefill_token_threshold <= 0:
+                return (f"long_prefill_token_threshold must be > 0 (got {cfg.long_prefill_token_threshold}; "
+                        "vLLM disables the cap at 0)")
+            if cfg.long_prefill_token_threshold > cfg.ctx:
+                return (f"long_prefill_token_threshold ({cfg.long_prefill_token_threshold}) exceeds "
+                        f"ctx ({cfg.ctx}); vLLM rejects thresholds above max_model_len")
+            if (cfg.extra.get("enable_chunked_prefill") is False
+                    or cfg.extra.get("no_enable_chunked_prefill") is True):
+                return "long_prefill_token_threshold requires chunked prefill to stay enabled"
+            has_thresh, origin = feature_answer("long_prefill_threshold")
+            if not has_thresh:
+                return f"the vLLM that would run has no --long-prefill-token-threshold {origin}"
+            if cfg.long_prefill_token_threshold_adaptive:
+                has_adapt, origin = feature_answer("long_prefill_threshold_adaptive")
+                if not has_adapt:
+                    return f"the vLLM that would run has no --long-prefill-token-threshold-adaptive {origin}"
         if cfg.kernels is not None:
             facts, settings = _engine_facts(), kernels.parse(cfg.kernels)
             return (kernels.vllm_unconfirmed(settings, facts)
-                    or kernels.vllm_refusal(settings, cfg.kv_dtype, facts.version))
+                    or kernels.vllm_refusal(settings, cfg.kv_dtype, facts.version)
+                    or moe_table_refusal(settings))
         return None
 
     def kernels_refusal(self, cfg: Config, hw: HardwareDescriptor) -> Optional[str]:
@@ -1439,6 +1565,12 @@ class VllmBackend(BaseBackend):
                 args += ["--gpu-memory-utilization", f"{cfg.gpu_memory_utilization:.2f}"]
             if cfg.prefill_budget is not None:
                 args += ["--max-num-batched-tokens", str(cfg.prefill_budget)]
+            if (cfg.long_prefill_token_threshold is not None
+                    and "long_prefill_token_threshold" not in cfg.extra):
+                args += ["--long-prefill-token-threshold", str(cfg.long_prefill_token_threshold)]
+                if (cfg.long_prefill_token_threshold_adaptive
+                        and "long_prefill_token_threshold_adaptive" not in cfg.extra):
+                    args += ["--long-prefill-token-threshold-adaptive"]
             if cfg.quant == "fp8":
                 args += ["--quantization", "fp8"]
             elif cfg.quant in ("bf16", "fp16"):
@@ -1504,9 +1636,17 @@ class VllmBackend(BaseBackend):
             args += ["--enable-prompt-tokens-details"]
         if cfg.kv_tier is not None:
             args += ["--kv-transfer-config", json.dumps(vllm_tier_config(cfg, port))]
-        if cfg.text_only:  # set only by the retry after multimodal profiling failed at start-up
+        if cfg.text_only:
             args += ["--language-model-only"]
-        return LaunchSpec(args=args, env=env, runtime_env=kernel_cache_env())
+        runtime_env = kernel_cache_env()
+        prestart: List[Callable[[], object]] = []
+        shown = moe_tables_env(cfg)
+        if shown is not None:  # a machine-local folder: changes no recorded command; staged at start, not here
+            from rigtune import moe_tables
+
+            runtime_env[shown[0]] = shown[1]
+            prestart.append(functools.partial(moe_tables.stage, kernels.parse(cfg.kernels)["moecfg"]))
+        return LaunchSpec(args=args, env=env, runtime_env=runtime_env, prestart=prestart)
 
     def launch_note(self) -> Optional[str]:
         return arctic_plugin_note()

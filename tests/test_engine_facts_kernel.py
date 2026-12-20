@@ -99,3 +99,86 @@ def test_probe_script_is_stdlib_only_and_compiles():
     top = {(n.module or "").split(".")[0] for n in tree.body if isinstance(n, ast.ImportFrom)}
     top |= {a.name.split(".")[0] for n in tree.body if isinstance(n, ast.Import) for a in n.names}
     assert top <= set(sys.stdlib_module_names)  # the engine is imported inside each question, never at the top
+
+
+
+def test_probe_reports_installed_loader_versions_in_engine_interpreter(tmp_path, monkeypatch):
+    """Part J0: the probe reads optional weight-loader packages from the engine's own Python, not rigtune's."""
+    from rigtune.backends.startup_diag import inspect_loaders
+
+    root = engine_stubs.build("vllm", tmp_path / "stub")
+    # Add a fake instanttensor dist-info ONLY inside the stub interpreter's PYTHONPATH.
+    dist = root / "instanttensor-0.2.1.dist-info"
+    dist.mkdir()
+    (dist / "METADATA").write_text("Metadata-Version: 2.1\nName: instanttensor\nVersion: 0.2.1\n", encoding="utf-8")
+    # Also expose --load-format choices in the stub serve parser.
+    serve_py = root / "vllm" / "entrypoints" / "cli" / "serve.py"
+    serve_py.write_text(
+        serve_py.read_text("utf-8").replace(
+            "return p",
+            "p.add_argument('--load-format', choices=['auto', 'safetensors', 'instanttensor', 'ipc_cache'], default='auto')\n"
+            "        return p",
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("PYTHONPATH", str(root))
+    facts = ef.run_probe("vllm", sys.executable)
+    assert facts.loaders.get("instanttensor") == "0.2.1"
+    assert "fastsafetensors" not in facts.loaders
+    # Existing unanswered() contract must remain unchanged.
+    assert facts.unanswered() == []
+
+    diag = inspect_loaders("vllm", facts=facts, python=sys.executable)
+    assert diag.load_format_choices == ["auto", "safetensors", "instanttensor", "ipc_cache"]
+    assert diag.loaders["instanttensor"].status == "supported"
+    assert diag.loaders["instanttensor"].version == "0.2.1"
+    # Missing optional loader package is cleanly marked unavailable, never installed or guessed.
+    assert diag.loaders["fastsafetensors"].status == "unavailable"
+
+
+def test_inspect_loaders_respects_different_backend_interpreter_and_missing_packages(tmp_path):
+    """Part J0: when backend Python differs from local Python, loader versions come from the backend interpreter."""
+    from rigtune.backends.startup_diag import inspect_loaders
+
+    fake_py = tmp_path / "fake_backend_python.py"
+    fake_py.write_text("", encoding="utf-8")
+
+    facts = ef.EngineFacts(
+        engine="sglang",
+        version="0.5.23",
+        flags={
+            "--load-format": {"choices": ["auto", "safetensors", "instanttensor"], "default": "auto"},
+            "--weight-cache-mode": {"choices": ["none", "client"], "default": "none"},
+        },
+        loaders={},
+    )
+    queried: list[str] = []
+
+    def fake_query(python: str, dists: tuple[str, ...]) -> dict[str, str]:
+        queried.append(python)
+        return {"instanttensor": "0.1.9"}
+
+    diag = inspect_loaders(
+        "sglang",
+        facts=facts,
+        python=str(fake_py),
+        local_python=sys.executable,
+        query_versions=fake_query,
+    )
+    assert diag.different_interpreter is True
+    assert queried == [str(fake_py)]
+    assert diag.loaders["instanttensor"].status == "supported"
+    assert diag.loaders["instanttensor"].version == "0.1.9"
+    # SGLang rejects explicit --load-format ipc_cache (requires --weight-cache-mode client).
+    assert diag.loaders["ipc_cache"].status == "supported"
+    assert "weight-cache-mode" in diag.loaders["ipc_cache"].reason
+
+    # Without probe facts and with an unqueryable interpreter, loader support stays "unknown".
+    unknown_diag = inspect_loaders(
+        "vllm",
+        facts=None,
+        python=None,
+        local_python=sys.executable,
+    )
+    assert unknown_diag.loaders["instanttensor"].status == "unknown"

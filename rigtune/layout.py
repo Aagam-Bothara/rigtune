@@ -233,7 +233,7 @@ class LayoutTrialRunner:
             if stage == "layout" or self.workload.overload:  # compare: as its other rows, only under --overload
                 more["watch"] = rs.urls  # each engine's KV cache, which the balancer does not report
             m = run_trial(lb.url, hooks, self.workload, pid=None, request_timeout=self.request_timeout, redo=self.redos,
-                          clients=GENERATORS_PER_REPLICA * len(groups), **more)
+                          clients=GENERATORS_PER_REPLICA * len(groups), first_start=True, **more)
             if self.gate is not None and m.ok:  # the replicas are up and warm: grade them here
                 self.gate.record(lb.url, hooks.model_name, cfg)
             return TrialResult(config=cfg, stage=stage, metrics=m, replicas=len(groups), memory=memory,
@@ -273,6 +273,7 @@ class ReplicaSupervisor:
 
     def start(self) -> None:
         one = self.supervisors[0]
+        one.check_engram(len(self.supervisors))
         if one.cfg.kv_tier is not None:  # every engine's tier together, before any engine takes its own
             from rigtune.serve.supervisor import tier_warning
 
@@ -1284,7 +1285,15 @@ def calibrate_layout(
     tp_runner = tp_runner or SubprocessTrialRunner(backends={backend.name: backend}, models={backend.name: model},
                                                    hw=hw, workload=workload, log_dir=log_dir)
     if layout in ("replicas", "auto"):
-        if start == 1:
+        from rigtune.memory import host_tier_budget
+
+        pinned = model.engram_for(base.config)[1]
+        if pinned and pinned * len(gpus) > host_tier_budget(hw, backend.tier_host_reserve() * len(gpus)):
+            reason = f"insufficient host RAM for {len(gpus)} copies of the Engram tables"
+            if layout == "replicas":
+                return _fallback(base, layout, reason)
+            tier_note.append(reason)
+        elif start == 1:
             if progress:
                 progress("layout", base.config, None)
             # One engine per GPU, whatever tp the single-GPU pick carries (a seed command can set one).

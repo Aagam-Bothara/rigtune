@@ -396,6 +396,10 @@
   "--language-model-only": {
    "choices": null,
    "default": null
+  },
+  "--long-prefill-token-threshold": {
+   "choices": null,
+   "default": 0
   }
  },
  "kv_dtypes": [
@@ -424,6 +428,7 @@
   "flags --attention-backend": "vllm/engine/arg_utils.py:1021",
   "flags --enable-prompt-tokens-details": "vllm/entrypoints/launchers/cli_args.py:132 (BaseFrontendArgs, made --enable-prompt-tokens-details by add_cli_args)",
   "flags --language-model-only": "vllm/engine/arg_utils.py:1368",
+  "flags --long-prefill-token-threshold": "vllm/engine/arg_utils.py:1610 (no --long-prefill-token-threshold-adaptive in v0.29.0)",
   "kv_dtypes": "vllm/config/cache.py:39 CacheDType",
   "spec_methods": "vllm/config/speculative.py:71 SpeculativeMethod, flattened"
  },

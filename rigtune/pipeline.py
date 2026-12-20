@@ -26,7 +26,7 @@ from rigtune.calibrate.objectives import (
     resolve_goal,
     strict_refusal,
 )
-from rigtune.calibrate.pressure import NOTE as PRESSURE_NOTE, allow_overload, pressure_note
+from rigtune.calibrate.pressure import NOTE as PRESSURE_NOTE, allow_overload, polling_note, pressure_note
 from rigtune.calibrate.search import ProgressFn, StagedSearch, SubprocessTrialRunner, TrialRunner
 from rigtune.calibrate.workload import Workload, get_workload, with_minimum_requests
 from rigtune.hardware import hardware_hash, llmtrace_version, probe
@@ -96,6 +96,20 @@ class PlanResult:
 KEEPS = ("precision", "kv", "context")  # --keep: what of the seed command the pick keeps
 
 
+def _single_language_seed(command: Optional[str]) -> bool:
+    """Only a single-GPU vLLM seed can opt a multimodal model into text-only calibration."""
+    if not command or command == "recipe":
+        return False
+    from rigtune.seed import parse_command
+
+    try:
+        seed = parse_command(command)
+    except ValueError:
+        return False  # seed_for supplies the ordinary actionable error
+    return (seed.engine == "vllm" and bool(seed.fields.get("text_only"))
+            and seed.fields.get("tp", 1) == 1 and seed.fixed_args is None)
+
+
 @dataclass
 class SearchOptions:
     """Switches for the optional search dimensions. The defaults explore everything that is safe."""
@@ -113,6 +127,9 @@ class SearchOptions:
     hub: str = "on"
     # --kernel: one engine kernel setting (rigtune.kernels) tried on each tuned engine's leader as a full trial.
     kernel: Optional[str] = None
+    # --tune-kernels: minutes for tuning vLLM's fused-MoE table on this card when vLLM fell back to its default
+    # (rigtune.moe_tune); needs --kernel auto. None: off.
+    tune_kernels: Optional[int] = None
     prefix_cache: bool = True  # keep prefix caching on, and tune it for shared-prefix workloads
     phase_tuning: bool = True  # the prefill-knob stage
     combine: bool = True  # combinations of the strategies that were promising on their own
@@ -154,6 +171,8 @@ class SearchOptions:
     arrival_rate: Optional[float] = None
     # --rate-check: with an arrival rate, re-measure the pick once with Poisson arrivals at it (search.py).
     rate_check: bool = True
+    text_only: bool = False
+    fast: bool = False  # --fast changes the search order and verification policy, never the requested budget
 
     def key(self, objective: Optional[str] = None, constraints: Optional[Constraints] = None,
             workload: Optional[Workload] = None) -> Dict[str, str]:
@@ -169,6 +188,10 @@ class SearchOptions:
         A custom goal (objective "custom") names what it optimises; its limits are in that fingerprint, which covers
         the goal's text. The text itself never goes into a file name: `<` and `>` are not allowed there on Windows."""
         out: Dict[str, str] = {}
+        if self.text_only:
+            out["text_only"] = "on"
+        if self.fast:
+            out["fast"] = "on"
         if self.drafts != "table" or self.draft:
             out["drafts"] = "verified"
         if self.draft:
@@ -181,6 +204,8 @@ class SearchOptions:
             else:
                 from rigtune.kernels import canonical
                 out["kernel"] = hashlib.sha256(canonical(self.kernel).encode()).hexdigest()[:16]
+        if self.tune_kernels:  # its minutes, as --budget keys its seconds: a shorter tuning is another pick
+            out["tune_kernels"] = f"{int(self.tune_kernels)}m"
         if self.quants is not None:
             out["quant"] = "+".join(self.quants)
         if not self.kv_quant:
@@ -303,6 +328,24 @@ def constraint_changes(constraints: Union[Constraints, Dict[str, Any]], baseline
     return out
 
 
+def _cached_in_mode(opts: SearchOptions, force_backend: Optional[str], constraints: Optional[Constraints],
+                    workload: Workload, load: Callable[["SearchOptions"], Optional[Profile]]) -> Optional[Profile]:
+    """The usable cached profile `load` finds for these options, else None. A single-GPU language-only seed without
+    --text-only is promoted to text-only by calibrate when its model is multimodal, and its profiles (and a layout or
+    phases built on one) are saved under the text-only key: that key is looked up too, and each cached profile must
+    match its own mode's model kind, which only a profile records (the command alone cannot tell)."""
+    implicit = not opts.text_only and _single_language_seed(opts.seed)
+    for mode in (opts, dataclasses.replace(opts, text_only=True)) if implicit else (opts,):
+        cached = load(mode)
+        if implicit and cached is not None:
+            pm = cached.prepared_all.get("vllm") or cached.prepared
+            if pm is None or pm.arch.multimodal_arch != mode.text_only:
+                continue
+        if _usable(cached, mode, force_backend, constraints, workload):
+            return cached
+    return None
+
+
 def _usable(cached: Optional[Profile], opts: SearchOptions, force_backend: Optional[str],
             constraints: Optional[Constraints] = None, workload: Optional[Workload] = None) -> bool:
     """Serve a cached profile only if it matches the forced backend and the current --quant: a
@@ -312,6 +355,10 @@ def _usable(cached: Optional[Profile], opts: SearchOptions, force_backend: Optio
     ones, and this checks the record itself, so a workload whose default ceiling has changed is not served from a
     pick made for the old one. A profile that recorded no constraints (written before they were) is recalibrated."""
     if cached is None or (force_backend is not None and cached.backend != force_backend):
+        return False
+    if opts.text_only and (cached.backend != "vllm" or not cached.config.text_only
+                           or cached.options.get("text_only") != "on"
+                           or cached.launch_args.count("--language-model-only") != 1):
         return False
     if opts.seed:
         # Older searches could carry the command's flags onto other widths or even choose
@@ -506,14 +553,15 @@ TIER_OVER_POOL = 1.2  # and offered only above 1.2x the GPU pool: offloading is 
 # 0.8x the pool, 1.25x the working set is under 1.0x the pool, never the 1.2x a tier needs.
 
 
-def _host_room(hw: HardwareDescriptor, be: BaseBackend, engines: int = 1) -> Tuple[int, str]:
+def _host_room(hw: HardwareDescriptor, be: BaseBackend, engines: int = 1,
+               pinned: int = 0) -> Tuple[int, str]:
     """Host bytes the tiers of `engines` engines may take together on `be`, and what binds: the planner's budget with
     the reserve ("host RAM"), or the engine's own cap where that is lower (vLLM: "/dev/shm", one for the machine).
     The reserve is left once per engine: it covers the engine's own host memory, and SGLang checks its 10 GiB against
     what its siblings' pools and processes left free (0.5.23 srt/mem_cache/pool_host/base.py lines 104-107)."""
     from rigtune.memory import host_tier_budget
 
-    room = host_tier_budget(hw, be.tier_host_reserve() * engines)
+    room = host_tier_budget(hw, (be.tier_host_reserve() + pinned) * engines)
     cap = be.tier_host_cap()
     if cap is not None and cap < room:
         return cap, "/dev/shm, where vLLM keeps its CPU tier,"
@@ -526,7 +574,7 @@ def tier_refusal(hw: HardwareDescriptor, be: BaseBackend, pm: PreparedModel, c: 
     the host RAM it would take, and for a disk tier the engine's file tier, the directory rule and disk. With
     `engines` above 1 (the replicas layout) each of them gets a tier of that size, and all are budgeted together."""
     reason, need = tier_fixed_refusal(be, pm, c, replicas=engines > 1)
-    return reason or tier_room_refusal(hw, be, c, need, engines)
+    return reason or tier_room_refusal(hw, be, c, need, engines, pm)
 
 
 def tier_fixed_refusal(be: BaseBackend, pm: PreparedModel, c: Config,
@@ -545,7 +593,7 @@ def tier_fixed_refusal(be: BaseBackend, pm: PreparedModel, c: Config,
 
 
 def tier_room_refusal(hw: HardwareDescriptor, be: BaseBackend, c: Config, need: int,
-                      engines: int = 1) -> Optional[str]:
+                      engines: int = 1, pm: Optional[PreparedModel] = None) -> Optional[str]:
     """The part of tier_refusal that depends on the host as it is now: its kind of memory, the host RAM and /dev/shm
     free for `engines` tiers of `need` bytes each, and the disk free for a disk tier."""
     from rigtune import kvtier
@@ -557,7 +605,8 @@ def tier_room_refusal(hw: HardwareDescriptor, be: BaseBackend, c: Config, need: 
         return (f"{hw.gpu.name} has no memory of its own (it shares the system's), so a CPU tier would take from "
                 "the memory the GPU's KV cache is already in")
     need = need * engines
-    room, binding = _host_room(hw, be, engines)
+    pinned = pm.engram_for(c)[1] if isinstance(pm, PreparedModel) else 0
+    room, binding = _host_room(hw, be, engines, pinned)
     if need > room:
         if engines > 1:
             return (f"the tiers of {engines} engines take {need / GiB:.0f} GiB of host RAM together and "
@@ -585,14 +634,222 @@ def gpu_pool_bytes(leader: TrialResult, hw: HardwareDescriptor, pm: PreparedMode
     if hw.gpu is None or c.gpu_memory_utilization is None:
         return 0, "unknown"
     reserved = int(c.gpu_memory_utilization * hw.gpu.vram_total_bytes)
-    return max(0, reserved - pm.weights_for(c.quant) - mm.runtime_workspace), "planned"
+    device_weights = pm.weights_for(c.quant) - pm.engram_for(c)[0]
+    return max(0, reserved - device_weights - mm.runtime_workspace), "planned"
 
 
 MAX_AUTO_KERNELS = 4  # cap auto kernel search trials per engine so calibration stays bounded
 
 
+_TOPK_KEYS = ("num_experts_per_tok", "top_k_experts", "moe_topk", "num_experts_per_token")
+
+
+def _experts_group(groups: Dict[str, Any]) -> Dict[str, Any]:
+    """The compressed-tensors quantization group the routed experts use: the one whose targets name experts and not
+    the shared ones (a shared expert is a plain MLP, not the fused-MoE kernel), else the only group. Raises
+    ValueError saying why when the groups do not say which: failing safe, as the scale layout would be a guess."""
+    groups = {str(k): g for k, g in groups.items() if isinstance(g, dict)}
+
+    def targets(g: Dict[str, Any]) -> List[str]:
+        return [str(t) for t in (g.get("targets") or [])]
+
+    def routed(target: str) -> bool:
+        return "expert" in target.lower() and "shared" not in target.lower()
+    named = [k for k, g in groups.items() if any(routed(t) for t in targets(g))]
+    if len(named) == 1:
+        return groups[named[0]]
+    if not named and len(groups) == 1:
+        return next(iter(groups.values()))
+    lead = "the model's quantization groups do not say which one its routed experts use"
+    if len(named) > 1:
+        raise ValueError(f"{lead}: {' and '.join(sorted(named))} both target routed experts")
+    mixed = [(k, t) for k, g in groups.items() for t in targets(g) if "expert" in t.lower()]
+    if mixed:
+        k, t = mixed[0]
+        raise ValueError(f"{lead}: {k} targets {t}, which names shared experts too, beside "
+                         f"{len(groups) - 1} other group(s)")
+    raise ValueError(f"{lead}: none of its {len(groups)} quantization groups names the experts")
+
+
+def moe_shape(model_dir: str, file_name: str) -> Dict[str, Any]:
+    """The tuning worker's spec for one missing MoE table (rigtune.moe_tune_worker): the expert count, width and
+    weight type from the table's name, and the hidden size, top-k, activation and fp8 scale layout from the model's
+    own config.json (a multimodal wrapper's text_config read first). Raises ValueError when any is not stated."""
+    import json as _json
+
+    from rigtune import moe_tables
+
+    name = moe_tables.parse_name(file_name)
+    if name is None:
+        raise ValueError(f"{file_name} is not an MoE table name")
+    path = Path(model_dir) / "config.json"
+    try:
+        outer = _json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"the model's config.json could not be read ({type(exc).__name__})") from None
+    cfg = dict(outer)
+    if isinstance(outer.get("text_config"), dict):
+        cfg.update(outer["text_config"])
+    hidden = cfg.get("hidden_size")
+    topk = next((cfg[k] for k in _TOPK_KEYS if type(cfg.get(k)) is int and cfg[k] > 0), None)
+    act = str(cfg.get("hidden_activation") or cfg.get("hidden_act") or "")
+    if type(hidden) is not int or hidden <= 0:
+        raise ValueError("the model's config states no hidden_size")
+    if topk is None:
+        raise ValueError(f"the model's config states no experts' top-k ({', '.join(_TOPK_KEYS)})")
+    # vLLM's MoEActivation names (fused_moe/activation.py, v0.33.0): GELU's tanh approximation is "gelu_tanh"
+    activation = {"silu": "silu", "gelu": "gelu", "gelu_tanh": "gelu_tanh", "gelu_new": "gelu_tanh",
+                  "gelu_pytorch_tanh": "gelu_tanh"}.get(act)
+    if activation is None:
+        raise ValueError(f"the model's MoE activation {act!r} is not one the tuner runs (silu, gelu, gelu_tanh)")
+    per_channel = per_token = False
+    if name.dtype == "fp8_w8a8" and name.block_shape is None:
+        quant = outer.get("quantization_config") or {}
+        groups = quant.get("config_groups") if isinstance(quant, dict) else None
+        group = _experts_group(groups) if isinstance(groups, dict) and groups else {}
+        weights = group.get("weights") or {}
+        acts = group.get("input_activations") or {}
+        per_channel = weights.get("strategy") == "channel"
+        per_token = acts.get("strategy") == "token" and bool(acts.get("dynamic"))
+    return {"E": name.experts, "N": name.width, "K": hidden, "topk": topk, "dtype": name.dtype,
+            "block_shape": list(name.block_shape) if name.block_shape else None, "activation": activation,
+            "per_channel": per_channel, "per_token": per_token}
+
+
+MIN_TUNE_ROOM_S = 120  # with less of the calibration budget left, --tune-kernels does not start
+
+
+def moe_tuned_variant(leader: TrialResult, be: BaseBackend, pm: PreparedModel, minutes: Optional[int],
+                      room: Optional[Callable[..., Optional[float]]] = None,
+                      engine_version: Optional[str] = None, trials_after: int = 1
+                      ) -> Tuple[Optional[Config], Optional[str]]:
+    """--tune-kernels: (one config staging MoE tables tuned here for the leader's missing shapes, a note), when vLLM
+    fell back to its default MoE kernel config on `leader`; (None, a note saying why not and what it cost) when
+    tuning could not finish; (None, None) without the option or without a fallback. A table tuned earlier for the
+    same model, revision, engine, card, shape and software is reused once it still validates. The tuning runs while
+    no engine holds the GPU, inside the calibration budget (`room`: seconds left, None without a budget) and at most
+    `minutes` (rigtune.moe_tune.TUNE_SECONDS)."""
+    import os
+    import sys
+    import time
+
+    from rigtune import hfconfig, kernels, moe_tables, moe_tune
+    from rigtune.backends import vllm as vllm_mod
+
+    c = leader.config
+    missing = leader.startup.moe_default if leader.startup is not None else None
+    if not minutes or c.backend != "vllm" or not missing:
+        return None, None
+    names = sorted({Path(p).name for p in missing
+                    if Path(p).parent.name == "configs" and moe_tables.parse_name(Path(p).name)})
+    if not names:
+        return None, None
+    lead = "MoE kernel tuning not run"
+    if os.environ.get(moe_tables.ENV):
+        return None, f"{lead}: {moe_tables.ENV} is set here, so vLLM would read that folder, not a tuned table"
+    allowance = float(min(minutes * 60, moe_tune.TUNE_SECONDS))
+    left = room(trials_after) if room is not None else None  # the MoE candidates still to be measured
+    if left is not None:
+        allowance = min(allowance, left)
+        if allowance < MIN_TUNE_ROOM_S:
+            return None, (f"{lead}: {max(0.0, left):.0f} s of the calibration budget is left, under the "
+                          f"{MIN_TUNE_ROOM_S} s tuning needs")
+    model_dir = pm.hf_paths.get(c.quant) or pm.hf_path
+    if not model_dir or not (Path(model_dir) / "config.json").is_file():
+        snap = hfconfig.snapshot_dir(pm.spec)
+        model_dir = str(snap) if snap is not None else None
+    if model_dir is None:
+        return None, f"{lead}: the model's config.json is not on this machine"
+    try:
+        shapes = {name: moe_shape(model_dir, name) for name in names}
+    except ValueError as exc:
+        return None, f"{lead}: {exc}"
+    python = vllm_mod._vllm_python() or sys.executable
+    start = time.monotonic()
+    deadline = start + allowance
+    files: Dict[str, Any] = {}
+    notes: List[str] = []
+    reused = 0
+    try:
+        for name in names:
+            spec = dict(shapes[name], reps=30)
+            worker = moe_tune.WorkerClient(python, spec, deadline)
+            try:
+                key = moe_tune.identity(pm.spec.hf_id, pm.spec.revision, engine_version, name, int(spec["K"]),
+                                        int(spec["topk"]), str(spec["activation"]), worker.software)
+                hit = moe_tune.cached(key)
+                if hit is not None:
+                    files[name] = moe_tables.load(hit)["files"][name]  # type: ignore[index]
+                    reused += 1
+                    continue
+                sib_files, _, _ = moe_tables.sibling_tables([p for p in missing if Path(p).name == name])
+                sibling = sib_files.get(name)
+                defaults = None if sibling else worker.defaults(moe_tune.GRID)
+
+                def control(m: int, sibling=sibling, defaults=defaults):
+                    return moe_tune.nearest_row(sibling, m) if sibling else (defaults or {}).get(m)
+                block = tuple(spec["block_shape"]) if spec["block_shape"] else None
+                res = moe_tune.tune(worker.measure, control, deadline, block_shape=block,  # type: ignore[arg-type]
+                                    interrupted=(moe_tune.WorkerDeadline,))
+            finally:
+                worker.close()
+            if not res.table:
+                return None, f"{lead} for {name}: {res.note} ({time.monotonic() - start:.0f} s spent)"
+            notes.append(f"{name}: {res.note}")
+            files[name] = res.table
+            moe_tune.remember(key, moe_tables.save({name: res.table}, {name: "tuned"}))
+    except moe_tune.WorkerDeadline:  # while the worker started or gave its defaults, before any row was measured
+        return None, (f"{lead}: the tuning deadline passed before any batch size was measured "
+                      f"({time.monotonic() - start:.0f} s spent)")
+    except moe_tune.WorkerError as exc:  # refused or failed: nothing is kept, nothing remembered
+        return None, f"MoE kernel tuning failed and was discarded: {exc} ({time.monotonic() - start:.0f} s spent)"
+    except (ValueError, OSError) as exc:
+        return None, f"{lead}: {exc} ({time.monotonic() - start:.0f} s spent)"
+    dig = moe_tables.save(files, {name: "tuned" for name in files})
+    settings = {k: v for k, v in (kernels.parse(c.kernels) if c.kernels else {}).items() if k != "moecfg"}
+    variant = c.model_copy(update={"kernels": kernels.format_settings({**settings, "moecfg": dig})})
+    refusal = be.config_refusal(variant, pm)
+    if refusal:
+        return None, f"{lead}: the tuned table was refused: {refusal}"
+    how = "reused" if reused == len(names) else "tuned"
+    return variant, (f"MoE kernel table: {how} set {dig} for {', '.join(names)} in "
+                     f"{time.monotonic() - start:.0f} s" + "".join(f"; {n}" for n in notes))
+
+
+def moe_table_variant(leader: TrialResult, be: BaseBackend, pm: PreparedModel) -> Tuple[Optional[Config], Optional[str]]:
+    """(one config staging a sibling card's shipped MoE tables, a note), when vLLM fell back to its default MoE kernel
+    config on `leader` (StartupCost.moe_default) and rigtune.moe_tables lists a sibling card whose table vLLM ships;
+    (None, a note saying why not) when it fell back without one; (None, None) when it did not fall back. The variant
+    is `leader`'s config with `moecfg` added, so it costs one launch and no tuning."""
+    import os
+
+    from rigtune import kernels, moe_tables
+
+    c = leader.config
+    missing = leader.startup.moe_default if leader.startup is not None else None
+    if c.backend != "vllm" or not missing:
+        return None, None
+    settings = kernels.parse(c.kernels) if c.kernels else {}
+    if "moecfg" in settings:
+        return None, None
+    lead = "MoE kernel table not tried: vLLM ran its default MoE kernel config"
+    if os.environ.get(moe_tables.ENV):
+        return None, f"{lead}, and {moe_tables.ENV} is set here, so vLLM would read that folder, not a staged table"
+    files, sources, why = moe_tables.sibling_tables(missing)
+    if not files:
+        return None, f"{lead}; " + ("; ".join(why) if why else "it looked outside vLLM's own configs/ folder")
+    dig = moe_tables.save(files, sources)
+    variant = c.model_copy(update={"kernels": kernels.format_settings({**settings, "moecfg": dig})})
+    refusal = be.config_refusal(variant, pm)
+    if refusal:
+        return None, f"{lead}; the staged table was refused: {refusal}"
+    tried = "; ".join(f"{name} from {sources[name].split(':', 1)[1]}" for name in sorted(files))
+    return variant, f"MoE kernel table: vLLM ran its default MoE kernel config, so trying set {dig} ({tried})"
+
+
 def kernel_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: "PlanResult", setting: str,
-                       workload: Optional[Workload] = None):
+                       workload: Optional[Workload] = None, tune_minutes: Optional[int] = None,
+                       room: Optional[Callable[..., Optional[float]]] = None):
     """--kernel: (leader trial) -> (leader configs with kernel setting(s), optional note).
 
     When `setting == "auto"`, proposes up to MAX_AUTO_KERNELS high-signal compiler/attention/CUDA-graph settings
@@ -615,6 +872,9 @@ def kernel_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan
                                                busiest_users=busiest, capability=cap)
             admitted: List[Config] = []
             skipped: List[str] = []
+            moe, moe_note = moe_table_variant(leader, be, pm)  # one launch beside the cap, tried first
+            tuned, tuned_note = moe_tuned_variant(leader, be, pm, tune_minutes, room, be.version(hw),
+                                                  trials_after=1 + (moe is not None))
             for item in proposed:
                 if len(admitted) >= MAX_AUTO_KERNELS:
                     break
@@ -631,11 +891,16 @@ def kernel_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan
                     skipped.append(f"{item} (does not fit in memory)")
                     continue
                 admitted.append(variant)
+            notes = [n for n in (moe_note, tuned_note) if n]
+            if tuned is not None:  # fallback (the leader), sibling and tuned: each its own candidate
+                admitted.insert(0, tuned)
+            if moe is not None:
+                admitted.insert(0, moe)
             if not admitted:
                 why = "; ".join(skipped[:3]) if skipped else "no candidates generated"
-                return [], f"kernel auto offered nothing on {c.backend}: {why}"
+                return [], "; ".join([f"kernel auto offered nothing on {c.backend}: {why}", *notes])
             tried = ", ".join(v.kernels or "" for v in admitted)
-            return admitted, f"kernel auto on {c.backend}: trying {tried}"
+            return admitted, "; ".join([f"kernel auto on {c.backend}: trying {tried}", *notes])
 
         return auto_fn
 
@@ -735,7 +1000,7 @@ def tier_variants_fn(hw: HardwareDescriptor, reg: Dict[str, BaseBackend], plan: 
                    if m.reuse_expected is not None and m.prefix_reuse is not None else ""))
         if w <= TIER_WORKING_SET_GATE * g:
             return [], f"{lead}: {seen}"
-        room, binding = _host_room(hw, be, engines)
+        room, binding = _host_room(hw, be, engines, pm.engram_for(c)[1])
         per_byte = be.tier_host_need(c, pm, GiB) * engines / GiB  # SGLang adds a second model's host pool
         least = math.ceil(max(w, TIER_OVER_POOL * g) / GiB)  # replicas: all of the working set, in whole GiB
         if engines > 1 and TIER_HEADROOM * w >= TIER_OVER_POOL * g and least * GiB * per_byte > room:
@@ -1100,6 +1365,33 @@ def _small_batches(hw: HardwareDescriptor, model: PreparedModel, grid: List[Conf
             else c.model_copy(update={"batch": SMALLEST_BATCH // 2}) for c in grid]
 
 
+def _text_backend(candidates: List[str], reg: Dict[str, BaseBackend], layout: str = "single") -> None:
+    if layout != "single" or "vllm" not in candidates or "vllm" not in reg:
+        raise OptionRefused("--text-only requires single-GPU vLLM")
+    refusal = reg["vllm"].text_only_refusal()
+    if refusal:
+        raise OptionRefused(f"--text-only unavailable. {refusal}")
+
+
+def _check_text_seed(command: Optional[str]) -> None:
+    """A text-only seed must use the same one GPU as its comparison grid."""
+    if not command:
+        return
+    from rigtune.seed import parse_command
+
+    try:
+        seed = parse_command(command)
+    except ValueError as exc:
+        raise OptionRefused(f"--seed: {exc}") from None
+    if seed.fields.get("tp", 1) != 1 or seed.fixed_args is not None:
+        raise OptionRefused("--text-only requires a single-GPU vLLM seed")
+
+
+def _text_model(pm: Optional[PreparedModel]) -> None:
+    if pm is None or not pm.arch.multimodal_arch:
+        raise OptionRefused("--text-only needs a recognized multimodal model on vLLM")
+
+
 def prepare_and_plan(
     hw: HardwareDescriptor,
     spec: ModelSpec,
@@ -1113,14 +1405,21 @@ def prepare_and_plan(
     draft: Optional[str] = None,
     hub: str = "on",
     layout: str = "single",
+    text_only: bool = False,
+    language_seed: bool = False,
 ) -> PlanResult:
     """Prepare each candidate backend's model, enumerate its grid, keep what fits the workload. Under `layout` "auto"
     or "tp", a model that fits on no single GPU is planned split over the fewest that hold it.
 
     `quants` restricts weight precisions (the --quant option); None allows everything supported. With
     `speculative_all` (--speculative all), each backend also looks up its second models on the Hub; nothing is
-    looked up otherwise.
+    looked up otherwise. With `language_seed` (a single-GPU --language-model-only vLLM seed without --text-only),
+    a multimodal model is calibrated on vLLM alone (calibrate's text-only promotion), so another engine is dropped
+    once its prepared model shows that, before it is planned or downloaded; a text model plans every engine as before.
     """
+    if text_only:
+        _text_backend(candidates, reg, layout)
+        candidates = ["vllm"]
     result = PlanResult(hw=hw, spec=spec, candidates=list(candidates))
     min_ctx = workload.min_ctx if workload else 0
     verified = drafts == "verified" or bool(draft)
@@ -1135,6 +1434,11 @@ def prepare_and_plan(
             if quants is not None and allowed == []:
                 raise RuntimeError(f"none of --quant {','.join(quants)} is available on {name}")
             prepared = backend.prepare(spec, hw, quants=allowed)
+            if language_seed and name != "vllm" and "vllm" in candidates and prepared.arch.multimodal_arch:
+                logger.info("%s: not planned: a language-only vLLM seed calibrates this multimodal model on vLLM", name)
+                continue
+            if text_only:
+                _text_model(prepared)
             if prepared.arch.checkpoint_quant:
                 result.notes.append(f"{name}: {spec.hf_id} is stored quantized ({prepared.arch.checkpoint_quant}), "
                                     f"so it is served as stored ({prepared.arch.stored_as}) and no other precision "
@@ -1148,9 +1452,16 @@ def prepare_and_plan(
                 result.notes.append(f"{name}: Hub not asked for optional EAGLE3/MTP inspection; "
                                     "rigtune recalibrate with --hub on can add these methods")
             grid = _candidates(backend, hw, prepared, min_ctx)
+            if text_only:
+                grid = [c.model_copy(update={"text_only": True}) for c in grid]
             if not grid:
+                why = ""
+                if workload is not None and workload.answer_room_from and workload.min_ctx > \
+                        prepared.arch.max_position_embeddings:  # name the request a model cannot hold
+                    why = (f": {workload.answer_room_from} caps its answer at {workload.answer_room_cap} tokens, which "
+                           f"with its own prompt needs {workload.answer_room}")
                 raise RuntimeError(
-                    f"model max context {prepared.arch.max_position_embeddings} < workload minimum {min_ctx}"
+                    f"model max context {prepared.arch.max_position_embeddings} < workload minimum {min_ctx}{why}"
                 )
             grid = _small_batches(hw, prepared, grid, backend.memory_model(hw), workload)
             kept = _plan_grid(result, name, backend, prepared, grid, layout)
@@ -1176,6 +1487,8 @@ def prepare_and_plan(
                 # Re-plan with true file sizes (GGUF sizes are estimates until downloaded).
                 result.feasible[name] = _plan_grid(result, name, backend, prepared, grid, layout)
         except Exception as exc:
+            if text_only and isinstance(exc, OptionRefused):
+                raise
             logger.exception("%s: prepare/plan failed", name)
             result.errors[name] = str(exc)
     return result
@@ -1287,6 +1600,9 @@ def seed_for(hw: HardwareDescriptor, spec: ModelSpec, plan: "PlanResult", reg: D
         raise OptionRefused(f"--seed pins revision {seed.revision}; give it to rigtune as the model's revision "
                             "instead")
     cfg, notes = seed_config(seed, hw, plan.prepared[seed.engine], reg[seed.engine].precisions(hw))
+    # Layout checks belong to calibration. --as-is replays only the original seed.
+    if opts and opts.text_only and not cfg.text_only:
+        raise OptionRefused("--text-only requires a single-GPU seed with --language-model-only")
     if opts is not None and opts.quants is not None and not opts.allows(cfg.quant):
         # A pick in a precision --quant excludes would never be served (the profile is checked against --quant).
         raise OptionRefused(f"--seed runs {cfg.quant}, which --quant {'+'.join(opts.quants)} excludes")
@@ -1433,6 +1749,9 @@ def calibrate(
     unless RIGTUNE_LEDGER=off, and one given a runner records nothing, since it measures nothing new."""
     opts = options or SearchOptions()
     workload = workload or get_workload("default")
+    check_fast_options(opts, hw, power_mode, constraints=constraints)
+    if opts.fast and power_points:
+        raise OptionRefused("--fast cannot tune power settings")
     if opts.confirm_rounds < 1:
         raise ValueError("--confirm-rounds must be at least 1")
     workload = with_minimum_requests(workload, opts.min_requests)
@@ -1447,8 +1766,22 @@ def calibrate(
         # it so the server can compare live traffic against it.
         constraints = dataclasses.replace(constraints, arrival_rate=opts.arrival_rate)
         workload = dataclasses.replace(workload, arrival_rate_rps=opts.arrival_rate)
+    if not opts.text_only and _single_language_seed(opts.seed):
+        pm = plan.prepared.get("vllm")
+        if pm and pm.arch.multimodal_arch:
+            opts = dataclasses.replace(opts, text_only=True)
+    if opts.text_only:
+        _check_text_seed(opts.seed)
+        _text_backend(plan.candidates, reg)
+        _text_model(plan.prepared.get("vllm"))
+        plan = dataclasses.replace(plan, candidates=["vllm"], prepared={"vllm": plan.prepared["vllm"]},
+                                   feasible={"vllm": plan.feasible.get("vllm", [])})
     seed_cfg, seed_notes = seed_for(hw, spec, plan, reg, opts.seed, opts)
     fixed = seed_cfg is not None and explicit_parallel(seed_cfg)
+    if opts.fast:  # Also validate resolved recipes, candidate grids and direct API calls.
+        configs = plan.all_feasible + ([seed_cfg] if seed_cfg is not None else [])
+        if any(c.backend.endswith("-cpu") or c.tp != 1 or c.fixed_parallel or explicit_parallel(c) for c in configs):
+            raise OptionRefused("--fast needs single-GPU configurations without parallel groups")
     if fixed:
         if opts.eval_set or opts.confirm_rounds != 1:
             raise OptionRefused("an explicit parallel command runs once. Leave out --eval-set and --confirm-rounds")
@@ -1475,6 +1808,16 @@ def calibrate(
     if not fixed and seed_cfg is not None and seed_cfg.extra:
         plan, carried = with_seed_flags(hw, plan, reg, seed_cfg)
         seed_notes += carried
+    if opts.text_only:
+        # Keeping a command's context may regenerate the grid. Explicit mode covers that grid too.
+        rows = plan.feasible.get("vllm", [])
+        if any(c.tp != 1 or c.fixed_parallel or c.backend != "vllm" for c, _ in rows):
+            raise OptionRefused("--text-only requires single-GPU vLLM")
+        marked = []
+        for c, estimate in rows:
+            cfg = c.model_copy(update={"text_only": True})
+            marked.append((cfg, estimate.model_copy(update={"config_key": cfg.key()})))
+        plan = dataclasses.replace(plan, feasible={"vllm": marked})
     feasible = plan.all_feasible
     if keeps is not None and opts.eval_set and not feasible:
         # The gate decides on the planned configurations' first stage, which then never runs: nothing could be
@@ -1572,12 +1915,15 @@ def calibrate(
         seed_notes += [f"seed: rule {rule} not tried: it changes what --keep holds of the command"
                        for rule in held_back]
     fits = combination_fits(hw, reg, plan)
+    room_left: List[Callable[[], Optional[float]]] = []  # the search's own budget clock, once it exists
+    prefill_hooks = fast_prefill_fns(hw, objective, constraints, workload, opts)
     search = StagedSearch(objective=objective, runner=runner, constraints=constraints, progress=progress, seed=seed_cfg,
                           seed_proposals=proposals,
                           block_failed_pairs=opts.drafts == "verified" or bool(opts.draft),
                           predictor=Predictor(hw), models=plan.prepared, workload=workload,
                           power_points=points, variant_stages=stages, combine=opts.combine,
-                          budget_s=opts.budget_s, confirm_top=3 if opts.confirm else 0,
+                          fast=opts.fast, budget_s=opts.budget_s, confirm_top=3 if opts.confirm else 0,
+                          fast_prefill=prefill_hooks[0], fast_prefill_judge=prefill_hooks[1],
                           confirm_rounds=opts.confirm_rounds, final_attempts=opts.eval_attempts,
                           feasible_fn=fits if keeps is None else (lambda c: fits(c) and keeps(c)),
                           quality=probe, gate=gate,
@@ -1589,11 +1935,14 @@ def calibrate(
                           prefill_variants=held_to((lambda c: reg[c.backend].prefill_variants(c))
                                                    if phase_tuning and opts.phase_tuning else None),
                           tier_variants=held_after(tier_fn), startup_failure=startup_failure_fn(hw, reg, plan),
-                          kernel_variants=(held_after(kernel_variants_fn(hw, reg, plan, opts.kernel, workload))
-                                           if opts.kernel else None),
+                          kernel_variants=(held_after(kernel_variants_fn(
+                              hw, reg, plan, opts.kernel, workload, tune_minutes=opts.tune_kernels,
+                              room=lambda trials=1: room_left[0](trials) if room_left else None))
+                                           if opts.kernel and not opts.fast else None),  # FAST_KERNEL_NOTE
                           spec_refine=((lambda trials, done: refine_lengths(trials, done, plan.prepared))
                                        if opts.speculative_all else None),
                           on_skip=ledger.trial if ledger is not None else None)
+    room_left.append(search.time_left)
     t0 = time.monotonic()
     try:
         if fixed and seed_cfg is not None:
@@ -1615,6 +1964,8 @@ def calibrate(
         if controller is not None and getattr(controller, "applied", None) is not None:
             controller.restore()  # type: ignore[attr-defined]
     if winner is None:
+        if opts.fast and search.fast_interrupted:
+            raise FastVerificationFailed("calibration failed: " + "; ".join(notes))
         error = ParallelTrialFailed if fixed and not constraints.strict else RuntimeError
         raise error("calibration failed: " + "; ".join(notes))
     elapsed = time.monotonic() - t0
@@ -1623,8 +1974,12 @@ def calibrate(
     notes += spec_state_notes_for(hw, reg, plan, winner.config, opts, workload)
     if winner.config.text_only:
         notes.append(TEXT_ONLY_NOTE)
+    notes += fast_kernel_notes(opts)
     trials =sum(1 for r in search.results if not r.metrics.open_loop)  # the rate check is a check, not a trial
     notes += doctor.findings([r.metrics for r in search.results])
+    timed_levels = (level for r in search.results if r.timing for level in (r.timing.levels or {}).values())
+    if polled := polling_note(timed_levels):
+        notes.append(polled)
     if workload.overload and (pressed := pressure_note(winner.metrics)):
         notes.append(pressed)
     notes.append(f"calibration took {elapsed:.0f}s over {trials} trials")
@@ -1693,12 +2048,141 @@ def distributed_arrangement(hw: HardwareDescriptor, layout: str = "single", phas
     return None
 
 
+class FastVerificationFailed(RuntimeError):
+    """No verified fast result. Only a prefixed engine command can fall back to the original seed."""
+
+
 class ParallelTrialFailed(RuntimeError):
     """The one measurement of an explicit parallel command produced no usable result."""
 
 
 class OptionRefused(ValueError):
     """Options a calibration could not carry out, refused before it starts."""
+
+
+def user_ttft_limit(objective: str, constraints: Constraints, workload: Optional[Workload],
+                   opts: SearchOptions) -> Tuple[Optional[float], List[str]]:
+    """The first-token limit the user set, and the metrics a custom goal names. Every calibration scores with a
+    ceiling (the workload's default when none is given), so only one that differs from that default, or a custom
+    goal's own TTFT limit, counts as the user's."""
+    if objective == CUSTOM and constraints.goal:
+        goal = resolve_goal(objective, constraints)
+        limit = goal.ttft_limit
+        return (limit.bound if limit is not None else None), [goal.optimise, *(lim.metric for lim in goal.limits)]
+    changes = constraint_changes(constraints, default_constraints(workload, opts))
+    return (constraints.ttft_ceiling_ms if "ttft_ceiling_ms" in changes else None), []
+
+
+def fast_prefill_fns(hw: Optional[HardwareDescriptor], objective: str, constraints: Constraints,
+                     workload: Optional[Workload], opts: SearchOptions):
+    """Part H in the fast search (calibrate/prefill_limit.py): (propose, judge) for StagedSearch.fast_prefill and
+    fast_prefill_judge, or (None, None) without --fast or without a first-token limit the user set. `propose` reads
+    the leader's measured requests at the selected users and offers at most one adaptive long-prefill trial with the
+    step budget held fixed; `judge` compares that trial with the leader on short and long p95 first-token time,
+    completed work, queue delay and errors."""
+    from rigtune.calibrate import prefill_limit as pl
+
+    if not opts.fast:
+        return None, None
+    limit, metrics = user_ttft_limit(objective, constraints, workload, opts)
+    if limit is None and not any(m.startswith("ttft_") for m in metrics):
+        return None, None
+    reused = workload is not None and (workload.reuses_prefix or bool(workload.shared_system))
+    proposed: Dict[str, Any] = {}
+
+    def observations(trial: TrialResult, users: int):
+        samples = trial.timing.prefill_samples.get(str(users)) if trial.timing is not None else None
+        if not samples or any(p is None for p, *_ in samples):
+            return None  # every request's prompt length is needed to split short from long
+        if reused and any(c is None for _, c, *_ in samples):
+            return None  # a cached prefix whose size the engine did not report: the uncached length is unknown
+        return [pl.PrefillObservation(prompt_tokens=p, cached_tokens=c or 0, ttft_ms=t, output_tokens=o, ok=ok,
+                                      error=None if ok else "failed") for p, c, t, o, ok in samples]
+
+    def duration(trial: TrialResult, users: int) -> Optional[float]:
+        level = trial.metrics.by_concurrency.get(str(users))
+        return level.duration_s if level is not None and level.duration_s else None
+
+    def propose(leader: TrialResult, users: int) -> Optional[Config]:
+        obs = observations(leader, users)
+        if not obs:
+            return None
+        proposal = pl.propose_long_prefill_trial(leader.config, concurrency=users, observations=obs,
+                                                 objective=objective, ttft_limit_ms=limit, goal_metrics=metrics,
+                                                 hw=hw, duration_s=duration(leader, users))
+        if proposal.candidate is not None:
+            proposed[proposal.candidate.key()] = proposal
+        return proposal.candidate
+
+    def judge(baseline: TrialResult, trial: TrialResult, users: int) -> Tuple[bool, str]:
+        proposal = proposed.get(trial.config.key())
+        before, after = observations(baseline, users), observations(trial, users)
+        if proposal is None or proposal.split_tokens is None or not before or not after:
+            raise ValueError("no proposal or measured requests to compare")
+        b = pl.summarize_prefill_groups(before, split_tokens=proposal.split_tokens, duration_s=duration(baseline, users))
+        c = pl.summarize_prefill_groups(after, split_tokens=proposal.split_tokens, duration_s=duration(trial, users))
+        verdict = pl.compare_prefill_trial(b, c, ttft_limit_ms=limit)
+
+        def ms(v: Optional[float]) -> str:
+            return "?" if v is None else f"{v:.0f}"
+
+        queue = ("queue delay p95 not measured" if b.queue_delay_p95_ms is None and c.queue_delay_p95_ms is None
+                 else f"queue delay p95 {ms(b.queue_delay_p95_ms)} -> {ms(c.queue_delay_p95_ms)} ms")
+        return verdict.keep_candidate, (
+            f"threshold {trial.config.long_prefill_token_threshold}: {verdict.reason}; short p95 "
+            f"{ms(b.short.ttft_p95_ms)} -> {ms(c.short.ttft_p95_ms)} ms, long p95 {ms(b.long.ttft_p95_ms)} -> "
+            f"{ms(c.long.ttft_p95_ms)} ms, completed {b.completed_requests} -> {c.completed_requests}, errors "
+            f"{b.errors} -> {c.errors}, {queue}")
+
+    return propose, judge
+
+
+FAST_KERNEL_NOTE = ("--fast: kernel candidates (--kernel, MoE kernel tables included) are not tried in fast mode; "
+                    "run without --fast to try them")
+
+
+def fast_kernel_notes(opts: SearchOptions) -> List[str]:
+    """What a fast search leaves out of --kernel: its kernel stage would come after the optional trials fast mode
+    allows, so its candidates are never launched; say so rather than drop them in silence."""
+    return [FAST_KERNEL_NOTE] if opts.fast and opts.kernel else []
+
+
+def check_fast_options(opts: SearchOptions, hw: HardwareDescriptor, power_mode: str, *,
+                       layout: str = "single", phases: str = "unified", skip_calibration: bool = False,
+                       constraints: Optional[Constraints] = None, backend: Optional[str] = None) -> None:
+    """Reject incompatible requests before a cache hit or model download, including drop-in seeds."""
+    if not opts.fast:
+        return
+    if opts.budget_s is not None:
+        from rigtune.calibrate.deadline import deadline_supported
+
+        if not deadline_supported():
+            raise OptionRefused("--fast --budget requires the Linux main thread with a free, unblocked SIGALRM "
+                                "and default SIGCHLD handling")
+    if skip_calibration or not opts.confirm or opts.confirm_rounds < 1:
+        raise OptionRefused("--fast needs calibration with fresh confirmation. Use --confirm on")
+    if (not hw.gpu or hw.gpu.vendor != "nvidia" or (backend and backend.endswith("-cpu"))
+            or layout != "single" or phases != "unified"):
+        raise OptionRefused("--fast needs a GPU backend, --layout single and --phases unified")
+    if power_mode != "off":
+        raise OptionRefused("--fast cannot tune power settings. Use --power off")
+    if opts.tune_kernels:
+        raise OptionRefused("--fast cannot run --tune-kernels: tuning runs before any trial, outside the fast "
+                            "search's per-trial deadline and the time it holds back for fresh checks. Leave out "
+                            "--tune-kernels, or --fast")
+    if opts.rate_check and (opts.arrival_rate is not None or
+                            (constraints is not None and constraints.arrival_rate is not None)):
+        raise OptionRefused("--fast cannot run the open-loop arrival test. Use --rate-check off")
+    if opts.seed:
+        from rigtune.seed import RECIPE, parse_command
+
+        if opts.seed != RECIPE:
+            try:
+                seed = parse_command(opts.seed)
+            except ValueError as exc:
+                raise OptionRefused(f"--seed: {exc}") from None
+            if seed.fixed_args is not None or seed.fields.get("tp", 1) != 1:
+                raise OptionRefused("--fast needs a single-GPU seed without parallel groups")
 
 
 def check_distributed_options(opts: SearchOptions, hw: HardwareDescriptor, layout: str = "single",
@@ -1795,6 +2279,18 @@ def resolve_profile(
     say("probe")
     hw = hw or probe()
     opts = options or SearchOptions()
+    if opts.text_only and opts.seed == "recipe":
+        raise OptionRefused("--seed recipe omits --language-model-only. Use an explicit seed with --text-only")
+    if opts.text_only:
+        _check_text_seed(opts.seed)
+        if (force_backend not in (None, "vllm") or phases != "unified" or skip_calibration
+                or layout != "single" or plan_layout != "single"):
+            raise OptionRefused("--text-only requires single-GPU vLLM calibration")
+        force_backend = "vllm"
+        _text_backend(["vllm"], backend_registry())
+    check_fast_options(opts, hw, power_mode, layout=layout if layout != "single" else plan_layout,
+                       phases=phases, skip_calibration=skip_calibration, constraints=constraints,
+                       backend=force_backend)
     if phases != "unified" and layout != "single":
         raise RuntimeError("choose either --phases (disaggregated prefill/decode) or --layout (replicas, tp), not both")
     if opts.kernel and (phases != "unified" or layout != "single"):
@@ -1810,9 +2306,11 @@ def resolve_profile(
         return _resolve_layout(spec, objective, force_backend, recalibrate, workload, constraints, progress, hw,
                                on_stage, power_mode, opts, layout)
     if not recalibrate and not skip_calibration:
-        cached = profile_cache.load(hw, spec, objective, workload.name, power_mode,
-                                    options=opts.key(objective, constraints, workload))
-        if _usable(cached, opts, force_backend, constraints, workload):
+        # A language-only seed needs the architecture, which we can read from a cached
+        # profile without fetching the checkpoint. Reject older mixed-mode calibrations.
+        cached = _cached_in_mode(opts, force_backend, constraints, workload, lambda mode: profile_cache.load(
+            hw, spec, objective, workload.name, power_mode, options=mode.key(objective, constraints, workload)))
+        if cached is not None:
             say("cache hit")
             return cached
     if not skip_calibration:  # about to measure: a goal that reads power needs it (a cache hit measures nothing)
@@ -1824,10 +2322,15 @@ def resolve_profile(
     candidates, reg = select(hw, spec, force=force_backend, workload=workload, report_reuse=opts.report_reuse)
     if not candidates:
         raise RuntimeError("no backend supports this machine/model; run `rigtune probe` for details")
+    if opts.fast and any(name.endswith("-cpu") for name in candidates):
+        raise OptionRefused("--fast needs a GPU backend")
     say("prepare + plan")
     plan = prepare_and_plan(hw, spec, candidates, reg, materialize=not skip_calibration, workload=workload,
                             quants=opts.search_quants(), speculative_all=opts.speculative_all,
-                            drafts=opts.drafts, draft=opts.draft, hub=opts.hub, layout=plan_layout)
+                            drafts=opts.drafts, draft=opts.draft, hub=opts.hub, layout=plan_layout,
+                            **({"text_only": True} if opts.text_only and not skip_calibration else {}),
+                            **({"language_seed": True} if not opts.text_only and not skip_calibration
+                               and _single_language_seed(opts.seed) else {}))
     if skip_calibration and opts.seed:
         say("seed as given")
         return seed_profile(hw, spec, plan, reg, objective, opts, workload=workload)
@@ -1853,9 +2356,9 @@ def _resolve_phased(spec: ModelSpec, objective: str, force_backend: Optional[str
         # With the objective, as the profile was saved: without it a balanced profile's percentile key was missing
         # from the lookup, so a disaggregated balanced profile was never found again.
         opts = options or SearchOptions()
-        cached = profile_cache.load(hw, spec, objective, workload.name, power_mode, phases,
-                                    options=opts.key(objective, constraints, workload))
-        if _usable(cached, opts, force_backend, constraints, workload):
+        cached = _cached_in_mode(opts, force_backend, constraints, workload, lambda mode: profile_cache.load(
+            hw, spec, objective, workload.name, power_mode, phases, options=mode.key(objective, constraints, workload)))
+        if cached is not None:
             say("cache hit")
             return cached
     if phases == "disaggregated":
@@ -1906,10 +2409,12 @@ def _resolve_layout(spec: ModelSpec, objective: str, force_backend: Optional[str
     from rigtune.layout import calibrate_layout
 
     say = on_stage or (lambda s: None)
-    key = {**options.key(objective, constraints, workload), "layout": layout}
     if not recalibrate:
-        cached = profile_cache.load(hw, spec, objective, workload.name, power_mode, options=key)
-        if _usable(cached, options, force_backend, constraints, workload):
+        # Under the key the layout was saved with: a language-only seed's text-only one when calibrate promoted it.
+        cached = _cached_in_mode(options, force_backend, constraints, workload, lambda mode: profile_cache.load(
+            hw, spec, objective, workload.name, power_mode,
+            options={**mode.key(objective, constraints, workload), "layout": layout}))
+        if cached is not None:
             say("cache hit")
             return cached
     gpus = [g for g in hw.gpus if g.vendor == "nvidia"]

@@ -36,6 +36,10 @@ def run(tmp_path, tmp_home, monkeypatch, pick):
                 raise KeyboardInterrupt
             if state.fail == "start":
                 raise OSError("private details")
+            if state.fail == "stage":
+                from rigtune.backends.base import LaunchPrepError
+
+                raise LaunchPrepError("staging the MoE kernel table failed (PermissionError)")
             state.now += 20 if state.fail == "slow_start" else 2
             return self
 
@@ -233,4 +237,13 @@ def test_interrupt_while_stopping_retries_cleanup_then_propagates(run, monkeypat
         if during_trial:
             raise KeyboardInterrupt
     assert len(attempts) == 2 and attempts[0] is attempts[1]
+    assert run.events.count("started") == 1 and run.events[-1] == "stopped"
+
+
+def test_a_staging_failure_is_named_not_blamed_on_the_engine(run):
+    run.fail = "stage"
+    with pytest.raises(ValueError) as error, run.launch():
+        pytest.fail("engine was not ready in budget")
+    said = str(error.value)
+    assert "MoE kernel table" in said and "PermissionError" in said and "engine installation" not in said
     assert run.events.count("started") == 1 and run.events[-1] == "stopped"

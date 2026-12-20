@@ -859,8 +859,11 @@ class SglangBackend(BaseBackend):
         wanted = as_stored(quants or self.precisions(hw), arch, model.hf_id)
         weights, paths = hf_weight_options(model, arch.num_params or 0, wanted,
                                            lambda p: 1 if p == "fp8" else dtype_bytes(p), arch.checkpoint_bytes)
-        return PreparedModel(spec=model, backend=self.name, arch=arch, hf_path=model.hf_id, hf_paths=paths,
-                             weights_bytes=weights)
+        from rigtune.engram import account_engram
+
+        pm = PreparedModel(spec=model, backend=self.name, arch=arch, hf_path=model.hf_id, hf_paths=paths,
+                           weights_bytes=weights)
+        return account_engram(pm, hw)
 
     def find_second_models(self, prepared: PreparedModel, hw: Optional[HardwareDescriptor] = None) -> List[str]:
         """Under --speculative all: record the EAGLE3 head, the draft model and the checkpoint's own MTP head this
@@ -1028,6 +1031,8 @@ class SglangBackend(BaseBackend):
                 validate_parallel(cfg, model.arch)
             except ValueError as exc:
                 return str(exc)
+        if cfg.long_prefill_token_threshold is not None or cfg.long_prefill_token_threshold_adaptive:
+            return "long_prefill_token_threshold is a vLLM-only scheduler setting; SGLang does not support it"
         if cfg.kernels is not None:  # each setting must be one the parser of the SGLang that will run reported
             return kernels.sglang_unconfirmed(kernels.parse(cfg.kernels), _engine_facts())
         return None

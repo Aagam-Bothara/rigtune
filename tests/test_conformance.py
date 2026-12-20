@@ -153,7 +153,12 @@ def test_an_engine_that_reports_no_reuse_or_a_probe_that_disagrees_is_not_certif
     by = {r.id: r for r in run.run()}
     assert by["C04"].status == "fail" and by["C04"].data["cached_tokens"] == [None, None]
     assert by["C01"].status == "fail"
-    assert by["C01"].data["disagreements"] == ["language_model_only", "prompt_tokens_details"]
+    assert by["C01"].data["disagreements"] == [
+        "language_model_only",
+        "long_prefill_threshold",
+        "long_prefill_threshold_adaptive",
+        "prompt_tokens_details",
+    ]
 
 
 def test_without_the_probe_c01_fails_and_says_why(run_for, monkeypatch):

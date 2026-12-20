@@ -229,8 +229,14 @@ def in_cache(path: Path) -> bool:
         return False
 
 
+def _staged_moe(profile: Profile) -> Optional[str]:
+    from rigtune import kernels
+
+    return kernels.parse(profile.config.kernels).get("moecfg") if profile.config.kernels else None
+
+
 def portable_problems(profile: Profile, hw: HardwareDescriptor,
-                      own_trusting: bool = False) -> Tuple[List[str], List[str]]:
+                      own_trusting: bool = False, carried_moe: Optional[str] = None) -> Tuple[List[str], List[str]]:
     """Whether a profile calibrated on another machine can be served on this one (`rigtune serve --profile`):
     (reasons to refuse, warnings).
 
@@ -244,6 +250,17 @@ def portable_problems(profile: Profile, hw: HardwareDescriptor,
     machine that runs it, with the flag."""
     refuse: List[str] = []
     warn: List[str] = []
+    moe = _staged_moe(profile)
+    if moe is not None and moe != carried_moe:  # `carried_moe`: a bundle that brings the set with it
+        from rigtune import moe_tables
+
+        try:
+            here = moe_tables.load(moe) is not None
+        except ValueError:
+            here = False
+        if not here:
+            refuse.append(f"it stages MoE kernel table set {moe}, which is not on this machine; carry the pick with "
+                          "`rigtune bundle export` and `rigtune bundle import`")
     old_cpu, new_cpu = profile.hardware.cpu, hw.cpu
     cpu_differs = (old_cpu.model_name, old_cpu.physical_cores) != (new_cpu.model_name, new_cpu.physical_cores)
     ram_differs = old_cpu.ram_total_bytes // 2**30 != new_cpu.ram_total_bytes // 2**30

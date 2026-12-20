@@ -1,0 +1,453 @@
+You label excerpts of reports written for the United States Congress and federal agencies by their main topic. Each request gives you the first part of one report. Read it, decide which one of the eight topics below it is mainly about, and answer with that topic's letter: one letter, A to H, and nothing else. Do not explain, do not repeat the question, and do not add punctuation.
+
+How to decide. A report is about the topic of the program, policy or activity it examines, not about the office that wrote it: almost every report is written by an auditor or a research office, so who wrote it never decides the letter. When a report touches several topics, choose the one its findings and recommendations are mainly about. When a report asks what something costs, choose the topic of the thing that costs money, unless the report is about the budget or the tax code itself. When you are unsure between two letters, prefer the one whose agencies and programs the excerpt names most often.
+
+The topics:
+
+A: Health and human services. Medicare, Medicaid, public health, hospitals, drug approval and pricing, health insurance, veterans' medical care, disease surveillance, mental health and substance use, nursing homes, food safety when the question is illness rather than farming, and the agencies that run these programs.
+
+B: Defense and homeland security. The armed services, weapons acquisition, military readiness and bases, defense budgets and contractors, nuclear weapons, intelligence, border security, immigration enforcement, emergency management, cybersecurity of national systems, and counterterrorism.
+
+C: Economy, budget and taxes. Federal spending and deficits, appropriations, the tax code and the agency that collects taxes, financial regulation, banks and markets, housing finance, small business lending, trade statistics, the national debt, and the costs of federal programs in general.
+
+D: Energy, environment and natural resources. Oil, gas, coal, nuclear power and renewables, the power grid, pollution and its regulation, climate, water supply, public lands, wildlife and fisheries, forests and wildfire, mining, and agriculture when the question is land, crops or conservation.
+
+E: Transportation and infrastructure. Highways, bridges, transit, rail, aviation and air traffic control, ports and shipping, pipelines as transport, the postal service, broadband and telecommunications networks, and federal buildings and construction.
+
+F: Education, labor and social programs. Schools, student aid, colleges, job training, wages and workplace safety, unemployment insurance, Social Security retirement and disability benefits, nutrition assistance, child care, housing assistance for families, and programs for people with low incomes.
+
+G: Foreign affairs and international trade. Diplomacy, foreign aid and development, embassies, sanctions, treaties, international organizations, export controls, tariffs and trade agreements, and relations with particular countries or regions.
+
+H: Justice and government operations. Courts, law enforcement, prisons, civil rights, elections, the census, federal workforce and pay, agency management, information technology across government, records, ethics, grants management, and oversight of how agencies are organized and run.
+
+Cases that are easy to get wrong, with the right letter and the reason:
+
+A report on health care for service members at military hospitals: B. The question is how the military runs its own facilities and readiness, so B, not A.
+
+A report on veterans' disability compensation claims: F. It is a benefit payment program, so F; medical care itself at veterans' clinics would be A.
+
+A report on the tax treatment of health insurance: C. The subject is the tax code, so C, not A.
+
+A report on pollution from military bases: D. The question is environmental cleanup, so D, not B.
+
+A report on the cost of the census: H. The census is a government operation, so H, even though cost is asked.
+
+A report on food aid shipped overseas: G. Aid to other countries is foreign affairs, so G, not F.
+
+A report on cyber attacks on the electricity grid: B. The question is protecting national systems from attack, so B; grid reliability alone would be D.
+
+A report on loans to farmers: C. The subject is credit and its cost, so C; conservation on farms would be D.
+
+A report on security screening at ports: B. The question is border security, so B; port dredging would be E.
+
+A report on the student loan portfolio's cost to the budget: C. The question is federal budget cost, so C; how borrowers repay would be F.
+
+A report on information technology at the tax agency: H. The question is how an agency runs its systems, so H, even though the agency collects taxes.
+
+A report on trade adjustment help for workers who lost jobs to imports: F. It is job training and benefits for workers, so F, not G.
+
+Worked examples. Each describes a report in one sentence and gives the letter you would answer.
+
+Example 1. The Government Accountability Office evaluated maintenance backlogs at naval shipyards and found that goals were not measurable.
+Answer: B
+
+Example 2. An inspector general analyzed waiting times at veterans' clinics and described the history of the program and options for Congress.
+Answer: A
+
+Example 3. The agency's own auditors looked into the cost growth of a new fighter aircraft and made several recommendations, most of which the agency accepted.
+Answer: B
+
+Example 4. The agency's own auditors analyzed the budget for a spending program over ten years and compared spending across states.
+Answer: C
+
+Example 5. The agency's own auditors examined overtime pay rules and estimated the cost over the next decade.
+Answer: F
+
+Example 6. An inspector general evaluated fraud in a nutrition assistance program and recommended clearer guidance to the field offices.
+Answer: F
+
+Example 7. The agency's own auditors evaluated oversight of grants to local governments and summarized recent legislation and its effects.
+Answer: H
+
+Example 8. An independent commission reviewed the security of nuclear materials and summarized recent legislation and its effects.
+Answer: B
+
+Example 9. The agency's own auditors analyzed graduation rates at for-profit colleges and found weaknesses in how the agency tracks results.
+Answer: F
+
+Example 10. The Government Accountability Office evaluated conditions in federal prisons and found weaknesses in how the agency tracks results.
+Answer: H
+
+Example 11. The Congressional Research Service analyzed the enforcement of export controls on sensitive technology and found that goals were not measurable.
+Answer: G
+
+Example 12. A congressional committee looked into disaster relief after a hurricane and made several recommendations, most of which the agency accepted.
+Answer: B
+
+Example 13. The Government Accountability Office analyzed the solvency of the retirement trust funds and found that data were incomplete.
+Answer: F
+
+Example 14. The Congressional Research Service assessed prices paid for prescription drugs and compared spending across states.
+Answer: A
+
+Example 15. The Congressional Research Service reviewed foreign aid for health programs abroad and found that data were incomplete.
+Answer: G
+
+Example 16. The agency's own auditors looked into the hiring of federal employees and found that data were incomplete.
+Answer: H
+
+Example 17. An independent commission looked into capital rules for large banks and made several recommendations, most of which the agency accepted.
+Answer: C
+
+Example 18. An independent commission assessed grazing on public rangelands and made several recommendations, most of which the agency accepted.
+Answer: D
+
+Example 19. The agency's own auditors examined dredging at coastal ports and compared spending across states.
+Answer: E
+
+Example 20. The Congressional Research Service examined sanctions on a foreign government and found that oversight had improved but gaps remain.
+Answer: G
+
+Example 21. The Congressional Research Service reviewed broadband subsidies in rural areas and compared spending across states.
+Answer: E
+
+Example 22. A congressional committee looked into the readiness of reserve units and found that goals were not measurable.
+Answer: B
+
+Example 23. An independent commission analyzed drought and the supply of irrigation water and estimated the cost over the next decade.
+Answer: D
+
+Example 24. An inspector general reviewed a state's Medicaid eligibility checks and summarized recent legislation and its effects.
+Answer: A
+
+Example 25. The agency's own auditors assessed the finances of the postal service and found that goals were not measurable.
+Answer: E
+
+Example 26. The agency's own auditors analyzed a free trade agreement with a group of countries and made several recommendations, most of which the agency accepted.
+Answer: G
+
+Example 27. A congressional committee reviewed cleanup of a former weapons production site and estimated the cost over the next decade.
+Answer: D
+
+Example 28. A congressional committee evaluated the safety of child care facilities and found weaknesses in how the agency tracks results.
+Answer: F
+
+Example 29. A congressional committee reviewed recruiting and retention in the Army and compared spending across states.
+Answer: B
+
+Example 30. The Congressional Research Service examined losses at a federal mortgage insurer and described the history of the program and options for Congress.
+Answer: C
+
+Example 31. The Congressional Research Service analyzed payments to hospitals for outpatient care and recommended clearer guidance to the field offices.
+Answer: A
+
+Example 32. The Government Accountability Office examined the cost of tax credits for research and summarized recent legislation and its effects.
+Answer: C
+
+Example 33. The agency's own auditors examined detention standards at the southern border and recommended clearer guidance to the field offices.
+Answer: B
+
+Example 34. A congressional committee examined the security of embassies and found that oversight had improved but gaps remain.
+Answer: G
+
+Example 35. The Congressional Research Service assessed loans to small businesses after a disaster and found weaknesses in how the agency tracks results.
+Answer: C
+
+Example 36. The Government Accountability Office evaluated the accuracy of disability benefit decisions and found that goals were not measurable.
+Answer: F
+
+Example 37. An independent commission analyzed the long-term outlook for the federal debt and made several recommendations, most of which the agency accepted.
+Answer: C
+
+Example 38. A congressional committee looked into student loan repayment plans and summarized recent legislation and its effects.
+Answer: F
+
+Example 39. The Government Accountability Office reviewed the funding of the highway trust fund and compared spending across states.
+Answer: E
+
+Example 40. The Congressional Research Service evaluated the backlog of cases in immigration courts and recommended clearer guidance to the field offices.
+Answer: H
+
+Example 41. The Government Accountability Office reviewed inspections of commercial trucks and found that oversight had improved but gaps remain.
+Answer: E
+
+Example 42. An inspector general examined unemployment insurance during a recession and summarized recent legislation and its effects.
+Answer: F
+
+Example 43. A congressional committee looked into oversight of credit rating agencies and made several recommendations, most of which the agency accepted.
+Answer: C
+
+Example 44. The Government Accountability Office analyzed readiness for an influenza pandemic and found weaknesses in how the agency tracks results.
+Answer: A
+
+Example 45. The Congressional Research Service evaluated protection of an endangered fish and found that oversight had improved but gaps remain.
+Answer: D
+
+Example 46. A congressional committee analyzed the cost of a new courthouse and recommended clearer guidance to the field offices.
+Answer: E
+
+Example 47. The agency's own auditors evaluated the condition of highway bridges and found that goals were not measurable.
+Answer: E
+
+Example 48. The agency's own auditors evaluated the retention of federal records and described the history of the program and options for Congress.
+Answer: H
+
+Example 49. The agency's own auditors reviewed conservation payments to farmers and found that goals were not measurable.
+Answer: D
+
+Example 50. The agency's own auditors evaluated improper payments across federal programs and found weaknesses in how the agency tracks results.
+Answer: C
+
+Example 51. An independent commission assessed delays in modernizing air traffic control and found weaknesses in how the agency tracks results.
+Answer: E
+
+Example 52. The agency's own auditors examined the modernization of agency computer systems and estimated the cost over the next decade.
+Answer: H
+
+Example 53. A congressional committee analyzed the collection of unpaid taxes and found that data were incomplete.
+Answer: C
+
+Example 54. The agency's own auditors reviewed the reliability of the electricity grid and summarized recent legislation and its effects.
+Answer: D
+
+Example 55. An inspector general reviewed the accuracy of the decennial census and described the history of the program and options for Congress.
+Answer: H
+
+Example 56. An independent commission examined transit grants for buses and recommended clearer guidance to the field offices.
+Answer: E
+
+Example 57. A congressional committee reviewed programs to counter narcotics abroad and compared spending across states.
+Answer: G
+
+Example 58. An independent commission assessed drug shortages at retail pharmacies and estimated the cost over the next decade.
+Answer: A
+
+Example 59. A congressional committee analyzed spare parts for helicopters and recommended clearer guidance to the field offices.
+Answer: B
+
+Example 60. An inspector general assessed tariffs on imported steel and made several recommendations, most of which the agency accepted.
+Answer: G
+
+Example 61. The agency's own auditors looked into screening of travelers at airports and found weaknesses in how the agency tracks results.
+Answer: B
+
+Example 62. An independent commission looked into oversight of clinical laboratories and estimated the cost over the next decade.
+Answer: A
+
+Example 63. An independent commission analyzed the reporting of hospital-acquired infections and found that oversight had improved but gaps remain.
+Answer: A
+
+Example 64. The Government Accountability Office looked into the staffing of overseas posts and found that goals were not measurable.
+Answer: G
+
+Example 65. The agency's own auditors assessed job training for dislocated workers and made several recommendations, most of which the agency accepted.
+Answer: F
+
+Example 66. An inspector general reviewed assistance to refugees overseas and estimated the cost over the next decade.
+Answer: G
+
+Example 67. The agency's own auditors examined waiting lists for housing vouchers and compared spending across states.
+Answer: F
+
+Example 68. The Government Accountability Office reviewed inspections of nursing homes and described the history of the program and options for Congress.
+Answer: A
+
+Example 69. The agency's own auditors assessed civil rights complaints at a federal agency and summarized recent legislation and its effects.
+Answer: H
+
+Example 70. The Congressional Research Service reviewed the disposal of spent nuclear fuel and found that data were incomplete.
+Answer: D
+
+Example 71. An independent commission analyzed the management of wildfire risk and recommended clearer guidance to the field offices.
+Answer: D
+
+Example 72. An independent commission assessed fees charged by federal agencies and found that goals were not measurable.
+Answer: C
+
+Example 73. The Government Accountability Office analyzed the management of an agency's reorganization and recommended clearer guidance to the field offices.
+Answer: H
+
+Example 74. An inspector general examined royalties from oil and gas leases and estimated the cost over the next decade.
+Answer: D
+
+Example 75. The agency's own auditors looked into grants for opioid treatment and described the history of the program and options for Congress.
+Answer: A
+
+Example 76. The Congressional Research Service evaluated the security of election equipment and found that goals were not measurable.
+Answer: H
+
+Example 77. The Government Accountability Office analyzed emissions from power plants and summarized recent legislation and its effects.
+Answer: D
+
+Example 78. A congressional committee looked into safety oversight of commuter railroads and recommended clearer guidance to the field offices.
+Answer: E
+
+Example 79. A congressional committee analyzed contributions to international organizations and described the history of the program and options for Congress.
+Answer: G
+
+Example 80. A congressional committee looked into the protection of federal networks from intrusions and described the history of the program and options for Congress.
+Answer: B
+
+Longer worked examples, closer to what you will read:
+
+Long example 1. The Government Accountability Office analyzed fraud in a nutrition assistance program. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It summarized recent legislation and its effects, and it also mentions, in passing, a state's Medicaid eligibility checks, which is not its main subject. Answer: F
+
+Long example 2. An inspector general assessed the cost of tax credits for research. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It compared spending across states, and it also mentions, in passing, job training for dislocated workers, which is not its main subject. Answer: C
+
+Long example 3. A congressional committee analyzed the management of an agency's reorganization. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that data were incomplete, and it also mentions, in passing, capital rules for large banks, which is not its main subject. Answer: H
+
+Long example 4. A congressional committee evaluated safety oversight of commuter railroads. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that data were incomplete, and it also mentions, in passing, the hiring of federal employees, which is not its main subject. Answer: E
+
+Long example 5. An inspector general examined disaster relief after a hurricane. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that goals were not measurable, and it also mentions, in passing, broadband subsidies in rural areas, which is not its main subject. Answer: B
+
+Long example 6. The Government Accountability Office evaluated programs to counter narcotics abroad. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that goals were not measurable, and it also mentions, in passing, the protection of federal networks from intrusions, which is not its main subject. Answer: G
+
+Long example 7. An independent commission looked into royalties from oil and gas leases. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It compared spending across states, and it also mentions, in passing, assistance to refugees overseas, which is not its main subject. Answer: D
+
+Long example 8. The Congressional Research Service examined waiting times at veterans' clinics. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that data were incomplete, and it also mentions, in passing, conservation payments to farmers, which is not its main subject. Answer: A
+
+Long example 9. The Government Accountability Office reviewed waiting lists for housing vouchers. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It described the history of the program and options for Congress, and it also mentions, in passing, readiness for an influenza pandemic, which is not its main subject. Answer: F
+
+Long example 10. The agency's own auditors analyzed improper payments across federal programs. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It compared spending across states, and it also mentions, in passing, student loan repayment plans, which is not its main subject. Answer: C
+
+Long example 11. The Congressional Research Service assessed conditions in federal prisons. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It recommended clearer guidance to the field offices, and it also mentions, in passing, the collection of unpaid taxes, which is not its main subject. Answer: H
+
+Long example 12. An independent commission looked into the cost of a new courthouse. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It estimated the cost over the next decade, and it also mentions, in passing, the backlog of cases in immigration courts, which is not its main subject. Answer: E
+
+Long example 13. An inspector general looked into the readiness of reserve units. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found weaknesses in how the agency tracks results, and it also mentions, in passing, dredging at coastal ports, which is not its main subject. Answer: B
+
+Long example 14. An independent commission looked into the enforcement of export controls on sensitive technology. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It described the history of the program and options for Congress, and it also mentions, in passing, recruiting and retention in the Army, which is not its main subject. Answer: G
+
+Long example 15. The Congressional Research Service evaluated grazing on public rangelands. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that goals were not measurable, and it also mentions, in passing, a free trade agreement with a group of countries, which is not its main subject. Answer: D
+
+Long example 16. An independent commission assessed prices paid for prescription drugs. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found weaknesses in how the agency tracks results, and it also mentions, in passing, the management of wildfire risk, which is not its main subject. Answer: A
+
+Long example 17. An independent commission reviewed the accuracy of disability benefit decisions. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that data were incomplete, and it also mentions, in passing, the reporting of hospital-acquired infections, which is not its main subject. Answer: F
+
+Long example 18. A congressional committee reviewed losses at a federal mortgage insurer. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that data were incomplete, and it also mentions, in passing, unemployment insurance during a recession, which is not its main subject. Answer: C
+
+Long example 19. An independent commission looked into oversight of grants to local governments. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It recommended clearer guidance to the field offices, and it also mentions, in passing, the budget for a spending program over ten years, which is not its main subject. Answer: H
+
+Long example 20. An independent commission analyzed the condition of highway bridges. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that oversight had improved but gaps remain, and it also mentions, in passing, the accuracy of the decennial census, which is not its main subject. Answer: E
+
+Long example 21. An inspector general looked into the security of nuclear materials. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It described the history of the program and options for Congress, and it also mentions, in passing, delays in modernizing air traffic control, which is not its main subject. Answer: B
+
+Long example 22. The Congressional Research Service examined tariffs on imported steel. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that oversight had improved but gaps remain, and it also mentions, in passing, screening of travelers at airports, which is not its main subject. Answer: G
+
+Long example 23. The Congressional Research Service analyzed protection of an endangered fish. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It made several recommendations, most of which the agency accepted, and it also mentions, in passing, sanctions on a foreign government, which is not its main subject. Answer: D
+
+Long example 24. The agency's own auditors analyzed drug shortages at retail pharmacies. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It summarized recent legislation and its effects, and it also mentions, in passing, drought and the supply of irrigation water, which is not its main subject. Answer: A
+
+Long example 25. The Congressional Research Service examined overtime pay rules. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It recommended clearer guidance to the field offices, and it also mentions, in passing, inspections of nursing homes, which is not its main subject. Answer: F
+
+Long example 26. An independent commission analyzed oversight of credit rating agencies. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It recommended clearer guidance to the field offices, and it also mentions, in passing, graduation rates at for-profit colleges, which is not its main subject. Answer: C
+
+Long example 27. A congressional committee reviewed the security of election equipment. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that oversight had improved but gaps remain, and it also mentions, in passing, fees charged by federal agencies, which is not its main subject. Answer: H
+
+Long example 28. The agency's own auditors evaluated the finances of the postal service. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It compared spending across states, and it also mentions, in passing, civil rights complaints at a federal agency, which is not its main subject. Answer: E
+
+Long example 29. The Government Accountability Office evaluated spare parts for helicopters. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It recommended clearer guidance to the field offices, and it also mentions, in passing, the funding of the highway trust fund, which is not its main subject. Answer: B
+
+Long example 30. The Government Accountability Office assessed foreign aid for health programs abroad. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that oversight had improved but gaps remain, and it also mentions, in passing, the cost growth of a new fighter aircraft, which is not its main subject. Answer: G
+
+Long example 31. The agency's own auditors evaluated emissions from power plants. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It described the history of the program and options for Congress, and it also mentions, in passing, the security of embassies, which is not its main subject. Answer: D
+
+Long example 32. An inspector general evaluated grants for opioid treatment. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It estimated the cost over the next decade, and it also mentions, in passing, the reliability of the electricity grid, which is not its main subject. Answer: A
+
+Long example 33. The Government Accountability Office looked into the solvency of the retirement trust funds. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that data were incomplete, and it also mentions, in passing, oversight of clinical laboratories, which is not its main subject. Answer: F
+
+Long example 34. An independent commission looked into the long-term outlook for the federal debt. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It described the history of the program and options for Congress, and it also mentions, in passing, the safety of child care facilities, which is not its main subject. Answer: C
+
+Long example 35. The agency's own auditors reviewed the modernization of agency computer systems. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It compared spending across states, and it also mentions, in passing, loans to small businesses after a disaster, which is not its main subject. Answer: H
+
+Long example 36. A congressional committee looked into inspections of commercial trucks. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that goals were not measurable, and it also mentions, in passing, the retention of federal records, which is not its main subject. Answer: E
+
+Long example 37. An independent commission evaluated maintenance backlogs at naval shipyards. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It recommended clearer guidance to the field offices, and it also mentions, in passing, transit grants for buses, which is not its main subject. Answer: B
+
+Long example 38. The agency's own auditors reviewed contributions to international organizations. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It estimated the cost over the next decade, and it also mentions, in passing, detention standards at the southern border, which is not its main subject. Answer: G
+
+Long example 39. An inspector general evaluated the disposal of spent nuclear fuel. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It compared spending across states, and it also mentions, in passing, the staffing of overseas posts, which is not its main subject. Answer: D
+
+Long example 40. The Congressional Research Service looked into payments to hospitals for outpatient care. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It described the history of the program and options for Congress, and it also mentions, in passing, cleanup of a former weapons production site, which is not its main subject. Answer: A
+
+Long example 41. The Congressional Research Service reviewed fraud in a nutrition assistance program. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It summarized recent legislation and its effects, and it also mentions, in passing, a state's Medicaid eligibility checks, which is not its main subject. Answer: F
+
+Long example 42. An independent commission examined the cost of tax credits for research. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It recommended clearer guidance to the field offices, and it also mentions, in passing, job training for dislocated workers, which is not its main subject. Answer: C
+
+Long example 43. The Congressional Research Service assessed the management of an agency's reorganization. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that goals were not measurable, and it also mentions, in passing, capital rules for large banks, which is not its main subject. Answer: H
+
+Long example 44. The Congressional Research Service assessed safety oversight of commuter railroads. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It recommended clearer guidance to the field offices, and it also mentions, in passing, the hiring of federal employees, which is not its main subject. Answer: E
+
+Long example 45. A congressional committee examined disaster relief after a hurricane. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found weaknesses in how the agency tracks results, and it also mentions, in passing, broadband subsidies in rural areas, which is not its main subject. Answer: B
+
+Long example 46. The agency's own auditors evaluated programs to counter narcotics abroad. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It made several recommendations, most of which the agency accepted, and it also mentions, in passing, the protection of federal networks from intrusions, which is not its main subject. Answer: G
+
+Long example 47. A congressional committee assessed royalties from oil and gas leases. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that goals were not measurable, and it also mentions, in passing, assistance to refugees overseas, which is not its main subject. Answer: D
+
+Long example 48. An inspector general evaluated waiting times at veterans' clinics. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that goals were not measurable, and it also mentions, in passing, conservation payments to farmers, which is not its main subject. Answer: A
+
+Long example 49. The Government Accountability Office examined waiting lists for housing vouchers. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that oversight had improved but gaps remain, and it also mentions, in passing, readiness for an influenza pandemic, which is not its main subject. Answer: F
+
+Long example 50. The agency's own auditors examined improper payments across federal programs. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It recommended clearer guidance to the field offices, and it also mentions, in passing, student loan repayment plans, which is not its main subject. Answer: C
+
+Long example 51. The Government Accountability Office reviewed conditions in federal prisons. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that goals were not measurable, and it also mentions, in passing, the collection of unpaid taxes, which is not its main subject. Answer: H
+
+Long example 52. An independent commission evaluated the cost of a new courthouse. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found weaknesses in how the agency tracks results, and it also mentions, in passing, the backlog of cases in immigration courts, which is not its main subject. Answer: E
+
+Long example 53. The Congressional Research Service reviewed the readiness of reserve units. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that oversight had improved but gaps remain, and it also mentions, in passing, dredging at coastal ports, which is not its main subject. Answer: B
+
+Long example 54. The Congressional Research Service examined the enforcement of export controls on sensitive technology. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that goals were not measurable, and it also mentions, in passing, recruiting and retention in the Army, which is not its main subject. Answer: G
+
+Long example 55. An inspector general looked into grazing on public rangelands. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It summarized recent legislation and its effects, and it also mentions, in passing, a free trade agreement with a group of countries, which is not its main subject. Answer: D
+
+Long example 56. An inspector general examined prices paid for prescription drugs. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It estimated the cost over the next decade, and it also mentions, in passing, the management of wildfire risk, which is not its main subject. Answer: A
+
+Long example 57. The Congressional Research Service analyzed the accuracy of disability benefit decisions. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It estimated the cost over the next decade, and it also mentions, in passing, the reporting of hospital-acquired infections, which is not its main subject. Answer: F
+
+Long example 58. An independent commission reviewed losses at a federal mortgage insurer. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It compared spending across states, and it also mentions, in passing, unemployment insurance during a recession, which is not its main subject. Answer: C
+
+Long example 59. The Congressional Research Service looked into oversight of grants to local governments. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It described the history of the program and options for Congress, and it also mentions, in passing, the budget for a spending program over ten years, which is not its main subject. Answer: H
+
+Long example 60. An independent commission reviewed the condition of highway bridges. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that oversight had improved but gaps remain, and it also mentions, in passing, the accuracy of the decennial census, which is not its main subject. Answer: E
+
+Long example 61. A congressional committee analyzed the security of nuclear materials. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It estimated the cost over the next decade, and it also mentions, in passing, delays in modernizing air traffic control, which is not its main subject. Answer: B
+
+Long example 62. The agency's own auditors looked into tariffs on imported steel. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that data were incomplete, and it also mentions, in passing, screening of travelers at airports, which is not its main subject. Answer: G
+
+Long example 63. The Congressional Research Service evaluated protection of an endangered fish. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It made several recommendations, most of which the agency accepted, and it also mentions, in passing, sanctions on a foreign government, which is not its main subject. Answer: D
+
+Long example 64. The agency's own auditors assessed drug shortages at retail pharmacies. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It estimated the cost over the next decade, and it also mentions, in passing, drought and the supply of irrigation water, which is not its main subject. Answer: A
+
+Long example 65. The Government Accountability Office reviewed overtime pay rules. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It made several recommendations, most of which the agency accepted, and it also mentions, in passing, inspections of nursing homes, which is not its main subject. Answer: F
+
+Long example 66. The Congressional Research Service assessed oversight of credit rating agencies. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that data were incomplete, and it also mentions, in passing, graduation rates at for-profit colleges, which is not its main subject. Answer: C
+
+Long example 67. An inspector general assessed the security of election equipment. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It compared spending across states, and it also mentions, in passing, fees charged by federal agencies, which is not its main subject. Answer: H
+
+Long example 68. The agency's own auditors looked into the finances of the postal service. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that oversight had improved but gaps remain, and it also mentions, in passing, civil rights complaints at a federal agency, which is not its main subject. Answer: E
+
+Long example 69. The Congressional Research Service evaluated spare parts for helicopters. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It made several recommendations, most of which the agency accepted, and it also mentions, in passing, the funding of the highway trust fund, which is not its main subject. Answer: B
+
+Long example 70. A congressional committee assessed foreign aid for health programs abroad. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It recommended clearer guidance to the field offices, and it also mentions, in passing, the cost growth of a new fighter aircraft, which is not its main subject. Answer: G
+
+Long example 71. An inspector general analyzed emissions from power plants. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that data were incomplete, and it also mentions, in passing, the security of embassies, which is not its main subject. Answer: D
+
+Long example 72. An independent commission assessed grants for opioid treatment. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that oversight had improved but gaps remain, and it also mentions, in passing, the reliability of the electricity grid, which is not its main subject. Answer: A
+
+Long example 73. A congressional committee looked into the solvency of the retirement trust funds. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It compared spending across states, and it also mentions, in passing, oversight of clinical laboratories, which is not its main subject. Answer: F
+
+Long example 74. An inspector general examined the long-term outlook for the federal debt. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It made several recommendations, most of which the agency accepted, and it also mentions, in passing, the safety of child care facilities, which is not its main subject. Answer: C
+
+Long example 75. An independent commission looked into the modernization of agency computer systems. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It recommended clearer guidance to the field offices, and it also mentions, in passing, loans to small businesses after a disaster, which is not its main subject. Answer: H
+
+Long example 76. A congressional committee assessed inspections of commercial trucks. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It found that oversight had improved but gaps remain, and it also mentions, in passing, the retention of federal records, which is not its main subject. Answer: E
+
+Long example 77. The Government Accountability Office assessed maintenance backlogs at naval shipyards. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It described the history of the program and options for Congress, and it also mentions, in passing, transit grants for buses, which is not its main subject. Answer: B
+
+Long example 78. A congressional committee assessed contributions to international organizations. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It recommended clearer guidance to the field offices, and it also mentions, in passing, detention standards at the southern border, which is not its main subject. Answer: G
+
+Long example 79. The agency's own auditors evaluated the disposal of spent nuclear fuel. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It described the history of the program and options for Congress, and it also mentions, in passing, the staffing of overseas posts, which is not its main subject. Answer: D
+
+Long example 80. An inspector general assessed payments to hospitals for outpatient care. The report opens with background on how the program began and how much it spends each year, then sets out the questions it was asked to answer. It recommended clearer guidance to the field offices, and it also mentions, in passing, cleanup of a former weapons production site, which is not its main subject. Answer: A
+
+Answer with one letter, A to H, and nothing else.

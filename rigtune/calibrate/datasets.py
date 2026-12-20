@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import functools
 import json
+import math
 import random
 from dataclasses import dataclass, replace
-from typing import Callable, Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 EXTRACT_INSTRUCTION = ("\n\nCopy, word for word, every sentence in the article above that contains a number. "
                        "Output only those sentences, one per line.")
@@ -68,8 +70,92 @@ def read_prompt_file(path) -> List[str]:
     """Your own prompts, from a JSONL file with one per line: a JSON string, {"prompt": ...}, {"text": ...}
     or {"messages": [{"role": ..., "content": ...}, ...]}. A conversation's messages are joined in order with
     blank lines; no chat template is applied, as with the built-in sources, which send raw text too. A file
-    whose lines name a session is read by read_sessions instead."""
-    out: List[str] = []
+    whose lines name a session is read by read_sessions instead. An object line may cap its answer with
+    "max_tokens", list the answers it allows with "labels" and say how long its caller waits with "deadline_ms"
+    (read_prompt_items)."""
+    return [line.text for line in read_prompt_items(path)]
+
+
+@dataclass(frozen=True)
+class PromptLine:
+    """One line of a prompt file: its prompt, and what the line says about the answer. Each is None where the line
+    gives none. `labels` are the answers it allows (a classifier's), `deadline_ms` how long its caller waits for the
+    whole answer: both are reported, never optimised."""
+
+    text: str
+    max_tokens: Optional[int] = None
+    labels: Optional[Tuple[str, ...]] = None
+    deadline_ms: Optional[float] = None
+    where: str = ""  # the file's name and the line's number, to name it in a refusal
+
+
+EXTRAS = ("max_tokens", "labels", "deadline_ms")  # PromptLine's fields a line may give beside its prompt
+
+
+class Prompt(str):
+    """A prompt that carries what its line says about its answer (EXTRAS): its own cap, labels and deadline. It is the
+    prompt's text wherever a string is wanted, and goes wherever the prompt goes, into every sender, slice, level and
+    load-generator process, so nothing kept beside the prompts can fall out of step with them."""
+
+    def __new__(cls, text: str, max_tokens: Optional[int] = None, labels: Optional[Tuple[str, ...]] = None,
+                deadline_ms: Optional[float] = None) -> "Prompt":
+        p = super().__new__(cls, text)
+        p.max_tokens, p.labels, p.deadline_ms = max_tokens, labels, deadline_ms
+        return p
+
+    def __reduce__(self) -> Tuple[Any, ...]:  # pickled with what it carries, for the load-generator processes
+        return Prompt, (str(self), self.max_tokens, self.labels, self.deadline_ms)
+
+
+def carrying(text: str, like: str) -> str:
+    """`text` carrying what `like` carries, when it is a Prompt: a prompt cut to fit keeps its line's extras."""
+    if isinstance(like, Prompt):
+        return Prompt(text, like.max_tokens, like.labels, like.deadline_ms)
+    return text
+
+
+def _as_prompt(line: "PromptLine") -> str:
+    """A line's prompt, as a Prompt when it gives any extra, else as the plain text it always was."""
+    if all(getattr(line, k) is None for k in EXTRAS):
+        return line.text
+    return Prompt(line.text, line.max_tokens, line.labels, line.deadline_ms)
+
+
+def _whole(value: Any) -> Any:
+    """A whole number written as a float (256.0) as the int it is; anything else as it was, to be checked."""
+    return int(value) if isinstance(value, float) and value.is_integer() else value
+
+
+MAX_ANSWER_TOKENS = 1 << 20  # more than any model's context: a larger answer cap is a mistake, refused with its line
+NEW_KEYS = ("max_tokens", "labels", "deadline_ms")  # a flat line's keys 0.7 ignored (FORMAT_SUFFIX)
+FORMAT_SUFFIX = "-f2"  # on the name of a file that uses them, so no profile 0.7 cached for it is served
+
+
+def _line_extras(item: object, where: str) -> Dict[str, Any]:
+    """A line's "max_tokens", "labels" and "deadline_ms", checked: anything malformed is refused with its line."""
+    if not isinstance(item, dict):
+        return {}
+    cap, labels, deadline = _whole(item.get("max_tokens")), item.get("labels"), item.get("deadline_ms")
+    if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or not 1 <= cap <= MAX_ANSWER_TOKENS):
+        raise ValueError(f'{where}: "max_tokens" must be a positive whole number of tokens, at most '
+                         f"{MAX_ANSWER_TOKENS}, not {json.dumps(cap)}")
+    if labels is not None and (not isinstance(labels, list) or not labels
+                               or not all(isinstance(x, str) and x.strip() for x in labels)):
+        raise ValueError(f'{where}: "labels" must be a list of the answers allowed, each a non-empty string, not '
+                         f"{json.dumps(labels)[:80]}")
+    if deadline is not None and (isinstance(deadline, bool) or not isinstance(deadline, (int, float))
+                                 or not math.isfinite(deadline) or deadline <= 0):
+        raise ValueError(f'{where}: "deadline_ms" must be a positive number of milliseconds, not '
+                         f"{json.dumps(deadline)}")
+    return {"max_tokens": cap, "labels": tuple(labels) if labels is not None else None,
+            "deadline_ms": float(deadline) if deadline is not None else None}
+
+
+def read_prompt_items(path) -> List[PromptLine]:
+    """Each line of a prompt file (read_prompt_file) with what it says about its answer (PromptLine). A line that
+    gives none of it leaves the workload's own cap, and nothing to judge. Anything malformed is refused with its line,
+    before anything is sent."""
+    out: List[PromptLine] = []
     with open(path, encoding="utf-8") as fh:
         for n, line in enumerate(fh, 1):
             if not line.strip():
@@ -81,10 +167,32 @@ def read_prompt_file(path) -> List[str]:
             text = _prompt_text(item)
             if not text:
                 raise ValueError(f'{path}:{n}: expected a string, or an object with "prompt", "text" or "messages"')
-            out.append(text)
+            out.append(PromptLine(text, **_line_extras(item, f"{path}:{n}"), where=f"{Path(path).name}:{n}"))
     if not out:
         raise ValueError(f"{path}: no prompts")
     return out
+
+
+def common_system(path) -> str:
+    """The system message every line of a flat prompt file starts with, when each is a "messages" line whose first
+    message is that same system message; else "". It is a shared prefix like a synthetic workload's: a flat line is
+    joined into one prompt starting with it, so the engine's prefix cache can serve it to every request."""
+    common: Optional[str] = None
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                return ""
+            messages = item.get("messages") if isinstance(item, dict) else None
+            first = messages[0] if isinstance(messages, list) and messages else None
+            if not isinstance(first, dict) or first.get("role") != "system" or not isinstance(first.get("content"), str) \
+                    or not first["content"].strip() or common not in (None, first["content"]):
+                return ""
+            common = first["content"]
+    return common or ""
 
 
 def _prompt_text(item: object) -> str:
@@ -123,6 +231,10 @@ class Step:
     chain: bool = False
     tag: str = ""
     max_tokens: Optional[int] = None
+    # An explicit request's allowed answers and its caller's wait ("labels", "deadline_ms"), judged as a flat line's
+    # are (measure.judge_label): the form a classifier with a system prompt keeps its roles in.
+    labels: Optional[Tuple[str, ...]] = None
+    deadline_ms: Optional[float] = None
     primer: bool = False  # sent to warm a window's prefix, and not measured (see window)
     # An explicit step against the one before it in its session (see request_kind and prefix_shares): how it changed
     # the prompt, and the shares of its rendered messages before the first change and new past it.
@@ -299,11 +411,12 @@ def _explicit_session(sid: str, requests: List[Tuple[object, str]]) -> Session:
     for k, (req, where) in enumerate(requests):
         if not isinstance(req, dict) or not isinstance(req.get("messages"), list) or not req["messages"]:
             raise ValueError(f"{where}: session {sid!r}: a request needs a non-empty \"messages\" list")
-        chain, tag, cap = req.get("chain", False), req.get("tag", ""), req.get("max_tokens")
+        chain, tag, cap = req.get("chain", False), req.get("tag", ""), _whole(req.get("max_tokens"))
         if not isinstance(chain, bool) or not isinstance(tag, str):
             raise ValueError(f"{where}: session {sid!r}: \"chain\" must be true or false and \"tag\" a string")
-        if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or cap < 1):
-            raise ValueError(f"{where}: session {sid!r}: \"max_tokens\" must be a positive whole number")
+        if cap is not None and (isinstance(cap, bool) or not isinstance(cap, int) or not 1 <= cap <= MAX_ANSWER_TOKENS):
+            raise ValueError(f"{where}: session {sid!r}: \"max_tokens\" must be a positive whole number of tokens, "
+                             f"at most {MAX_ANSWER_TOKENS}")
         if chain and not steps:
             raise ValueError(f"{where}: session {sid!r} opens with a chained request, but nothing comes before it")
         if chain:
@@ -312,7 +425,9 @@ def _explicit_session(sid: str, requests: List[Tuple[object, str]]) -> Session:
         prev = steps[-1].messages if steps else None
         kind = request_kind(prev, messages)
         lcp, new = prefix_shares(prev or (), messages)
-        steps.append(Step(messages=messages, tag=tag or kind, max_tokens=cap, kind=kind, lcp=lcp, new=new))
+        judged = _line_extras({k: req[k] for k in ("labels", "deadline_ms") if k in req}, where)
+        steps.append(Step(messages=messages, tag=tag or kind, max_tokens=cap, kind=kind, lcp=lcp, new=new,
+                          labels=judged.get("labels"), deadline_ms=judged.get("deadline_ms")))
     role, text = steps[0].messages[0]
     return Session(id=sid, system=text if role == "system" else "", steps=tuple(steps))
 
@@ -576,9 +691,10 @@ def window(s: Session, measured: int, where: float) -> Session:
 
 @functools.lru_cache(maxsize=None)
 def pool(source: str) -> Tuple[Tuple[str, str], ...]:
-    """Every usable prompt of a source, in one fixed shuffled order."""
+    """Every usable prompt of a source, in one fixed shuffled order. A file's line that gives an answer cap, labels or
+    a deadline is a Prompt carrying them."""
     if source.startswith(FILE_PREFIX):
-        items = [(p, "") for p in read_prompt_file(source[len(FILE_PREFIX):])]
+        items = [(_as_prompt(line), "") for line in read_prompt_items(source[len(FILE_PREFIX):])]
     elif source not in LOADERS:
         raise ValueError(f"unknown prompt source {source!r}; choose from {', '.join(LOADERS)} or file:<path>")
     else:
@@ -595,10 +711,10 @@ def sample(source: str, n: int, offset: int, max_chars: int) -> List[str]:
     items = pool(source)
     out = []
     for j in range(n):
-        body, instruction = items[(offset + j) % len(items)]
-        room = max(64, max_chars - len(instruction))
+        whole, instruction = items[(offset + j) % len(items)]
+        body, room = whole, max(64, max_chars - len(instruction))
         if len(body) > room:
             cut = body.rfind("\n", 0, room)
             body = body[:cut] if cut > room // 2 else body[:room]
-        out.append(body + instruction)
+        out.append(carrying(body + instruction, whole))  # a line's extras stay with its prompt, cut or not
     return out

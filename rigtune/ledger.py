@@ -46,7 +46,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from rigtune import __version__, paths
 from rigtune.models import HardwareDescriptor, ModelSpec, Profile, TrialResult
@@ -238,9 +238,9 @@ def files(base: Optional[Path] = None) -> List[Path]:
 # --------------------------------------------------------------------------- writing
 
 
-_TEXT_SETTINGS = ("prefix_text", "session_system")  # text a workload sends: in the fingerprint by hash only
-_STATE = ("fitted", "prefix_fixed", "longest_prompt")  # what sizing the prompts found, not what was asked for
-_SINCE = ("max_prompt_tokens", "overload")  # settings added later: in the fingerprint only when set, so earlier ones still match
+_TEXT_SETTINGS = ("prefix_text", "session_system", "shared_system")  # text a workload sends: by hash only
+_STATE = ("fitted", "prefix_fixed", "longest_prompt", "label_template_kwargs")  # found while measuring, not asked for
+_SINCE = ("max_prompt_tokens", "overload", "shared_system", "answer_room", "answer_room_from", "answer_room_cap")  # settings added later: in the fingerprint only when set, so earlier ones still match
 
 
 def workload_summary(workload: Any) -> Dict[str, Any]:
@@ -258,7 +258,7 @@ def workload_summary(workload: Any) -> Dict[str, Any]:
     for f in dataclasses.fields(workload):
         value = getattr(workload, f.name)
         if f.name in _TEXT_SETTINGS:
-            value = hashlib.sha256(value.encode("utf-8")).hexdigest() if value else ""
+            value = hashlib.sha256(value.encode("utf-8")).hexdigest() if value else value  # "" or None as it was
         elif f.name == "source":
             value = re.split(r"[\\/]", value)[-1]
         if f.name in _SINCE and value is None:
@@ -345,7 +345,11 @@ class Ledger:
             "outcome": {"kind": kind or "ok", "launched": res.launched},
         }
         if res.startup is not None:  # beside the trial, so a rebuilt profile reads the same trial as before
-            record["startup"] = res.startup.model_dump(mode="json")
+            # The MoE table lookups only where a line was found, so a record without one is written as before.
+            record["startup"] = res.startup.model_dump(mode="json", exclude={
+                name for name in ("moe_default", "moe_loaded") if getattr(res.startup, name) is None})
+        if res.timing is not None:
+            record["timing"] = res.timing.model_dump(mode="json", exclude_none=True)
         record["trial"] = trial
         rid = self._append(record)
         self._recorded.append((res, rid))
@@ -374,6 +378,17 @@ class Ledger:
         return rid is not None
 
 
+def _unjudged(res: TrialResult, exc: BaseException) -> TrialResult:
+    """A trial whose review could not finish, rejected as the long-prefill check rejects one it cannot judge (the
+    only review there is): a missing judgement is never a win."""
+    from rigtune.calibrate.search import LONG_PREFILL_REJECTED
+
+    if res.ok:
+        res.error = f"{LONG_PREFILL_REJECTED} could not be judged ({type(exc).__name__})"
+        res.failure_kind = "prefill_rejected"
+    return res
+
+
 class LedgerRunner:
     """A TrialRunner that records each trial in `ledger` as it ends. Everything else is the wrapped runner's own: the
     results are returned untouched, and a runner without a power sweep or an open-loop run still has none."""
@@ -391,9 +406,20 @@ class LedgerRunner:
             raise AttributeError(name)
         return getattr(self.inner, name)
 
-    def run(self, cfg, stage: str, **kwargs) -> TrialResult:
+    reviews = True  # StagedSearch._call: a trial's review runs before its record is written
+
+    def run(self, cfg, stage: str, review: Optional[Callable[[TrialResult], TrialResult]] = None,
+            **kwargs) -> TrialResult:
         t0 = time.monotonic()
         res = self.inner.run(cfg, stage, **kwargs)
+        if review is not None:  # a check the search makes of the trial (its long-prefill check) is on its record
+            try:
+                res = review(res)
+            except BaseException as exc:  # a check that cannot finish rejects the trial, on its record first
+                self.ledger.trial(_unjudged(res, exc), time.monotonic() - t0)
+                if not isinstance(exc, Exception):  # an interrupt or a deadline goes on once the trial is kept
+                    raise
+                return res
         self.ledger.trial(res, time.monotonic() - t0)
         return res
 
@@ -504,6 +530,56 @@ def _median_runs(runs: List[TrialResult], objective: str, cons: Any) -> Optional
     return order[len(order) // 2].result if order else None
 
 
+def _fast_pool(
+    profile: Profile, eligible: List[TrialResult], cons: Any,
+) -> Tuple[List[TrialResult], Optional[str], str]:
+    """Rebuild the same shortlist from discovery, then check the observed round-robin prefix."""
+    from rigtune.calibrate.objectives import rank
+    from rigtune.calibrate.search import StagedSearch
+
+    try:
+        rounds = int(profile.options.get("rounds", "1"))
+    except ValueError:
+        rounds = 0
+    if rounds < 1:
+        return [], None, "unknown fast confirmation count"
+    split = next((i for i, r in enumerate(eligible) if r.stage == "confirm"), len(eligible))
+    discovery, fresh = eligible[:split], eligible[split:]
+    if not fresh:
+        return [], None, "no fresh fast confirmation"
+
+    # Only replay the pure ranking methods. Never run a search or infer the seed from the saved winner.
+    replay = StagedSearch(profile.objective, runner=None, constraints=cons, fast=True)
+    replay.results = discovery
+    seeds = [r for r in discovery if r.stage == "seed"]
+    if not seeds and "seed" in profile.options:
+        # The grid can have measured this exact command already. The seed option alone is a hash.
+        keys = [n.removeprefix("seed measured as ") for n in profile.notes if n.startswith("seed measured as ")]
+        seeds = [r for r in discovery if r.stage == "quant" and r.config.key() in keys]
+        if len(keys) != 1 or len(seeds) != 1:
+            return [], None, "fast seed cannot be identified in the grid"
+    if seeds:
+        replay._seed_trial = seeds[-1]  # a successful startup retry stands for the original command
+    finalists = replay._fast_finalists()
+    if not finalists or len(fresh) > rounds * len(finalists):
+        return [], None, "fast confirmation does not match the discovered finalists"
+    for i, trial in enumerate(fresh):
+        if trial.stage != "confirm" or trial.config != finalists[i % len(finalists)]:
+            return [], None, "fast confirmation order cannot be verified"
+
+    # As in _fresh_only, a failed or missing control bars every later promotion. A completed
+    # earlier control can still stand, even if a later challenger has one spectacular round.
+    pool = []
+    for i in range(len(finalists)):
+        order = rank(fresh[i::len(finalists)], profile.objective, cons)
+        if len(order) != rounds:
+            break
+        pool.append(order[rounds // 2].result)
+    if not pool:
+        return [], None, "incomplete fast verification of the first control"
+    return pool, replay._prefer(), f"{len(pool)} fully confirmed fast configurations ({rounds} rounds each)"
+
+
 def rederive_pick(profile: Profile) -> Tuple[Optional[TrialResult], Optional[float], str]:
     """(the trial the pick comes from, its score, how it was chosen) from the profile's own table, objective and
     constraints, by the rule the search ends with: objectives.pick over the confirm stage's representative run of
@@ -522,13 +598,18 @@ def rederive_pick(profile: Profile) -> Tuple[Optional[TrialResult], Optional[flo
     for r in eligible:
         if r.stage == "confirm":
             confirm.setdefault(r.config.key(), []).append(r)
-    if confirm:
+    prefer = None
+    if profile.options.get("fast") == "on":
+        pool, prefer, how = _fast_pool(profile, eligible, cons)
+        if not pool:
+            return None, None, how
+    elif confirm:
         pool = [m for runs in confirm.values() if (m := _median_runs(runs, profile.objective, cons)) is not None]
         pool += [r for r in eligible if r.stage == "power"]
         how = f"the median re-measured run of each of {len(confirm)} confirmed configurations"
     else:
         pool, how = eligible, f"every one of the {len(eligible)} trials"
-    winner, _ = pick(pool, profile.objective, cons)
+    winner, _ = pick(pool, profile.objective, cons, prefer)
     if winner is None:
         return None, None, "no successful trial to pick from"
     score = next(x.score for x in rank(pool, profile.objective, cons) if x.result is winner)

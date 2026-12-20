@@ -10,7 +10,7 @@ import hashlib
 import time
 from typing import Any, ClassVar, Dict, List, Literal, Mapping, Optional, Tuple
 
-from pydantic import AliasChoices, BaseModel, Field, field_validator, model_serializer
+from pydantic import AliasChoices, BaseModel, Field, PrivateAttr, field_validator, model_serializer
 
 Objective = Literal["throughput", "latency", "balanced", "efficiency"]
 OBJECTIVES: Tuple[str, ...] = ("throughput", "latency", "balanced", "efficiency")
@@ -267,6 +267,8 @@ class PreparedModel(BaseModel):
     hf_path: Optional[str] = None
     gguf_paths: Dict[str, str] = Field(default_factory=dict)  # quant -> path
     weights_bytes: Dict[str, int] = Field(default_factory=dict)  # quant/precision -> bytes
+    # Checkpoint bytes in pinned tables and their padded host allocation per verified precision.
+    engram: Dict[str, Tuple[int, int]] = Field(default_factory=dict)
     hf_paths: Dict[str, str] = Field(default_factory=dict)  # quant -> pre-quantized repo (AWQ, GPTQ)
     draft_paths: Dict[str, str] = Field(default_factory=dict)  # draft model id -> GGUF path (llama.cpp)
     # Second models for speculative decoding that the Hub has and that fit this target: spec kind -> repository
@@ -294,10 +296,18 @@ class PreparedModel(BaseModel):
     def _omit_unverified_drafts(self, handler) -> Dict[str, Any]:
         """Written only by a verified-drafts calibration, so a table-mode profile is saved as it always was."""
         data = handler(self)
-        for name, unset in (("spec_revisions", {}), ("spec_pairs", []), ("drafts_mode", "table")):
+        for name, unset in (("engram", {}), ("spec_revisions", {}), ("spec_pairs", []),
+                            ("drafts_mode", "table")):
             if data.get(name) == unset:
                 data.pop(name, None)
         return data
+
+    def engram_for(self, cfg: Config) -> Tuple[int, int]:
+        """(GPU deduction, host bytes) for the verified default launch only."""
+        if (not self.engram or cfg.backend != self.backend or cfg.tp != 1 or cfg.fixed_parallel
+                or cfg.extra or cfg.n_gpu_layers is not None or cfg.quant in self.hf_paths):
+            return 0, 0
+        return self.engram.get(cfg.quant, (0, 0))
 
     def weights_for(self, quant: str) -> int:
         if quant in self.weights_bytes:
@@ -343,8 +353,7 @@ class Config(BaseModel):
     kernels: Optional[str] = None
     extra: Dict[str, Any] = Field(default_factory=dict)
     fixed_parallel: bool = False  # extra includes the complete validated seed, even omitted engine defaults
-    # Serve a multimodal model's language model alone (vLLM --language-model-only): set only by the retry after the
-    # engine's multimodal profiling failed at start-up. Such an engine accepts no image, video or audio input.
+    # Explicit --text-only or the retry after failed multimodal profiling. No image, video or audio input.
     text_only: bool = False
     # The memory fraction before a speculation setting lowered it to leave a second model room (SGLang under
     # --speculative all), so undoing or swapping the speculation restores it. Not part of the key: the launch is
@@ -353,6 +362,9 @@ class Config(BaseModel):
     # Energy tuning, applied through NVML while the backend runs rather than as launch flags.
     power_limit_w: Optional[int] = None  # board power cap
     sm_clock_mhz: Optional[int] = None  # upper bound of the locked SM clock range
+    # vLLM adaptive long-prefill cap (Part H): only emitted when set so earlier configs and keys stay unchanged.
+    long_prefill_token_threshold: Optional[int] = None
+    long_prefill_token_threshold_adaptive: bool = False
 
     def model_copy(self, *, update: Optional[Mapping[str, Any]] = None, deep: bool = False) -> Config:
         """A split chosen for one width need not fit another. Keep only an explicitly supplied new split."""
@@ -402,6 +414,11 @@ class Config(BaseModel):
             parts.append(f"shq={self.spec_head_quant}")
         if self.kernels is not None:  # only when set, so every key from before it is unchanged
             parts.append(f"kern={self.kernels}")
+        if self.long_prefill_token_threshold is not None:
+            suffix = "a" if self.long_prefill_token_threshold_adaptive else ""
+            parts.append(f"lpt{self.long_prefill_token_threshold}{suffix}")
+        elif self.long_prefill_token_threshold_adaptive:
+            parts.append("lpta")
         return "/".join(parts)
 
     @field_validator("fixed_parallel")
@@ -431,6 +448,10 @@ class Config(BaseModel):
             data.pop("spec_head_quant", None)
         if self.kernels is None:  # written only when set, so every profile from before it is saved as it was
             data.pop("kernels", None)
+        if self.long_prefill_token_threshold is None:
+            data.pop("long_prefill_token_threshold", None)
+        if not self.long_prefill_token_threshold_adaptive:
+            data.pop("long_prefill_token_threshold_adaptive", None)
         return data
 
     def base_key(self) -> str:
@@ -695,13 +716,30 @@ class TrialMetrics(BaseModel):
     task_p95_s: Optional[float] = None
     tasks_done: Optional[int] = None
     tasks_unfinished: Optional[int] = None
+    # A --workload-file whose lines list their allowed "labels" (calibrate/measure.py judge_label): requests judged,
+    # answers that were one of their labels and those per second of the level; of the requests whose line also set
+    # "deadline_ms", how many answered a label within it, and per second. Reported, never optimised; left out of the
+    # file when unset, so every other level is written as before.
+    labelled_requests: Optional[int] = None
+    valid_labels: Optional[int] = None
+    valid_labels_s: Optional[float] = None
+    deadline_requests: Optional[int] = None
+    on_time_labels: Optional[int] = None
+    on_time_labels_s: Optional[float] = None
+    # A trial of a shared-prefix workload (calibrate/measure.py _cold_pass): its warm-up as the first cold pass, one
+    # request per user at the busiest level before the shared prefix was cached, kernels compiling on first use
+    # included: concurrency, requests, failed, wall_s, req_s, ttft_ms, ttft_p95_ms. Reported beside the primed levels,
+    # never scored; left out of the file when empty, so every other trial is written as before.
+    cold_pass: Dict[str, Any] = Field(default_factory=dict)
 
     @model_serializer(mode="wrap")
     def _omit_unset_answers(self, handler) -> Dict[str, Any]:
         data = handler(self)
         for name in ("answers", "spec_acceptance", "hw_slowdown_share", "sw_thermal_share", "host",
                      "client_lag_p99_ms", "client_lag_max_ms", "client_busy_share", "remeasured",
-                     "task_p50_s", "task_p95_s", "tasks_done", "tasks_unfinished", "working_set_sessions"):
+                     "task_p50_s", "task_p95_s", "tasks_done", "tasks_unfinished", "working_set_sessions",
+                     "labelled_requests", "valid_labels", "valid_labels_s", "deadline_requests", "on_time_labels",
+                     "on_time_labels_s"):
             if data.get(name) is None:
                 data.pop(name, None)
         if not data.get("client_bound"):
@@ -710,6 +748,8 @@ class TrialMetrics(BaseModel):
             data.pop("suspect", None)
         if not data.get("cache_pressure"):
             data.pop("cache_pressure", None)
+        if not data.get("cold_pass"):
+            data.pop("cold_pass", None)
         return data
 
     # A trial is not invalidated by a couple of degenerate requests. Small models sometimes emit
@@ -807,7 +847,76 @@ class StartupCost(BaseModel):
     after_pools_gib: Optional[float] = None
     after_capture_gib: Optional[float] = None
     rewrites: List[str] = Field(default_factory=list)  # settings the engine said it changed, "cudagraph_mode=NAME"
+    # vLLM's fused-MoE kernel tables (memlog._MOE_MISS / _MOE_HIT): every path it looked in before falling back to
+    # its default kernel config, and every table it loaded. None when no such line was found, so a record without
+    # them is written as before.
+    moe_default: Optional[List[str]] = None
+    moe_loaded: Optional[List[str]] = None
     parsed: List[str] = Field(default_factory=list)  # which lines were found: an empty list read nothing
+
+
+class TrialTiming(BaseModel):
+    """Parent-clock offsets from a single runner attempt, only in the local ledger.
+
+    A missing end means we didn't see the call return. Release means memory
+    returned near the prelaunch floor, independently of process shutdown.
+    """
+
+    _origin: float = PrivateAttr(default_factory=lambda: time.monotonic())
+    memory_start_s: Optional[float] = None
+    memory_end_s: Optional[float] = None
+    launch_start_s: Optional[float] = None
+    launch_end_s: Optional[float] = None
+    health_end_s: Optional[float] = None
+    healthy: Optional[bool] = None
+    measure_start_s: Optional[float] = None
+    measure_end_s: Optional[float] = None
+    warmup_start_s: Optional[float] = None
+    warmup_end_s: Optional[float] = None
+    first_request_start_s: Optional[float] = None
+    first_request_end_s: Optional[float] = None
+    quality_start_s: Optional[float] = None
+    quality_end_s: Optional[float] = None
+    gate_start_s: Optional[float] = None
+    gate_end_s: Optional[float] = None
+    exception_s: Optional[float] = None
+    stop_start_s: Optional[float] = None
+    stop_end_s: Optional[float] = None
+    release_start_s: Optional[float] = None
+    release_end_s: Optional[float] = None
+    released: Optional[bool] = None  # False on timeout, unknown without telemetry
+
+    startup_trial: Optional[str] = None  # requested policy only when applied to this child
+    compile_key_changed: Optional[bool] = None  # both arms use a snapshot instead of a Hub ID
+    group_exited: Optional[bool] = None
+    poll_cache: bool = Field(default=False, exclude=True)
+    levels: Optional[Dict[str, Dict[str, Any]]] = None
+    # Part J's passive start-up diagnostics from the trial's engine log (backends/startup_diag.py,
+    # StartupLogDiagnostics.to_portable_dict): engine-confirmed cache hits and misses, the weight loader, time to
+    # ready and to the first useful answer. None without a log.
+    startup_diagnostics: Optional[Dict[str, Any]] = None
+    # Each measured request at a level, (prompt tokens, cached tokens, first-token ms or None, output tokens, ok), for
+    # the fast proposer's long-prefill check (calibrate/prefill_limit.py). In memory only: never written to a file.
+    prefill_samples: Dict[str, List[Tuple[Optional[int], Optional[int], Optional[float], int, bool]]] = Field(
+        default_factory=dict, exclude=True)
+
+    def valid_load(self, users: int) -> Optional[bool]:
+        """Require every scored window at this level. A missing window cannot certify load."""
+        windows = (self.levels or {}).get(str(users), {}).get("windows", [])
+        states = [w["valid"] for w in windows]
+        if False in states:
+            return False
+        return True if states and all(states) else None
+
+    def elapsed(self) -> float:
+        return round(time.monotonic() - self._origin, 6)
+
+
+class StartupExperiment(BaseModel):
+    """Keep the treatment and outcome in the profile without logging child paths or environment values."""
+
+    name: Literal["fork", "offline", "offline-control", "prefetch", "drain"]
+    status: Literal["measured", "failed", "unverified", "overridden"]
 
 
 class TrialResult(BaseModel):
@@ -829,6 +938,15 @@ class TrialResult(BaseModel):
     # model dump like failure_kind, so profiles and comparison results stay as they were; the trial ledger records it
     # beside the trial, not inside it.
     startup: Optional[StartupCost] = Field(default=None, exclude=True)
+    timing: Optional[TrialTiming] = Field(default=None, exclude=True)
+    startup_experiment: Optional[StartupExperiment] = None
+
+    @model_serializer(mode="wrap")
+    def _without_absent_experiment(self, handler):
+        data = handler(self)
+        if self.startup_experiment is None:
+            data.pop("startup_experiment", None)
+        return data
 
     @property
     def ok(self) -> bool:

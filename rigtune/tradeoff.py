@@ -31,7 +31,7 @@ from rigtune.models import Profile, TrialMetrics, TrialResult
 PARETO_ROWS = 8
 # The table's columns: (metric, heading, decimals).
 COLUMNS: Tuple[Tuple[str, str, int], ...] = (
-    ("tok_s", "tok/s", 1), ("ttft_p95_ms", "p95 TTFT ms", 0), ("tpot_ms", "TPOT ms", 1),
+    ("tok_s", "tok/s", 1), ("req_s", "req/s", 2), ("ttft_p95_ms", "p95 TTFT ms", 0), ("tpot_ms", "TPOT ms", 1),
     ("request_latency_ms", "request ms", 0), ("joules_per_token", "J/tok", 3), ("power_w", "W", 0),
     ("mem_mb", "peak MiB", 0), ("cost_per_mtok", "$/Mtok", 3),
 )
@@ -102,7 +102,10 @@ def tradeoffs(table: Sequence[TrialResult], objective: str, cons: Optional[Const
     goal = resolve_goal(objective, cons)
     priced = goal if goal.gpu_hourly_usd is not None or prices is None else dataclasses.replace(
         goal, gpu_hourly_usd=prices[0], kwh_usd=prices[1])
-    columns = [c for c in COLUMNS if c[0] != "cost_per_mtok" or priced.gpu_hourly_usd is not None]
+    named = {goal.optimise, *(lim.metric for lim in goal.limits)}
+    # $/Mtok needs a price; req/s is shown only to a goal that names it, so every other table reads as before.
+    columns = [c for c in COLUMNS if (c[0] != "cost_per_mtok" or priced.gpu_hourly_usd is not None)
+               and (c[0] != "req_s" or "req_s" in named)]
     out = TradeOffs(goal=_goal_text(objective, goal), columns=columns)
     if cons.arrival_rate is not None:
         out.notes.append("not shown at an arrival rate: the pick is scored at an operating point composed from "

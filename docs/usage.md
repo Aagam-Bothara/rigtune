@@ -60,11 +60,14 @@ An interactive chat and a long document query need different settings. Use `--wo
 | `rag` | 6144 | 64 | 1 / 4 / 8 | 1500 ms | retrieval-augmented answers |
 | `chat-system` | 2048, 1536 of it shared | 128 | 1 / 4 / 8 | 500 ms | a long system prompt on every turn |
 | `rag-shared` | 6144, 5632 of it shared | 64 | 1 / 4 / 8 | 1500 ms | many questions about one document |
+| `classify-shared` | 12544, 10240 of it shared | 2 | 8 / 32 / 64 | 5000 ms (a guess) | a classifier: one long system prompt, a distinct input and a one-label answer each; score it with `--optimise req_s` |
 | `sharegpt` | real, up to 1024 | natural, up to 512 | 1 / 8 / 32 | 1000 ms | first turns of real ChatGPT conversations (ShareGPT) |
 | `extract` | real, up to 1536 | natural, up to 384 | 1 / 4 / 8 | 1500 ms | copy the sentences with a number out of a news article (CNN/DailyMail) |
 | `code-edit` | real, up to 768 | natural, up to 512 | 1 / 4 / 8 | 500 ms | add type hints to a Python function (HumanEval) |
 
-In the two shared-prefix presets every prompt starts with the same text, which is where prefix caching pays: only the first request should prefill it. The warmup sends that same prefix, so trials measure a warm cache, as production traffic would see.
+`classify-shared`'s 5000 ms first-token ceiling is a starting guess, not a measurement: pass the wait your own callers allow, e.g. `--optimise req_s --limit "ttft_p95_ms<=2000"`.
+
+In the three shared-prefix presets every prompt starts with the same text, which is where prefix caching pays: only the first request should prefill it. The warmup sends that same prefix, so trials measure a warm cache, as production traffic would see. Around each level of a workload whose prompts share a prefix, rigtune reads the engine's own prefix-cache counters (vLLM's `vllm:prefix_cache_queries` and `vllm:prefix_cache_hits` on `/metrics`) and records the share of hits they report (`prefix_reuse`, with `reuse_source` saying where it was read); `rigtune compare` shows it as a `prefix hits` column. An engine that does not expose the counters leaves it unknown: it is never estimated. So do counters that restarted during the level (their `_created` time changed), went backwards, or count more hits than lookups. Under `rigtune compare --endpoint`, a server rigtune did not start may serve other traffic meanwhile, and the report says its hits include it. The warm-up of such a workload, one request per user at the busiest level sent before the shared prefix is cached, is recorded as the trial's first cold pass (`cold_pass`: requests, wall time, req/s and first-token times) and shown under `rigtune compare`'s table beside the primed scored level; it also pays for kernels compiling on first use, so it is an upper bound on a cold cache's cost, and it is never scored.
 
 The last three use real text, downloaded from the Hub on first use, and let the model stop when it is done instead of forcing a fixed answer length. They exist for strategies whose value depends on content: n-gram speculation pays when the answer repeats the prompt, as extraction and code edits do, and random words cannot show that.
 
@@ -78,6 +81,13 @@ rigtune serve Qwen/Qwen2.5-3B-Instruct --workload chat --workload-file prompts.j
 
 - The file is JSONL, one prompt per line: a JSON string, `{"prompt": "..."}`, `{"text": "..."}` or `{"messages": [{"role": "user", "content": "..."}]}`. A conversation's messages are joined in order; no chat template is applied, as with the built-in real-text presets. A bad line is reported with its line number.
 - `--workload` becomes a template: its concurrency levels and latency ceilings apply, and answers stop when the model does, up to 512 tokens.
+- An object line may cap its own answer with `"max_tokens": N`, a positive whole number, as production caps a classifier's label at a token or two: `{"prompt": "...", "max_tokens": 2}`. A line without one keeps the cap above, and a file whose lines give none is sent exactly as before. The context is planned for the largest of each capped line's own prompt plus its own cap (and of each session request's, for a request that caps its answer), never for the longest prompt of one line plus the cap of another. The cap stays with its own prompt in every level and every load-generator process, and changing it is a new file hash, so a new profile. A whole number written as a float (`256.0`) is that cap; a cap above 1,048,576, more than any model's context, is refused with its line, and one the model being tuned cannot hold with its line's own prompt is named in the planner's refusal. A file any line of which uses `max_tokens`, `labels` or `deadline_ms` (or a session file any request of which uses `labels` or `deadline_ms`) is named with a `-f2` suffix, so a profile rigtune 0.7 cached for it, having ignored those keys, is never served for it; any other file keeps its name. A flat `messages` line is still joined into one prompt; to keep the roles too (a system prompt sent as one, through the chat template), give each request its own line with `"session"`, a whole-number `"request"`, `"messages"` and `"max_tokens"` ([session files](#conversations-session-files)).
+- A classifier's line may also list the answers it allows, `"labels": ["GAO", "CBO", "DOD"]`, and how long its caller waits for the whole answer, `"deadline_ms": 800`. An answer is valid when, ignoring case and the whitespace around it, it is exactly one of its line's labels, or is once the wrapping and sentence characters around it are stripped from the answer: `. , ; : ! ? ' " ( ) [ ] { }` and their common Unicode forms (“ ” ‘ ’ „ « » … 。 、 ， ． ！ ？ ： ； （ ） 「 」 『 』). The two sides are not alike on purpose: only the answer is stripped, a label is matched as written (ignoring case and the whitespace around it), so a label `GAO.` needs the answer `GAO.`. Labels are never altered, and nothing else is stripped, so `"gao."` and `“GAO”` are GAO, but `"-1"` is not `+1`, `"C"` is not `C++`, `"**GAO**"` and `"GAO, CBO"` are not GAO, and a label made of punctuation, such as `?`, matches itself; it is on time when valid and the request's whole answer came within the deadline. Each level then reports valid labels per second and, over the lines with a deadline, on-time labels per second, shown in `rigtune compare`'s results and report (`scored_valid_labels_s`, `scored_on_time_labels_s`) and in the verdict's notes. They are reported, never optimised or weighed, and are judged at an `--arrival-rate` too. A labelled answer's text is read only to judge it and is not kept; no prompt or answer is written to a profile. A deadline is per line only: there is no workload-wide one. Lines without labels are sent and measured as before.
+- When every line of a file starts with the same system message, that message is a shared prefix like a synthetic one: the warm-up primes it, each level reads the engine's prefix-cache counters, and the first warm-up of an engine the trial launched is recorded as its cold pass. The prompts sent are the file's own. A classifier with a system prompt should give each request its own line in the session form, so the system prompt reaches the engine as one, through the chat template, rather than joined into the user's text; its `labels` and `deadline_ms` are judged as a flat line's are. On a model whose chat template thinks (Qwen3, Qwen3.5), a labelled request is sent with thinking switched off, as answer grading sends it, when the template has the switch; an answer that still arrives with its thinking is judged on what follows `</think>`, and one cut off mid-thought gave no label:
+
+  ```json
+  {"session": "r1", "request": 1, "max_tokens": 2, "labels": ["GAO", "CBO", "DOD"], "deadline_ms": 800, "messages": [{"role": "system", "content": "You label reports by the agency that wrote them. Answer with the agency only."}, {"role": "user", "content": "<the report>"}]}
+  ```
 - The profile's name includes a hash of the file, so editing the file triggers a fresh calibration instead of reusing a profile tuned for the old prompts.
 - The context is sized for the file's longest prompt, at most 32,768 tokens: one huge prompt would otherwise make every configuration reserve its context. Longer prompts are cut to that, keeping their start; rigtune warns with how many, and the profile records it. `--max-prompt-tokens N` sizes the job for prompts up to N tokens instead (the model's own tokenizer decides what is over it; the counts in the warning assume 4 characters a token, and code, JSON or Chinese has fewer).
 - Every concurrency level gets prompts of its own, so no level measures a prefix cache an earlier level filled. A file with too few prompts for that sends fewer requests per level and says so; a few hundred prompts is plenty for the presets' levels.
@@ -197,6 +207,7 @@ rigtune bench <model> --objective balanced --limit "mem_mb<=20GiB"     # balance
 | metric | is | `--optimise` | units in `--limit` |
 |---|---|---|---|
 | `tok_s` | tokens per second (more is better) | yes | none, or `%best`: a share of the best trial's tok/s |
+| `req_s` | completed requests per second over the level's whole measured window, failures counting in the time but not as completions; for short answers, where tok/s would make a 2-token answer look twice as fast as a 1-token one; refused with `--arrival-rate`, where it is the rate itself | yes | none |
 | `ttft_p95_ms`, `ttft_p50_ms` | 95th-percentile and median time to first token | yes | `ms` (default), `s` |
 | `tpot_ms` | time per output token | yes | `ms`, `s` |
 | `request_latency_ms` | median request latency, TTFT + TPOT × output tokens (the `latency` objective's) | yes | `ms`, `s` |
@@ -208,7 +219,7 @@ rigtune bench <model> --objective balanced --limit "mem_mb<=20GiB"     # balance
 
 A limit is `<=` for a metric that is better lower and `>=` for one better higher, and includes its bound. Quote each limit: unquoted, the shell takes `>` and `<` as redirects (PowerShell and bash alike), and rigtune then sees `tok_s` with no bound and says so. Every refusal (an unknown metric, a limit-only metric to `--optimise`, a limit the wrong way round, `<` or `>`, `%best` on anything but `tok_s`, one metric limited twice differently) comes before anything is probed or downloaded. With `--optimise`, `--ttft-ceiling` (with `--ttft-percentile`), `--tok-s-floor` and `--tpot-ceiling` state limits of that goal; the workload's TPOT ceiling applies to every goal unless a limit or `--tpot-ceiling` replaces it, and `--optimise` with `--objective` is refused. `--limit` with `--objective` (or with neither, which is `balanced`) leaves the older flags meaning what they always meant for that preset, and a limit the preset has a setting for becomes that setting: a TTFT ceiling under `balanced`, and under `efficiency` at an `--arrival-rate`, which judges latency against it; a throughput floor under `latency` and `efficiency`; the TPOT ceiling under all four. So `--objective balanced --limit "ttft_p95_ms<=300"` is `--objective balanced --ttft-ceiling 300`. A named preset never turns into another: a limit it has no setting for makes the goal custom (the preset's own goal plus that limit, with a line saying so), unless that goal is another preset's, which is refused (`--objective throughput --limit "ttft_p95_ms<=300"`: ask for `--objective balanced`), or an arrival rate is given, which is refused too, since at a rate `efficiency` scores joules per request. `--ttft-percentile 50` with a `ttft_p95_ms` limit is refused rather than one of them dropped.
 
-A goal a preset says is that preset: `--optimise tok_s --limit "ttft_p95_ms<=300"` is `--objective balanced --ttft-ceiling 300`, and `--optimise joules_per_token --limit "tok_s>=50%best"` is `--objective efficiency`, with the same cached profile. Before calibrating, one line says the goal and whether it is a preset. Any other goal is the `custom` objective: its text is recorded in the profile (and shown as `goal:`), and its profile is cached as `custom-limits-<fingerprint>-optimise-<metric>.json`, so two goals never share one. A custom goal scores a level that did not measure a metric as missing that limit (and as worst when it is the optimised one); it never falls back to tok/s as `efficiency` does. When nothing meets every limit it picks the configuration that missed the fewest, then the one least far past them relative to each bound. Only a goal optimising `tok_s`, or `cost_per_mtok` at an hourly price alone (below), stops a trial at its busiest level that meets the limits; any other custom goal measures every level, which never misses the winner and takes about half as long again. A custom goal has no idle tail. `cost_per_mtok` is (`--gpu-hourly-usd` + `--kwh-usd` × measured W / 1000) / (tok/s × 3600) × 10⁶: output tokens only, a prompt's tokens cost nothing in it. Without `--kwh-usd` it is the hourly price over tok/s, so it orders levels and configurations exactly as tok/s does and stops early as a `tok_s` goal does; its pick can still differ from `tok_s`'s where two configurations sit at the edge of the 2% tie band, which is measured on the score (cost rather than tok/s), so the tie-breaks group them slightly differently (on every recorded calibration table it picked the same). It is worth having as a limit (`--optimise ttft_p95_ms --limit "cost_per_mtok<=0.4" --gpu-hourly-usd 2.5`). With `--kwh-usd` power counts, a quieter level can win, every level is measured, and the goal needs NVML's power readings. The prices are part of the goal, so they are part of its profile's fingerprint; given without a goal that names `cost_per_mtok` they are refused. `--limit "accuracy_loss<=1"` is `--max-accuracy-loss 1`: it needs `--eval-set`, is refused without one, and is no part of the goal, so a `--limit` that holds only it leaves the preset and the older flags exactly as `--max-accuracy-loss` would (same profile). Once the hardware is probed, and before any weights download, a custom goal that reads power (`joules_per_token`, `power_w`) and is about to be calibrated (a cached profile is served without measuring anything) takes one NVML power reading on the GPU it would use and is refused, with the reason, when there is no NVIDIA GPU, no pynvml, or no power reading; `efficiency` is never refused, and still orders by tok/s without one. A custom goal is calibrated for one engine on one GPU in this version: `--layout` other than `single`, `--phases` other than `unified` (unless `auto` finds fewer than two GPUs) and `--arrival-rate` are refused with it. Under `rigtune compare` a custom goal scores every row by its own limits, writes `<hardware>__<model>__<workload>__custom-<metric>-<hash>.json`, and records the goal and each row's value of its metric (`goal`, `scored_objective`; a preset comparison's file has neither); `--repeats` still keeps each row's median-tok/s run, and `--verdict`, which weighs tok/s, is refused unless the goal optimises `tok_s`. **Custom goals are exercised by tests on simulated trials and recorded calibration tables only; none has run on hardware.**
+A goal a preset says is that preset: `--optimise tok_s --limit "ttft_p95_ms<=300"` is `--objective balanced --ttft-ceiling 300`, and `--optimise joules_per_token --limit "tok_s>=50%best"` is `--objective efficiency`, with the same cached profile. Before calibrating, one line says the goal and whether it is a preset. Any other goal is the `custom` objective: its text is recorded in the profile (and shown as `goal:`), and its profile is cached as `custom-limits-<fingerprint>-optimise-<metric>.json`, so two goals never share one. A custom goal scores a level that did not measure a metric (`req_s` on a level with no measured window, as an old profile may have) as missing that limit (and as worst when it is the optimised one); it never falls back to tok/s as `efficiency` does. When nothing meets every limit it picks the configuration that missed the fewest, then the one least far past them relative to each bound. Only a goal optimising `tok_s` or `req_s`, or `cost_per_mtok` at an hourly price alone (below), stops a trial at its busiest level that meets the limits; any other custom goal measures every level, which never misses the winner and takes about half as long again. A custom goal has no idle tail. `cost_per_mtok` is (`--gpu-hourly-usd` + `--kwh-usd` × measured W / 1000) / (tok/s × 3600) × 10⁶: output tokens only, a prompt's tokens cost nothing in it. Without `--kwh-usd` it is the hourly price over tok/s, so it orders levels and configurations exactly as tok/s does and stops early as a `tok_s` goal does; its pick can still differ from `tok_s`'s where two configurations sit at the edge of the 2% tie band, which is measured on the score (cost rather than tok/s), so the tie-breaks group them slightly differently (on every recorded calibration table it picked the same). It is worth having as a limit (`--optimise ttft_p95_ms --limit "cost_per_mtok<=0.4" --gpu-hourly-usd 2.5`). With `--kwh-usd` power counts, a quieter level can win, every level is measured, and the goal needs NVML's power readings. The prices are part of the goal, so they are part of its profile's fingerprint; given without a goal that names `cost_per_mtok` they are refused. `--limit "accuracy_loss<=1"` is `--max-accuracy-loss 1`: it needs `--eval-set`, is refused without one, and is no part of the goal, so a `--limit` that holds only it leaves the preset and the older flags exactly as `--max-accuracy-loss` would (same profile). Once the hardware is probed, and before any weights download, a custom goal that reads power (`joules_per_token`, `power_w`) and is about to be calibrated (a cached profile is served without measuring anything) takes one NVML power reading on the GPU it would use and is refused, with the reason, when there is no NVIDIA GPU, no pynvml, or no power reading; `efficiency` is never refused, and still orders by tok/s without one. A custom goal is calibrated for one engine on one GPU in this version: `--layout` other than `single`, `--phases` other than `unified` (unless `auto` finds fewer than two GPUs) and `--arrival-rate` are refused with it. Under `rigtune compare` a custom goal scores every row by its own limits, writes `<hardware>__<model>__<workload>__custom-<metric>-<hash>.json`, and records the goal and each row's value of its metric (`goal`, `scored_objective`; a preset comparison's file has neither), and under a goal that optimises or limits `req_s` each row's and each run's completed requests per second at its scored level (`scored_req_s`, also a `req/s` column in the report); `--repeats` still keeps each row's median-tok/s run (its median-req/s run under a goal that optimises `req_s`), and `--verdict`, which weighs tok/s, is refused unless the goal optimises `tok_s` or `req_s`; under `req_s` it weighs each run's req/s instead, and its JSON says `"metric": "req_s"` and gives `median_req_s`, `runs_req_s` and `range_req_s` in place of the tok/s fields (a tok/s verdict file is unchanged). **Custom goals are exercised by tests on simulated trials and recorded calibration tables only; none has run on hardware.**
 
 #### Energy at your arrival rate
 
@@ -345,6 +356,41 @@ It rejects flags that can change the server or share cached state, KV tiers, pow
 vLLM suffix speculation and SGLang n-gram speculation.
 
 ### Search options
+
+#### Serve only the language model
+
+For text traffic on a multimodal checkpoint, use `rigtune plan MODEL --text-only` and
+`rigtune serve MODEL --text-only`. This requires a single vLLM GPU and an installed engine that
+supports `--language-model-only`. It applies to the first launch and every comparison in the search,
+including fresh confirmation. An explicit seed must already include the engine flag. For a recognized
+multimodal model, a single-GPU vLLM seed or prefixed command with `--language-model-only` selects this
+mode for the entire calibration automatically. Text models and parallel commands keep their usual seed
+behavior. The text-only pick has its own cache entry. Image, audio and video inputs are incompatible with this mode.
+
+Planning still charges the ordinary weight and runtime estimates. Check actual memory observations
+and timing on your card before crediting any saving. Without this option the existing retry after
+a multimodal profiling failure is unchanged.
+
+#### Short single-GPU calibration
+
+Add `--fast` to opt into a separate search and cache entry. For example, on a dedicated Linux GPU run
+`rigtune bench MODEL --backend vllm --fast --budget 20m`. Check that the workload has at least two
+requests per requested user. Each scored level must show successful client overlap at that load and
+sustain at least 90% of it for half of the middle 80% of the request window. Missing evidence cannot win.
+
+Fast mode tries up to three discretionary launches in addition to required controls and fresh checks.
+A successful supplied command can anchor a single engine and precision if its context and reference
+requirements match. Quality probes, multiple precisions and labelled grading keep their controls.
+After a clear win one similar trial can give way to a single legal change on that winner. A verification
+round compares the supplied seed when valid, the displaced leader and the new challenger, counting each
+distinct configuration once. A failed or incomplete check blocks promotion. This can return no verified pick.
+
+A time cap applies from search entry, excluding planning and the final serving start. Capped fast runs
+require a Linux main thread with an unused alarm, default SIGCHLD handling and sole responsibility
+for reaping engine processes. They reserve five seconds for cleanup and protect fresh
+rechecks from optional workers. A stuck native call can delay return. The launch limit and time estimates
+are experimental. They cannot guarantee a particular speedup or the same winner as a longer calibration.
+Leave `--fast` off for ordinary search, power sweeps, multi-GPU layouts and open-loop verification.
 
 The [benchmarks](benchmarks.md) show where the GPU gain comes from: fewer bytes per weight, since every decode step reads all of them. The first four options follow that lead, and the fifth adds GPUs. Each one adds a calibration stage on the current leader (and on any engine within 10% of it, or further behind when it offers a strategy the leader's engine lacks: on an RTX 4090 SGLang led in fp8, and only vLLM has speculative decoding), and the objective decides whether the leader changes, so a strategy that loses on your machine is measured and dropped rather than assumed.
 
@@ -496,6 +542,46 @@ A setting is launched only when:
 When it is not launched, a note in the profile says which of these applied. An engine that refuses the setting at
 start-up is recorded with the failure kind `kernel_refused`. `--kernel` is not tried under `--layout` or `--phases`.
 The setting is part of the profile's cache key, so serve the profile with the same `--kernel`.
+
+#### Fused-MoE kernel tables (`moecfg`, `--tune-kernels`)
+
+vLLM picks the tile sizes of its Triton fused-MoE kernel from a table named after the expert count, the expert width,
+the card and the weight type. With no table for the card it logs "Using default MoE config. Performance might be
+sub-optimal!" and uses a generic default: Gemma 4 26B FP8 did on all 22 starts on an RTX PRO 6000 Blackwell Server
+Edition, for which vLLM 0.33 ships no table while it ships one for the Workstation Edition of the same chip.
+
+- **`--kernel auto`** reads that line from the leader's start-up log. When rigtune lists a sibling card (one chip
+  under two names: today only the RTX PRO 6000 Blackwell Server and Workstation Editions) whose table vLLM ships, it
+  stages that table under the missing name in a private folder (`VLLM_TUNED_CONFIG_FOLDER`) and tries it as one more
+  candidate, beside the leader. Nothing is written to vLLM's own folder.
+- **`--tune-kernels N`** (with `--kernel auto`, vLLM 0.33) also tunes a table for the exact shape on this card, for
+  up to N minutes (1 to 10), while no engine holds the GPU. The time comes out of `--budget`, after keeping a trial
+  for each MoE candidate still to be measured. It works over vLLM's own benchmark grid of 18 batch sizes (1 to 4096),
+  not over batch sizes observed in your traffic: what one MoE forward holds (prefill chunks, speculative tokens,
+  CUDA-graph padding) is not known exactly from outside the engine, and vLLM picks the nearest row anyway. Each row
+  keeps its control (the sibling's row, else vLLM's default) unless a candidate gave the same output and was more than
+  3% faster. A row that cannot finish before the deadline is not started, and when the deadline stops the worker the
+  rows already tuned are kept; a worker that fails any other way discards the run, and nothing is remembered. The tuned table is a third candidate; it is cached and reused for the same model,
+  revision, engine, card, shape and software.
+
+A table counts only when the engine's log says it loaded it from the staged folder; otherwise the trial fails as
+`kernel_refused`. Each candidate is kept only if it wins on the objective, like any other setting. The pick names the
+table set by its digest (`moecfg=<16 hex digits>`, in `~/.rigtune/moe-tables/`); the printed launch line shows its
+`VLLM_TUNED_CONFIG_FOLDER`, as the command alone would run vLLM's default kernels, and `serve` warns when vLLM does
+not load the table. If you set `VLLM_TUNED_CONFIG_FOLDER` yourself, rigtune leaves it alone and tries no table.
+
+**Carrying a table.** `rigtune bundle` carries it as checked data: a sibling card's shipped table by its name and
+sha256, rebuilt from the importing machine's own vLLM, and a tuned table as its rows (known settings in vLLM's
+ranges, at most 64 rows a table). Import checks the record (the card, the sibling rule, the set's digest) and
+refuses one it cannot use; it does not measure the pick again, and `serve` warns if vLLM does not load the table.
+On the Hub, a pick with a table is published as a schema-2 entry carrying the same record; every other pick is still
+schema 1, byte for byte, and a rigtune that reads only schema 1 refuses a schema-2 entry by asking to be updated.
+`search` marks such a pick (`+tuned MoE table`), its fit says no on another card or a vLLM other than 0.33, and
+`rigtune pull` checks the table against this card, the model's MoE shape and the engine, stores it, and measures the
+pick with it staged: a pick whose trial did not load its table is not recommended. The table is checked without
+being written; it is stored once the pull goes on to measure the pick (so a refusal or `--check-only` stores none),
+and kept: a set is small and named by its content, so pulls of the same set share it and none is ever removed. **None of this has run on
+hardware.**
 
 Every launched trial's start-up cost is recorded in the trial ledger beside the trial: seconds from launch to the
 first healthy answer, and for vLLM the CUDA-graph capture time and size, the seconds spent compiling, whether the

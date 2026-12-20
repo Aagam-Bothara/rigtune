@@ -31,6 +31,7 @@ VLLM_KEYS = {
     "O": "optimisation level",
     "mode": "compilation mode",
     "gp": "Inductor graph partition",
+    "moecfg": "fused-MoE kernel table set (rigtune.moe_tables)",
 }
 SGLANG_KEYS = {
     "attn": "attention backend",
@@ -44,7 +45,7 @@ SGLANG_KEYS = {
     "tcmax": "largest torch.compile batch",
 }
 # Named in the plan and not built: refused by name, so a profile can never hold a setting no renderer knows.
-RESERVED = ("moe", "moecfg", "lin", "fp8gemm")
+RESERVED = ("moe", "lin", "fp8gemm")
 PASS_PREFIX = "pass."
 _INTS = ("cgmax", "cgpmax", "tcmax")
 _BOOLS = ("gp", "tc")
@@ -94,6 +95,10 @@ def _value(key: str, value: str) -> str:
         if low not in _TRUE + _FALSE:
             raise ValueError(f"kernel setting {key} takes 1 or 0, not {value!r}")
         return "1" if low in _TRUE else "0"
+    if key == "moecfg":  # a table set's content digest (rigtune.moe_tables.DIGEST_LEN lowercase hex digits)
+        if not re.fullmatch(r"[0-9a-f]{16}", value):
+            raise ValueError(f"kernel setting moecfg takes a 16-digit table digest, not {value!r}")
+        return value
     if key == "cgsizes":
         parts = [p.strip() for p in value.split("+")]
         if not all(p.isdigit() and int(p) > 0 for p in parts):
@@ -129,6 +134,12 @@ def vllm_unconfirmed(settings: Dict[str, str], facts: Any) -> Optional[str]:
                 return f"this vLLM has no compilation pass {key[len(PASS_PREFIX):]}"
         elif key not in VLLM_KEYS:
             return f"vLLM has no kernel setting {key}"
+        elif key == "moecfg":
+            # VLLM_TUNED_CONFIG_FOLDER read before the shipped tables: fused_moe.py get_moe_configs, read in 0.33.0
+            # only, so no other release is offered a staged table.
+            if release(facts.version, 2) != (0, 33):
+                return "a staged MoE table is read through VLLM_TUNED_CONFIG_FOLDER as vLLM 0.33 reads it, and this is " \
+                       f"vLLM {facts.version or 'of an unknown version'}"
         elif key == "attn":
             if not _flag(facts, "--attention-backend"):
                 return "this vLLM has no --attention-backend"
