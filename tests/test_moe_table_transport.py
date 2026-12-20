@@ -161,7 +161,8 @@ def test_a_shipped_entry_may_name_only_the_listed_sibling(tmp_home, tmp_path, mo
     assert res.refusals and "sibling" in res.refusals[0] and mt.load(dig) is None
 
 
-def test_a_record_nested_too_deep_is_refused_cleanly(tmp_home, tmp_path, a100_profile):
+@pytest.mark.parametrize("decoder", ["native", "recursion", "parsed"])
+def test_a_record_nested_too_deep_is_refused_cleanly(tmp_home, tmp_path, monkeypatch, a100_profile, decoder):
     dig = mt.save({A100: {"1": ROW}}, {A100: "tuned"})
     bd.export(_with_table(a100_profile, dig), tmp_path / "b.tar", cache_dir=tmp_path / "empty")
     deep = ("[" * 100_000 + "]" * 100_000).encode()
@@ -171,8 +172,21 @@ def test_a_record_nested_too_deep_is_refused_cleanly(tmp_home, tmp_path, a100_pr
             data = deep if m.name == bd.MOE_TABLES else tar.extractfile(m).read()
             m.size = len(data)
             new.addfile(m, io.BytesIO(data))
-    with pytest.raises(bd.BundleError, match="not JSON"):
+    _move_home(monkeypatch, tmp_path, "other")
+    loads = json.loads
+    if decoder != "native":
+        def decode(data, *args, **kwargs):
+            if data == deep:
+                if decoder == "recursion":
+                    raise RecursionError
+                return []
+            return loads(data, *args, **kwargs)
+
+        monkeypatch.setattr(json, "loads", decode)
+    message = {"native": "not JSON|does not match", "recursion": "not JSON", "parsed": "does not match"}[decoder]
+    with pytest.raises(bd.BundleError, match=message):
         bd.import_(out, make_hw("a100"), cache_dir=tmp_path / "dst")
+    assert mt.load(dig) is None and not (tmp_path / "dst").exists()
 
 
 def test_a_machine_without_a_gpu_refuses_a_table(tmp_home, tmp_path, monkeypatch, a100_profile):
