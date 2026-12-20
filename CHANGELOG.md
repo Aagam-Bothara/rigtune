@@ -5,19 +5,22 @@
 - **`--optimise req_s` and `--limit "req_s>=N"`: score short answers by requests per second.** Completed requests per
   second over a level's whole measured window, failed requests counting in the time but not as completions, for
   classifiers and other short answers, where tok/s would rank a 2-token answer as twice as fast as a 1-token one.
-  `compare --verdict` can judge by it too. Refused with `--arrival-rate`, where the rate is fixed.
+  `compare --verdict` can judge by it too. Refused with `--arrival-rate`, where the rate is fixed. Not yet run on a
+  GPU.
 - **Classifiers with a long shared system prompt: `--workload classify-shared`, and per-line caps, labels and
   deadlines.** The preset sends 12,544-token prompts, 10,240 of them shared, for 2-token answers. A `--workload-file`
   line may set its own `max_tokens`, the `labels` it allows and a `deadline_ms`; each level then reports valid labels
   per second and on-time labels per second, never optimised. A label matches as written, ignoring case and the
-  whitespace around it, after only wrapping punctuation is stripped from the answer; a labelled answer is graded with
-  thinking off where the chat template has a switch, and its text is read only to judge it and never kept.
+  whitespace around it, after only wrapping punctuation is stripped from the answer; a labelled session request is
+  sent with thinking off where the chat template has a switch, and no prompt or answer is written to a profile. Not
+  yet run on a GPU.
 - **`--fast`: an experimental, shorter search on one GPU.** It tries at most three launches of its own choosing
   besides the required controls, can anchor on your command, and re-measures the leader and the challenger fresh
   before promoting one: a failed or incomplete check blocks promotion, so it can end with no verified pick. With a
-  first-token limit on vLLM it may try one adaptive long-prefill cap (`--long-prefill-token-threshold` with
-  `--long-prefill-token-threshold-adaptive`) at the same batch-token budget, kept only if it wins like any other
-  change. It has its own cache entry and respects `--budget` (which, with `--fast`, needs Linux); `--tune-kernels`,
+  first-token limit you set, on vLLM, when short prompts were measured waiting behind long ones, it may try one
+  adaptive long-prefill cap (`--long-prefill-token-threshold` with `--long-prefill-token-threshold-adaptive`) at the
+  same batch-token budget, kept only if it passes a check against the leader (short and long p95 first token,
+  completed work, errors) and then wins. It has its own cache entry and respects `--budget` (which, with `--fast`, needs Linux); `--tune-kernels`,
   power tuning and multi-GPU layouts are refused with it. One NVIDIA GPU only. Rehearsed offline only; not yet run on
   a GPU.
 - **`--text-only`: serve only a multimodal checkpoint's language model** (vLLM's `--language-model-only`, one GPU). It
@@ -30,14 +33,18 @@
   `--tune-kernels N` also tunes one for this card for up to N minutes. A table counts only when the engine's log says
   it loaded it, and is kept only if it wins. Bundles and Hub entries carry the table as checked data, never as files
   or flags. Not yet run on a GPU.
-- **Start-up timing in the local ledger:** each trial records, on rigtune's own clock, when memory was checked, the
-  engine launched, became healthy, answered its first request, was stopped and released its memory, failed starts
-  included, plus what the engine's log says about cache hits and its weight loader, and whether each level actually
-  held its users. Kept in the local ledger only, not in profiles. `RIGTUNE_STARTUP_TRIAL` (`fork`, `offline`,
-  `prefetch`, `drain`) applies one start-up experiment to calibration launches on Linux at vLLM 0.33.0 or SGLang
-  0.5.23 on one GPU, for measuring; it never changes a saved launch. Not yet run on a GPU.
+- **Start-up timing in the local ledger:** with `--fast`, a start-up experiment or `RIGTUNE_TRIAL_TIMING=1`, each
+  single-GPU vLLM, SGLang or llama.cpp trial records, on rigtune's own clock, when memory was checked, the engine
+  launched, became healthy, answered its first request, was stopped and released its memory, failed starts included,
+  plus what the engine's log says about cache hits and its weight loader, and whether each level actually held its
+  users. The timing stays in the local ledger; a profile records only which start-up experiment ran and its status.
+  `RIGTUNE_STARTUP_TRIAL` (`fork` on vLLM, `drain` on SGLang, `offline` or `prefetch` on either) applies one
+  start-up experiment to calibration launches on Linux at exactly vLLM 0.33.0 or SGLang 0.5.23, on one NVIDIA GPU,
+  to plain launches only (no speculation, extra flags or KV tier), for measuring; it never changes a saved launch. Not
+  yet run on a GPU.
 - **A vLLM command with `--max-num-active-seqs` is checked before it starts:** the installed vLLM must take the flag,
-  and the value must be a whole number from 1 to `--max-num-seqs`. The search never proposes one.
+  and the value must be a whole number from 1 to `--max-num-seqs`. The search never proposes one. Not yet run on a
+  GPU.
 - **Workloads whose prompts share a prefix now record what the engine measured of it**, whatever the goal: each level's
   prefix-cache hits, read from the engine's own counters (unknown where it exposes none), and the trial's first cold
   pass, the warm-up of an engine it launched, before the shared prefix was cached. Profiles and comparison results of
