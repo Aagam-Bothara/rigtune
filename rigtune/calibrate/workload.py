@@ -569,8 +569,8 @@ def workload_from_file(path, template: Optional[Workload] = None, session_pool: 
     items = datasets.read_prompt_items(p)
     prompts = [line.text for line in items]
     digest = hashlib.sha256(p.read_bytes()).hexdigest()[:8]
-    # 0.7 ignored a line's "max_tokens", "labels" and "deadline_ms": a file that uses any is named apart, so a profile
-    # 0.7 cached for it is never served.
+    # 0.6 ignored a line's "max_tokens", "labels" and "deadline_ms": a file that uses any is named apart, so a profile
+    # 0.6 cached for it is never served.
     new_keys = any(getattr(line, k) is not None for line in items for k in datasets.NEW_KEYS)
     stem = re.sub(r"[^A-Za-z0-9_.-]+", "-", p.stem)[:40] or "prompts"
     t = template or get_workload("default")
@@ -689,7 +689,7 @@ def _session_workload(p: Path, sessions: List[Session], t: Workload, session_poo
     from rigtune.calibrate import datasets
 
     steps = [st for s in sessions for st in s.steps]
-    if any(st.labels is not None or st.deadline_ms is not None for st in steps):  # keys 0.7 ignored on a request
+    if any(st.labels is not None or st.deadline_ms is not None for st in steps):  # keys 0.6 ignored on a request
         name += datasets.FORMAT_SUFFIX
     decode = max(t.decode_tokens, 512)
 
