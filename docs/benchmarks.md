@@ -39,7 +39,7 @@ Qwen2.5 and Llama 3.1 models on rented GPUs, objective `balanced`, rigtune's def
 
 | Hardware | Backends tried | Measured |
 |---|---|---|
-| NVIDIA, compute capability ≥ 7.5 | vLLM, SGLang, llama.cpp (CUDA) | vLLM 0.11 and 0.29 and llama.cpp on an A40 and an L4, two-GPU layouts on a pair of A40s; vLLM 0.29 and SGLang 0.5.19 (from its own environment via `SGLANG_PYTHON`) on an A40, an A100, an RTX 4090 and, vLLM only, an H100 NVL; vLLM 0.33 and SGLang 0.5.23 on an A40 and an A100 SXM, and vLLM 0.33 on an H200 ([2026 models](#2026-models-on-current-engines)) |
+| NVIDIA, compute capability ≥ 7.5 | vLLM, SGLang, llama.cpp (CUDA) | vLLM 0.11 and 0.29 and llama.cpp on an A40 and an L4, two-GPU layouts on a pair of A40s; vLLM 0.29 and SGLang 0.5.19 (from its own environment via `SGLANG_PYTHON`) on an A40, an A100, an RTX 4090 and, vLLM only, an H100 NVL; vLLM 0.33 and SGLang 0.5.23 on an A40 and an A100 SXM, and vLLM 0.33 on an H200 ([2026 models](#2026-models-on-current-engines)); and vLLM 0.33 on an RTX PRO 6000 Blackwell (`rigtune recipes run`, Gemma 4 26B-A4B FP8, [below](#gemma-4-26b-a4b-fp8-on-an-rtx-pro-6000-blackwell-rigtune-recipes-run)) |
 | NVIDIA, compute capability < 7.5 | llama.cpp (CUDA) | **never benchmarked** |
 | x86 CPU | llama.cpp; vLLM-CPU with AVX-512 | llama.cpp in a CPU container; vLLM-CPU **never benchmarked** |
 
@@ -529,6 +529,23 @@ Answers: 290 of 300 right, as stock vLLM; 3 lost, 3 gained; bound −2.0. The ve
   - SGLang with `--enable-torch-compile`: for Qwen, out of memory at start-up on both cards; for Gemma on the A40, it started but ran 7.8 tok/s at 1 user and never met the limits.
   - vLLM with an fp8 KV cache, for Gemma: did not start.
 - **Not measured:** calibration's own accuracy gate (`--eval-set`).
+
+### Gemma 4 26B-A4B FP8 on an RTX PRO 6000 Blackwell (`rigtune recipes run`)
+
+Measured on 16 December 2026 on one RTX PRO 6000 Blackwell Server Edition on Modal with vLLM 0.33.0 and `RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic` (`rigtune recipes run`, branch `p5-cache` at `603d379`, its first GPU run). Raw files, commands and prompt script: [g4-26b-fp8-rtxpro6000](../benchmarks/sessions/2026-12/g4-26b-fp8-rtxpro6000/).
+
+**Method.** 510 real US government reports (`ccdv/govreport-summarization`, test split), each cut to about 8,000 tokens and asked for a summary. 64 users, 170 requests per round, three rounds per setup, one server launch per recipe (`reports/recipes.json`). Answers graded against stock on 300 GSM8K items. Total GPU time: 1,469 s (~$1.40).
+
+| setup | tok/s (3 rounds) | against stock | first token p50 / p95 | GSM8K (300 items, −3 bound) |
+|---|---|---|---|---|
+| `vllm serve MODEL` | 960, 968, 971 | | 1.0 / 14.1 s | 292/300 (reference) |
+| fp8 KV cache (`--max-model-len 32768 --max-num-seqs 256 --gpu-memory-utilization 0.95 --kv-cache-dtype fp8`) | **1,274, 1,286, 1,294** | **+33%** | 0.8 / 10.6 s | 291/300 (−0.3 points, bound −2.1) |
+| fp8 KV cache + GPU n-gram drafting (`ngram_gpu`, 4 tokens, lookup 2–4) | 1,626, 1,662, 1,649 | +70% | 0.8 / 10.8 s | 289/300 (−1.0 points, bound −3.1 — over limit) |
+
+- **The fp8-KV recipe (`--kv-cache-dtype fp8` with `--max-model-len 32768 --max-num-seqs 256 --gpu-memory-utilization 0.95`) is the clean gain:** no request failed, GSM8K stayed within the 3-point bound, and the KV pool was never full (46% peak on stock). Because the recipe sets all four flags together, this run measures the combined recipe rather than isolating `--kv-cache-dtype fp8` alone.
+- **Drafting depends on prompt overlap and missed the answer bound:** summaries copy text from the report, and 300 GSM8K items put the lower bound at −3.1 points (over the −3 limit).
+- **Limits:** GSM8K prompts are short and do not prove long-document summaries are unchanged. This run predates the repetition-loop warning (`864811d`) and did not run `--improve`, so neither the loop warning nor `--improve` has run on a GPU.
+- **Unquoted preliminary run (`synthetic/`):** an earlier `rigtune compare --workload long-concurrent` run on the same card used the preset's random-word prompts, causing 248/248 tuned answers and 250/254 stock answers to loop; its throughput is excluded here and must not be quoted.
 
 ## Against stock engines and vLLM's auto_tune (14 November 2026, raw files lost)
 

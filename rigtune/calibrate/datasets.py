@@ -127,8 +127,8 @@ def _whole(value: Any) -> Any:
 
 
 MAX_ANSWER_TOKENS = 1 << 20  # more than any model's context: a larger answer cap is a mistake, refused with its line
-NEW_KEYS = ("max_tokens", "labels", "deadline_ms")  # a flat line's keys 0.7 ignored (FORMAT_SUFFIX)
-FORMAT_SUFFIX = "-f2"  # on the name of a file that uses them, so no profile 0.7 cached for it is served
+NEW_KEYS = ("max_tokens", "labels", "deadline_ms")  # a flat line's keys 0.6 ignored (FORMAT_SUFFIX)
+FORMAT_SUFFIX = "-f2"  # on the name of a file that uses them, so no profile 0.6 cached for it is served
 
 
 def _line_extras(item: object, where: str) -> Dict[str, Any]:

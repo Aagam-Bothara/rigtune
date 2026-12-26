@@ -1,7 +1,50 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 (2026-12-23)
 
+- **`--optimise req_s` and `--limit "req_s>=N"`: score short answers by requests per second.** Completed requests per
+  second over a level's whole measured window, failed requests counting in the time but not as completions, for
+  classifiers and other short answers, where tok/s would rank a 2-token answer as twice as fast as a 1-token one.
+  `compare --verdict` can judge by it too. Refused with `--arrival-rate`, where the rate is fixed. Not yet run on a
+  GPU.
+- **Classifiers with a long shared system prompt: `--workload classify-shared`, and per-line caps, labels and
+  deadlines.** The preset sends 12,544-token prompts, 10,240 of them shared, for 2-token answers. A `--workload-file`
+  line may set its own `max_tokens`, the `labels` it allows and a `deadline_ms`; each level then reports valid labels
+  per second and on-time labels per second, never optimised. A label matches as written, ignoring case and the
+  whitespace around it, after only wrapping punctuation is stripped from the answer; a labelled session request is
+  sent with thinking off where the chat template has a switch, and no prompt or answer is written to a profile. Not
+  yet run on a GPU.
+- **`--fast`: an experimental, shorter search on one GPU.** It tries at most three launches of its own choosing
+  besides the required controls, can anchor on your command, and re-measures the leader and the challenger fresh
+  before promoting one: a failed or incomplete check blocks promotion, so it can end with no verified pick. With a
+  first-token limit you set, on vLLM, when short prompts were measured waiting behind long ones, it may try one
+  adaptive long-prefill cap (`--long-prefill-token-threshold` with `--long-prefill-token-threshold-adaptive`) at the
+  same batch-token budget, kept only if it passes a check against the leader (short and long p95 first token,
+  completed work, errors) and then wins. It has its own cache entry and respects `--budget` (which, with `--fast`, needs Linux); `--tune-kernels`,
+  power tuning and multi-GPU layouts are refused with it. One NVIDIA GPU only. Rehearsed offline only; not yet run on
+  a GPU.
+- **`--text-only`: serve only a multimodal checkpoint's language model** (vLLM's `--language-model-only`, one GPU). It
+  is carried through planning, every trial, the profile's cache name and serving, and image, audio and video inputs
+  are refused. A single-GPU vLLM seed that already passes `--language-model-only` on a known multimodal model selects
+  it for the whole calibration. No memory or time saving is assumed. Not yet run on a GPU.
+- **Fused-MoE kernel tables (`--kernel auto`, `--tune-kernels N`).** When vLLM logs that it fell back to its default
+  MoE kernel config and rigtune lists a sibling card whose table vLLM ships (today only the RTX PRO 6000 Blackwell
+  Server and Workstation Editions), it stages that table in a private folder and tries it as one more candidate;
+  `--tune-kernels N` also tunes one for this card for up to N minutes. A table counts only when the engine's log says
+  it loaded it, and is kept only if it wins. Bundles and Hub entries carry the table as checked data, never as files
+  or flags. Not yet run on a GPU.
+- **Start-up timing in the local ledger:** with `--fast`, a start-up experiment or `RIGTUNE_TRIAL_TIMING=1`, each
+  single-GPU vLLM, SGLang or llama.cpp trial records, on rigtune's own clock, when memory was checked, the engine
+  launched, became healthy, answered its first request, was stopped and released its memory, failed starts included,
+  plus what the engine's log says about cache hits and its weight loader, and whether each level actually held its
+  users. The timing stays in the local ledger; a profile records only which start-up experiment ran and its status.
+  `RIGTUNE_STARTUP_TRIAL` (`fork` on vLLM, `drain` on SGLang, `offline` or `prefetch` on either) applies one
+  start-up experiment to calibration launches on Linux at exactly vLLM 0.33.0 or SGLang 0.5.23, on one NVIDIA GPU,
+  to plain launches only (no speculation, extra flags or KV tier), for measuring; it never changes a saved launch. Not
+  yet run on a GPU.
+- **A vLLM command with `--max-num-active-seqs` is checked before it starts:** the installed vLLM must take the flag,
+  and the value must be a whole number from 1 to `--max-num-seqs`. The search never proposes one. Not yet run on a
+  GPU.
 - **Workloads whose prompts share a prefix now record what the engine measured of it**, whatever the goal: each level's
   prefix-cache hits, read from the engine's own counters (unknown where it exposes none), and the trial's first cold
   pass, the warm-up of an engine it launched, before the shared prefix was cached. Profiles and comparison results of
@@ -10,13 +53,13 @@
   cache keys and picks are unchanged. A `--workload-file` every line of which starts with the same system message
   counts as a shared prefix too (a flat file's warm-up now primes it, so its first level starts warm), as does a
   session file whose sessions share one whole first system message.
-- **A workload file that uses the keys 0.8 reads is named apart from its 0.7 profile:** a flat file any line of which
+- **A workload file that uses the new keys is named apart from its 0.6 profile:** a flat file any line of which
   gives `max_tokens`, `labels` or `deadline_ms`, or a session file any request of which gives `labels` or
-  `deadline_ms`, gets a `-f2` suffix, so a profile 0.7 cached for it, having ignored them, is never served. Every other
+  `deadline_ms`, gets a `-f2` suffix, so a profile 0.6 cached for it, having ignored them, is never served. Every other
   file keeps its name and fingerprint.
 - **The context is planned per request:** a line or request with its own `max_tokens` needs its own prompt plus its own
   cap, and the context is the largest of those and of the longest prompt plus the workload's cap; a request without a
-  cap is sent with the workload's, as before. A 0.7 agent trace plans exactly as before unless one of its requests'
+  cap is sent with the workload's, as before. A 0.6 agent trace plans exactly as before unless one of its requests'
   own prompt and cap needs more.
 - **`rigtune search`, `rigtune pull` and `rigtune push`: set-ups shared on the Hugging Face Hub.** `pull` takes a
   published set-up and measures it on your machine beside the command you serve with now (`--against`, or the engine's
@@ -46,7 +89,28 @@
   before the first one starts, and secrets in a command are hidden wherever rigtune shows or saves it. `--check-answers gsm8k`
   also grades every setup's answers, and one that may be worse than the first setup cannot win.
   `--improve JOB` tunes the setup that won a job and measures rigtune's version beside the others. `--dry-run` checks the
-  file and starts nothing. Not yet run on a GPU.
+  file and starts nothing. `recipes run` ran once on a GPU (Gemma 4 26B-A4B FP8 on an RTX PRO 6000 Blackwell over 510
+  real government reports: +33% with the fp8-KV recipe, GSM8K 291/300 vs 292/300); the loop warning and `--improve`
+  have not.
+- **`rigtune tune-agents MODEL --profile FILE --workload-file FILE --within S`: how many concurrent agents finish
+  tasks on time.** Launches one saved single-engine vLLM 0.33.0 or SGLang 0.5.23 profile, replays recorded
+  multi-turn agent tasks through the serving proxy, compares unlimited admission against priority-ordered in-flight
+  limits (repeating in reverse order on unused sessions when a setting passes), and prints the matching `rigtune serve`
+  command for the highest agent count where at least 95% of tasks finish within `--within` seconds. Leaves the saved
+  profile unchanged. Tested with stand-ins only; not yet run on a GPU.
+- **Looping-answer warning in `recipes` and `compare --verdict`:** both now flag when at least half of judged
+  answers only repeat themselves (added after a synthetic random-word run caused both tuned and stock setups to loop).
+  Not yet run on a GPU.
+- **Interrupted launches stop engines already started:** cancelling or failing a start now stops a single engine, a
+  split prefill/decode pair or replicas already launched instead of leaving them running.
+- **Multi-GPU DCP and attention-DP split trials (checked in code):** on engine versions (`vllm 0.33.0`,
+  `sglang 0.5.23`) and attention layouts checked in code (standard full attention or checked DeepSeek MLA),
+  `--layout auto` / `tp` reserves one separate Decode Context Parallelism (DCP) or attention Data Parallelism split
+  trial after ordinary layout tuning. Explicit user parallel commands run once as written, with a warning if SGLang
+  gets `--dcp-size > 1` on a non-MLA model. Checked in code only; not yet run on a GPU.
+- **Cleaner pressure and overload reporting:** missing individual pressure counters stay unknown instead of reading as
+  zero, KV pressure summaries count only polls taken while requests were running, and profiles calibrated without
+  `--overload` omit overload notes.
 - **`rigtune serve --routing sticky` keeps long conversations where their history is:** with several engines, a
   conversation that comes back stays on its engine through more extra load before it is moved and read again. Meant
   for agents that wait on tools. Simulated only, so it is off by default.
